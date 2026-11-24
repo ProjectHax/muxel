@@ -65,5 +65,5 @@ pub use view::{
     TerminalFocusObserver, TerminalFocusProfile, TerminalLaunch, TerminalMouseMode,
     TerminalNotifyCause, TerminalRuntimeSnapshot, TerminalStatusCoverage, TerminalStatusReason,
     TerminalView, TextPasteErrorHandler, clean_agent_title, pane_grid,
-    paste_clipboard_into_session, set_forward_macos_agent_edit_keys,
+    paste_clipboard_into_session,
 };
