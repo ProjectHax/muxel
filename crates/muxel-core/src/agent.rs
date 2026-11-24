@@ -401,6 +401,7 @@ impl AgentPreset {
             working_markers: Vec::new(),
             blocked_markers: Vec::new(),
             startup_delay_ms: 0,
+            forward_macos_agent_edit_keys: false,
             session_id_flag: Some("--session-id".to_string()),
             resume_flag: Some("--resume".to_string()),
         }
