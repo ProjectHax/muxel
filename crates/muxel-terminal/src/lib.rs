@@ -14,6 +14,7 @@ mod colors;
 mod control_input;
 mod control_paste;
 mod element;
+mod git_remote;
 mod keymap;
 mod links;
 mod listener;
@@ -37,7 +38,11 @@ pub use colors::TerminalPalette;
 pub use control_input::{
     ControlInput, ControlWrite, ControlWriteError, TmuxInputRoute, TmuxRunner, TmuxTaskTarget,
 };
-pub use links::{FileLinkTarget, file_target_from_uri, file_uri, path_from_file_uri};
+pub use git_remote::{IssueRepo, IssueRepoLookup, issue_repo_of};
+pub use links::{
+    FileLinkTarget, IssueSource, file_target_from_uri, file_uri, is_issue_query, issue_query,
+    path_from_file_uri,
+};
 pub use pane_job::{HitStatus, MemoryLimitHit};
 #[cfg(windows)]
 pub use portable_pty::win::{set_console_directory, set_force_system_console};

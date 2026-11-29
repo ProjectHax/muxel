@@ -6,6 +6,7 @@
 //! Path detection only produces *candidates* — the element resolves them against
 //! the pane's cwd and checks existence before treating one as clickable.
 
+use crate::git_remote::{IssueRepo, split_full_name};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +328,144 @@ pub fn rendered_markdown_link_at(line: &[char], col: usize) -> Option<(usize, us
     None
 }
 
+/// Where issue links in terminal text come from. Terminal links and the
+/// palette ask each source a session has, in order, so another kind of
+/// reference (a tracker's `KEY-123`, say) is another variant here.
+pub enum IssueSource<'a> {
+    /// `#12` and `owner/repo#12`, in the repository of the session's folder.
+    Repo(&'a IssueRepo),
+}
+
+impl IssueSource<'_> {
+    /// Every link this source finds in `line`, as `(start, end, url)`.
+    fn links(&self, line: &[char]) -> Vec<(usize, usize, String)> {
+        match self {
+            IssueSource::Repo(here) => issue_spans(line)
+                .into_iter()
+                .filter_map(|(start, end, issue)| Some((start, end, issue.url(here)?)))
+                .collect(),
+        }
+    }
+}
+
+/// Whether the whole palette query is an issue reference, before asking Git.
+pub fn is_issue_query(query: &str) -> bool {
+    let chars: Vec<char> = query.trim().chars().collect();
+    matches!(issue_spans(&chars).as_slice(), [(0, end, _)] if *end == chars.len())
+}
+
+/// The issue link covering column `col`. Sources are requested only after a
+/// reference covers that column, so ordinary text never reaches Git discovery.
+pub fn issue_link_at<'a>(
+    line: &[char],
+    col: usize,
+    sources: impl FnOnce() -> Vec<IssueSource<'a>>,
+) -> Option<(usize, usize, String)> {
+    let (start, end, issue) = issue_spans(line)
+        .into_iter()
+        .find(|(start, end, _)| col >= *start && col < *end)?;
+    sources().iter().find_map(|source| match source {
+        IssueSource::Repo(here) => Some((start, end, issue.url(here)?)),
+    })
+}
+
+/// A palette query that is one issue reference and nothing else (`#12`,
+/// `owner/repo#12`): the reference as typed, and its page.
+pub fn issue_query(query: &str, sources: &[IssueSource]) -> Option<(String, String)> {
+    let query = query.trim();
+    let chars: Vec<char> = query.chars().collect();
+    sources
+        .iter()
+        .find_map(|source| match source.links(&chars).as_slice() {
+            [(0, end, url)] if *end == chars.len() => Some((query.to_string(), url.clone())),
+            _ => None,
+        })
+}
+
+/// An issue or pull request number in terminal text: `#12`, or
+/// `owner/repo#12` naming its repository.
+struct IssueRef {
+    /// The `owner/repo` the text names, if it names one.
+    repo: Option<String>,
+    number: u32,
+}
+
+impl IssueRef {
+    /// Its page: in the repository it names, on `here`'s host, else in
+    /// `here`, the repository of the folder it was found in.
+    fn url(&self, here: &IssueRepo) -> Option<String> {
+        match &self.repo {
+            Some(full) => Some(here.sibling(full)?.issue_url(self.number)),
+            None => Some(here.issue_url(self.number)),
+        }
+    }
+}
+
+/// May an issue number start after `c`: the line's start, a space, or an
+/// opening or separating mark? A word character can't come before it, which
+/// keeps out fragments (`app.rs#L12`), HTML entities (`&#123;`) and the like.
+fn is_issue_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';' | ':' | '"' | '\'' | '`')
+    })
+}
+
+/// Every issue number `(start, end, reference)` in `line`: a `#`, then a
+/// number with no leading zero, then no letter, digit or `_`. So hex colours
+/// with a letter or a leading zero (`#fff`, `#1a2b3c`, `#000`) are left out,
+/// as are headings (`## Plan`) and attributes (`#[test]`). An all-digit colour
+/// (`#333`) or bare numeric token (`#5`) can't be told from an issue number and
+/// is linked on the Ctrl/Cmd hover and click paths (never on middle-click or
+/// right-click).
+fn issue_spans(line: &[char]) -> Vec<(usize, usize, IssueRef)> {
+    let mut spans = Vec::new();
+    for hash in (0..line.len()).filter(|&i| line[i] == '#') {
+        let end = (hash + 1..line.len())
+            .find(|&i| !line[i].is_ascii_digit())
+            .unwrap_or(line.len());
+        let digits = &line[hash + 1..end];
+        // Nine digits fit a u32 and outnumber any repository's issues.
+        if digits.is_empty() || digits[0] == '0' || digits.len() > 9 {
+            continue;
+        }
+        if line
+            .get(end)
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+        {
+            continue;
+        }
+        let Ok(number) = digits.iter().collect::<String>().parse() else {
+            continue;
+        };
+        let (start, repo) = match repo_before(line, hash) {
+            Some((start, repo)) => (start, Some(repo)),
+            None if is_issue_boundary(hash.checked_sub(1).map(|i| line[i])) => (hash, None),
+            None => continue,
+        };
+        spans.push((start, end, IssueRef { repo, number }));
+    }
+    spans
+}
+
+/// The `owner/repo` ending right before `line[hash]`, starting at a boundary.
+fn repo_before(line: &[char], hash: usize) -> Option<(usize, String)> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let name_start = (0..hash).rev().take_while(|&i| is_name(line[i])).last()?;
+    let slash = name_start.checked_sub(1)?;
+    if line[slash] != '/' {
+        return None;
+    }
+    let owner_start = (0..slash)
+        .rev()
+        .take_while(|&i| line[i].is_ascii_alphanumeric() || line[i] == '-')
+        .last()?;
+    if !is_issue_boundary(owner_start.checked_sub(1).map(|i| line[i])) {
+        return None;
+    }
+    let full: String = line[owner_start..hash].iter().collect();
+    split_full_name(&full).map(|_| (owner_start, full))
+}
+
 /// Convert a visible `:line[:column]` suffix to a file-URI fragment.
 pub fn source_fragment(token: &str) -> Option<String> {
     let mut parts = token.rsplitn(3, ':');
@@ -579,10 +718,12 @@ fn parse_source_fragment(fragment: &str) -> Option<(u32, Option<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_target_from_uri, file_uri, hard_wraps_to_next, markdown_link_at, markdown_target_at,
-        path_from_file_uri, path_span_at, path_spans, rendered_markdown_link_at, resolve_path,
-        source_fragment, stitch_rows, strip_box_margins, url_span_at, url_spans,
+        IssueSource, file_target_from_uri, file_uri, hard_wraps_to_next, issue_link_at,
+        issue_query, issue_spans, markdown_link_at, markdown_target_at, path_from_file_uri,
+        path_span_at, path_spans, rendered_markdown_link_at, resolve_path, source_fragment,
+        stitch_rows, strip_box_margins, url_span_at, url_spans,
     };
+    use crate::git_remote::{IssueRepo, issue_repo_from_url};
     use std::path::{Path, PathBuf};
 
     fn chars(s: &str) -> Vec<char> {
@@ -1017,5 +1158,128 @@ mod tests {
             resolve_path(".wip/review.md", Some(cwd), None),
             Some(PathBuf::from("/work/proj/.wip/review.md"))
         );
+    }
+
+    // ---- issue numbers ----
+
+    fn acme() -> IssueRepo {
+        issue_repo_from_url("https://github.com/acme/widgets.git").unwrap()
+    }
+
+    /// The text and the page of the issue number under `col`, from a folder
+    /// whose repository is acme/widgets.
+    fn issue_at(line: &str, col: usize) -> Option<(String, String)> {
+        let line = chars(line);
+        let acme = acme();
+        issue_link_at(&line, col, || vec![IssueSource::Repo(&acme)])
+            .map(|(start, end, url)| (line[start..end].iter().collect(), url))
+    }
+
+    #[test]
+    fn a_bare_issue_number_is_a_candidate() {
+        let page = |n: u32| format!("https://github.com/acme/widgets/issues/{n}");
+        for (line, col, text, number) in [
+            ("#42  Draft the parser  parser-work  DRAFT", 2, "#42", 42),
+            ("Fix the parser (#31)", 17, "#31", 31),
+            ("Merge pull request #12 from someone/parser", 20, "#12", 12),
+            ("Fixes #7.", 7, "#7", 7),
+            ("Refs: #12, #13", 11, "#13", 13),
+            ("[#12] in a list", 2, "#12", 12),
+            ("\"#12\"", 2, "#12", 12),
+            ("#123456789", 5, "#123456789", 123456789),
+        ] {
+            assert_eq!(
+                issue_at(line, col),
+                Some((text.to_string(), page(number))),
+                "{line:?}"
+            );
+        }
+        // `owner/repo#N` names its own repository, and the whole reference
+        // is the link.
+        assert_eq!(
+            issue_at("see other/thing#7 too", 6),
+            Some((
+                "other/thing#7".to_string(),
+                "https://github.com/other/thing/issues/7".to_string()
+            ))
+        );
+        assert_eq!(
+            issue_at("(other/thing.js#7)", 14).map(|(text, _)| text),
+            Some("other/thing.js#7".to_string())
+        );
+        assert_eq!(issue_at("Fixes #7.", 2), None, "not on the number");
+    }
+
+    #[test]
+    fn a_hex_colour_is_not() {
+        for line in [
+            "color: #fff;",
+            "background: #1a2b3c",
+            "#C0FFEE",
+            "border: 1px solid #000",
+            "#000000",
+            "#0a0",
+            "#12ab",
+        ] {
+            assert!(issue_spans(&chars(line)).is_empty(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn other_text_with_a_hash_is_not_an_issue() {
+        for line in [
+            "## Plan",
+            "# 3 files changed",
+            "#!/bin/sh",
+            "#[test]",
+            r##"let s = r#"x"#;"##,
+            "see app.rs#L12",
+            "&#123;",
+            "issue#12",
+            "##12",
+            "#12_old",
+            "#1234567890",
+            "C:/src/widgets#12",
+            "a/b/c#12",
+            "/acme/widgets#12",
+            "#",
+            "#0",
+        ] {
+            assert!(issue_spans(&chars(line)).is_empty(), "{line:?}");
+        }
+    }
+
+    /// A session whose folder has no repository on a known host has no
+    /// sources, so nothing it prints is an issue link.
+    #[test]
+    fn no_source_no_link() {
+        let line = chars("Fix the parser (#31) and other/thing#7");
+        for col in 0..line.len() {
+            assert_eq!(issue_link_at(&line, col, Vec::new), None, "{col}");
+        }
+        assert_eq!(issue_query("#12", &[]), None);
+    }
+
+    #[test]
+    fn the_palette_reads_a_query_that_is_one_issue_number() {
+        let acme = acme();
+        let sources = [IssueSource::Repo(&acme)];
+        assert_eq!(
+            issue_query(" #12 ", &sources),
+            Some((
+                "#12".to_string(),
+                "https://github.com/acme/widgets/issues/12".to_string()
+            ))
+        );
+        assert_eq!(
+            issue_query("other/thing#3", &sources),
+            Some((
+                "other/thing#3".to_string(),
+                "https://github.com/other/thing/issues/3".to_string()
+            ))
+        );
+        for query in ["#12 parser", "parser #12", "#12#13", "#fff", "#", "12", ""] {
+            assert_eq!(issue_query(query, &sources), None, "{query:?}");
+        }
     }
 }

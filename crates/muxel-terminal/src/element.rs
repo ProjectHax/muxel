@@ -1065,11 +1065,22 @@ fn apply_scrollbar_drag(session: &TerminalSession, track_h: f32, cursor_y: f32, 
     session.set_display_offset(offset.min(history));
 }
 
+/// Which link kinds [`link_at`] recognizes. Issue numbers (`#12`, `owner/repo#12`)
+/// are only offered on the explicit `Ctrl`/`Cmd` hover and click paths so plain
+/// middle-click and right-click keep their existing terminal behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkScope {
+    Standard,
+    WithIssues,
+}
+
 /// The clickable link under a pixel position (relative to the terminal origin):
 /// an OSC 8 hyperlink on the cell (highest priority), an `http(s)` URL in the
-/// line text, or a file path that resolves to an existing local file (relative
+/// line text, a file path that resolves to an existing local file (relative
 /// paths resolve against the session's spawn cwd — remote panes have none, so
-/// their paths never match).
+/// their paths never match), and (when `scope` is [`LinkScope::WithIssues`]) an
+/// issue number in the repository of that spawn cwd.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn link_at(
     session: &TerminalSession,
     local: Point<Pixels>,
@@ -1077,6 +1088,8 @@ pub(crate) fn link_at(
     line_height: Pixels,
     cols: u16,
     rows: u16,
+    scope: LinkScope,
+    executor: &gpui::BackgroundExecutor,
 ) -> Option<crate::session::HoveredLink> {
     use crate::session::HoveredLink;
     session.with_term(|term| {
@@ -1325,8 +1338,59 @@ pub(crate) fn link_at(
                 }
             }
         }
+        // The parser requests sources only for a reference under the pointer.
+        // Discovery runs once in the background; hit tests only read its result.
+        if scope == LinkScope::WithIssues
+            && let Some((start, end, url)) =
+                crate::links::issue_link_at(&chars, logical_column, || {
+                    session.load_issue_repo(executor);
+                    session.issue_sources()
+                })
+        {
+            return Some(prefer_candidate(hovered(start, end, url)));
+        }
         None
     })
+}
+
+/// When the first `Ctrl`/`Cmd`+hover over an issue number starts background
+/// repository discovery, wait once for it to complete and re-hit-test the
+/// current pointer position so the underline appears without another mouse move.
+fn refresh_hover_after_issue_lookup(
+    session: &Arc<TerminalSession>,
+    view_id: EntityId,
+    window_handle: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let Some(lookup) = session.take_pending_issue_repo_wait() else {
+        return;
+    };
+    let session = session.clone();
+    cx.spawn(async move |cx| {
+        lookup.wait().await;
+        let _ = window_handle.update(cx, |_, window, cx| {
+            if !window.modifiers().secondary() || !session.hover_modifiers_active() {
+                return;
+            }
+            let Some(hit) = session.pointer_hit() else {
+                return;
+            };
+            let link = link_at(
+                &session,
+                point(px(hit.local_x), px(hit.local_y)),
+                px(hit.cell_width),
+                px(hit.line_height),
+                hit.cols,
+                hit.rows,
+                LinkScope::WithIssues,
+                cx.background_executor(),
+            );
+            if session.set_hovered_link(link) {
+                cx.notify(view_id);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Turn a raw OSC 8 / pasted URI into something `OpenLink` can open: leave
@@ -1806,6 +1870,8 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    LinkScope::WithIssues,
+                    cx.background_executor(),
                 ) {
                     let open = crate::view::OpenLink {
                         url: link.url,
@@ -1835,6 +1901,8 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    LinkScope::Standard,
+                    cx.background_executor(),
                 ) {
                     let open = crate::view::OpenLinkBackground {
                         url: link.url,
@@ -1871,14 +1939,27 @@ impl TerminalElement {
                 } else {
                     session.set_pointer_hit(None);
                 }
-                let link = if e.modifiers.secondary()
+                let hover_active = e.modifiers.secondary()
                     && e.pressed_button.is_none()
-                    && hitbox.is_hovered(window)
-                {
-                    link_at(&session, local, cell_width, line_height, cols, rows)
+                    && hitbox.is_hovered(window);
+                session.set_hover_modifiers_active(hover_active);
+                let link = if hover_active {
+                    link_at(
+                        &session,
+                        local,
+                        cell_width,
+                        line_height,
+                        cols,
+                        rows,
+                        LinkScope::WithIssues,
+                        cx.background_executor(),
+                    )
                 } else {
                     None
                 };
+                if hover_active && link.is_none() {
+                    refresh_hover_after_issue_lookup(&session, view_id, window.window_handle(), cx);
+                }
                 if session.set_hovered_link(link) {
                     cx.notify(view_id);
                 }
@@ -1887,8 +1968,9 @@ impl TerminalElement {
         // Ctrl/Cmd pressed or released: re-hit-test without waiting for a move.
         {
             let session = self.session.clone();
-            window.on_modifiers_changed(move |e: &ModifiersChangedEvent, _window, cx| {
+            window.on_modifiers_changed(move |e: &ModifiersChangedEvent, window, cx| {
                 if !e.modifiers.secondary() {
+                    session.set_hover_modifiers_active(false);
                     if session.set_hovered_link(None) {
                         cx.notify(view_id);
                     }
@@ -1896,8 +1978,10 @@ impl TerminalElement {
                 }
                 // Secondary just went down (or is held through another mod change).
                 let Some(hit) = session.pointer_hit() else {
+                    session.set_hover_modifiers_active(false);
                     return;
                 };
+                session.set_hover_modifiers_active(true);
                 let link = link_at(
                     &session,
                     point(px(hit.local_x), px(hit.local_y)),
@@ -1905,7 +1989,12 @@ impl TerminalElement {
                     px(hit.line_height),
                     hit.cols,
                     hit.rows,
+                    LinkScope::WithIssues,
+                    cx.background_executor(),
                 );
+                if link.is_none() {
+                    refresh_hover_after_issue_lookup(&session, view_id, window.window_handle(), cx);
+                }
                 if session.set_hovered_link(link) {
                     cx.notify(view_id);
                 }
@@ -1957,7 +2046,17 @@ impl TerminalElement {
                 // Copy/Paste menu (the muxel crate's context-menu wrapper owns it),
                 // so don't *also* forward it to the app — that double-fires.
                 let right_click_on_link = button == 2
-                    && link_at(&session, local, cell_width, line_height, cols, rows).is_some();
+                    && link_at(
+                        &session,
+                        local,
+                        cell_width,
+                        line_height,
+                        cols,
+                        rows,
+                        LinkScope::Standard,
+                        cx.background_executor(),
+                    )
+                    .is_some();
                 let right_click_owned_by_menu = button == 2
                     && (mouse_mode == TerminalMouseMode::RightClickMenu || right_click_on_link);
                 if session.mouse_reporting() && !e.modifiers.shift && !right_click_owned_by_menu {
@@ -2199,6 +2298,8 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    LinkScope::Standard,
+                    cx.background_executor(),
                 )
                 .is_some()
                 {
@@ -2508,5 +2609,273 @@ mod tests {
             .unwrap();
 
         session.kill();
+    }
+
+    fn issue_repo_dir(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("muxel-issue-el-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/widgets.git\n",
+        )
+        .unwrap();
+        root
+    }
+
+    fn quiet_spec(cwd: &std::path::Path) -> CommandSpec {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(not(windows))]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        spec.with_cwd(cwd.to_string_lossy())
+    }
+
+    #[test]
+    fn first_ctrl_hover_underlines_issue_once_background_lookup_finishes_without_second_move() {
+        use crate::TerminalLaunch;
+        use crate::view::TerminalView;
+        use gpui::{
+            AppContext as _, Modifiers, ModifiersChangedEvent, MouseMoveEvent, PlatformInput,
+        };
+        use std::time::Instant;
+
+        let root = issue_repo_dir("first-hover");
+        let mut cx = TestAppContext::single();
+        let pane = Uuid::new_v4();
+        let window = cx.add_window(|window, cx| {
+            let launch = TerminalLaunch::spawn(quiet_spec(&root), (40, 12)).expect("spawn");
+            TerminalView::new(launch, pane, Instant::now(), window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let view = window.entity(&cx).unwrap();
+        let session = view.read_with(&cx, |v, _| v.session().clone());
+        session.process_output(b"\x1b[2J\x1b[H#12");
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        // Dispatch a single Ctrl+hover MouseMove without running background
+        // tasks yet: discovery starts off-thread and returns None synchronously.
+        let pos = point(px(10.0), px(10.0));
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            session.hovered_link().is_none(),
+            "first hover must not block on Git config discovery"
+        );
+
+        // Without another mouse move, completing background tasks must refresh
+        // the hover underline automatically.
+        cx.run_until_parked();
+        assert_eq!(
+            session.hovered_link().map(|link| link.url),
+            Some("https://github.com/acme/widgets/issues/12".into()),
+            "first Ctrl+hover must underline #12 once background lookup finishes"
+        );
+        session.kill();
+
+        // If Ctrl is released before the lookup finishes, no stale underline appears.
+        let pane2 = Uuid::new_v4();
+        let window2 = cx.add_window(|window, cx| {
+            let launch = TerminalLaunch::spawn(quiet_spec(&root), (40, 12)).expect("spawn");
+            let view = TerminalView::new(launch, pane2, Instant::now(), window, cx);
+            let focus = gpui::Focusable::focus_handle(&view, cx);
+            window.focus(&focus, cx);
+            view
+        });
+        let handle2: gpui::AnyWindowHandle = window2.into();
+        let view2 = window2.entity(&cx).unwrap();
+        let session2 = view2.read_with(&cx, |v, _| v.session().clone());
+        session2.process_output(b"\x1b[2J\x1b[H#12");
+        cx.update_window(handle2, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle2, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::secondary_key(),
+                    capslock: gpui::Capslock::default(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::none(),
+                    capslock: gpui::Capslock::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            session2.hovered_link().is_none(),
+            "releasing Ctrl before lookup completes must not paint a stale underline"
+        );
+
+        session2.kill();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn middle_click_and_right_click_ignore_issue_numbers() {
+        use crate::TerminalLaunch;
+        use crate::view::{OpenLink, OpenLinkBackground, TerminalMouseMode, TerminalView};
+        use gpui::{
+            AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+            Modifiers, MouseButton, ParentElement, Render, Styled, VisualTestContext, Window, div,
+        };
+        use parking_lot::Mutex;
+        use std::time::Instant;
+
+        struct Host {
+            view: Entity<TerminalView>,
+            opened: Arc<Mutex<Vec<String>>>,
+            opened_bg: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let opened = self.opened.clone();
+                let opened_bg = self.opened_bg.clone();
+                div()
+                    .size_full()
+                    .on_action(move |action: &OpenLink, _, _| {
+                        opened.lock().push(action.url.clone());
+                    })
+                    .on_action(move |action: &OpenLinkBackground, _, _| {
+                        opened_bg.lock().push(action.url.clone());
+                    })
+                    .child(self.view.clone())
+            }
+        }
+
+        let root = issue_repo_dir("click-scope");
+        let mut cx = TestAppContext::single();
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_bg = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pane = Uuid::new_v4();
+        let window = cx.add_window(|window, cx| {
+            let launch = TerminalLaunch::spawn(quiet_spec(&root), (40, 12)).expect("spawn");
+            let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+            Host {
+                view,
+                opened: opened.clone(),
+                opened_bg: opened_bg.clone(),
+            }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let view = window.read_with(&cx, |host, _| host.view.clone()).unwrap();
+        let session = view.read_with(&cx, |v, _| v.session().clone());
+        session.process_output(b"\x1b[2J\x1b[H#12");
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let pos = point(px(10.0), px(10.0));
+        // Warm the background GitHub lookup via Ctrl+hover.
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_move(pos, None, Modifiers::secondary_key());
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            session.hovered_link().map(|link| link.url),
+            Some("https://github.com/acme/widgets/issues/12".into())
+        );
+
+        // 1. Ctrl/Cmd+left-click opens the issue link.
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_down(pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_up(pos, MouseButton::Left, Modifiers::secondary_key());
+        }
+        assert_eq!(
+            opened.lock().as_slice(),
+            ["https://github.com/acme/widgets/issues/12"]
+        );
+
+        // 2. Plain middle-click on `#12` does NOT open an issue link.
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_down(pos, MouseButton::Middle, Modifiers::none());
+            visual.simulate_mouse_up(pos, MouseButton::Middle, Modifiers::none());
+        }
+        assert!(
+            opened_bg.lock().is_empty(),
+            "plain middle-click on #12 must not open a GitHub issue"
+        );
+
+        // 3. Right-click context menu (`link_at_pointer`) ignores `#12`.
+        assert_eq!(
+            view.read_with(&cx, |v, cx| v.link_at_pointer(cx)),
+            None,
+            "right-click menu must not treat #12 as a link"
+        );
+
+        // 4. Right-click in CopyPaste mode still pastes on `#12`.
+        cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+        view.update(&mut cx, |v, cx| {
+            v.set_mouse_mode(TerminalMouseMode::CopyPaste);
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let rev_before_paste = session.input_rev();
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_move(pos, None, Modifiers::none());
+            visual.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+            visual.simulate_mouse_up(pos, MouseButton::Right, Modifiers::none());
+        }
+        assert!(
+            session.input_rev() > rev_before_paste,
+            "right-click on #12 in CopyPaste mode must still paste"
+        );
+
+        // 5. Right-click with mouse reporting enabled still reaches the PTY program.
+        session.process_output(b"\x1b[?1000h");
+        assert!(session.mouse_reporting());
+        let rev_before_report = session.input_rev();
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+        }
+        assert!(
+            session.mouse_press_pending() == Some(2) && session.input_rev() > rev_before_report,
+            "right-click on #12 must still reach a mouse-reporting program"
+        );
+
+        session.kill();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
