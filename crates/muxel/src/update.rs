@@ -11,8 +11,10 @@
 //! `cx.background_executor().spawn(..)`.
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::{fs, os::windows::fs::OpenOptionsExt as _};
 #[cfg(windows)]
@@ -113,9 +115,9 @@ pub struct UpdateInfo {
 
 /// What to run after an update is staged, to start the new version.
 #[derive(Clone, Debug)]
-pub struct RelaunchPlan {
-    pub program: PathBuf,
-    pub args: Vec<String>,
+pub enum RelaunchPlan {
+    Executable(PathBuf),
+    MacBundle(PathBuf),
 }
 
 /// Compare dotted numeric versions; `true` iff `latest` is strictly newer than
@@ -236,12 +238,58 @@ pub fn download_and_apply(kind: InstallKind, url: &str, version: &str) -> Result
     result
 }
 
-/// Start the freshly-installed version and exit the current process.
-pub fn relaunch_and_exit(plan: &RelaunchPlan) -> ! {
-    let _ = muxel_core::child_env::command(&plan.program)
-        .args(&plan.args)
-        .spawn();
-    std::process::exit(0);
+impl RelaunchPlan {
+    fn command(&self, args: &[OsString]) -> Command {
+        let mut command = match self {
+            Self::Executable(exe) => muxel_core::child_env::command(exe),
+            Self::MacBundle(bundle) => {
+                let mut open = muxel_core::child_env::command("/usr/bin/open");
+                open.arg("-n").arg(bundle);
+                if !args.is_empty() {
+                    open.arg("--args");
+                }
+                open
+            }
+        };
+        command.args(args);
+        command
+    }
+
+    /// Direct launches return at spawn. Launch Services reports whether it
+    /// accepted the request through the exit status of `open`.
+    pub fn relaunch(&self, args: &[OsString]) -> Result<()> {
+        let mut command = self.command(args);
+        let child = command.spawn().with_context(|| {
+            format!(
+                "could not start {}",
+                Path::new(command.get_program()).display()
+            )
+        })?;
+        if matches!(self, Self::MacBundle(_)) {
+            launcher_verdict(child, Duration::from_secs(10))?;
+        }
+        Ok(())
+    }
+}
+
+fn launcher_verdict(mut open: Child, limit: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = open.try_wait().context("checking the status of open")? {
+            if status.success() {
+                return Ok(());
+            }
+            bail!("open failed ({status})");
+        }
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let _ = open.kill();
+            // Reap the helper without extending the deadline.
+            let _ = std::thread::Builder::new().spawn(move || open.wait());
+            bail!("open did not finish within {} seconds", limit.as_secs());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -256,17 +304,11 @@ fn apply_linux(url: &str, work: &Path) -> Result<RelaunchPlan> {
     // read-only FUSE mount). Portable: replace the running binary directly.
     if let Some(appimage) = running_appimage() {
         overwrite_in_place(&dl, &appimage)?;
-        Ok(RelaunchPlan {
-            program: appimage,
-            args: vec![],
-        })
+        Ok(RelaunchPlan::Executable(appimage))
     } else {
         let exe = std::env::current_exe().context("resolving current_exe")?;
         self_replace::self_replace(&dl).context("replacing the muxel binary")?;
-        Ok(RelaunchPlan {
-            program: exe,
-            args: vec![],
-        })
+        Ok(RelaunchPlan::Executable(exe))
     }
 }
 
@@ -286,10 +328,7 @@ fn apply_windows(
         log::warn!("Windows console host update skipped: {error:#}");
     }
     self_replace::self_replace(&new_exe).context("replacing muxel.exe")?;
-    Ok(RelaunchPlan {
-        program: exe,
-        args: vec![],
-    })
+    Ok(RelaunchPlan::Executable(exe))
 }
 
 #[cfg(windows)]
@@ -509,10 +548,7 @@ fn apply_macos(url: &str, work: &Path) -> Result<RelaunchPlan> {
         .arg(&bundle)
         .status();
 
-    Ok(RelaunchPlan {
-        program: PathBuf::from("/usr/bin/open"),
-        args: vec!["-n".into(), bundle.to_string_lossy().into_owned()],
-    })
+    Ok(RelaunchPlan::MacBundle(bundle))
 }
 
 // ----------------------------------------------------------------------------
@@ -625,6 +661,54 @@ fn extract_all(zip_path: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_forwards_workspace_arguments_to_the_application() {
+        let flags = [
+            "--after-restart",
+            "workspace",
+            "--user-data-dir",
+            "a profile",
+        ]
+        .map(OsString::from);
+        let direct = RelaunchPlan::Executable("muxel".into()).command(&flags);
+        assert_eq!(direct.get_args().collect::<Vec<_>>(), flags);
+        let open = RelaunchPlan::MacBundle("a bundle/muxel.app".into()).command(&flags);
+        assert_eq!(open.get_program(), "/usr/bin/open");
+        let expected = ["-n", "a bundle/muxel.app", "--args"].map(OsString::from);
+        assert!(open.get_args().eq(expected.iter().chain(&flags)));
+    }
+
+    #[test]
+    fn launcher_must_exit_successfully_before_the_deadline() {
+        let shell = |script: &str| {
+            let mut command = if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/D", "/C"]);
+                cmd
+            } else {
+                let mut sh = Command::new("sh");
+                sh.arg("-c");
+                sh
+            };
+            command
+                .arg(script)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let limit = Duration::from_secs(5);
+        launcher_verdict(shell("exit 0"), limit).unwrap();
+        let error = launcher_verdict(shell("exit 7"), limit).unwrap_err();
+        assert!(error.to_string().contains('7'), "{error}");
+        let read = if cfg!(windows) {
+            "set /p line="
+        } else {
+            "read line"
+        };
+        let error = launcher_verdict(shell(read), Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "{error}");
+    }
 
     #[cfg(windows)]
     mod windows_console {

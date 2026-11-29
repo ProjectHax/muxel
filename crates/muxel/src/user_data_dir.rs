@@ -8,11 +8,9 @@
 //! The flag is turned into [`muxel_store::USER_DATA_DIR_ENV`] at startup, which is
 //! what `muxel_store` reads. What muxel starts inherits it: its panes, the Claude
 //! session hook, and `muxel ctl` typed in a pane, which therefore reaches the muxel
-//! it runs in. Setting the variable directly does the same as the flag. On Windows
-//! and Linux the updater relaunches the new binary directly, so it inherits the
-//! variable too. macOS relaunches through `open`, whose documented environment
-//! inheritance has not been exercised here; updater relaunch isolation remains
-//! unverified, not a demonstrated escape.
+//! it runs in. Setting the variable directly does the same as the flag. The
+//! updater passes this directory to the new version as a flag, including when
+//! macOS starts the bundle through `open`.
 //!
 //! Keychain entries get a service named from the directory (see `secrets`). Not
 //! moved: files muxel keeps in a project, and the opt-in profiler logs, which go

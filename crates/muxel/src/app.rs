@@ -6257,6 +6257,20 @@ struct SettingsSnapshot {
     notifications: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BusyWorkspace {
+    OpenElsewhere(Uuid),
+    RestartTimedOut(Uuid),
+}
+
+impl BusyWorkspace {
+    fn id(self) -> Uuid {
+        match self {
+            Self::OpenElsewhere(id) | Self::RestartTimedOut(id) => id,
+        }
+    }
+}
+
 /// State of the in-app updater (drives the title-bar button + update modal).
 enum UpdateState {
     /// No check has run yet this session.
@@ -6270,7 +6284,11 @@ enum UpdateState {
     /// The new version is downloading/being applied.
     Downloading,
     /// The update is staged; restart to finish.
-    Ready(crate::update::RelaunchPlan),
+    Ready {
+        plan: crate::update::RelaunchPlan,
+        error: Option<String>,
+    },
+    Restarting,
     /// The last check or download failed.
     Error(String),
 }
@@ -7122,7 +7140,7 @@ pub struct MuxelApp {
     /// A workspace the user tried to enter that another muxel process already
     /// holds open — surfaced as an inline note in the selector. Cleared on a
     /// successful entry or when the selector is dismissed.
-    workspace_busy: Option<Uuid>,
+    workspace_busy: Option<BusyWorkspace>,
     /// Workspaces another muxel window had open when the selector last looked,
     /// marked "in use" there. A snapshot: entering one still checks its lock.
     workspaces_in_use: HashSet<Uuid>,
@@ -13527,7 +13545,7 @@ impl MuxelApp {
             muxel_store::try_lock_workspace(id)
         };
         let Some(lock) = lock else {
-            self.workspace_busy = Some(id);
+            self.workspace_busy = Some(BusyWorkspace::OpenElsewhere(id));
             self.workspaces_in_use.insert(id);
             self.show_workspace_selector = true;
             cx.notify();
@@ -15100,7 +15118,10 @@ impl MuxelApp {
     fn update_pending(&self) -> bool {
         matches!(
             self.update_state,
-            UpdateState::Available(_) | UpdateState::Downloading | UpdateState::Ready(_)
+            UpdateState::Available(_)
+                | UpdateState::Downloading
+                | UpdateState::Ready { .. }
+                | UpdateState::Restarting
         )
     }
 
@@ -15109,7 +15130,10 @@ impl MuxelApp {
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
-            UpdateState::Checking | UpdateState::Downloading
+            UpdateState::Checking
+                | UpdateState::Downloading
+                | UpdateState::Ready { .. }
+                | UpdateState::Restarting
         ) {
             return;
         }
@@ -15185,7 +15209,7 @@ impl MuxelApp {
                                 None,
                             );
                         }
-                        this.update_state = UpdateState::Ready(plan);
+                        this.update_state = UpdateState::Ready { plan, error: None };
                     }
                     Err(e) => {
                         log::warn!("update download failed: {e}");
@@ -15198,11 +15222,45 @@ impl MuxelApp {
         .detach();
     }
 
-    /// Relaunch into the freshly-installed version (never returns on success).
-    fn apply_update_restart(&mut self, _cx: &mut Context<Self>) {
-        if let UpdateState::Ready(plan) = &self.update_state {
-            crate::update::relaunch_and_exit(plan);
-        }
+    /// Finish the update through Quit once the replacement has started.
+    fn apply_update_restart(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Ready { plan, .. } = &self.update_state else {
+            return;
+        };
+        let plan = plan.clone();
+        let args = crate::restart_handoff::args_for(
+            self.current_workspace,
+            std::env::var_os(muxel_store::USER_DATA_DIR_ENV),
+        );
+        self.update_state = UpdateState::Restarting;
+        cx.notify();
+        let launch = cx.background_executor().spawn(async move {
+            let result = plan.relaunch(&args);
+            (plan, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (plan, result) = launch.await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => {
+                    app.confirm_quit = true;
+                    app.quit_after_closes(cx);
+                }
+                Err(error) => {
+                    log::warn!("restart failed: {error:#}");
+                    app.update_state = UpdateState::Ready {
+                        plan,
+                        error: Some(format!("{error:#}")),
+                    };
+                    app.show_update_modal = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn report_restart_wait_timeout(&mut self, id: Uuid) {
+        self.workspace_busy = Some(BusyWorkspace::RestartTimedOut(id));
     }
 
     /// Refresh program availability + cached git status (installed agents, `gh`,
@@ -24654,7 +24712,7 @@ impl MuxelApp {
             match muxel_store::try_lock_workspace(id) {
                 Some(lock) => Some(lock),
                 None => {
-                    self.workspace_busy = Some(id);
+                    self.workspace_busy = Some(BusyWorkspace::OpenElsewhere(id));
                     self.workspaces_in_use.insert(id);
                     cx.notify();
                     return;
@@ -24672,7 +24730,7 @@ impl MuxelApp {
             // Release the lock so the now-deleted workspace's id is free.
             self.workspace_lock = None;
         }
-        if self.workspace_busy == Some(id) {
+        if self.workspace_busy.map(BusyWorkspace::id) == Some(id) {
             self.workspace_busy = None;
         }
         if let Some(path) = muxel_store::workspace_doc_path(id) {
@@ -29051,7 +29109,8 @@ impl MuxelApp {
             let id = meta.id;
             let name = meta.name.clone();
             let selected = current == Some(id);
-            let in_use = self.workspace_busy == Some(id) || self.workspaces_in_use.contains(&id);
+            let in_use = self.workspace_busy.map(BusyWorkspace::id) == Some(id)
+                || self.workspaces_in_use.contains(&id);
             // From a window that already has a workspace, a free one can open
             // beside it instead of replacing it.
             let can_open_beside = self.current_workspace.is_some_and(|c| c != id) && !in_use;
@@ -29166,7 +29225,7 @@ impl MuxelApp {
                         "Each workspace keeps its own projects and terminal layout.",
                     )),
             )
-            .children(self.workspace_busy.map(|_| {
+            .children(self.workspace_busy.map(|busy| {
                 div()
                     .px_3()
                     .py_2()
@@ -29176,9 +29235,10 @@ impl MuxelApp {
                     .border_color(cx.theme().warning.opacity(0.4))
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(t(
-                        "That workspace is already open in another muxel window. Pick a different one, or close the other window first.",
-                    ))
+                    .child(match busy {
+                        BusyWorkspace::OpenElsewhere(_) => t("That workspace is already open in another muxel window. Pick a different one, or close the other window first."),
+                        BusyWorkspace::RestartTimedOut(_) => t("The previous workspace is still in use after 30 seconds, so try again when the other window closes."),
+                    })
             }))
             .child(
                 div()
@@ -35130,12 +35190,21 @@ impl MuxelApp {
             UpdateState::Downloading => {
                 body = body.child(div().text_sm().child(t("Downloading and installing…")));
             }
-            UpdateState::Ready(_) => {
+            UpdateState::Ready { error, .. } => {
                 body = body.child(
                     div()
                         .text_sm()
                         .child(t("Update installed. Restart muxel to finish.")),
                 );
+                if let Some(reason) = error {
+                    body = body.child(div().text_sm().child(tf(
+                        "The new version could not start. {reason}",
+                        &[("reason", reason)],
+                    )));
+                }
+            }
+            UpdateState::Restarting => {
+                body = body.child(div().text_sm().child(t("Restarting…")));
             }
             UpdateState::Error(e) => {
                 body = body.child(
@@ -35175,7 +35244,7 @@ impl MuxelApp {
                         ),
                 );
             }
-            UpdateState::Ready(_) => {
+            UpdateState::Ready { .. } => {
                 footer = footer.child(
                     Button::new("update-restart")
                         .primary()
@@ -35197,7 +35266,7 @@ impl MuxelApp {
                         .on_click(cx.listener(|this, _e, _w, cx| this.check_for_updates(cx))),
                 );
             }
-            UpdateState::Checking | UpdateState::Downloading => {}
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting => {}
         }
 
         modal_backdrop()

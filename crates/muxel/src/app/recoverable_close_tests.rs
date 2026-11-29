@@ -127,6 +127,145 @@ fn terminal(
         .unwrap()
 }
 
+#[test]
+fn restart_now_checks_the_start_before_finishing_a_close() {
+    // The old restart called process::exit(0), which also makes a test binary
+    // look successful. Require the child to reach its final assertion.
+    const RECEIPT: &str = "MUXEL_TEST_UPDATE_RESTART_RECEIPT";
+    let Some(receipt) = std::env::var_os(RECEIPT) else {
+        let run = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("muxel-restart-{run}"));
+        std::fs::create_dir(&root).unwrap();
+        let _temp = super::codex_capture_tests::TempRoot(root.clone());
+        let image_name = format!("staged update {run}");
+        let receipt = root.join(&image_name);
+        let output = muxel_core::child_env::command(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("app::recoverable_close_tests::restart_now_checks_the_start_before_finishing_a_close")
+            .arg("--nocapture")
+            .env(RECEIPT, &receipt)
+            .env(muxel_store::USER_DATA_DIR_ENV, &root)
+            .output()
+            .unwrap();
+        // The launcher detaches the replacement. Wait for this fixture's
+        // uniquely named process before TempRoot removes its executable.
+        if receipt.with_extension("exe").is_file() {
+            let wait = muxel_core::child_env::command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Diagnostics.Process]::GetProcessesByName($env:MUXEL_TEST_UPDATE_NAME) | Wait-Process -Timeout 10 -ErrorAction Stop",
+                ])
+                .env("MUXEL_TEST_UPDATE_NAME", image_name)
+                .status()
+                .unwrap();
+            assert!(wait.success(), "replacement did not exit");
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            receipt.is_file(),
+            "Restart exited the process before orderly shutdown"
+        );
+        return;
+    };
+
+    let update = Path::new(&receipt).with_extension("exe");
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (gate, waiting) = async_channel::bounded::<()>(1);
+        let (pane, doc, endpoint) = window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                let shell = Instance::shell(pid);
+                let pane = shell.id;
+                app.workspace.add_instance(shell);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(pane));
+                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                assert!(app.closing_until(pane).is_some());
+                let doc = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+                assert!(
+                    muxel_store::load_workspace_from(&doc)
+                        .unwrap()
+                        .project(pid)
+                        .unwrap()
+                        .instances()
+                        .contains(&pane)
+                );
+                app.workspace.project_mut(pid).unwrap().name = "last save".into();
+                let (tx, _rx) = async_channel::bounded(1);
+                app.control = Some(crate::control::Server::start(tx).unwrap());
+                let endpoint = muxel_store::data_dir()
+                    .unwrap()
+                    .join(muxel_core::control::ENDPOINT_FILE);
+                assert!(endpoint.is_file());
+                app.close_tmux_kills
+                    .push(cx.background_executor().spawn(async move {
+                        waiting.recv().await.unwrap();
+                    }));
+                app.update_state = super::UpdateState::Ready {
+                    plan: crate::update::RelaunchPlan::Executable(update.clone()),
+                    error: None,
+                };
+                app.apply_update_restart(cx);
+                (pane, doc, endpoint)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, cx| {
+                let super::UpdateState::Ready {
+                    error: Some(message),
+                    ..
+                } = &app.update_state
+                else {
+                    panic!("a failed start should offer Restart again and explain why");
+                };
+                assert!(message.contains(update.to_str().unwrap()), "{message}");
+                assert!(app.show_update_modal);
+                assert!(!app.confirm_quit);
+                assert!(app.closing.contains_key(&pane));
+                // Supply a short-lived native executable at the same path, then retry.
+                let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+                std::fs::copy(system.join("System32/where.exe"), &update).unwrap();
+                app.apply_update_restart(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, _| {
+                assert!(app.confirm_quit);
+                assert!(matches!(
+                    app.close_departure,
+                    Some(super::recoverable_close::CloseDeparture::Quit)
+                ));
+                let saved = muxel_store::load_workspace_from(&doc).unwrap();
+                assert_eq!(saved.project(pid).unwrap().name, "last save");
+                app.workspace.project_mut(pid).unwrap().name = "saved after cleanup".into();
+            })
+            .unwrap();
+        gate.send_blocking(()).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        // The test platform's quit request is a no-op. Observe the final save
+        // made by quit_after_closes before delivering the native shutdown.
+        let saved = muxel_store::load_workspace_from(&doc).unwrap();
+        assert_eq!(saved.project(pid).unwrap().name, "saved after cleanup");
+        assert!(endpoint.is_file());
+        cx.quit();
+        assert!(!endpoint.exists());
+        let reopened = muxel_store::load_workspace_from(&doc).unwrap();
+        assert!(reopened.instance(pane).is_none());
+        assert_eq!(reopened.project(pid).unwrap().name, "saved after cleanup");
+    });
+    std::fs::write(receipt, "").unwrap();
+}
+
 fn wait_for_exit(cx: &mut TestAppContext, child: &OwnedChild) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

@@ -26,6 +26,7 @@ mod power;
 #[cfg(target_os = "windows")]
 mod present_pump;
 mod remote_paste;
+mod restart_handoff;
 mod secrets;
 mod session_binding;
 mod settings_model;
@@ -265,13 +266,14 @@ fn main() {
     }
     // `--user-data-dir DIR` moves every setting and file muxel keeps into DIR, for
     // this process and all it starts. First, before any path is read or thread runs.
-    let args = match user_data_dir::configure(std::env::args_os().skip(1).collect()) {
+    let mut args = match user_data_dir::configure(std::env::args_os().skip(1).collect()) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
         }
     };
+    let previous_workspace = restart_handoff::take(&mut args);
     // Answer version/help before GUI startup, after consuming isolation flags.
     if let Some(text) = cli_info(args.first().and_then(|arg| arg.to_str())) {
         #[cfg(windows)]
@@ -455,65 +457,89 @@ fn main() {
         // Serves muxel's agent icons + gpui-component's bundled SVG icons.
         .with_assets(AppAssets)
         .run(move |cx: &mut App| {
-            gpui_component::init(cx);
-            theme::register_bundled_themes(cx);
-            app::register_actions(cx);
-
-            let settings = muxel_store::load_settings();
-            // Localization: pick the UI language (explicit setting → OS locale)
-            // and load its catalog before any window renders.
-            i18n::set_language(&i18n::detect_language(&settings));
-            cx.set_global(theme::UiScale(settings.zoom));
-            cx.set_global(theme::UiFontSize(settings.ui_font_size));
-            theme::apply_initial_theme(&settings.theme, cx);
-            app::install_keybindings(&settings, cx);
-            // After the keybindings: the menu shows each item's shortcut from them.
-            #[cfg(target_os = "macos")]
-            app::install_app_menu(cx);
-
-            let window_bounds = muxel_store::load_window_geom().and_then(|g| {
-                if g.width > 0.0 && g.height > 0.0 {
-                    let mut bounds = Bounds {
-                        origin: point(px(g.x), px(g.y)),
-                        size: size(px(g.width), px(g.height)),
-                    };
-                    // New Window: beside the window that opened it, not on top.
-                    if new_window::launch_request().cascade {
-                        bounds = new_window::cascaded(bounds);
-                    }
-                    Some(if g.maximized {
-                        WindowBounds::Maximized(bounds)
-                    } else {
-                        WindowBounds::Windowed(bounds)
-                    })
+            // Let the platform finish starting even while the old process holds the lock.
+            cx.spawn(async move |cx| {
+                let busy_workspace = if let Some(id) = previous_workspace {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let unlocked = muxel_store::wait_for_workspace_lock(
+                                id,
+                                std::time::Duration::from_secs(30),
+                            );
+                            (!unlocked).then_some(id)
+                        })
+                        .await
                 } else {
                     None
-                }
-            });
-
-            // The single-instance guard is now per-workspace and lives in the app:
-            // entering a workspace takes its lock (`MuxelApp::enter_workspace`), so
-            // two muxel processes can run side by side on different workspaces but
-            // never clobber the same one.
-            cx.spawn(async move |cx| {
-                let options = WindowOptions {
-                    window_bounds,
-                    // Matches the .desktop StartupWMClass so the desktop ties the
-                    // window (and its notifications) to muxel's icon.
-                    app_id: Some("muxel".to_string()),
-                    ..window_options()
                 };
-                cx.open_window(options, move |window, cx| {
-                    // Give the window an explicit title; without it the compositor
-                    // shows "Unknown" in the title bar / window switcher.
-                    window.set_window_title("muxel");
-                    let view = cx.new(|cx| MuxelApp::new(window, cx));
-                    cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
-                })
-                .expect("failed to open muxel window");
+                cx.update(|cx| open_main_window(cx, busy_workspace));
             })
             .detach();
         });
+}
+
+fn open_main_window(cx: &mut App, busy_workspace: Option<uuid::Uuid>) {
+    gpui_component::init(cx);
+    theme::register_bundled_themes(cx);
+    app::register_actions(cx);
+
+    let settings = muxel_store::load_settings();
+    // Localization: pick the UI language (explicit setting → OS locale)
+    // and load its catalog before any window renders.
+    i18n::set_language(&i18n::detect_language(&settings));
+    cx.set_global(theme::UiScale(settings.zoom));
+    cx.set_global(theme::UiFontSize(settings.ui_font_size));
+    theme::apply_initial_theme(&settings.theme, cx);
+    app::install_keybindings(&settings, cx);
+    // After the keybindings: the menu shows each item's shortcut from them.
+    #[cfg(target_os = "macos")]
+    app::install_app_menu(cx);
+
+    let window_bounds = muxel_store::load_window_geom().and_then(|g| {
+        if g.width > 0.0 && g.height > 0.0 {
+            let mut bounds = Bounds {
+                origin: point(px(g.x), px(g.y)),
+                size: size(px(g.width), px(g.height)),
+            };
+            // New Window: beside the window that opened it, not on top.
+            if new_window::launch_request().cascade {
+                bounds = new_window::cascaded(bounds);
+            }
+            Some(if g.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            })
+        } else {
+            None
+        }
+    });
+
+    // The single-instance guard is now per-workspace and lives in the app:
+    // entering a workspace takes its lock (`MuxelApp::enter_workspace`), so
+    // two muxel processes can run side by side on different workspaces but
+    // never clobber the same one.
+    let options = WindowOptions {
+        window_bounds,
+        // Matches the .desktop StartupWMClass so the desktop ties the
+        // window (and its notifications) to muxel's icon.
+        app_id: Some("muxel".to_string()),
+        ..window_options()
+    };
+    cx.open_window(options, move |window, cx| {
+        // Give the window an explicit title; without it the compositor
+        // shows "Unknown" in the title bar / window switcher.
+        window.set_window_title("muxel");
+        let view = cx.new(|cx| {
+            let mut app = MuxelApp::new(window, cx);
+            if let Some(id) = busy_workspace {
+                app.report_restart_wait_timeout(id);
+            }
+            app
+        });
+        cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
+    })
+    .expect("failed to open muxel window");
 }
 
 #[cfg(test)]
