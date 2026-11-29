@@ -16,6 +16,7 @@ use anyhow::Context as _;
 use gpui::*;
 use muxel_core::control::BackgroundWork;
 use std::borrow::Cow;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -2460,6 +2461,7 @@ pub struct TerminalView {
     session: Arc<TerminalSession>,
     startup_turn: Option<muxel_core::control::StartupTurn>,
     focus_handle: FocusHandle,
+    ime_window: Option<ImeWindowBinding>,
     palette: TerminalPalette,
     font_family: SharedString,
     font_size: f32,
@@ -2508,6 +2510,13 @@ pub struct TerminalView {
     hidden_facts: Option<RenderFacts>,
     _drain: Task<()>,
     _runtime_events: Task<()>,
+}
+
+struct ImeWindowBinding {
+    id: WindowId,
+    lifetime: Rc<()>,
+    _blur: Subscription,
+    _activation: Subscription,
 }
 
 /// Optional app-owned diagnostic invoked at the existing GPUI terminal focus
@@ -3610,9 +3619,6 @@ impl TerminalView {
             if let Some(observer) = focus_observer {
                 observer(instance_id, false, window, cx);
             }
-            if view.session.clear_ime_preedit() {
-                cx.notify();
-            }
             view.session.report_focus(false);
         })
         .detach();
@@ -4092,6 +4098,7 @@ impl TerminalView {
             session,
             startup_turn,
             focus_handle,
+            ime_window: None,
             palette: TerminalPalette::default(),
             font_family: SharedString::default(),
             font_size: 14.0,
@@ -4811,8 +4818,51 @@ impl Focusable for TerminalView {
     }
 }
 
+impl TerminalView {
+    fn clear_ime_preedit(&self, cx: &mut Context<Self>) {
+        if self.session.clear_ime_preedit() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn ime_window_lifetime(&self) -> Weak<()> {
+        self.ime_window
+            .as_ref()
+            .map_or_else(Weak::new, |binding| Rc::downgrade(&binding.lifetime))
+    }
+
+    fn bind_ime_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        if self
+            .ime_window
+            .as_ref()
+            .is_some_and(|binding| binding.id == id)
+        {
+            return;
+        }
+        // Pop-out and dock move this view. The previous window can keep its
+        // focus ID and its painted input handler until its next frame.
+        self.session.clear_ime_preedit();
+        let blur = cx.on_focus_out(&self.focus_handle, window, |view, _, _, cx| {
+            view.clear_ime_preedit(cx);
+        });
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.clear_ime_preedit(cx);
+            }
+        });
+        self.ime_window = Some(ImeWindowBinding {
+            id,
+            lifetime: Rc::new(()),
+            _blur: blur,
+            _activation: activation,
+        });
+    }
+}
+
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bind_ime_window(window, cx);
         div()
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
@@ -4836,6 +4886,7 @@ impl Render for TerminalView {
                 self.session.clone(),
                 cx.entity_id(),
                 self.focus_handle.clone(),
+                self.ime_window_lifetime(),
                 self.palette.clone(),
                 self.font_family.clone(),
                 px(self.font_size),

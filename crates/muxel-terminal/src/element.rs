@@ -17,6 +17,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
 use gpui::*;
 use std::collections::HashMap;
+use std::rc::Weak;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -32,6 +33,7 @@ pub struct TerminalElement {
     /// `window.refresh()`, which bypasses `AnyView::cached` for every terminal.
     view_id: EntityId,
     focus_handle: FocusHandle,
+    ime_window: Weak<()>,
     palette: TerminalPalette,
     font_family: SharedString,
     font_size: Pixels,
@@ -47,6 +49,7 @@ impl TerminalElement {
         session: Arc<TerminalSession>,
         view_id: EntityId,
         focus_handle: FocusHandle,
+        ime_window: Weak<()>,
         palette: TerminalPalette,
         font_family: SharedString,
         font_size: Pixels,
@@ -57,6 +60,7 @@ impl TerminalElement {
             session,
             view_id,
             focus_handle,
+            ime_window,
             palette,
             font_family,
             font_size,
@@ -245,44 +249,50 @@ impl Element for TerminalElement {
         }
 
         let origin = bounds.origin;
-        let ime_cursor_bounds = self.session.with_term(|term| {
-            let grid = term.grid();
-            let screen_lines = grid.screen_lines() as i32;
-            let display_offset = grid.display_offset() as i32;
-            let cursor = grid.cursor.point;
-            let cursor_visual = cursor.line.0 + display_offset;
-            if cursor_visual >= 0 && cursor_visual < screen_lines {
-                let x = px((f32::from(origin.x) + cursor.column.0 as f32 * cell_w).floor());
-                let y = px((f32::from(origin.y) + cursor_visual as f32 * line_h).floor());
-                Bounds::new(point(x, y), size(cell_width, line_height))
-            } else {
-                // Scrolled into history: anchor the IME candidate popup at the
-                // bottom-left of the pane rather than returning None.
-                let y =
-                    px((f32::from(origin.y) + (screen_lines.max(1) - 1) as f32 * line_h).floor());
-                Bounds::new(point(origin.x, y), size(cell_width, line_height))
-            }
-        });
+        let focused = self.focus_handle.is_focused(window);
+        let text_focus = focused && self.ime_window.strong_count() != 0;
+        if text_focus {
+            let ime_cursor_bounds = self.session.with_term(|term| {
+                let grid = term.grid();
+                let screen_lines = grid.screen_lines() as i32;
+                let display_offset = grid.display_offset() as i32;
+                let cursor = grid.cursor.point;
+                let cursor_visual = cursor.line.0 + display_offset;
+                if cursor_visual >= 0 && cursor_visual < screen_lines {
+                    let x = px((f32::from(origin.x) + cursor.column.0 as f32 * cell_w).floor());
+                    let y = px((f32::from(origin.y) + cursor_visual as f32 * line_h).floor());
+                    Bounds::new(point(x, y), size(cell_width, line_height))
+                } else {
+                    // Scrolled into history: anchor the IME candidate popup at the
+                    // bottom-left of the pane rather than returning None.
+                    let y = px(
+                        (f32::from(origin.y) + (screen_lines.max(1) - 1) as f32 * line_h).floor(),
+                    );
+                    Bounds::new(point(origin.x, y), size(cell_width, line_height))
+                }
+            });
 
-        // Route typed text (and IME) to this terminal while it's focused.
-        window.handle_input(
-            &self.focus_handle,
-            TerminalInputHandler {
-                instance_id: self.instance_id,
-                session: self.session.clone(),
-                view_id: self.view_id,
-                cursor_bounds: ime_cursor_bounds,
-                pane_left: bounds.origin.x,
-                pane_right: bounds.origin.x + bounds.size.width,
-                cell_width,
-            },
-            cx,
-        );
+            // Route typed text (and IME) to this terminal while it's focused.
+            window.handle_input(
+                &self.focus_handle,
+                TerminalInputHandler {
+                    instance_id: self.instance_id,
+                    session: self.session.clone(),
+                    view_id: self.view_id,
+                    focus_handle: self.focus_handle.clone(),
+                    ime_window: self.ime_window.clone(),
+                    cursor_bounds: ime_cursor_bounds,
+                    pane_left: bounds.origin.x,
+                    pane_right: bounds.origin.x + bounds.size.width,
+                    cell_width,
+                },
+                cx,
+            );
+        }
 
         window.paint_quad(fill(bounds, self.palette.background_hsla()));
 
         let palette = self.palette.clone();
-        let focused = self.focus_handle.is_focused(window);
 
         // Overlay scrollbar geometry (right edge of the terminal area).
         let bar_x = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - SCROLLBAR_WIDTH;
@@ -389,7 +399,9 @@ impl Element for TerminalElement {
         }
 
         // Cursor, IME preedit, scrollbar, and link hover stay live (not in the draw-list gen).
-        let ime_preedit = focused.then(|| self.session.ime_preedit()).flatten();
+        let ime_preedit = (text_focus && window.is_window_active())
+            .then(|| self.session.ime_preedit())
+            .flatten();
         self.session.with_term(|term| {
             let grid = term.grid();
             let screen_lines = grid.screen_lines();
@@ -1563,19 +1575,30 @@ pub struct TerminalInputHandler {
     instance_id: Uuid,
     session: Arc<TerminalSession>,
     view_id: EntityId,
+    focus_handle: FocusHandle,
+    ime_window: Weak<()>,
     cursor_bounds: Bounds<Pixels>,
     pane_left: Pixels,
     pane_right: Pixels,
     cell_width: Pixels,
 }
 
+impl TerminalInputHandler {
+    fn has_text_focus(&self, window: &Window) -> bool {
+        self.ime_window.strong_count() != 0 && self.focus_handle.is_focused(window)
+    }
+}
+
 impl InputHandler for TerminalInputHandler {
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Option<UTF16Selection> {
+        if !self.has_text_focus(window) {
+            return None;
+        }
         let range = if let Some(preedit) = self.session.ime_preedit() {
             let len = preedit.text.encode_utf16().count();
             preedit
@@ -1593,9 +1616,12 @@ impl InputHandler for TerminalInputHandler {
 
     fn marked_text_range(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Option<std::ops::Range<usize>> {
+        if !self.has_text_focus(window) {
+            return None;
+        }
         self.session.ime_preedit().and_then(|preedit| {
             let len = preedit.text.encode_utf16().count();
             (len > 0).then_some(0..len)
@@ -1606,9 +1632,12 @@ impl InputHandler for TerminalInputHandler {
         &mut self,
         range: std::ops::Range<usize>,
         adjusted: &mut Option<std::ops::Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Option<String> {
+        if !self.has_text_focus(window) {
+            return None;
+        }
         let preedit = self.session.ime_preedit()?;
         let (slice, actual) = utf16_slice(&preedit.text, range);
         *adjusted = Some(actual);
@@ -1622,6 +1651,11 @@ impl InputHandler for TerminalInputHandler {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // The platform may still call the last painted handler after focus moves.
+        if !self.has_text_focus(window) {
+            self.unmark_text(window, cx);
+            return;
+        }
         let had_preedit = self.session.clear_ime_preedit();
         if !text.is_empty() {
             let cleared_selection = self.session.clear_selection();
@@ -1650,6 +1684,11 @@ impl InputHandler for TerminalInputHandler {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Marked text can arrive before GPUI processes the activation callback.
+        if !self.has_text_focus(window) || cx.active_window() != Some(window.window_handle()) {
+            self.unmark_text(window, cx);
+            return;
+        }
         // Hold IME preedit locally instead of writing to the PTY; otherwise
         // every intermediate composition update (`n`, `ni`, `nih`, `nihao`)
         // would accumulate into the terminal before the final commit.
@@ -1669,7 +1708,7 @@ impl InputHandler for TerminalInputHandler {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
-        if self.session.clear_ime_preedit() {
+        if self.ime_window.strong_count() != 0 && self.session.clear_ime_preedit() {
             crate::present_flag::mark_present_needed();
             cx.notify(self.view_id);
             window.invalidate_character_coordinates();
@@ -1679,9 +1718,12 @@ impl InputHandler for TerminalInputHandler {
     fn bounds_for_range(
         &mut self,
         range_utf16: std::ops::Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
+        if !self.has_text_focus(window) {
+            return None;
+        }
         let mut bounds = self.cursor_bounds;
         if range_utf16.start > 0 {
             let offset_cells = self.session.ime_preedit().map_or(range_utf16.start, |p| {
@@ -2191,6 +2233,10 @@ impl TerminalElement {
 }
 
 #[cfg(test)]
+#[path = "ime_focus_tests.rs"]
+mod ime_focus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         TerminalInputHandler, build_draw_list, cursor_paint_spec, preedit_prefix_cells,
@@ -2388,11 +2434,23 @@ mod tests {
         let mut cx = TestAppContext::single();
         cx.skip_drawing();
         let window = cx.add_window(|_window, _cx| gpui::Empty);
+        let focus_handle = window
+            .update(&mut cx, |_, window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                window.activate_window();
+                focus
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let lifetime = std::rc::Rc::new(());
         let session = spawn_fixture();
         let mut handler = TerminalInputHandler {
             instance_id: Uuid::new_v4(),
             session: session.clone(),
             view_id: EntityId::from(1u64),
+            focus_handle,
+            ime_window: std::rc::Rc::downgrade(&lifetime),
             cursor_bounds: Bounds::new(point(px(20.0), px(40.0)), size(px(8.0), px(16.0))),
             pane_left: px(10.0),
             pane_right: px(300.0),
