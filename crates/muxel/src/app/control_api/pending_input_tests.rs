@@ -1,0 +1,430 @@
+#![cfg(windows)]
+
+use super::super::{MuxelApp, Quit, popout_lifecycle_tests::with_app_drawing, register_actions};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
+use muxel_core::{Instance, PaneNode, Project};
+use muxel_terminal::{
+    CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
+};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::windows::process::ExitStatusExt as _;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn add_shell(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
+    add_terminal(
+        cx,
+        window,
+        CommandSpec::program("cmd.exe", ["/D", "/Q", "/K"].map(String::from).to_vec()),
+    )
+}
+
+fn add_terminal(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    spec: CommandSpec,
+) -> (Uuid, Arc<TerminalSession>) {
+    window
+        .update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app._update_timer = gpui::Task::ready(());
+            app.show_terms = false;
+            app.show_workspace_selector = false;
+            app.current_workspace = Some(Uuid::new_v4());
+            let root = muxel_store::data_dir().unwrap().join("quit-control-send");
+            std::fs::create_dir_all(&root).unwrap();
+            let project = app.workspace.add_project(Project::new("control", root));
+            app.workspace.active_project = Some(project);
+            let mut instance = Instance::shell(project);
+            instance.custom_name = Some("Input fixture".into());
+            instance.program = Some(spec.program.clone());
+            instance.args = spec.args.clone();
+            let pane = instance.id;
+            app.workspace.add_instance(instance);
+            app.workspace.project_mut(project).unwrap().layout = Some(PaneNode::leaf(pane));
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+            let session = view.read(cx).session().clone();
+            app.terminals.insert(pane, view);
+            app.settings.control_enabled = true;
+            app.settings.control_allow_shells = true;
+            (pane, session)
+        })
+        .unwrap()
+}
+
+fn send_command(pane: Uuid) -> Command {
+    Command::Send {
+        agent: pane.to_string(),
+        text: "echo submitted".into(),
+        force: true,
+        launch_id: None,
+    }
+}
+
+fn send_request(client: &mut TcpStream, token: String, command: Command) {
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    serde_json::to_writer(
+        &mut *client,
+        &Request {
+            version: ctl::request_version(&command),
+            token,
+            caller_instance_id: None,
+            task_launch_token: None,
+            command,
+        },
+    )
+    .unwrap();
+    client.write_all(b"\n").unwrap();
+}
+
+fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control operation did not advance"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn reply(client: TcpStream) -> Response {
+    let mut line = String::new();
+    BufReader::new(client)
+        .read_line(&mut line)
+        .expect("muxel did not answer the control caller");
+    serde_json::from_str(&line).expect("muxel returned no control reply")
+}
+
+fn ask(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    command: Command,
+) -> mpsc::Receiver<Response> {
+    let (reply, response) = mpsc::channel();
+    window
+        .update(cx, |app, _, cx| {
+            app.answer_control(
+                crate::control::Incoming {
+                    command,
+                    caller_instance_id: None,
+                    task_launch_hash: None,
+                    reply,
+                    written: None,
+                },
+                cx,
+            );
+        })
+        .unwrap();
+    response
+}
+
+#[test]
+fn quit_lists_a_pasted_control_send_and_replies_before_its_enter() {
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (pane, session) = add_shell(cx, window);
+        window
+            .update(cx, |app, _, cx| app.sync_control(cx))
+            .unwrap();
+        let endpoint_path = muxel_store::data_dir().unwrap().join(ctl::ENDPOINT_FILE);
+        let endpoint: Endpoint = serde_json::from_slice(&std::fs::read(endpoint_path).unwrap())
+            .expect("the app published its control endpoint");
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        let before_paste = session.input_rev();
+        send_request(&mut client, endpoint.token, send_command(pane));
+        poll_app(cx, |_| session.input_rev() != before_paste);
+        let after_paste = session.input_rev();
+        assert!(!session.has_submitted_turn());
+
+        cx.dispatch_action(window.into(), Quit);
+        assert!(
+            window
+                .read_with(cx, |app, _| app.main_draws_quit())
+                .unwrap()
+        );
+        let mut visual = VisualTestContext::from_window(window.into(), &*cx);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let listed = visual.debug_bounds("ctl send: Input fixture").is_some();
+        // A second Quit confirms the dialog, like pressing its Quit button.
+        cx.dispatch_action(window.into(), Quit);
+        assert!(window.read_with(cx, |app, _| app.confirm_quit).unwrap());
+        let late = ask(cx, window, send_command(pane)).try_recv().unwrap();
+        assert_eq!(late.code, Some(ErrorCode::Departing), "{late:?}");
+        assert_eq!(late.pasted, None, "{late:?}");
+        // The test platform does not run the platform quit callback.
+        cx.update(|cx| cx.shutdown());
+
+        // The caller hears the cancellation without the Enter timer elapsing.
+        let response = reply(client);
+        assert!(
+            !response.ok && response.code == Some(ErrorCode::InputChanged),
+            "unexpected Quit reply: {response:?}"
+        );
+        assert_eq!(response.pasted, Some(true));
+        assert_eq!(
+            response.error.as_deref(),
+            Some("quitting or restarting muxel cancelled this queued Enter")
+        );
+        assert!(listed, "Quit did not list the send and its pane");
+
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), after_paste, "Quit let Enter through");
+        assert!(!session.has_submitted_turn());
+    });
+}
+
+#[test]
+fn quit_waits_for_the_connection_worker_to_write_its_cancellation() {
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (pane, session) = add_shell(cx, window);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let (before_write, blocked) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            crate::control::serve(stream, "test", &tx, || {
+                before_write.send(()).unwrap();
+                let _ = released.recv();
+            });
+        });
+        window
+            .update(cx, |app, _, cx| {
+                app.control_task = Some(cx.spawn(async move |this, cx| {
+                    let incoming = rx.recv().await.unwrap();
+                    this.update(cx, |app, cx| app.answer_control(incoming, cx))
+                        .unwrap();
+                }));
+            })
+            .unwrap();
+        let before_paste = session.input_rev();
+        send_request(&mut client, "test".into(), send_command(pane));
+        poll_app(cx, |_| session.input_rev() != before_paste);
+        cx.dispatch_action(window.into(), Quit);
+        cx.dispatch_action(window.into(), Quit);
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (project, doc) = window
+            .update(cx, |app, _, _| {
+                assert!(
+                    app.close_departure.is_some(),
+                    "Quit skipped waiting for the socket worker"
+                );
+                let project = app.workspace.active_project.unwrap();
+                app.workspace.project_mut(project).unwrap().name = "after reply".into();
+                let doc = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+                (project, doc)
+            })
+            .unwrap();
+        let saved_name = || {
+            muxel_store::load_workspace_from(&doc)
+                .unwrap()
+                .project(project)
+                .unwrap()
+                .name
+                .clone()
+        };
+        // GPUI's test platform ignores quit(). The second pass through
+        // quit_after_closes saves again just before it calls quit().
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(
+            saved_name(),
+            "control",
+            "Quit advanced while the write was held"
+        );
+
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(reply(client).code, Some(ErrorCode::InputChanged));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        assert!(
+            window
+                .read_with(cx, |app, _| app.close_departure.is_none())
+                .unwrap()
+        );
+        assert_eq!(
+            saved_name(),
+            "after reply",
+            "Quit did not finish after the write"
+        );
+    });
+}
+
+#[test]
+fn an_ordinary_send_releases_its_pending_registration() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let answered = ask(cx, window, send_command(pane));
+        cx.run_until_parked();
+        assert_ne!(session.input_rev(), before, "the prompt was never pasted");
+        assert!(
+            window
+                .read_with(cx, |app, cx| !app.quit_pending_input_rows(cx).is_empty())
+                .unwrap()
+        );
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        let response = answered.try_recv().expect("the send never answered");
+        assert!(response.ok, "{response:?}");
+        assert!(session.has_submitted_turn());
+        assert!(
+            window
+                .read_with(cx, |app, cx| app.quit_pending_input_rows(cx).is_empty())
+                .unwrap()
+        );
+    });
+}
+
+#[test]
+fn quit_reports_how_many_keys_reached_the_pane() {
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let answered = ask(
+            cx,
+            window,
+            Command::Keys {
+                agent: pane.to_string(),
+                keys: vec!["x".into(), "enter".into()],
+                force: true,
+            },
+        );
+        cx.run_until_parked();
+        let partial = session.input_rev();
+        assert_ne!(partial, before, "the first key did not reach the pane");
+        assert!(answered.try_recv().is_err());
+        cx.dispatch_action(window.into(), Quit);
+        cx.dispatch_action(window.into(), Quit);
+        let response = answered
+            .try_recv()
+            .expect("Quit did not answer the keys caller");
+        assert_eq!(response.code, Some(ErrorCode::InputChanged), "{response:?}");
+        assert_eq!(response.pasted, Some(true), "{response:?}");
+        assert!(response.error.unwrap().contains("1 of 2 keys"));
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::KEY_GAP_MS));
+        cx.run_until_parked();
+        assert_eq!(
+            session.input_rev(),
+            partial,
+            "the second key reached the pane"
+        );
+        assert!(!session.has_submitted_turn());
+    });
+}
+
+#[test]
+fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (started, in_flight) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let route = TmuxInputRoute::new("muxel_fixture", true, move |args, _| {
+            let command = if args[0] == "if-shell" {
+                args.last().unwrap().split_whitespace().next().unwrap()
+            } else {
+                &args[0]
+            };
+            let stdout = match command {
+                "list-panes" => "muxel_fixture:%7:1::3.4\n",
+                "display-message" => "%7\n",
+                "send-keys" => {
+                    started.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                    ""
+                }
+                _ => "",
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        });
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+        )
+        .with_status_program(Some("claude".into()))
+        .with_tmux_input(route);
+        let (pane, session) = add_terminal(cx, window, spec);
+        cx.run_until_parked();
+        // A reporting provider supplies both its status and the visible choices.
+        session.process_probe_output(
+            b"\x1b[2J\x1b[HContinue?\r\n  1. Yes\r\n  2. No\r\n\x1b]7501;state=blocked:kind=question\x07",
+        );
+        session.clear_bell();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, cx| {
+                let instance = app.workspace.instance(pane).unwrap();
+                assert_eq!(
+                    app.control_state(instance, cx),
+                    Some(ctl::AgentState::Blocked)
+                );
+                let screen = app.terminal_view(pane).unwrap().read(cx).visible_text();
+                let question = ctl::pending_question(&screen).expect("missing fixture question");
+                assert!(question.options.iter().any(|option| option.key == "1"));
+            })
+            .unwrap();
+        let first = session.control_write(ControlInput::Keys {
+            keys: vec![ctl::Key::Char('x')],
+            app_cursor: false,
+        });
+        in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+        let answered = ask(
+            cx,
+            window,
+            Command::Answer {
+                agent: pane.to_string(),
+                option: "1".into(),
+                force: false,
+            },
+        );
+        cx.run_until_parked();
+        assert!(answered.try_recv().is_err(), "the answer was not queued");
+
+        cx.dispatch_action(window.into(), Quit);
+        cx.dispatch_action(window.into(), Quit);
+        // Closing the release channel also unblocks the worker if the test panics.
+        drop(release);
+        let mut response = None;
+        poll_app(cx, |_| {
+            if response.is_none() {
+                response = answered.try_recv().ok();
+            }
+            response.is_some() && !session.pending_tmux_input()
+        });
+        let response = response.unwrap();
+        assert_eq!(response.code, Some(ErrorCode::Departing), "{response:?}");
+        assert_eq!(response.pasted, None, "{response:?}");
+        assert!(in_flight.try_recv().is_err(), "the answer reached tmux");
+        drop(first);
+    });
+}

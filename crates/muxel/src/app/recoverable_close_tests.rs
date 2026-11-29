@@ -758,6 +758,7 @@ fn task_launch_authentication_serves_only_the_live_task_pane_with_control_off() 
                     caller_instance_id: Some(pane),
                     task_launch_hash: None,
                     reply: send,
+                    written: None,
                 }, cx);
                 assert!(unchanged.is_some(), "a proofless request must stay on the immediate path");
                 let error = app.control_task(Command::TaskList, Some(pane), Some([2; 32]),

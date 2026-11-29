@@ -1401,11 +1401,12 @@ impl MuxelApp {
     }
 
     pub(super) fn quit_after_closes(&mut self, cx: &mut Context<Self>) {
+        self.interrupt_pending_input(cx);
         self.finalize_all_closes(cx);
         // Save failures are reported, but must not make an explicit Quit a no-op.
         self.try_persist();
         self.close_tmux_kills.retain(|task| !task.is_ready());
-        if self.close_tmux_kills.is_empty() {
+        if self.close_tmux_kills.is_empty() && !self.pending_inputs.writing_replies() {
             cx.quit();
         } else {
             self.begin_close_departure(CloseDeparture::Quit, cx);
@@ -1423,7 +1424,10 @@ impl MuxelApp {
             loop {
                 let Ok(ready) = this.update(cx, |app, _| {
                     app.close_tmux_kills.retain(|task| !task.is_ready());
-                    if !app.close_tmux_kills.is_empty() {
+                    if !app.close_tmux_kills.is_empty()
+                        || (matches!(app.close_departure, Some(CloseDeparture::Quit))
+                            && app.pending_inputs.writing_replies())
+                    {
                         return None;
                     }
                     if let Some(task) = app.close_departure_task.take() {

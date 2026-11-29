@@ -1571,6 +1571,7 @@ pub struct TerminalSession {
     /// The tmux route for outside-control input, when this terminal's program
     /// is a tmux client (see [`crate::control_input`]).
     tmux_input: Option<crate::control_input::TmuxInput>,
+    pending_startup: Arc<crate::startup::InputState>,
     /// The job this pane's local process tree runs in, when it has a memory
     /// limit (see [`crate::pane_job`]). Dropped after the child is killed;
     /// processes still in it keep running.
@@ -2209,6 +2210,7 @@ impl TerminalSession {
                 .tmux_input
                 .clone()
                 .map(|route| crate::control_input::TmuxInput::new(route, input_gate.clone())),
+            pending_startup: Arc::default(),
             #[cfg(windows)]
             pane_job,
             _reader: reader_handle,
@@ -2670,8 +2672,24 @@ impl TerminalSession {
     /// same PTY bytes as [`Self::try_paste`], [`Self::try_write_input`] and
     /// [`Self::try_submit_input`]. Either way the input revision and draft bit
     /// move as for a PTY write, and a submit's facts are committed only once it
-    /// is admitted (for tmux, in [`crate::ControlWrite::finish`]).
+    /// is admitted (for tmux, on the worker before reporting delivery).
     pub fn control_write(self: &Arc<Self>, input: crate::ControlInput) -> crate::ControlWrite {
+        self.control_write_inner(input, false)
+    }
+
+    /// Write as part of an operation that is already listed as pending input.
+    pub fn control_write_tracked(
+        self: &Arc<Self>,
+        input: crate::ControlInput,
+    ) -> crate::ControlWrite {
+        self.control_write_inner(input, true)
+    }
+
+    fn control_write_inner(
+        self: &Arc<Self>,
+        input: crate::ControlInput,
+        tracked: bool,
+    ) -> crate::ControlWrite {
         use crate::{ControlInput, ControlWrite, ControlWriteError};
         let Some(tmux) = &self.tmux_input else {
             let written = match &input {
@@ -2708,7 +2726,7 @@ impl TerminalSession {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
                 let prompt = input == ControlInput::Submit;
-                Some((self.clone(), SystemTime::now(), prompt))
+                Some((Arc::downgrade(self), SystemTime::now(), prompt))
             }
             ControlInput::Paste(text) => {
                 self.admit_input(!text.is_empty());
@@ -2719,7 +2737,42 @@ impl TerminalSession {
                 None
             }
         };
-        ControlWrite::queued(tmux.deliver(input, epoch), submit)
+        match tmux.deliver(input, epoch, submit, tracked) {
+            Ok(write) => write,
+            Err(error) => ControlWrite::done(Err(error)),
+        }
+    }
+
+    pub(crate) fn begin_startup_input(&self) -> crate::startup::PendingInput {
+        self.pending_startup.begin()
+    }
+
+    /// Whether startup automation can still make another write.
+    pub fn pending_startup_input(&self) -> bool {
+        self.pending_startup.pending()
+    }
+
+    /// Whether the tmux worker has input queued or in flight.
+    pub fn pending_tmux_input(&self) -> bool {
+        self.tmux_input
+            .as_ref()
+            .is_some_and(|tmux| tmux.has_pending())
+    }
+
+    /// Count tmux writes without a pending-input entry for their operation.
+    pub fn untracked_tmux_input_count(&self) -> usize {
+        self.tmux_input
+            .as_ref()
+            .map_or(0, |tmux| tmux.untracked_pending())
+    }
+
+    /// Stop startup automation and tmux writes that haven't started.
+    /// A tmux write already in flight reports its actual outcome.
+    pub fn interrupt_pending_input(&self) {
+        self.pending_startup.interrupt();
+        if let Some(tmux) = &self.tmux_input {
+            tmux.interrupt();
+        }
     }
 
     /// Whether outside-control input reaches this terminal through tmux.

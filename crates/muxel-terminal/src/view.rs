@@ -2989,6 +2989,7 @@ async fn confirm_startup_submission(
                     crate::ControlInput::Submit,
                 )
                 .await?;
+                guard.input_finished();
                 profile::startup_event(
                     attempt.instance_id,
                     "codex",
@@ -3001,7 +3002,11 @@ async fn confirm_startup_submission(
                 guard.fail(crate::startup::Stop::NotAccepted);
                 return Err(crate::startup::Stop::NotAccepted);
             }
-            AcceptanceAction::Observe => {}
+            AcceptanceAction::Observe => {
+                if !acceptance.can_retry() {
+                    guard.input_finished();
+                }
+            }
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))
@@ -3081,6 +3086,7 @@ struct QuietStartup {
     auto_mode_presses: u8,
     startup_delay_ms: u32,
     submit: bool,
+    pending: Option<crate::startup::PendingInput>,
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
@@ -3101,14 +3107,21 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     plan: QuietStartup,
     mut event: impl FnMut(&'static str, usize),
 ) {
-    if !target.accepts_input_epoch(input_epoch) {
+    let can_write = || {
+        target.accepts_input_epoch(input_epoch)
+            && !plan
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.interrupted())
+    };
+    if !can_write() {
         return;
     }
     // Wait for the agent's first output (it has started up).
     let mut waited = 0u64;
     while !target.has_output() && waited < STARTUP_MAX_WAIT_MS {
         timer(STARTUP_POLL_MS).await;
-        if !target.accepts_input_epoch(input_epoch) {
+        if !can_write() {
             return;
         }
         waited += STARTUP_POLL_MS;
@@ -3118,14 +3131,14 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         // Preset-configured fixed delay after first output — for agents that
         // keep loading well past their first draw (e.g. opencode).
         timer(plan.startup_delay_ms as u64).await;
-        if !target.accepts_input_epoch(input_epoch) {
+        if !can_write() {
             return;
         }
     } else {
         // Auto: wait until output goes quiet (UI finished drawing).
         while waited < STARTUP_MAX_WAIT_MS && target.idle_for().as_millis() < STARTUP_SETTLE_MS {
             timer(STARTUP_POLL_MS).await;
-            if !target.accepts_input_epoch(input_epoch) {
+            if !can_write() {
                 return;
             }
             waited += STARTUP_POLL_MS;
@@ -3135,21 +3148,23 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     for _ in 0..plan.auto_mode_presses {
         target.write_input(SHIFT_TAB);
         timer(STARTUP_KEY_GAP_MS).await;
-        if !target.accepts_input_epoch(input_epoch) {
+        if !can_write() {
             return;
         }
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
         target.write_input(b"\r");
-        timer(STARTUP_KEY_GAP_MS).await;
-        if !target.accepts_input_epoch(input_epoch) {
-            return;
+        if plan.input.is_some() {
+            timer(STARTUP_KEY_GAP_MS).await;
+            if !can_write() {
+                return;
+            }
         }
     }
     if let Some(input) = plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !target.accepts_input_epoch(input_epoch) {
+        if !can_write() {
             return;
         }
         if let Err(error) = target.paste(&input) {
@@ -3161,7 +3176,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !target.accepts_input_epoch(input_epoch) {
+            if !can_write() {
                 return;
             }
             target.mark_turn_submitted();
@@ -3239,7 +3254,7 @@ async fn write_startup_input(
         let admitted_at = startup_now_ms();
         let mut write = None;
         let written = guard.write(armed_at.elapsed(), session.input_rev(), || {
-            let pending = session.control_write(input);
+            let pending = session.control_write_tracked(input);
             let written = match pending.ready() {
                 Some(Err(error)) => Err(std::io::Error::other(error.to_string())),
                 _ => Ok(()),
@@ -3386,6 +3401,11 @@ struct DrainTransport {
 }
 
 impl TerminalLaunch {
+    /// Suppress startup typing when installing this launch during departure.
+    pub fn interrupt_pending_input(&self) {
+        self.session.interrupt_pending_input();
+    }
+
     /// Spawn `spec` at `size` (`(cols, rows)`); if it can't be launched (e.g. the
     /// agent isn't installed), fall back to a shell that prints the error. Literal
     /// commands and outside-created panes surface their error without replacing
@@ -3682,7 +3702,8 @@ impl TerminalView {
             let deadline = controlled_startup_deadline(startup_delay_ms, auto_mode_presses);
             let mut guard = crate::startup::Guard::new(session.input_rev(), Some(deadline))
                 .with_control_turn(Some(owner))
-                .with_launch(session.id);
+                .with_launch(session.id)
+                .with_pending_input(session.begin_startup_input());
             // Only a task that is still waiting pays for reading the title
             // through tmux, and only until its startup settles either way.
             let probe = title_source.map(|source| {
@@ -3781,9 +3802,11 @@ impl TerminalView {
                             },
                         )
                         .await?;
-                        cx.background_executor()
-                            .timer(Duration::from_millis(STARTUP_KEY_GAP_MS))
-                            .await;
+                        if startup_input.is_some() {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(STARTUP_KEY_GAP_MS))
+                                .await;
+                        }
                     }
                     if let Some(input) = startup_input {
                         cx.background_executor()
@@ -3847,6 +3870,9 @@ impl TerminalView {
                                 crate::ControlInput::Submit,
                             )
                             .await?;
+                            if title_provider != TitleProvider::Codex {
+                                guard.input_finished();
+                            }
                             profile::startup_event(
                                 instance_id,
                                 &automation_program,
@@ -3902,6 +3928,7 @@ impl TerminalView {
                 auto_mode_presses,
                 startup_delay_ms,
                 submit,
+                pending: Some(session.begin_startup_input()),
             };
             cx.spawn(async move |_view: WeakEntity<Self>, cx| {
                 let executor = cx.background_executor().clone();
@@ -5544,6 +5571,7 @@ mod startup_readiness_tests {
                 auto_mode_presses: presses,
                 startup_delay_ms: delay,
                 submit: true,
+                pending: None,
             },
             |phase, _| events.push(phase),
         ));
@@ -5574,6 +5602,7 @@ mod startup_readiness_tests {
             auto_mode_presses: 0,
             startup_delay_ms: 0,
             submit: true,
+            pending: None,
         };
         let admitted_epoch = session.input_epoch();
         let mut events = Vec::new();
@@ -5688,6 +5717,64 @@ mod startup_readiness_tests {
     }
 
     #[test]
+    fn departure_interrupts_startup_before_its_first_paste() {
+        #[cfg(windows)]
+        let spec = crate::session::CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(unix)]
+        let spec = crate::session::CommandSpec::program("/bin/cat", vec![]);
+        // Exercise both an installed startup and a launch interrupted before
+        // its view exists. Neither may type after an aborted departure.
+        for before_install in [false, true] {
+            let (session, _receiver) =
+                crate::session::TerminalSession::spawn(spec.clone(), 80, 24).unwrap();
+            if before_install {
+                session.interrupt_pending_input();
+            }
+            let pending = session.begin_startup_input();
+            assert_eq!(session.pending_startup_input(), !before_install);
+            assert!(!session.pending_tmux_input());
+            let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+            let ui = FakeUi {
+                clock: clock.clone(),
+                epoch_session: Some(session.clone()),
+                output_at: Some(0),
+                never_quiet: false,
+                writes: Default::default(),
+                submitted: Default::default(),
+            };
+            let input_epoch = session.input_epoch();
+            run_now(quiet_startup(
+                &ui,
+                input_epoch,
+                |ms| {
+                    clock.set(clock.get() + ms);
+                    if ms == STARTUP_PRE_TYPE_MS {
+                        assert!(session.pending_startup_input());
+                        session.interrupt_pending_input();
+                    }
+                    std::future::ready(())
+                },
+                QuietStartup {
+                    input: Some("review the diff".into()),
+                    auto_mode_presses: 0,
+                    startup_delay_ms: 1,
+                    submit: true,
+                    pending: Some(pending),
+                },
+                |_, _| {},
+            ));
+            assert_eq!(session.input_epoch(), input_epoch);
+            assert!(!session.pending_startup_input());
+            assert!(ui.writes.borrow().is_empty());
+            assert!(!ui.submitted.get());
+            session.kill();
+        }
+    }
+
+    #[test]
     fn refused_startup_paste_never_submits() {
         struct Refused;
         impl QuietStartupTarget for Refused {
@@ -5720,6 +5807,7 @@ mod startup_readiness_tests {
                 auto_mode_presses: 0,
                 startup_delay_ms: 0,
                 submit: true,
+                pending: None,
             },
             |phase, _| phases.push(phase),
         ));

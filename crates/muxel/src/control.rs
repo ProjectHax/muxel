@@ -66,6 +66,8 @@ pub struct Incoming {
     pub caller_instance_id: Option<Uuid>,
     pub task_launch_hash: Option<control::TaskLaunchHash>,
     pub reply: std::sync::mpsc::Sender<Response>,
+    /// Closes when the connection worker finishes writing the reply.
+    pub written: Option<async_channel::Receiver<()>>,
 }
 
 /// The listener for outside control and local task panes.
@@ -117,7 +119,15 @@ impl Server {
                     &listener,
                     &accept_stop,
                     &Places::new(MAX_CONNECTIONS, MAX_DRAINS),
-                    move |stream| serve(stream, &accept_token, &tx),
+                    move |stream| {
+                        serve(
+                            stream,
+                            &accept_token,
+                            &tx,
+                            #[cfg(all(test, windows))]
+                            || {},
+                        )
+                    },
                     |stream| drain_request(&stream, BUSY_DRAIN),
                 );
             })
@@ -277,17 +287,37 @@ fn spawn_in_slot(active: &Arc<AtomicUsize>, name: &str, work: impl FnOnce() + Se
 }
 
 /// Answer one connection: one request line in, one response line out.
-fn serve(stream: TcpStream, token: &str, tx: &async_channel::Sender<Incoming>) {
+pub(crate) fn serve(
+    stream: TcpStream,
+    token: &str,
+    tx: &async_channel::Sender<Incoming>,
+    #[cfg(all(test, windows))] before_reply: impl FnOnce(),
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut finished = None;
     let response = match read_request(&stream) {
-        Ok(request) => dispatch(request, token, tx),
+        Ok(request) => {
+            let written = matches!(
+                request.command,
+                Command::Send { .. } | Command::Keys { .. } | Command::Answer { .. }
+            )
+            .then(|| {
+                let (completion, written) = async_channel::bounded(1);
+                finished = Some(completion);
+                written
+            });
+            dispatch(request, token, tx, written)
+        }
         Err(error) => Response::err(error),
     };
     let mut line = serde_json::to_string(&response)
         .unwrap_or_else(|_| r#"{"ok":false,"error":"unencodable reply"}"#.to_string());
     line.push('\n');
+    #[cfg(all(test, windows))]
+    before_reply();
     let _ = (&stream).write_all(line.as_bytes());
+    drop(finished);
 }
 
 /// Answer a connection over [`MAX_CONNECTIONS`] `busy` without reading its
@@ -352,7 +382,12 @@ fn read_request(stream: &TcpStream) -> Result<Request, String> {
     serde_json::from_str(&line).map_err(|e| format!("not a muxel ctl request: {e}"))
 }
 
-fn dispatch(request: Request, token: &str, tx: &async_channel::Sender<Incoming>) -> Response {
+fn dispatch(
+    request: Request,
+    token: &str,
+    tx: &async_channel::Sender<Incoming>,
+    written: Option<async_channel::Receiver<()>>,
+) -> Response {
     if !same_secret(request.token.as_bytes(), token.as_bytes()) {
         return Response::err("wrong token: run `muxel ctl` as the user running muxel");
     }
@@ -382,6 +417,7 @@ fn dispatch(request: Request, token: &str, tx: &async_channel::Sender<Incoming>)
         command: request.command,
         caller_instance_id: request.caller_instance_id,
         reply,
+        written,
     };
     if tx.send_blocking(incoming).is_err() {
         return unavailable("muxel is shutting down");
@@ -1899,7 +1935,7 @@ mod tests {
                 command,
             };
             assert_eq!(
-                dispatch(request, "test", &tx)
+                dispatch(request, "test", &tx, None)
                     .into_result()
                     .unwrap_err()
                     .code,
@@ -1974,7 +2010,9 @@ mod tests {
                 }
             }))
             .unwrap();
-            let error = dispatch(request, "test", &tx).into_result().unwrap_err();
+            let error = dispatch(request, "test", &tx, None)
+                .into_result()
+                .unwrap_err();
             assert!(
                 error
                     .message
@@ -1990,7 +2028,9 @@ mod tests {
                 }
             }))
             .unwrap();
-            let error = dispatch(request, "test", &tx).into_result().unwrap_err();
+            let error = dispatch(request, "test", &tx, None)
+                .into_result()
+                .unwrap_err();
             assert_eq!(
                 error.message, "muxel is shutting down",
                 "matching version was refused before app dispatch"
