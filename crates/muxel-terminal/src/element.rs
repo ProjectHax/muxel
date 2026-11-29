@@ -1684,13 +1684,8 @@ impl InputHandler for TerminalInputHandler {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let active = if cfg!(windows) {
-            // GPUI updates the window's WM_ACTIVATE flag on a later executor turn.
-            cx.active_window() == Some(window.window_handle())
-        } else {
-            window.is_window_active()
-        };
-        if !self.has_text_focus(window) || !active {
+        // Marked text can arrive before GPUI processes the activation callback.
+        if !self.has_text_focus(window) || cx.active_window() != Some(window.window_handle()) {
             self.unmark_text(window, cx);
             return;
         }

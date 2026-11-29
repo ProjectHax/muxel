@@ -10,11 +10,31 @@ use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Default)]
-struct Host(Option<Entity<TerminalView>>);
+struct Host(Vec<Entity<TerminalView>>);
+
+impl Host {
+    fn add_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
+        #[cfg(windows)]
+        let spec = CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()]);
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (40, 4)).unwrap();
+        let view =
+            cx.new(|cx| TerminalView::new(launch, Uuid::new_v4(), Instant::now(), window, cx));
+        self.0.push(view.clone());
+        cx.notify();
+        view
+    }
+}
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().children(self.0.clone())
+        div().size_full().flex().children(
+            self.0
+                .iter()
+                .cloned()
+                .map(|view| div().flex_1().min_w_0().h_full().child(view)),
+        )
     }
 }
 
@@ -32,19 +52,9 @@ impl Pane {
         let source = cx.add_window(|_, _| Host::default());
         let view = source
             .update(&mut cx, |root, window, cx| {
-                #[cfg(windows)]
-                let spec =
-                    CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()]);
-                #[cfg(unix)]
-                let spec = CommandSpec::program("/bin/cat", vec![]);
-                let launch = TerminalLaunch::spawn(spec, (40, 4)).unwrap();
-                let view = cx.new(|cx| {
-                    TerminalView::new(launch, Uuid::new_v4(), Instant::now(), window, cx)
-                });
-                root.0 = Some(view.clone());
+                let view = root.add_pane(window, cx);
                 window.focus(&view.focus_handle(cx), cx);
                 window.activate_window();
-                cx.notify();
                 view
             })
             .unwrap();
@@ -114,13 +124,13 @@ impl Pane {
     fn move_to(&mut self, destination: WindowHandle<Host>) {
         self.window
             .update(&mut self.cx, |root, _, cx| {
-                root.0.take();
+                root.0.clear();
                 cx.notify();
             })
             .unwrap();
         destination
             .update(&mut self.cx, |root, window, cx| {
-                root.0 = Some(self.view.clone());
+                root.0.push(self.view.clone());
                 window.focus(&self.view.focus_handle(cx), cx);
                 cx.notify();
             })
@@ -134,6 +144,31 @@ impl Drop for Pane {
     fn drop(&mut self) {
         self.session.kill();
     }
+}
+
+#[test]
+fn painted_window_routes_printable_text_to_the_focused_pane() {
+    let mut pane = Pane::new();
+    let other = pane.window.update(&mut pane.cx, Host::add_pane).unwrap();
+    let first_session = pane.session.clone();
+    let other_session = pane.cx.read(|cx| other.read(cx).session().clone());
+    let revisions = || (first_session.input_rev(), other_session.input_rev());
+    let (first, second) = revisions();
+    pane.draw();
+    pane.cx.simulate_keystrokes(pane.window.into(), "a");
+    let after_first = revisions();
+
+    pane.window
+        .update(&mut pane.cx, |_, window, cx| {
+            window.focus(&other.focus_handle(cx), cx)
+        })
+        .unwrap();
+    pane.draw();
+    pane.cx.simulate_keystrokes(pane.window.into(), "b");
+    let after_second = revisions();
+    other_session.kill();
+    assert_eq!(after_first, (first + 1, second));
+    assert_eq!(after_second, (first + 1, second + 1));
 }
 
 #[test]

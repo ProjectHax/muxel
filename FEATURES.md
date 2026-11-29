@@ -1676,9 +1676,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **IME composition** — in-progress CJK / dead-key IME preedit text renders
   inline at the terminal cursor with the OS candidate window positioned there,
   and only the final committed text is written to the PTY. Moving focus, deactivating
-  the window, popping out the pane, or docking it clears unfinished composition.
-  Typed text and IME commits go to the focused terminal even in an inactive window.
-  A late callback to the previous pane or window cannot type into the terminal.
+  the window, popping out the pane, or docking it clears muxel's inline composition
+  preview. A terminal that keeps focus in an inactive window can still receive
+  committed text. Text the platform delivers to the previous pane's handler before
+  the next frame is discarded without redirection.
 - **Terminal cursor shapes** — respects program cursor-shape escapes (DECSCUSR
   `CSI Ps SP q` and `OSC 50;CursorShape=`), sizes the cursor to two cells on wide
   characters, draws unfocused block cursors as hollow outlines, and lets you
