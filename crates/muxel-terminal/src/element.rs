@@ -1972,12 +1972,13 @@ impl TerminalElement {
                         .min(cols.saturating_sub(1) as usize);
                     let row = ((f32::from(local.y).max(0.0) / lh) as usize)
                         .min(rows.saturating_sub(1) as usize);
-                    let button = match e.pressed_button {
-                        Some(MouseButton::Left) => Some(0u8),
-                        Some(MouseButton::Middle) => Some(1),
-                        Some(MouseButton::Right) => Some(2),
-                        _ => None,
-                    };
+                    let button = e.pressed_button.map(|button| match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        // Keep the held gesture even though its report uses the hover code.
+                        MouseButton::Navigate(_) => crate::session::NO_BUTTON_CODE,
+                    });
                     session.report_mouse_motion(
                         col,
                         row,

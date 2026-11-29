@@ -1323,12 +1323,14 @@ feature is added or changed, update the matching entry here in the same change**
   recheck the shell-input grant and terminal/session availability before writing.
   Revocation does not stop processes
   or undo input already delivered.
-  Between paste and Enter, `send` withholds Enter if a key, committed text,
-  another paste, or a wheel turn sent as arrow keys reaches the pane. Mouse
-  and wheel reports alone let the send continue. Closing or restarting the
-  pane also withholds Enter. A failure that typed nothing (before a paste, or
-  a paste tmux refused) releases only its own tmux claim; once a prompt or key
-  may have reached the agent it keeps the claim under the normal aging rules.
+  After pasting, `send` withholds Enter with `input_changed` if muxel observes
+  another input attempt for the pane. Of forwarded pointer events, only motion
+  with no button held lets Enter proceed. Closing or restarting the pane also
+  withholds Enter. On success, `sent: true` records local admission. Check
+  `submission_confirmed` for provider acceptance. A failure that typed nothing
+  (before a paste, or a paste tmux refused) releases only its own tmux claim;
+  once a prompt or key may have reached the agent it keeps the claim under the
+  normal aging rules.
   Timeout, command failure or older tmux can also leave the claim in place.
 - **Typed through tmux, not its client** — for a pane kept in tmux, local or
   over SSH, every `ctl` write (`send`'s paste and Enter and its one Codex retry,

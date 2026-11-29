@@ -3472,10 +3472,55 @@ mod prompt_submission_tests {
         });
     }
 
-    /// The marker is taken when `send` is admitted and given back at its Enter.
     #[cfg(windows)]
     #[test]
-    fn control_send_holds_its_pane_and_submits_through_mouse_reports() {
+    fn control_send_submits_after_hover() {
+        check_send_after_mouse_report(
+            |s| s.report_mouse_motion(1, 0, None, false, false, false),
+            true,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_send_withholds_enter_after_button_press() {
+        check_send_after_mouse_report(
+            |s| s.report_mouse_button(1, 0, 1, true, false, false, false),
+            false,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_send_withholds_enter_after_button_release() {
+        check_send_after_mouse_report(
+            |s| s.report_mouse_button(1, 0, 1, false, false, false, false),
+            false,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_send_withholds_enter_after_drag() {
+        check_send_after_mouse_report(
+            |s| s.report_mouse_motion(1, 0, Some(0), false, false, false),
+            false,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_send_withholds_enter_after_wheel_report() {
+        check_send_after_mouse_report(
+            |s| {
+                s.scroll_wheel(20.0, 20.0, 1, 0);
+            },
+            false,
+        );
+    }
+
+    #[cfg(windows)]
+    fn check_send_after_mouse_report(report: impl FnOnce(&TerminalSession), expect_submit: bool) {
         use gpui::AppContext as _;
         use muxel_core::{Instance, Project};
         use muxel_terminal::{TerminalLaunch, TerminalView};
@@ -3524,20 +3569,20 @@ mod prompt_submission_tests {
                 "the pasted prompt released its pane before Enter"
             );
             let pasted = session.input_rev();
-            session.report_mouse_motion(1, 0, None, false, false, false);
-            session.report_mouse_button(1, 0, 0, true, false, false, false);
-            session.scroll_wheel(20.0, 20.0, 1, 0);
-            assert_eq!(
-                session.input_rev(),
-                pasted + 3,
-                "all three reports reached the terminal"
-            );
+            report(&session);
+            assert_eq!(session.input_rev(), pasted + 1, "muxel recorded the report");
             cx.executor()
                 .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
             cx.run_until_parked();
             let sent = sent.try_recv().expect("the send finished");
-            assert!(sent.is_ok(), "{sent:?}");
-            assert!(session.has_submitted_turn());
+            if expect_submit {
+                assert!(sent.is_ok(), "{sent:?}");
+            } else {
+                let error = sent.expect_err("the report should have withheld Enter");
+                assert_eq!(error.code, Some(ErrorCode::InputChanged));
+                assert_eq!(error.pasted, Some(true));
+            }
+            assert_eq!(session.has_submitted_turn(), expect_submit);
             assert!(SendInFlight::begin(pane, false).is_ok());
         });
     }
