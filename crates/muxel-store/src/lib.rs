@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use muxel_core::{Settings, Uuid, WindowGeom, Workspace, WorkspaceMeta, WorkspacesIndex};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -231,13 +232,45 @@ fn try_lock_dir(dir: &Path) -> Option<std::fs::File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("instance.lock"))
+        .open(dir.join(WORKSPACE_LOCK_FILE))
         .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(std::fs::TryLockError::WouldBlock) => None,
-        Err(std::fs::TryLockError::Error(_)) => Some(file),
+    try_lock_file(&file).then_some(file)
+}
+
+const WORKSPACE_LOCK_FILE: &str = "instance.lock";
+
+fn try_lock_file(file: &std::fs::File) -> bool {
+    // As with ordinary workspace entry, allow filesystems without advisory locks.
+    !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Wait until the old window releases this workspace, or return false at the
+/// deadline. Workspace entry still acquires its own lock.
+pub fn wait_for_workspace_lock(id: Uuid, limit: Duration) -> bool {
+    workspaces_dir().is_none_or(|dir| wait_for_lock_dir(&dir.join(id.to_string()), limit))
+}
+
+fn wait_for_lock_dir(dir: &Path, limit: Duration) -> bool {
+    // A workspace removed since the restart request has no lock to wait on.
+    let path = dir.join(WORKSPACE_LOCK_FILE);
+    let file = match std::fs::File::options().write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("could not check workspace lock {}: {e}", path.display());
+            }
+            return true;
+        }
+    };
+    let start = Instant::now();
+    while !try_lock_file(&file) {
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
+    true
 }
 
 /// Load the workspace from the default location, if present and valid.
@@ -821,6 +854,23 @@ mod tests {
         assert_eq!(repaired.workspaces.len(), 1);
         assert_eq!(repaired.current, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_waits_for_release_and_leaves_the_workspace_lock_free() {
+        let dir = std::env::temp_dir().join(format!("muxel-lock-{}", Uuid::new_v4()));
+        assert!(wait_for_lock_dir(&dir, Duration::ZERO));
+        assert!(!dir.exists());
+        let held = try_lock_dir(&dir).unwrap();
+        assert!(!wait_for_lock_dir(&dir, Duration::ZERO));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+        });
+        assert!(wait_for_lock_dir(&dir, Duration::from_secs(5)));
+        assert!(try_lock_dir(&dir).is_some());
+        release.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

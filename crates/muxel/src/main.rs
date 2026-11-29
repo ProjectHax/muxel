@@ -26,6 +26,7 @@ mod power;
 #[cfg(target_os = "windows")]
 mod present_pump;
 mod remote_paste;
+mod restart_handoff;
 mod secrets;
 mod session_binding;
 mod settings_model;
@@ -265,13 +266,14 @@ fn main() {
     }
     // `--user-data-dir DIR` moves every setting and file muxel keeps into DIR, for
     // this process and all it starts. First, before any path is read or thread runs.
-    let args = match user_data_dir::configure(std::env::args_os().skip(1).collect()) {
+    let mut args = match user_data_dir::configure(std::env::args_os().skip(1).collect()) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
         }
     };
+    let previous_workspace = restart_handoff::take(&mut args);
     // Answer version/help before GUI startup, after consuming isolation flags.
     if let Some(text) = cli_info(args.first().and_then(|arg| arg.to_str())) {
         #[cfg(windows)]
@@ -344,6 +346,9 @@ fn main() {
     let level = logger.filter();
     log::set_boxed_logger(Box::new(LaunchLogger(logger))).expect("install logger");
     log::set_max_level(level);
+    let workspace_still_busy = previous_workspace.is_some_and(|id| {
+        !muxel_store::wait_for_workspace_lock(id, std::time::Duration::from_secs(30))
+    });
     #[cfg(windows)]
     let _console_directory = update::prepare_windows_console();
     // Opt-in lag harness (no-op unless MUXEL_PROFILE / MUXEL_PROFILE_UI / TERMINAL).
@@ -507,7 +512,13 @@ fn main() {
                     // Give the window an explicit title; without it the compositor
                     // shows "Unknown" in the title bar / window switcher.
                     window.set_window_title("muxel");
-                    let view = cx.new(|cx| MuxelApp::new(window, cx));
+                    let view = cx.new(|cx| {
+                        let mut app = MuxelApp::new(window, cx);
+                        if workspace_still_busy {
+                            app.report_restart_wait_timeout();
+                        }
+                        app
+                    });
                     cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
                 })
                 .expect("failed to open muxel window");

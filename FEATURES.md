@@ -2454,8 +2454,12 @@ feature is added or changed, update the matching entry here in the same change**
   instances alone), so they can't accumulate.
 - **In-app updates** — check for and apply updates from within the app: it
   fetches the latest GitHub Release and self-replaces in place (the AppImage, the
-  portable binary, the Windows `.exe`, or the macOS `.app`), then relaunches;
-  package-managed installs get the right upgrade command instead. The update
+  portable binary, the Windows `.exe`, or the macOS `.app`). **Restart now**
+  keeps muxel open and shows the reason if the new version cannot start. Once
+  it starts, muxel finishes closes still in their Undo countdown and saves the
+  workspace as it does on Quit. The new version waits up to 30 seconds for the
+  workspace to unlock.
+  Package-managed installs get the right upgrade command instead. The update
   dialog shows the release's full changelog rendered as markdown, and is
   resizable.
 - **Windows installer** — a basic per-user Inno Setup installer (`.exe`, no
