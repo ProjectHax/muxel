@@ -1067,6 +1067,17 @@ impl Host for AppHost<'_, '_> {
 }
 
 impl MuxelApp {
+    #[cfg(all(test, windows))]
+    pub(super) fn spawn_workflow_step_for_test(
+        &mut self,
+        spawn: StepSpawn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Uuid, String> {
+        self.with_workflow_host(Some(window), cx, |_, host, _| host.spawn_step(spawn))
+            .expect("workflow store is initialized")
+    }
+
     /// Press Enter on a fix instruction pasted [`SUBMIT_DELAY_MS`] ago, when the
     /// pane is still the launch it was pasted into. Returns the unix millisecond
     /// the Enter was written.

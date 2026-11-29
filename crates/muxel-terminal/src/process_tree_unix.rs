@@ -10,6 +10,8 @@ pub(crate) struct ProcessIdentity {
     executable: PathBuf,
     #[cfg(target_os = "linux")]
     started_at: u64,
+    #[cfg(target_os = "macos")]
+    started_at: (u64, u64),
 }
 
 impl ProcessIdentity {
@@ -17,37 +19,37 @@ impl ProcessIdentity {
         let pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
         // The PTY's pre-exec cleanup can release the spawn handshake before
         // the target image is ready. Record the known launch path, not the
-        // image observed during that transition; still_matches reads it live.
+        // image observed during that transition. is_shell reads the live image.
         #[cfg(target_os = "linux")]
         let started_at = linux::birth_time(Path::new("/proc"), pid).ok()?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let started_at = mac_birth_time(pid)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = pid;
         Some(Self {
             executable: expected.to_owned(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             started_at,
         })
     }
 
-    /// Whether `pid` is still the process captured at launch. It may since
-    /// have replaced itself with another interactive shell (`exec zsh` in
-    /// `.bashrc`), which still waits at a prompt like the one launched; any
-    /// other replacement makes the pane busy.
-    pub(crate) fn still_matches(&self, pid: u32) -> bool {
-        let Some(live) = Self::read(pid) else {
-            return false;
-        };
-        #[cfg(target_os = "linux")]
+    /// `None` for a missing or recycled PID. The original process may exec
+    /// another shell, or replace itself with a foreground command.
+    pub(crate) fn is_shell(&self, pid: u32) -> Option<bool> {
+        let live = Self::read(pid)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if live.started_at != self.started_at {
-            return false;
+            return None;
         }
-        live.executable == self.executable
+        Some(
+            live.executable == self.executable
             || is_interactive_shell(&live.executable)
             // proc_pidpath can report a path that differs only by links or
             // firmlinks. Touch the filesystem only when the cheap match fails.
             || (cfg!(target_os = "macos")
                 && std::fs::canonicalize(&live.executable)
-                    .is_ok_and(|executable| executable == self.executable))
+                    .is_ok_and(|executable| executable == self.executable)),
+        )
     }
 
     fn read(pid: u32) -> Option<Self> {
@@ -59,6 +61,7 @@ impl ProcessIdentity {
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::ffi::OsStrExt;
+            let started_at = mac_birth_time(pid)?;
             let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
             // SAFETY: path is a writable buffer of exactly the supplied size.
             if unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) } <= 0
@@ -67,7 +70,10 @@ impl ProcessIdentity {
             }
             let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
             let executable = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
-            Some(Self { executable })
+            (mac_birth_time(pid) == Some(started_at)).then_some(Self {
+                executable,
+                started_at,
+            })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -75,6 +81,28 @@ impl ProcessIdentity {
             None
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_birth_time(pid: libc::pid_t) -> Option<(u64, u64)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is aligned and sized for PROC_PIDTBSDINFO.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: libproc returned the complete structure.
+    let info = unsafe { info.assume_init() };
+    Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
 /// Shells that wait at a prompt the way the launched one did, by file name.
@@ -90,29 +118,25 @@ fn is_interactive_shell(executable: &Path) -> bool {
         .is_some_and(|name| INTERACTIVE_SHELLS.contains(&name))
 }
 
-/// Whether no child of the shell `pid` is in the shell's session. Always
-/// false on the BSDs and other Unixes, where muxel doesn't list children.
-pub(crate) fn shell_has_no_session_children(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
+/// Whether a child of `pid` shares the shell's session. An incomplete
+/// process read can prove neither a child nor a childless shell.
+pub(crate) fn shell_has_session_children(pid: u32) -> Option<bool> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
 
     #[cfg(target_os = "linux")]
     {
-        linux::has_no_session_children(std::path::Path::new("/proc"), pid).unwrap_or(false)
+        linux::has_no_session_children(std::path::Path::new("/proc"), pid)
+            .ok()
+            .map(|childless| !childless)
     }
     #[cfg(target_os = "macos")]
     {
         // SAFETY: getsid only reads a process's session id.
         let session = unsafe { libc::getsid(pid) };
         if session < 0 {
-            return false;
+            return None;
         }
-        // A shell with this many children is busy; a full buffer may also
-        // have left some out, so it counts as busy.
+        // A full buffer can miss some children.
         let mut children: [libc::pid_t; 64] = [0; 64];
         // libproc maps some errors to a zero count, so clear and read errno
         // on this thread around the call to distinguish failure from no child.
@@ -127,20 +151,25 @@ pub(crate) fn shell_has_no_session_children(pid: u32) -> bool {
             );
             (count, *libc::__error())
         };
-        let Ok(count) = usize::try_from(count) else {
-            return false;
-        };
-        error == 0
-            && count < children.len()
-            && children[..count].iter().all(|&child| {
-                // SAFETY: as above. An unreadable session counts as the shell's.
-                let child_session = unsafe { libc::getsid(child) };
-                child_session >= 0 && child_session != session
-            })
+        let count = usize::try_from(count).ok()?;
+        if error != 0 || count > children.len() {
+            return None;
+        }
+        let mut complete = count < children.len();
+        for &child in &children[..count] {
+            // SAFETY: getsid only reads a process's session id.
+            let child_session = unsafe { libc::getsid(child) };
+            if child_session == session {
+                return Some(true);
+            }
+            complete &= child_session >= 0;
+        }
+        complete.then_some(false)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        false
+        let _ = pid;
+        None
     }
 }
 
@@ -150,30 +179,6 @@ mod linux {
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
-
-    pub(super) fn has_no_session_children(proc: &Path, pid: libc::pid_t) -> io::Result<bool> {
-        let session = session_id(&fs::read(proc.join(pid.to_string()).join("stat"))?)?;
-        match task_children(proc, pid, session) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                // A vanished shell task does not establish that the kernel
-                // lacks CONFIG_PROC_CHILDREN. Probe our own surviving task.
-                if !children_interface_missing(proc)? || !complete_visibility(proc)? {
-                    return Err(error);
-                }
-                no_children_by_parent(proc, pid, session)
-            }
-            result => result,
-        }
-    }
-
-    /// Whether `child` is in `session`. A child whose session can't be read
-    /// counts as in it: a failed read never proves idle.
-    fn in_session(proc: &Path, child: libc::pid_t, session: libc::pid_t) -> bool {
-        fs::read(proc.join(child.to_string()).join("stat"))
-            .ok()
-            .and_then(|stat| session_id(&stat).ok())
-            .is_none_or(|child_session| child_session == session)
-    }
 
     pub(super) fn identity(proc: &Path, pid: libc::pid_t) -> io::Result<ProcessIdentity> {
         let process = proc.join(pid.to_string());
@@ -257,23 +262,39 @@ mod linux {
         })
     }
 
-    fn task_children(proc: &Path, pid: libc::pid_t, session: libc::pid_t) -> io::Result<bool> {
+    pub(super) fn has_no_session_children(proc: &Path, pid: libc::pid_t) -> io::Result<bool> {
+        let session = session_id(&fs::read(proc.join(pid.to_string()).join("stat"))?)?;
         let mut saw_task = false;
         for task in fs::read_dir(proc.join(pid.to_string()).join("task"))? {
-            let children = fs::read(task?.path().join("children"))?;
+            let children = match fs::read(task?.path().join("children")) {
+                // Fall back only for a missing kernel interface. A child
+                // vanishing while its session is inspected is an incomplete read.
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && children_interface_missing(proc)?
+                        && complete_visibility(proc)? =>
+                {
+                    return no_children_by_parent(proc, pid, session);
+                }
+                result => result?,
+            };
             for child in fields(&children) {
                 let child = std::str::from_utf8(child)
                     .ok()
-                    .and_then(|child| child.parse().ok())
+                    .and_then(|child| child.parse::<libc::pid_t>().ok())
                     .ok_or_else(invalid_process)?;
-                if in_session(proc, child, session) {
+                let stat = fs::read(proc.join(child.to_string()).join("stat"))?;
+                if session_id(&stat)? == session {
                     return Ok(false);
                 }
             }
             saw_task = true;
         }
         // An empty task directory does not establish a living shell.
-        Ok(saw_task)
+        if !saw_task {
+            return Err(invalid_process());
+        }
+        Ok(true)
     }
 
     pub(super) fn no_children_by_parent(
@@ -297,7 +318,10 @@ mod linux {
             }
             saw_shell |= process_pid == pid;
         }
-        Ok(saw_shell)
+        if !saw_shell {
+            return Err(invalid_process());
+        }
+        Ok(true)
     }
 
     fn parent_pid(stat: &[u8]) -> io::Result<libc::pid_t> {
@@ -419,9 +443,9 @@ mod linux {
             proc.write("40/task/40/children", b"51 52");
             proc.write("52/stat", b"52 (sleep) S 40 52 40");
             assert!(!has_no_session_children(&proc.0, 40).unwrap());
-            // A child whose session can't be read counts.
+            // An unreadable child's session doesn't prove work or idleness.
             proc.write("40/task/40/children", b"51 53");
-            assert!(!has_no_session_children(&proc.0, 40).unwrap());
+            assert!(has_no_session_children(&proc.0, 40).is_err());
         }
 
         #[test]

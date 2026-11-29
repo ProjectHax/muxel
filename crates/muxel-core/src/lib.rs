@@ -26,6 +26,7 @@ pub mod muse;
 pub mod outage;
 mod pane;
 pub mod pane_scope;
+pub mod pane_work;
 pub mod path_paste;
 pub mod placement;
 pub mod prompt_marks;

@@ -53,28 +53,60 @@ impl InputGate {
 pub struct ShellCloseReading {
     pub idle: bool,
     pub marks: u64,
+    pub(super) prompt_expected: bool,
     #[cfg(windows)]
     pub(crate) observed: Option<Instant>,
     #[cfg(windows)]
     pub(super) revision: u64,
-}
-
-#[derive(Default)]
-struct PromptObservation {
-    stable: ShellCloseReading,
-    partial: bool,
+    pub(super) busy: bool,
+    pub(super) command_started: bool,
 }
 
 #[derive(Default)]
 pub(super) struct ShellPrompt {
-    reading: Mutex<PromptObservation>,
+    state: Mutex<PromptState>,
     token: Option<PromptToken>,
+    read: AtomicU64,
+}
+
+#[derive(Default)]
+struct PromptState {
+    reading: ShellCloseReading,
+    partial: bool,
+    typed: bool,
+    cancel: bool,
+    follow: bool,
+    read_at_input: u64,
+}
+
+impl PromptState {
+    fn current_reading(&self) -> ShellCloseReading {
+        ShellCloseReading {
+            idle: self.reading.idle && !self.partial,
+            prompt_expected: self.reading.prompt_expected || self.partial,
+            ..self.reading
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Progress {
+    pub read: u64,
+    pub read_at_input: u64,
+    pub follow: bool,
 }
 
 impl ShellPrompt {
     pub fn new(token: Option<PromptToken>) -> Self {
         Self {
             token,
+            state: Mutex::new(PromptState {
+                reading: ShellCloseReading {
+                    prompt_expected: token.is_some(),
+                    ..ShellCloseReading::default()
+                },
+                ..PromptState::default()
+            }),
             ..Self::default()
         }
     }
@@ -84,26 +116,70 @@ impl ShellPrompt {
     }
 
     pub fn reading(&self) -> ShellCloseReading {
-        let observation = self.reading.lock();
-        let mut reading = observation.stable;
-        reading.idle &= !observation.partial;
-        reading
+        self.state.lock().current_reading()
     }
 
-    /// Queue the input before publishing the submission, while excluding a
-    /// racing output mark. `send` must queue bytes without doing PTY I/O.
+    pub fn screen_reading(&self) -> (ShellCloseReading, Progress, bool) {
+        let state = self.state.lock();
+        let progress = Progress {
+            read: self.read.load(Ordering::Acquire),
+            read_at_input: state.read_at_input,
+            follow: state.follow,
+        };
+        (state.current_reading(), progress, state.typed)
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.screen_reading().1
+    }
+
+    /// Queue input and record its boundary without racing an output mark.
+    /// `send` must queue bytes without doing PTY I/O.
     pub fn write(
         &self,
         bytes: &[u8],
         send: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        if !bytes.iter().any(|&byte| matches!(byte, b'\r' | b'\n')) {
+        self.write_input(Some(bytes), send)
+    }
+
+    pub fn write_pointer(&self, send: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        self.write_input(None, send)
+    }
+
+    fn write_input(
+        &self,
+        bytes: Option<&[u8]>,
+        send: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if bytes.is_some_and(<[u8]>::is_empty) {
             return send();
         }
-        let mut reading = self.reading.lock();
+        let mut state = self.state.lock();
+        let read = self.read.load(Ordering::Acquire);
         send()?;
-        reading.stable.idle = false;
-        Self::record_observation(&mut reading.stable);
+        state.follow = false;
+        state.read_at_input = read;
+        Self::record_observation(&mut state.reading);
+        if let Some(bytes) = bytes {
+            let enter = if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                None
+            } else {
+                bytes
+                    .iter()
+                    .rposition(|&byte| matches!(byte, b'\r' | b'\n'))
+            };
+            if enter.is_some() {
+                // The shell can run the command before C arrives, or skip
+                // C entirely. Submission at a marked prompt is enough.
+                state.reading.command_started |= state.reading.idle || state.reading.busy;
+                state.reading.idle = false;
+                state.reading.busy = false;
+            }
+            let tail = &bytes[enter.map_or(0, |end| end + 1)..];
+            state.typed = !tail.is_empty();
+            state.cancel = tail.last() == Some(&0x03);
+        }
         Ok(())
     }
 
@@ -112,18 +188,26 @@ impl ShellPrompt {
         self.write(bytes, || Ok(())).unwrap();
     }
 
-    fn observe(&self, mark: Option<PromptMark>, marks: u64, partial: bool) {
-        let mut observation = self.reading.lock();
-        observation.partial = partial;
-        if let Some(mark) = mark {
-            observation.stable.idle = match mark {
-                PromptMark::WrappedIdle => true,
-                PromptMark::Prompt => self.token.is_none(),
-                PromptMark::WrappedBusy | PromptMark::Other => false,
-            };
-            observation.stable.marks = observation.stable.marks.wrapping_add(marks);
+    fn mark(&self, state: &mut PromptState, mark: Mark) {
+        let wrapped = self.token.is_some();
+        let prompt = mark.prompt(wrapped);
+        state.reading.marks = state.reading.marks.wrapping_add(1);
+        state.reading.prompt_expected |= mark != Mark::Other;
+        state.reading.idle = prompt && mark != Mark::WrappedBusy;
+        if !wrapped || prompt || mark == Mark::Command {
+            state.reading.busy = mark == Mark::WrappedBusy;
         }
-        Self::record_observation(&mut observation.stable);
+        if mark == Mark::Command || prompt || (mark == Mark::CommandEnd && !wrapped) {
+            state.reading.command_started = mark == Mark::Command;
+        }
+        if prompt && state.cancel {
+            state.typed = false;
+            state.cancel = false;
+        }
+        if mark.end(wrapped) {
+            state.follow = !state.typed;
+        }
+        Self::record_observation(&mut state.reading);
     }
 
     fn record_observation(_reading: &mut ShellCloseReading) {
@@ -135,11 +219,26 @@ impl ShellPrompt {
     }
 }
 
-enum PromptMark {
-    Prompt,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    PromptStart,
+    PromptEnd,
     WrappedIdle,
     WrappedBusy,
+    Command,
+    CommandEnd,
     Other,
+}
+
+impl Mark {
+    fn prompt(self, wrapped: bool) -> bool {
+        self.end(wrapped) || (!wrapped && self == Self::PromptStart)
+    }
+
+    pub fn end(self, wrapped: bool) -> bool {
+        matches!(self, Self::WrappedIdle | Self::WrappedBusy)
+            || (!wrapped && self == Self::PromptEnd)
+    }
 }
 
 const OSC_133: &[u8] = b"133;";
@@ -173,11 +272,35 @@ pub(super) struct ShellMarks {
 
 impl ShellMarks {
     pub fn advance(&mut self, bytes: &[u8], prompt: &ShellPrompt) {
-        let wrapped = prompt.token.is_some();
-        let was_partial = wrapped && self.could_be_shell_mark();
-        let mut marks = 0u64;
-        let mut last = None;
-        for &byte in bytes {
+        prompt.read.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+        let was_partial = self.could_be_shell_mark();
+        let mut state = None;
+        self.scan(bytes, prompt.token.as_ref(), |_, mark| {
+            prompt.mark(state.get_or_insert_with(|| prompt.state.lock()), mark);
+        });
+        let partial = self.could_be_shell_mark();
+        if was_partial != partial {
+            let state = state.get_or_insert_with(|| prompt.state.lock());
+            state.partial = partial;
+            ShellPrompt::record_observation(&mut state.reading);
+        }
+    }
+
+    pub fn scan(
+        &mut self,
+        bytes: &[u8],
+        token: Option<&PromptToken>,
+        mut found: impl FnMut(usize, Mark),
+    ) {
+        let mut at = 0;
+        while at < bytes.len() {
+            if matches!(self.state, State::Ground) {
+                let Some(skip) = bytes[at..].iter().position(|&byte| byte == 0x1b) else {
+                    return;
+                };
+                at += skip;
+            }
+            let byte = bytes[at];
             let state = std::mem::take(&mut self.state);
             self.state = match state {
                 State::Ground => {
@@ -207,23 +330,22 @@ impl ShellMarks {
                     } else if (!escaped && byte == 0x07) || (escaped && byte == b'\\') {
                         if len >= 5 && prefix.starts_with(OSC_133) {
                             let valid = len == 5 || prefix[5] == b';';
-                            let mark =
-                                if matches_token(&prefix, len, IDLE_MARK, prompt.token.as_ref()) {
-                                    PromptMark::WrappedIdle
-                                } else if matches_token(
-                                    &prefix,
-                                    len,
-                                    BUSY_MARK,
-                                    prompt.token.as_ref(),
-                                ) {
-                                    PromptMark::WrappedBusy
-                                } else if valid && matches!(prefix[4], b'A' | b'B') {
-                                    PromptMark::Prompt
-                                } else {
-                                    PromptMark::Other
-                                };
-                            last = Some(mark);
-                            marks = marks.wrapping_add(1);
+                            let mark = if matches_token(&prefix, len, IDLE_MARK, token) {
+                                Mark::WrappedIdle
+                            } else if matches_token(&prefix, len, BUSY_MARK, token) {
+                                Mark::WrappedBusy
+                            } else if valid {
+                                match prefix[4] {
+                                    b'A' => Mark::PromptStart,
+                                    b'B' => Mark::PromptEnd,
+                                    b'C' => Mark::Command,
+                                    b'D' => Mark::CommandEnd,
+                                    _ => Mark::Other,
+                                }
+                            } else {
+                                Mark::Other
+                            };
+                            found(at + 1, mark);
                         }
                         State::Ground
                     } else if escaped {
@@ -247,16 +369,13 @@ impl ShellMarks {
                     }
                 }
             };
-        }
-        let partial = wrapped && self.could_be_shell_mark();
-        if last.is_some() || was_partial != partial {
-            prompt.observe(last, marks, partial);
+            at += 1;
         }
     }
 
-    // PowerShell can already have started the command while only the start
-    // of C has arrived. Even a lone ESC can still begin that mark.
-    fn could_be_shell_mark(&self) -> bool {
+    // The shell can have started work while only the start of C has
+    // arrived. Even a lone ESC can still begin that mark.
+    pub fn could_be_shell_mark(&self) -> bool {
         match &self.state {
             State::Escape => true,
             State::Osc {
@@ -377,12 +496,18 @@ mod tests {
             !prompt.reading().idle,
             "the wrapper found work in the shell"
         );
+        marks.advance(b"\x1b]133;A\x07\x1b]133;B\x07", &prompt);
+        assert!(
+            prompt.reading().busy,
+            "theme marks cannot clear known background work"
+        );
 
         marks.advance(&TEST_IDLE[..TEST_IDLE.len() - 1], &prompt);
         assert!(!prompt.reading().idle, "the wrapper's mark is incomplete");
         marks.advance(b"\\", &prompt);
         let ready = prompt.reading();
         assert!(ready.idle, "the wrapper finished its idle checks");
+        assert!(!ready.busy);
 
         marks.advance(b"\x1b]133;C", &prompt);
         assert!(!prompt.reading().idle, "a command can start across reads");
@@ -470,6 +595,7 @@ mod tests {
             !prompt.at_prompt(),
             "an unrelated escape cannot undo an Enter"
         );
+        assert!(prompt.reading().command_started);
     }
 
     #[test]
@@ -498,7 +624,7 @@ mod tests {
             let prompt = &prompt;
             scope.spawn(move || {
                 dequeue.recv().unwrap();
-                probed.send(prompt.reading.try_lock().is_none()).unwrap();
+                probed.send(prompt.state.try_lock().is_none()).unwrap();
                 ShellMarks::default().advance(READY, prompt);
             });
             let mut excluded = false;
@@ -517,6 +643,68 @@ mod tests {
         );
         assert!(prompt.at_prompt(), "the reader's newer prompt must be kept");
         assert_eq!(prompt.reading().marks, before.marks + 1);
+    }
+
+    #[test]
+    fn a_wrapped_submission_confirms_work_even_without_a_command_mark() {
+        let prompt = ShellPrompt::new(Some(TEST_TOKEN));
+        let mut marks = ShellMarks::default();
+        marks.advance(TEST_IDLE, &prompt);
+        // Newlines inside bracketed paste are text. Enter then sends the line.
+        prompt.submitted(b"\x1b[200~a\nb\x1b[201~");
+        assert!(!prompt.reading().command_started);
+        prompt.submitted(b"\r");
+        assert!(prompt.reading().command_started);
+        marks.advance(b"\x1b]133;A\x07\x1b]133;B\x07", &prompt);
+        assert!(
+            prompt.reading().command_started,
+            "a theme can draw before the wrapper completes"
+        );
+        marks.advance(TEST_IDLE, &prompt);
+        assert!(!prompt.reading().command_started);
+    }
+
+    #[test]
+    fn a_complete_command_mark_confirms_work_without_wrapper() {
+        let prompt = ShellPrompt::default();
+        let mut marks = ShellMarks::default();
+        marks.advance(b"\x1b]133;B\x07", &prompt);
+        marks.advance(b"\x1b]133;C", &prompt);
+        assert!(!prompt.reading().command_started);
+        marks.advance(b"\x07", &prompt);
+        assert!(prompt.reading().command_started);
+        marks.advance(b"\x1b]133;D;0\x07", &prompt);
+        assert!(!prompt.reading().command_started);
+    }
+
+    #[test]
+    fn a_missing_integrated_prompt_is_distinct_from_an_unmarked_shell() {
+        let wrapped = ShellPrompt::new(Some(TEST_TOKEN));
+        assert!(!wrapped.reading().idle);
+        assert!(wrapped.reading().prompt_expected);
+
+        let ordinary = ShellPrompt::default();
+        let mut marks = ShellMarks::default();
+        marks.advance(b"ordinary shell> ", &ordinary);
+        assert!(!ordinary.reading().prompt_expected);
+        marks.advance(b"\x1b]133;", &ordinary);
+        assert_eq!(ordinary.reading().marks, 0);
+        assert!(ordinary.reading().prompt_expected);
+        marks.advance(b"\x18", &ordinary);
+        assert!(!ordinary.reading().prompt_expected);
+        marks.advance(b"\x1b]133;B\x07", &ordinary);
+        let at_prompt = ordinary.reading();
+        assert!(at_prompt.idle);
+        marks.advance(b"\x1b]133;C", &ordinary);
+        let partial = ordinary.reading();
+        assert_eq!(partial.marks, at_prompt.marks);
+        assert!(!partial.idle);
+        assert!(partial.prompt_expected);
+        marks.advance(b"\x07\x1b]133;D;0\x07", &ordinary);
+        let between_prompts = ordinary.reading();
+        assert!(!between_prompts.idle);
+        assert!(!between_prompts.command_started);
+        assert!(between_prompts.prompt_expected);
     }
 
     #[test]

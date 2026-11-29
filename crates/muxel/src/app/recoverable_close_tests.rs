@@ -96,20 +96,24 @@ fn terminal(
     window: WindowHandle<MuxelApp>,
     pid: Uuid,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
+    let args = ["/d", "/q", "/c", "more"].map(str::to_string).to_vec();
+    terminal_with_spec(cx, window, pid, CommandSpec::program("cmd.exe", args))
+}
+
+fn terminal_with_spec(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+    spec: CommandSpec,
+) -> (Uuid, Entity<TerminalView>, OwnedChild) {
     window
         .update(cx, |app, window, cx| {
             let mut instance = Instance::shell(pid);
-            instance.program = Some("cmd.exe".into());
-            instance.args = ["/d", "/q", "/c", "more"]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            instance.program = Some(spec.program.clone());
+            instance.args = spec.args.clone();
             let iid = instance.id;
-            let launch = TerminalLaunch::spawn(
-                CommandSpec::program("cmd.exe", instance.args.clone()),
-                (80, 24),
-            )
-            .expect("spawn owned waiting command");
+            let launch =
+                TerminalLaunch::spawn(spec, (80, 24)).expect("spawn owned waiting command");
             let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
             let child = OwnedChild::new(view.read(cx).session().clone());
             app.workspace.add_instance(instance);
@@ -125,6 +129,94 @@ fn terminal(
             (iid, view, child)
         })
         .unwrap()
+}
+
+#[test]
+fn restart_lists_an_unmarked_childless_cmd_with_its_close_reason() {
+    use muxel_core::recoverable_close::CloseEvidence;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let spec = CommandSpec::program("cmd.exe", ["/d", "/q", "/k"].map(String::from).to_vec());
+        let (iid, view, child) = terminal_with_spec(cx, window, pid, spec);
+        // SET /P waits for input inside cmd.exe, with no child or prompt mark.
+        child
+            .session
+            .try_write_input(
+                b"@set \"marker=MUXEL_BUILTIN\"\r@set /p \"answer=%marker%_WAITING\"\r",
+            )
+            .unwrap();
+        wait_for_view(cx, window, &view, |view| {
+            view.visible_text().contains("MUXEL_BUILTIN_WAITING")
+        });
+        window
+            .update(cx, |app, _, cx| {
+                let facts = app.close_facts(iid, cx);
+                assert_eq!(facts.shell_child, Some(false));
+                assert_eq!(facts.evidence, CloseEvidence::UnmarkedPrompt);
+                let name = app
+                    .workspace
+                    .instance(iid)
+                    .unwrap()
+                    .display_name()
+                    .to_owned();
+                let rows = app.restart_question_rows(cx);
+                app.request_close_instance(iid, cx);
+                assert!(app.is_closing(iid));
+                assert!(app.confirm.is_none());
+                let (chip, _) = app.close_chip_text(app.close_groups.last().unwrap());
+                let (_, reason) = chip
+                    .rsplit_once(" · ")
+                    .expect("Close chip should give a reason");
+                assert_eq!(reason, "unmarked prompt");
+                let expected = format!("{name}: {reason}");
+                assert!(
+                    rows.contains(&expected),
+                    "Restart should list the unmarked cmd pane as {expected:?}, got {rows:?}"
+                );
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn restart_lists_an_agent_that_resumes_during_undo() {
+    use muxel_core::recoverable_close::CloseStage;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, view, child) =
+            title_terminal(cx, window, pid, "Resuming Restart fixture", "Ready");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Idle
+        });
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                request_quiet_departure_close(app, iid, cx);
+                assert!(app.restart_question_rows(cx).is_empty());
+            })
+            .unwrap();
+        child
+            .session
+            .process_probe_output(b"\x1b]0;Resuming Restart fixture | Working\x07");
+        child.session.clear_bell();
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        window
+            .update(cx, |app, _, cx| {
+                assert_eq!(app.close_groups[0].stage(), CloseStage::CountingDown);
+                assert!(!app.closing[&iid].forced);
+                let rows = app.restart_question_rows(cx);
+                assert_eq!(rows, ["Resuming Restart fixture: turn in progress"]);
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
 }
 
 #[test]
@@ -177,19 +269,20 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
     let update = Path::new(&receipt).with_extension("exe");
     super::popout_lifecycle_tests::with_app_drawing(true, |cx, window| {
         let pid = project(cx, window);
-        let (gate, waiting) = async_channel::bounded::<()>(1);
-        let (failed_gate, waiting_to_fail) = async_channel::bounded::<()>(1);
-        let (pane, doc, endpoint) = window
-            .update(cx, |app, _, cx| {
+        window
+            .update(cx, |app, _, _| {
                 app._status_timer = gpui::Task::ready(());
                 app._update_timer = gpui::Task::ready(());
                 app.show_terms = false;
                 app.show_workspace_selector = false;
-                let shell = Instance::shell(pid);
-                let pane = shell.id;
-                app.workspace.add_instance(shell);
-                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(pane));
-                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+            })
+            .unwrap();
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
+        let (gate, waiting) = async_channel::bounded::<()>(1);
+        let (failed_gate, waiting_to_fail) = async_channel::bounded::<()>(1);
+        let (doc, endpoint) = window
+            .update(cx, |app, _, cx| {
+                request_quiet_departure_close(app, pane, cx);
                 assert!(app.closing_until(pane).is_some());
                 let doc = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
                 assert!(
@@ -216,7 +309,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                         waiting_to_fail.recv().await.unwrap();
                     }));
                 app.show_update_modal = true;
-                (pane, doc, endpoint)
+                (doc, endpoint)
             })
             .unwrap();
         super::restart_pending_tests::restart(cx, window);
@@ -285,6 +378,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                         .countdown_remaining(late_group.deadline)
                         .is_zero()
                 );
+                assert!(!child.exited());
                 // Supply a short-lived native executable at the same path, then retry.
                 let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
                 std::fs::copy(system.join("System32/where.exe"), &update).unwrap();
@@ -315,6 +409,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                 app.persist();
             })
             .unwrap();
+        wait_for_exit(cx, &child);
         assert!(endpoint.is_file());
         cx.quit();
         assert!(!endpoint.exists());
@@ -817,8 +912,123 @@ fn powershell_child_started_after_quiet_read_asks_at_admission() {
 }
 
 #[test]
-fn powershell_snapshot_failure_after_quiet_read_asks_at_admission() {
+fn powershell_marked_prompt_with_two_missing_process_reads_asks_at_expiry() {
     powershell_close_evidence(ShellCloseScenario::UnreadableAtAdmission);
+}
+
+#[test]
+fn close_account_names_the_shell_command_in_the_close_question() {
+    powershell_close_evidence(ShellCloseScenario::ChildReason);
+}
+
+#[test]
+fn close_account_draft_counts_down_with_a_reason_but_idle_only_leaves_it_open() {
+    powershell_close_evidence(ShellCloseScenario::UnsentLine);
+}
+
+#[test]
+fn close_account_unmarked_single_client_and_unverified_clients_ask() {
+    powershell_close_evidence(ShellCloseScenario::UnmarkedClient);
+}
+
+#[test]
+fn close_account_uses_the_live_transport_at_admission() {
+    powershell_close_evidence(ShellCloseScenario::UnmarkedWrapper);
+}
+
+#[test]
+fn close_asks_during_a_childless_command_added_by_preset_resolution() {
+    use muxel_core::recoverable_close::CloseEvidence;
+    use muxel_core::{AgentPreset, InjectionMode};
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, view, child) =
+            window
+                .update(cx, |app, window, cx| {
+                    let preset = AgentPreset {
+                    name: "scripted PowerShell".into(),
+                    program: Some("powershell.exe".into()),
+                    args: ["-NoLogo", "-NoProfile", "-NoExit"].map(str::to_owned).to_vec(),
+                    system_prompt: Some(
+                        "[Console]::WriteLine('MUXEL_PRESET_JOB_READY'); Start-Sleep -Seconds 60"
+                            .into(),
+                    ),
+                    injection: InjectionMode::CliFlag { flag: "-Command".into() },
+                    ..AgentPreset::shell()
+                };
+                    let instance = Instance::from_preset(pid, &preset);
+                    let iid = instance.id;
+                    assert!(!instance.args.iter().any(|arg| arg == "-Command"));
+                    app.presets.push(preset);
+                    app.workspace.add_instance(instance);
+                    let project = app.workspace.project_mut(pid).unwrap();
+                    project.layout = Some(PaneNode::leaf(iid));
+                    project.memory_enabled = false;
+                    project.accomplishments_enabled = false;
+                    project.reminders_enabled = false;
+                    let (spec, _) = app.command_for(iid, None).unwrap();
+                    assert!(spec.args.iter().any(|arg| arg == "-Command"));
+                    let launch = TerminalLaunch::spawn_for_instance(spec, (80, 24), iid).unwrap();
+                    assert!(launch.launch_error().is_none());
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    let child = OwnedChild::new(view.read(cx).session().clone());
+                    app.terminals.insert(iid, view.clone());
+                    (iid, view, child)
+                })
+                .unwrap();
+        wait_for_view(cx, window, &view, |view| {
+            view.visible_text().contains("MUXEL_PRESET_JOB_READY")
+        });
+        window
+            .update(cx, |app, _, cx| {
+                assert_eq!(app.close_facts(iid, cx).evidence, CloseEvidence::Job);
+                app.request_close_instance(iid, cx);
+                assert!(app.confirm.is_some());
+                assert!(!app.is_closing(iid));
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn close_account_stale_idle_report_cannot_hide_a_shell_child() {
+    powershell_close_evidence(ShellCloseScenario::ChildWithStaleReport);
+}
+
+#[test]
+fn close_asks_about_a_scripted_job_even_with_marker_coverage() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let args = ["-NoProfile", "-NoExit", "-Command", "Start-Sleep 90"]
+            .map(str::to_string)
+            .to_vec();
+        let launch = CommandSpec::program("powershell.exe", args)
+            .with_markers(vec!["running phase".into()], vec![]);
+        let (iid, view, child) = terminal_with_spec(cx, window, pid, launch);
+        window
+            .update(cx, |app, _, cx| {
+                assert_eq!(
+                    view.read(cx).runtime_snapshot().coverage,
+                    muxel_terminal::TerminalStatusCoverage::VisibleMarkers
+                );
+                app.request_close_instance(iid, cx);
+                let question = app
+                    .confirm
+                    .as_ref()
+                    .expect("scripted job with marker coverage must ask");
+                assert!(
+                    question.message.contains("program is running"),
+                    "expected scripted job reason, got {}",
+                    question.message
+                );
+                assert!(!app.is_closing(iid));
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
 }
 
 #[test]
@@ -897,6 +1107,11 @@ enum ShellCloseScenario {
     RedrawDuringUndo,
     ChildDuringUndo,
     ChildBeforeAdmission,
+    ChildReason,
+    ChildWithStaleReport,
+    UnsentLine,
+    UnmarkedClient,
+    UnmarkedWrapper,
     UnreadableAtAdmission,
     QuietAtExpiry,
     UndoPendingExpiry,
@@ -907,7 +1122,10 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
     use ShellCloseScenario::*;
     use muxel_core::recoverable_close::{CloseDecision, CloseEvidence, decide};
 
-    let start_child = matches!(scenario, ChildDuringUndo | ChildBeforeAdmission);
+    let start_child = matches!(
+        scenario,
+        ChildDuringUndo | ChildBeforeAdmission | ChildReason | ChildWithStaleReport
+    );
     with_app(|cx, window| {
         let pid = project(cx, window);
         let path = muxel_store::data_dir().unwrap().join("readline.hold");
@@ -933,27 +1151,49 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
         } else {
             "return ''".to_string()
         };
-        let script = format!(
-            r#"function global:prompt {{ $global:fixture_prompts++; "$([char]27)]133;A$([char]27)\COUNT=$global:fixture_prompts> $([char]27)]133;B$([char]27)\" }}; function global:PSConsoleHostReadLine {{ if ($global:fixture_reads++ -eq 0) {{ while (Test-Path -LiteralPath '{}') {{ Start-Sleep -Milliseconds 20 }}; {after_wait} }}; [Console]::ReadLine() }}"#,
-            hold.0.display().to_string().replace('\'', "''")
-        );
+        let prompt = r#"function global:prompt { $global:fixture_prompts++; "$([char]27)]133;A$([char]27)\COUNT=$global:fixture_prompts> $([char]27)]133;B$([char]27)\" }"#;
+        let script = match scenario {
+            UnsentLine => format!("Set-PSReadLineOption -HistorySaveStyle SaveNothing; {prompt}"),
+            UnmarkedClient | UnmarkedWrapper => {
+                "function global:prompt { 'COUNT=' + '1> ' }".into()
+            }
+            _ => format!(
+                r#"{prompt}; function global:PSConsoleHostReadLine {{ if ($global:fixture_reads++ -eq 0) {{ while (Test-Path -LiteralPath '{}') {{ Start-Sleep -Milliseconds 20 }}; {after_wait} }}; [Console]::ReadLine() }}"#,
+                hold.0.display().to_string().replace('\'', "''")
+            ),
+        };
         let (iid, view, child) = window
             .update(cx, |app, window, cx| {
                 let mut instance = Instance::shell(pid);
                 instance.program = Some("powershell.exe".into());
-                instance.args = vec![
-                    "-NoLogo".into(),
-                    "-NoProfile".into(),
-                    "-NoExit".into(),
-                    "-EncodedCommand".into(),
-                    muxel_core::winshell::encoded_command(&script),
-                ];
+                instance.args = vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into()];
+                if matches!(scenario, UnmarkedClient | UnmarkedWrapper) {
+                    // An ordinary interactive launch whose output-format option
+                    // leaves it unwrapped. Set the fixture prompt through the PTY.
+                    instance
+                        .args
+                        .extend(["-OutputFormat", "Text"].map(str::to_owned));
+                } else {
+                    instance.args.extend([
+                        "-EncodedCommand".into(),
+                        muxel_core::winshell::encoded_command(&script),
+                    ]);
+                }
                 let iid = instance.id;
-                let launch = TerminalLaunch::spawn(
-                    CommandSpec::program("powershell.exe", instance.args.clone()),
-                    (100, 24),
-                )
-                .unwrap();
+                let mut spec = CommandSpec::program("powershell.exe", instance.args.clone());
+                if matches!(scenario, UnmarkedClient) {
+                    spec = spec.with_tmux_input(muxel_terminal::TmuxInputRoute::new(
+                        "fixture",
+                        false,
+                        |_, _| Err(std::io::Error::other("fixture does not route input")),
+                    ));
+                }
+                if matches!(scenario, ChildWithStaleReport) {
+                    // A shell with configured markers can display Idle while
+                    // a process it started is still running.
+                    spec = spec.with_markers(vec!["working phase".into()], vec![]);
+                }
+                let launch = TerminalLaunch::spawn(spec, (100, 24)).unwrap();
                 let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
                 let child = OwnedChild::new(view.read(cx).session().clone());
                 app.workspace.add_instance(instance);
@@ -978,8 +1218,202 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        if matches!(scenario, UnmarkedClient | UnmarkedWrapper) {
+            child.session.write_input(format!("{script}\r").as_bytes());
+        }
         wait_prompt(cx, "COUNT=1>");
-        if matches!(scenario, ChildBeforeAdmission | UnreadableAtAdmission) {
+        if matches!(scenario, UnmarkedClient) {
+            window
+                .update(cx, |app, _, cx| {
+                    route_through_client_probe(app, iid);
+                    let unverified = app.close_facts(iid, cx);
+                    assert_eq!(unverified.shell_marks, 0);
+                    assert!(unverified.another_tmux_client);
+                    app.admit_close_with_facts(
+                        vec![iid],
+                        CloseAdmission::Requested,
+                        cx,
+                        |_, _, _| unverified,
+                    );
+                    assert!(app.confirm.is_some(), "an unverified client count asks");
+                    assert!(!app.is_closing(iid));
+                    app.cancel_confirm(cx);
+
+                    // Windows has no real tmux client in this fixture. Only
+                    // replace the client-count fact that a successful probe would supply.
+                    let single_client = |app: &MuxelApp, id, cx: &gpui::App| {
+                        let mut facts = app.close_facts(id, cx);
+                        facts.another_tmux_client = false;
+                        facts
+                    };
+                    app.admit_close_with_facts(
+                        vec![iid],
+                        CloseAdmission::IdleOnly,
+                        cx,
+                        single_client,
+                    );
+                    assert!(
+                        !app.is_closing(iid),
+                        "idle-only still requires prompt evidence"
+                    );
+                    app.admit_close_with_facts(
+                        vec![iid],
+                        CloseAdmission::Requested,
+                        cx,
+                        single_client,
+                    );
+                    let pending = app.confirm.as_ref().expect("a single unmarked client asks");
+                    assert!(
+                        pending
+                            .message
+                            .contains("muxel can't see the work in this pane")
+                    );
+                    assert!(!app.is_closing(iid));
+                    assert!(!child.exited());
+                })
+                .unwrap();
+            return;
+        }
+        if matches!(scenario, UnmarkedWrapper) {
+            window
+                .update(cx, |app, window, cx| {
+                    app.request_close_instance(iid, cx);
+                    assert!(app.confirm.is_none());
+                    assert!(app.is_closing(iid));
+                    assert_eq!(
+                        app.closing[&iid].facts.evidence,
+                        CloseEvidence::UnmarkedPrompt
+                    );
+                    app.undo_close(app.close_groups[0].id, window, cx);
+
+                    // A change to saved launch metadata cannot turn the live
+                    // local PTY into a transport.
+                    app.workspace.instance_mut(iid).unwrap().program = Some("wsl.exe".into());
+                    app.workspace.project_mut(pid).unwrap().remote = Some(muxel_core::RemoteRef {
+                        host_id: Uuid::new_v4(),
+                        remote_root: "/remote-project".into(),
+                    });
+                    app.request_close_instance(iid, cx);
+                    assert!(app.confirm.is_none());
+                    assert!(app.is_closing(iid));
+                    assert_eq!(
+                        app.closing[&iid].facts.evidence,
+                        CloseEvidence::UnmarkedPrompt
+                    );
+                    assert!(!child.exited());
+                })
+                .unwrap();
+            let local = project(cx, window);
+            let program = window
+                .read_with(cx, |app, _| {
+                    app.workspace
+                        .project(local)
+                        .unwrap()
+                        .root_path
+                        .join("wsl.exe")
+                })
+                .unwrap();
+            let cmd =
+                PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+            std::fs::copy(cmd, &program).unwrap();
+            let args = ["/D", "/Q", "/K"].map(str::to_owned).to_vec();
+            let (id, _, transport) = terminal_with_spec(
+                cx,
+                window,
+                local,
+                CommandSpec::program(program.to_string_lossy(), args),
+            );
+            window
+                .update(cx, |app, _, cx| {
+                    app.request_close_instance(id, cx);
+                    let pending = app.confirm.as_ref().expect("live unmarked wrapper asks");
+                    assert!(
+                        pending
+                            .message
+                            .contains("muxel can't see the work in this pane")
+                    );
+                    assert!(!app.is_closing(id));
+                    assert!(!transport.exited());
+                })
+                .unwrap();
+            return;
+        }
+        if matches!(scenario, UnsentLine) {
+            child.session.write_input(b"Write-Output MUXEL_UNSENT");
+            wait_prompt(cx, "Write-Output MUXEL_UNSENT");
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_close_request(vec![iid], true, cx);
+                    assert!(!app.is_closing(iid), "idle-only must keep the draft open");
+                    app.request_close_instance(iid, cx);
+                    assert!(app.confirm.is_none());
+                    assert!(app.is_closing(iid));
+                    assert!(!app.closing[&iid].forced);
+                    let (label, _) = app.close_chip_text(app.close_groups.last().unwrap());
+                    assert!(label.ends_with(" · unsent line"), "{label}");
+                    assert!(!child.exited());
+                })
+                .unwrap();
+            return;
+        }
+        if matches!(scenario, ChildReason | ChildWithStaleReport) {
+            if matches!(scenario, ChildWithStaleReport) {
+                // Send the stale OSC through the parser. A shell can print
+                // these bytes without becoming the program they claim to be.
+                child
+                    .session
+                    .process_probe_output(b"\x1b]7501;state=idle\x07");
+                child.session.clear_bell();
+            }
+            std::fs::remove_file(&hold.0).unwrap();
+            wait_prompt(cx, "CHILDSTARTED");
+            if matches!(scenario, ChildWithStaleReport) {
+                wait_for_view(cx, window, &view, |view| {
+                    view.runtime_snapshot().coverage
+                        == muxel_terminal::TerminalStatusCoverage::VisibleMarkers
+                        && view.status() == AgentStatus::Idle
+                });
+            }
+            window
+                .update(cx, |app, _, cx| {
+                    app.request_close_instance(iid, cx);
+                    let pending = app.confirm.as_ref().expect("a shell with work asks");
+                    assert!(
+                        matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids == &[iid])
+                    );
+                    assert!(
+                        pending.message.contains(" · shell is running a command"),
+                        "{}",
+                        pending.message
+                    );
+                    assert!(!app.is_closing(iid));
+                })
+                .unwrap();
+            return;
+        }
+        if matches!(scenario, UnreadableAtAdmission) {
+            let missing = muxel_terminal::ShellCloseCheck::at_expiry(&[]);
+            let read = |app: &MuxelApp, iid, cx: &gpui::App| {
+                let facts = app.close_facts_in(iid, cx, &missing);
+                assert_eq!(facts.evidence, CloseEvidence::UncheckedChild);
+                facts
+            };
+            window
+                .update(cx, |app, _, cx| {
+                    app.admit_close_with_facts(vec![iid], CloseAdmission::Requested, cx, read);
+                    assert!(app.confirm.is_none());
+                    assert!(app.is_closing(iid));
+                    assert!(!app.closing[&iid].forced);
+                    let group = app.close_groups.last().unwrap();
+                    app.finish_close_expiry_with_facts(group.id, cx, read);
+                    assert!(app.close_groups.last().unwrap().needs_decision);
+                    assert!(app.is_closing(iid));
+                    assert!(!child.exited());
+                })
+                .unwrap();
+            return;
+        }
+        if matches!(scenario, ChildBeforeAdmission) {
             let preview = window
                 .read_with(cx, |app, cx| app.close_facts(iid, cx))
                 .unwrap();
@@ -993,22 +1427,14 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     let mut reads = 0;
                     app.admit_close_with_facts(vec![iid], CloseAdmission::Requested, cx, |app, id, cx| {
                         reads += 1;
-                        let mut current = app.close_facts(id, cx);
-                        if matches!(scenario, UnreadableAtAdmission) {
-                            // The terminal's failed walk maps its marked prompt
-                            // to Quiet. Inject that result at the app boundary.
-                            current.evidence = CloseEvidence::Quiet;
-                        }
+                        let current = app.close_facts(id, cx);
                         assert_eq!(preview.input_rev, current.input_rev, "no new pane input");
                         assert_eq!(decide(current, true), CloseDecision::Ask);
                         current
                     });
-                    assert!(
-                        matches!(app.confirm.as_ref().map(|p| &p.action), Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]),
-                        "fresh uncertainty was treated as a confirmed close"
-                    );
-                    assert_eq!(reads, 1, "one admission reading");
+                    assert!(matches!(app.confirm.as_ref().map(|p| &p.action), Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]));
                     assert!(!app.is_closing(iid));
+                    assert_eq!(reads, 1, "one admission reading");
                     assert!(!child.exited());
                 })
                 .unwrap();
@@ -1026,6 +1452,21 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
         if matches!(scenario, QuietAtExpiry | UndoPendingExpiry) {
             window
                 .update(cx, |app, window, cx| {
+                    if matches!(scenario, QuietAtExpiry) {
+                        // A failed agent launch can leave an interactive shell
+                        // running while its saved pane still names the agent.
+                        app.workspace.instance_mut(iid).unwrap().program = Some("codex".into());
+                        assert_eq!(before.shell_child, Some(false));
+                        let saved = muxel_terminal::ShellCloseCheck::at_departure(
+                            before.launch_id.unwrap(),
+                            before.shell_child,
+                        );
+                        let now = app.close_facts_in(iid, cx, &saved);
+                        assert!(
+                            muxel_core::recoverable_close::may_finalize(before, now, false),
+                            "untouched shell should remain quiet using its admission process answer"
+                        );
+                    }
                     app.expire_closes(deadline + Duration::from_secs(1), cx);
                     assert!(
                         app.close_groups
@@ -1575,10 +2016,40 @@ fn project_remove_finalizes_its_held_panes_first() {
 }
 
 #[test]
-fn workspace_switch_finalizes_before_drain() {
+fn workspace_switch_keeps_newly_working_hold_and_finishes_unchanged_hold() {
+    use muxel_core::control::AgentState;
+    use muxel_core::recoverable_close::CloseEvidence;
+
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (held, _, child) = terminal(cx, window, pid);
+        let (held, child) = quiet_departure_terminal(cx, window, pid);
+        let (changed, changed_view, changed_child) =
+            title_terminal(cx, window, pid, "changing departure fixture", "Ready");
+        wait_for_view(cx, window, &changed_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Idle
+        });
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.request_recoverable_close(vec![held, changed], cx);
+                assert!(app.confirm.is_none());
+                for iid in [held, changed] {
+                    let hold = &app.closing[&iid];
+                    assert!(!hold.forced);
+                    assert_eq!(hold.facts.evidence, CloseEvidence::Title);
+                    assert_eq!(hold.facts.status, AgentState::Idle);
+                }
+            })
+            .unwrap();
+        changed_child
+            .session
+            .process_probe_output(b"\x1b]0;changing departure fixture | Working\x07");
+        changed_child.session.clear_bell();
+        wait_for_view(cx, window, &changed_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
         let next = Uuid::new_v4();
         let target_project = window
             .update(cx, |app, window, cx| {
@@ -1602,7 +2073,6 @@ fn workspace_switch_finalizes_before_drain() {
                     &target,
                 )
                 .unwrap();
-                app.hold_closes(vec![(held, false)], None, cx).unwrap();
                 app.enter_workspace(next, window, cx);
                 assert_eq!(app.current_workspace, Some(next));
                 assert!(!app.is_closing(held));
@@ -1613,8 +2083,13 @@ fn workspace_switch_finalizes_before_drain() {
                 .expect("old workspace persisted before switch");
                 assert!(
                     saved.instance(held).is_none(),
-                    "switch persisted a held pane as live"
+                    "switch kept the unchanged quiet pane"
                 );
+                assert!(
+                    saved.instance(changed).is_some(),
+                    "switch finalized a pane that became Working during Undo"
+                );
+                assert_eq!(saved.project(pid).unwrap().instances(), [changed]);
                 target_project
             })
             .unwrap();
@@ -1627,6 +2102,7 @@ fn workspace_switch_finalizes_before_drain() {
             })
             .unwrap();
         wait_for_exit(cx, &child);
+        wait_for_exit(cx, &changed_child);
     });
 }
 
@@ -1723,10 +2199,10 @@ fn forced_close_skips_expiry_recheck() {
 fn finalizing_all_held_closes_removes_processes_before_persist() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (pane, _, child) = terminal(cx, window, pid);
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
-                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                request_quiet_departure_close(app, pane, cx);
                 assert!(app.finalize_all_closes(cx));
                 assert!(app.try_persist());
                 let saved = muxel_store::load_workspace_from(
@@ -1889,39 +2365,76 @@ fn title_terminal(
     name: &str,
     state: &str,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
+    agent_output_terminal(
+        cx,
+        window,
+        pid,
+        "codex",
+        name,
+        &format!("@echo \x1b]0;{name} ^| {state}\x07\r\n"),
+    )
+}
+
+fn quiet_departure_terminal(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+) -> (Uuid, OwnedChild) {
+    let (iid, view, child) = title_terminal(cx, window, pid, "quiet departure fixture", "Ready");
+    wait_for_view(cx, window, &view, |view| {
+        view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+            && view.status() == AgentStatus::Idle
+    });
+    (iid, child)
+}
+
+fn request_quiet_departure_close(app: &mut MuxelApp, iid: Uuid, cx: &mut gpui::Context<MuxelApp>) {
+    use muxel_core::recoverable_close::{CloseClass, close_class};
+
+    app.request_close_instance(iid, cx);
+    assert!(app.confirm.is_none());
+    assert!(app.is_closing(iid));
+    assert!(!app.closing[&iid].forced);
+    assert_eq!(close_class(app.closing[&iid].facts), CloseClass::Quiet);
+}
+
+fn agent_output_terminal(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+    agent: &str,
+    name: &str,
+    output: &str,
+) -> (Uuid, Entity<TerminalView>, OwnedChild) {
     window
         .update(cx, |app, window, cx| {
             let root = app.workspace.project(pid).unwrap().root_path.clone();
-            let filename = format!("title-{}.cmd", Uuid::new_v4());
-            let script = root.join(&filename);
+            // cmd needs a normal drive path for its cwd.
+            let directory = root.to_string_lossy();
+            let directory = directory.strip_prefix(r"\\?\").unwrap_or(&directory);
+            let folder_name = Uuid::new_v4().to_string();
+            std::fs::create_dir(root.join(&folder_name)).unwrap();
+            let relative_script = format!(r".\{folder_name}\{agent}.cmd");
+            let script = Path::new(directory).join(&relative_script);
             std::fs::write(
                 &script,
-                format!("@echo \x1b]0;{name} ^| {state}\x07\r\n@more\r\n"),
+                format!("{output}:wait\r\n@set /p \"line=\" || exit /b\r\n@goto wait\r\n"),
             )
             .unwrap();
-            // cmd rejects canonical verbatim paths. Pass a local filename and
-            // the same normal cwd used by the verified B2 title fixture. The
-            // `.\` keeps it found when NoDefaultCurrentDirectoryInExePath is set
-            // (Claude Code exports it), which stops cmd searching the cwd.
-            let directory = root.to_string_lossy();
-            let directory = directory
-                .strip_prefix(r"\\?\")
-                .unwrap_or(&directory)
-                .to_string();
-            let args = vec![
-                "/d".into(),
-                "/q".into(),
-                "/c".into(),
-                format!(r".\{filename}"),
-            ];
+            let program = script.to_string_lossy();
             let mut instance = Instance::shell(pid);
-            instance.program = Some("codex".into());
+            instance.program = Some(program.to_string());
             instance.custom_name = Some(name.into());
             let iid = instance.id;
+            // Launch cmd directly so the process the test waits for also owns
+            // the input loop and the project's working directory.
             let launch = TerminalLaunch::spawn(
-                CommandSpec::program("cmd.exe", args)
-                    .with_cwd(directory)
-                    .with_status_program(Some("codex".into())),
+                CommandSpec::program(
+                    "cmd.exe",
+                    vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
+                )
+                .with_cwd(directory)
+                .with_status_program(Some(agent.into())),
                 (80, 24),
             )
             .unwrap();
@@ -1941,6 +2454,344 @@ fn title_terminal(
 }
 
 #[test]
+fn argv_startup_report_working_requires_a_decision_when_undo_expires() {
+    use muxel_core::control::AgentState;
+    use muxel_core::recoverable_close::CloseEvidence;
+
+    for idle_at_admission in [true, false] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (iid, view, child) = window
+                .update(cx, |app, window, cx| {
+                    let root = app.workspace.project(pid).unwrap().root_path.clone();
+                    let script = root.join("codex.cmd");
+                    std::fs::write(&script, b"@echo %~1\r\n@more\r\n").unwrap();
+                    let program = script.to_string_lossy();
+                    let program = program.strip_prefix(r"\\?\").unwrap_or(&program);
+                    let mut instance = Instance::shell(pid);
+                    instance.program = Some(program.into());
+                    instance.args = vec!["fixture-argv-prompt".into()];
+                    let iid = instance.id;
+                    let launch = TerminalLaunch::spawn(
+                        CommandSpec::program(program, instance.args.clone())
+                            .with_cwd(root.to_string_lossy()),
+                        (80, 24),
+                    )
+                    .unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    let child = OwnedChild::new(view.read(cx).session().clone());
+                    app.workspace.add_instance(instance);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.terminals.insert(iid, view.clone());
+                    app.terminal_launches.insert(iid, (Instant::now(), false));
+                    (iid, view, child)
+                })
+                .unwrap();
+            let initial = if idle_at_admission {
+                (
+                    &b"\x1b]7501;state=idle\x07"[..],
+                    AgentStatus::Idle,
+                    CloseEvidence::Program,
+                )
+            } else {
+                (
+                    &b"\x1b]7501;state=working\x07"[..],
+                    AgentStatus::Working,
+                    CloseEvidence::StartupReport,
+                )
+            };
+            // ConPTY can strip unknown OSC. Feed the production parser, then
+            // wake the live view to consume the report.
+            child.session.process_probe_output(initial.0);
+            child.session.clear_bell();
+            wait_for_view(cx, window, &view, |view| {
+                view.visible_text().contains("fixture-argv-prompt")
+                    && view.status() == initial.1
+                    && matches!(
+                        view.runtime_snapshot().reason,
+                        TerminalStatusReason::ProgramStatus(_)
+                    )
+            });
+            let (before, deadline) = window
+                .update(cx, |app, _, cx| {
+                    assert!(app.in_startup_window(iid));
+                    app.request_close_instance(iid, cx);
+                    assert!(app.confirm.is_none());
+                    let held = &app.closing[&iid];
+                    assert!(!held.forced);
+                    assert_eq!(held.facts.evidence, initial.2);
+                    (held.facts, app.close_groups[0].deadline)
+                })
+                .unwrap();
+            if idle_at_admission {
+                child
+                    .session
+                    .process_probe_output(b"\x1b]7501;state=working\x07");
+                child.session.clear_bell();
+                wait_for_view(cx, window, &view, |view| {
+                    view.status() == AgentStatus::Working
+                        && matches!(
+                            view.runtime_snapshot().reason,
+                            TerminalStatusReason::ProgramStatus(_)
+                        )
+                });
+            }
+            window
+                .update(cx, |app, _, cx| {
+                    let now = app.close_facts(iid, cx);
+                    assert!(app.in_startup_window(iid));
+                    assert!(
+                        !child.session.has_submitted_turn(),
+                        "argv bypasses pane input"
+                    );
+                    assert_eq!(
+                        now,
+                        muxel_core::recoverable_close::CloseFacts {
+                            status: AgentState::Idle,
+                            evidence: CloseEvidence::StartupReport,
+                            ..before
+                        },
+                        "no close revision changed"
+                    );
+                    app.expire_closes(deadline, cx);
+                    assert!(
+                        app.is_closing(iid),
+                        "startup working was treated as rest at expiry"
+                    );
+                    assert!(app.close_groups[0].needs_decision);
+                    assert!(!child.exited());
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn working_workflow_author_and_reviewer_use_the_normal_close_question() {
+    use crate::workflow_engine::{StepSpawn, Ticket};
+    use muxel_core::control::AgentState;
+    use muxel_core::recoverable_close::CloseEvidence;
+    use muxel_core::workflow::run::StepKind;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let panes = window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                let root = app.workspace.project(pid).unwrap().root_path.clone();
+                let shim = root.join("codex.cmd");
+                std::fs::write(
+                    &shim,
+                    b"@echo \x1b]0;workflow fixture ^| Working\x07\r\n@more\r\n",
+                )
+                .unwrap();
+                let mut preset = muxel_core::AgentPreset::codex();
+                let program = shim.to_string_lossy();
+                preset.program = Some(program.strip_prefix(r"\\?\").unwrap_or(&program).into());
+                let mut panes = Vec::new();
+                for kind in [
+                    StepKind::Author,
+                    StepKind::Review {
+                        step: 0,
+                        attempt: 1,
+                    },
+                ] {
+                    let spawn = StepSpawn {
+                        ticket: Ticket {
+                            workflow: Uuid::new_v4(),
+                            run: Uuid::new_v4(),
+                        },
+                        kind,
+                        project: pid,
+                        preset: preset.clone(),
+                        pane_name: format!("{kind:?} fixture"),
+                        prompt: "workflow fixture instruction".into(),
+                        auto_mode_presses: 0,
+                        dir: root.clone(),
+                        worktree: None,
+                        beside: panes.first().copied(),
+                    };
+                    panes.push(app.spawn_workflow_step_for_test(spawn, window, cx).unwrap());
+                }
+                panes
+            })
+            .unwrap();
+        for iid in panes {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let view = loop {
+                // Deferred spawning uses the GPUI clock for its first frame
+                // and the pane layout timeout, even with drawing skipped.
+                cx.executor().advance_clock(Duration::from_millis(10));
+                cx.run_until_parked();
+                let (view, pending, error) = window
+                    .read_with(cx, |app, _| {
+                        (
+                            app.terminal_view(iid).cloned(),
+                            app.terminal_launching.contains_key(&iid),
+                            app.failed_launches.get(&iid).cloned(),
+                        )
+                    })
+                    .unwrap();
+                if let Some(view) = view {
+                    break view;
+                }
+                assert!(error.is_none(), "workflow step refused launch: {error:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "workflow step failed to launch (pending: {pending})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let child = view.read_with(cx, |view, _| OwnedChild::new(view.session().clone()));
+            wait_for_view(cx, window, &view, |view| {
+                view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                    && view.status() == AgentStatus::Working
+            });
+            window
+                .update(cx, |app, _, cx| {
+                    let facts = app.close_facts(iid, cx);
+                    assert_eq!(
+                        (facts.status, facts.evidence),
+                        (AgentState::Working, CloseEvidence::Title)
+                    );
+                    app.request_close_instance(iid, cx);
+                    let question = app.confirm.as_ref().expect("mid-step workflow pane asks");
+                    assert!(
+                        matches!(&question.action, ConfirmAction::CloseBatch(ids) if ids == &[iid])
+                    );
+                    assert!(!app.is_closing(iid));
+                    assert!(!child.exited());
+                    app.cancel_confirm(cx);
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn auto_continue_withholds_delayed_enter_while_a_close_is_held() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, child) = quiet_departure_terminal(cx, window, pid);
+        let before = child.session.prompt_input_rev();
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.send_continue(iid, cx);
+                request_quiet_departure_close(app, iid, cx);
+            })
+            .unwrap();
+        let typed = child.session.prompt_input_rev();
+        assert_ne!(before, typed, "auto-continue must actually type the draft");
+        assert!(!child.session.has_submitted_turn());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(child.session.prompt_input_rev(), typed);
+        assert!(
+            !child.session.has_submitted_turn(),
+            "Enter ran during the hold"
+        );
+    });
+}
+
+#[test]
+fn close_account_restoring_provider_title_working_still_asks() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, view, child) = title_terminal(cx, window, pid, "restored fixture", "Working");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        window
+            .update(cx, |app, _, cx| {
+                app.restoring_activity.insert(iid);
+                assert!(!child.session.has_submitted_turn());
+                app.request_close_instance(iid, cx);
+                let pending = app.confirm.as_ref().expect("a restored active turn asks");
+                assert!(matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids == &[iid]));
+                assert!(!app.is_closing(iid));
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn bell_only_counts_down_until_the_agent_writes_again() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, view, child) = agent_output_terminal(
+            cx,
+            window,
+            pid,
+            "amp",
+            "bell fixture",
+            concat!(
+                "@powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"",
+                "[Console]::WriteLine('ready to ring'); ",
+                "while (-not (Test-Path ring)) { Start-Sleep -Milliseconds 30 }; ",
+                "[Console]::Write([char]7); ",
+                "while (-not (Test-Path resume)) { Start-Sleep -Milliseconds 30 }; ",
+                "[Console]::WriteLine('writing again')\"\r\n",
+            ),
+        );
+        let root = window
+            .read_with(cx, |app, _| {
+                app.workspace.project(pid).unwrap().root_path.clone()
+            })
+            .unwrap();
+        wait_for_view(cx, window, &view, |view| {
+            view.visible_text().contains("ready to ring")
+        });
+        std::fs::write(root.join("ring"), []).unwrap();
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::Bell
+                && view.status() == AgentStatus::Done
+                && view.session().bell_is_current()
+        });
+        let deadline = window
+            .update(cx, |app, _, cx| {
+                assert_eq!(
+                    view.read(cx).runtime_snapshot().coverage,
+                    muxel_terminal::TerminalStatusCoverage::ActivityOnly
+                );
+                app.request_close_instance(iid, cx);
+                assert!(app.is_closing(iid), "a bell-only report gives Undo");
+                assert!(app.confirm.is_none());
+                assert!(!app.closing[&iid].forced);
+                let (label, _) = app.close_chip_text(app.close_groups.last().unwrap());
+                assert!(label.ends_with(" · only a bell indicated idle"), "{label}");
+                assert!(!child.exited());
+                app.close_groups[0].deadline
+            })
+            .unwrap();
+        std::fs::write(root.join("resume"), []).unwrap();
+        wait_for_view(cx, window, &view, |view| {
+            view.visible_text().contains("writing again")
+        });
+        window
+            .update(cx, |app, _, cx| {
+                assert_eq!(
+                    view.read(cx).runtime_snapshot().reason,
+                    TerminalStatusReason::Bell
+                );
+                app.expire_closes(deadline, cx);
+                assert!(
+                    app.is_closing(iid),
+                    "new output during Undo must preserve the process"
+                );
+                assert!(app.close_groups[0].needs_decision);
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn batch_close_splits_quiet_and_active_members() {
     with_app(|cx, window| {
         let pid = project(cx, window);
@@ -1949,6 +2800,14 @@ fn batch_close_splits_quiet_and_active_members() {
             title_terminal(cx, window, pid, "quiet fixture", "Ready");
         let (busy, busy_view, busy_child) =
             title_terminal(cx, window, pid, "busy fixture", "Working");
+        let (uncertain, uncertain_view, uncertain_child) = agent_output_terminal(
+            cx,
+            window,
+            pid,
+            "amp",
+            "bell fixture",
+            "@echo finished\x07\r\n",
+        );
         wait_for_view(cx, window, &quiet_view, |view| {
             view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
                 && view.status() == AgentStatus::Idle
@@ -1957,14 +2816,19 @@ fn batch_close_splits_quiet_and_active_members() {
             view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
                 && view.status() == AgentStatus::Working
         });
+        wait_for_view(cx, window, &uncertain_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::Bell
+                && view.status() == AgentStatus::Done
+        });
         window.update(cx, |app, window, cx| {
             app.close_other_tabs(anchor, window, cx);
             let pending = app.confirm.as_ref().expect("mixed batch prompts once");
-            assert!(matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids.as_slice() == [quiet, busy]));
+            assert!(matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids.as_slice() == [quiet, busy, uncertain]));
             assert!(pending.message.contains("busy fixture"));
             assert!(!pending.message.contains("quiet fixture"));
             assert!(!app.is_closing(quiet));
             assert!(!app.is_closing(busy));
+            assert!(!app.is_closing(uncertain));
         }).unwrap();
         let (new_tab, _, new_child) = terminal(cx, window, pid);
         window
@@ -1973,26 +2837,29 @@ fn batch_close_splits_quiet_and_active_members() {
                 assert!(app.is_closing(quiet));
                 assert!(!app.closing[&quiet].forced);
                 assert!(!app.is_closing(busy));
+                assert!(!app.is_closing(uncertain));
                 assert!(!app.is_closing(new_tab));
                 assert_eq!(app.close_groups.len(), 1);
                 assert_eq!(app.close_groups[0].members, vec![quiet]);
                 app.undo_latest_close(window, cx);
                 // Repeat the original captured selection and confirm all. The tab
                 // created while the first prompt was open remains excluded.
-                app.request_recoverable_close(vec![quiet, busy], cx);
+                app.request_recoverable_close(vec![quiet, busy, uncertain], cx);
                 app.run_confirm(window, cx);
                 assert!(app.is_closing(quiet));
                 assert!(app.is_closing(busy));
-                assert!(!app.closing[&quiet].forced);
+                assert!(app.closing[&quiet].forced);
                 assert!(app.closing[&busy].forced);
+                assert!(app.closing[&uncertain].forced);
                 assert_eq!(app.close_groups.len(), 1);
-                assert_eq!(app.close_groups[0].members, vec![quiet, busy]);
+                assert_eq!(app.close_groups[0].members, vec![quiet, busy, uncertain]);
                 assert_eq!(
                     app.workspace.project(pid).unwrap().instances(),
                     vec![anchor, new_tab]
                 );
                 assert!(!quiet_child.exited());
                 assert!(!busy_child.exited());
+                assert!(!uncertain_child.exited());
                 assert!(!new_child.exited());
             })
             .unwrap();
@@ -2491,7 +3358,7 @@ fn dirty_editor_cancel_and_save_failure_preserve_the_draft_until_discarded() {
 fn workspace_switch_retries_a_failed_close_flush_before_leaving() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (pane, _, child) = terminal(cx, window, pid);
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
         window
             .update(cx, |app, window, cx| {
                 let previous = app.current_workspace.unwrap();
@@ -2515,7 +3382,7 @@ fn workspace_switch_retries_a_failed_close_flush_before_leaving() {
                     &target,
                 )
                 .unwrap();
-                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                request_quiet_departure_close(app, pane, cx);
                 let old_path = muxel_store::workspace_doc_path(previous).unwrap();
                 let saved_countdown = old_path.with_extension("before-close.json");
                 let saved = muxel_store::load_workspace_from(&old_path).unwrap();
@@ -2878,12 +3745,12 @@ fn process_exiting_during_a_quiet_hold_finalizes_at_expiry() {
 fn quit_queues_departure_even_when_workspace_persist_fails() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (pane, _, child) = terminal(cx, window, pid);
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
         let (release, waiting) = async_channel::bounded::<()>(1);
         let (queued, pending, failed, finalized) = window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
-                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                request_quiet_departure_close(app, pane, cx);
                 let path = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
@@ -3123,7 +3990,7 @@ fn merge_preserves_a_new_uncaptured_worktree_pane() {
 fn workspace_departure_waits_for_local_tmux_close_tasks_before_draining_processes() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (held, _, held_child) = terminal(cx, window, pid);
+        let (held, held_child) = quiet_departure_terminal(cx, window, pid);
         let (survivor, _, survivor_child) = terminal(cx, window, pid);
         let (release, waiting) = async_channel::bounded::<()>(1);
         let next = Uuid::new_v4();
@@ -3150,7 +4017,7 @@ fn workspace_departure_waits_for_local_tmux_close_tasks_before_draining_processe
                     &target,
                 )
                 .unwrap();
-                app.hold_closes(vec![(held, false)], None, cx).unwrap();
+                request_quiet_departure_close(app, held, cx);
                 // Use the same real GPUI task collection as local tmux teardown,
                 // with a controlled completion instead of launching tmux.
                 app.close_tmux_kills
@@ -3371,7 +4238,7 @@ fn probe_batch_still_decides_after_one_member_closes_another_way() {
 fn workspace_switch_stops_once_for_an_unsaved_close_then_leaves() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (pane, _, child) = terminal(cx, window, pid);
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
         let (previous, next, old_path) = window
             .update(cx, |app, window, cx| {
                 app._status_timer = gpui::Task::ready(());
@@ -3398,7 +4265,7 @@ fn workspace_switch_stops_once_for_an_unsaved_close_then_leaves() {
                     &target,
                 )
                 .unwrap();
-                app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                request_quiet_departure_close(app, pane, cx);
                 // Replace only this isolated fixture document with a directory,
                 // so every later save fails whatever the account's privileges.
                 let old_path = muxel_store::workspace_doc_path(previous).unwrap();
@@ -3441,7 +4308,12 @@ fn workspace_switch_stops_once_for_an_unsaved_close_then_leaves() {
 fn a_new_check_beside_a_countdown_has_its_own_cancel() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (held, _, held_child) = terminal(cx, window, pid);
+        let (held, held_view, held_child) =
+            title_terminal(cx, window, pid, "held fixture", "Ready");
+        wait_for_view(cx, window, &held_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Idle
+        });
         let (probed, _, probed_child) = terminal(cx, window, pid);
         let group = window
             .update(cx, |app, _, cx| {
@@ -3500,7 +4372,12 @@ fn join_worktree(app: &mut MuxelApp, iid: Uuid, wid: Uuid, path: &Path) {
 fn pane_opened_during_a_worktree_question_gets_its_own_prompt_and_undo() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (captured, _, captured_child) = terminal(cx, window, pid);
+        let (captured, captured_view, captured_child) =
+            title_terminal(cx, window, pid, "captured fixture", "Working");
+        wait_for_view(cx, window, &captured_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
         let (wid, path) = clean_worktree(cx, window, pid, captured);
         let draft = path.join("draft.txt");
         std::fs::write(&draft, "keep this work\n").unwrap();
@@ -3512,7 +4389,12 @@ fn pane_opened_during_a_worktree_question_gets_its_own_prompt_and_undo() {
                 assert_eq!(app.pending_worktree_dispose[0].close_after, vec![captured]);
             })
             .unwrap();
-        let (fresh, _, fresh_child) = terminal(cx, window, pid);
+        let (fresh, fresh_view, fresh_child) =
+            title_terminal(cx, window, pid, "fresh fixture", "Working");
+        wait_for_view(cx, window, &fresh_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
         window
             .update(cx, |app, window, cx| {
                 join_worktree(app, fresh, wid, &path);
@@ -3609,7 +4491,12 @@ fn undo_during_a_worktree_question_keeps_the_pane_out_of_its_answer() {
     with_app(|cx, window| {
         let pid = project(cx, window);
         let (held, _, held_child) = terminal(cx, window, pid);
-        let (second, _, second_child) = terminal(cx, window, pid);
+        let (second, second_view, second_child) =
+            title_terminal(cx, window, pid, "remaining fixture", "Working");
+        wait_for_view(cx, window, &second_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
         let (wid, path) = clean_worktree(cx, window, pid, held);
         let draft = path.join("draft.txt");
         std::fs::write(&draft, "keep this work\n").unwrap();

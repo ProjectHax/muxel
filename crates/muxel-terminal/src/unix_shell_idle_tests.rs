@@ -1,8 +1,11 @@
 //! Real shell close decisions, with the test owning every command's lifetime.
 
-use super::{CommandSpec, PtyChunk, PtyReceiver, ShellCloseCheck, TerminalSession};
-use muxel_core::control::AgentState;
-use muxel_core::recoverable_close::{CloseDecision, CloseFacts, decide, shell_close_evidence};
+use super::{
+    CommandSpec, PtyChunk, PtyReceiver, ShellCloseCheck, TerminalSession,
+    assert_command_mark_during_foreground_probe,
+};
+use muxel_core::pane_work::{PaneFacts, close_reading};
+use muxel_core::recoverable_close::{CloseDecision, CloseEvidence, CloseFacts, decide};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -86,24 +89,33 @@ impl Shell {
         })
     }
 
+    fn close_facts(&self, prompt_by_foreground: bool) -> CloseFacts {
+        let shell = self
+            .session
+            .shell_close_facts(&ShellCloseCheck::default(), prompt_by_foreground);
+        let (status, evidence, attributable) = close_reading(&PaneFacts::Shell {
+            facts: shell,
+            via_client: false,
+            report: None,
+        });
+        CloseFacts {
+            status,
+            evidence,
+            attributable,
+            awaiting_reply: false,
+            another_tmux_client: false,
+            session_may_outlive: false,
+            launch_id: None,
+            binding_rev: 0,
+            input_rev: 0,
+            completion_rev: 0,
+            shell_marks: shell.reading.marks,
+            shell_child: shell.child,
+        }
+    }
+
     fn close_decision(&self) -> CloseDecision {
-        let (foreground, shell) = self.session.shell_close_probe(&ShellCloseCheck::default());
-        decide(
-            CloseFacts {
-                status: AgentState::Idle,
-                evidence: shell_close_evidence(None, false, foreground, shell.idle),
-                attributable: true,
-                awaiting_reply: false,
-                another_tmux_client: false,
-                session_may_outlive: false,
-                launch_id: None,
-                binding_rev: 0,
-                input_rev: 0,
-                completion_rev: 0,
-                shell_marks: shell.marks,
-            },
-            true,
-        )
+        decide(self.close_facts(true), true)
     }
 
     fn start_job(&mut self, foreground: bool) {
@@ -195,7 +207,10 @@ impl Shell {
             Some(pid as libc::pid_t),
             "exec keeps the shell's foreground group"
         );
-        assert!(crate::process_tree_unix::shell_has_no_session_children(pid));
+        assert_eq!(
+            crate::process_tree_unix::shell_has_session_children(pid),
+            Some(false)
+        );
     }
 }
 
@@ -256,7 +271,46 @@ fn an_idle_prompt_is_idle() {
             shell.close_decision(),
             CloseDecision::Hold { forced: false }
         );
+        assert_eq!(shell.close_facts(true).evidence, CloseEvidence::ShellPrompt);
+        assert_eq!(
+            shell.close_facts(false).evidence,
+            if marked {
+                CloseEvidence::ShellPrompt
+            } else {
+                CloseEvidence::UnmarkedPrompt
+            }
+        );
     }
+}
+
+#[test]
+fn an_input_echo_becomes_a_draft_only_after_the_screen_catches_up() {
+    let shell = Shell::start(true);
+    shell.session.write_input(b"echo unsent");
+    assert_eq!(
+        shell.close_facts(true).evidence,
+        CloseEvidence::UncheckedLine
+    );
+    shell.read_until("echo unsent");
+    assert_eq!(shell.close_facts(true).evidence, CloseEvidence::UnsentLine);
+}
+
+#[test]
+fn enter_at_a_marked_prompt_asks_while_a_childless_builtin_runs() {
+    let shell = Shell::start(true);
+    // Bash sends prompt marks through PS1 and no command-start mark.
+    shell
+        .session
+        .write_input(b"printf '\\nBUILTIN_%s\\n' RUNNING; read -r muxel_line\n");
+    shell.read_until("BUILTIN_RUNNING");
+    assert_eq!(shell.session.unix_shell_children(), Some(false));
+    let facts = shell.close_facts(true);
+    assert_eq!(facts.evidence, CloseEvidence::Command);
+    assert_eq!(decide(facts, true), CloseDecision::Ask);
+
+    shell.session.write_input(b"release the read\n");
+    shell.read_prompt();
+    assert_eq!(shell.close_facts(true).evidence, CloseEvidence::ShellPrompt);
 }
 
 #[test]
@@ -305,6 +359,25 @@ fn a_foreground_command_is_not_idle() {
     assert_eq!(shell.close_decision(), CloseDecision::Ask);
     shell.end_job();
     assert!(shell.session.is_idle_foreground());
+}
+
+#[test]
+fn a_foreground_command_asks_even_without_shell_identity() {
+    let mut shell = Shell::start(false);
+    Arc::get_mut(&mut shell.session)
+        .expect("fixture owns the session")
+        .child_identity = None;
+    assert_eq!(shell.session.unix_shell_children(), None);
+    shell.start_job(true);
+    assert_eq!(shell.session.unix_shell_children(), Some(true));
+    assert_eq!(shell.close_decision(), CloseDecision::Ask);
+    shell.end_job();
+}
+
+#[test]
+fn a_command_mark_during_the_foreground_probe_blocks_expiry() {
+    let shell = Shell::start(true);
+    assert_command_mark_during_foreground_probe(&shell.session, ShellCloseCheck::at_expiry(&[]));
 }
 
 #[test]

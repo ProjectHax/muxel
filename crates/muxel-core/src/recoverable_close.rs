@@ -9,41 +9,45 @@ use uuid::Uuid;
 pub enum CloseEvidence {
     Process,
     Program,
+    StartupReport,
     Hook,
     Title,
     Screen,
+    Marker,
     Bell,
     Output,
     Quiet,
     Settling,
     ShellPrompt,
+    Background,
+    Command,
+    Job,
+    UnmarkedPrompt,
+    UnobservableWork,
+    UnsentLine,
+    UncheckedLine,
+    UncheckedChild,
+    ProviderError,
 }
 
-/// Non-agent prompt evidence, separate from the platform foreground query so
-/// its policy can be exercised on every test host.
-///
-/// `foreground_idle` is None where the platform can't inspect the shell's
-/// foreground group and children (Windows); an OSC 133 prompt alone is the
-/// evidence there. Where it can, a prompt also needs the shell idle: a shell
-/// draws its prompt while a background job runs.
-pub fn shell_close_evidence(
-    program: Option<&str>,
-    via_client: bool,
-    foreground_idle: Option<bool>,
-    osc133_prompt: bool,
-) -> CloseEvidence {
-    let at_prompt = match foreground_idle {
-        None => osc133_prompt,
-        // Foreground ownership proves a prompt only for the direct default
-        // shell. A client or explicit program can own that group while remote
-        // work runs.
-        Some(idle) => idle && (osc133_prompt || program.is_none() && !via_client),
-    };
-    if at_prompt {
-        CloseEvidence::ShellPrompt
-    } else {
-        CloseEvidence::Quiet
-    }
+/// One shell observation and the revision used at close admission and expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShellReading {
+    pub at_prompt: bool,
+    /// This launch has prompt integration, or the reader has a partial mark.
+    pub prompt_expected: bool,
+    pub busy: bool,
+    pub line: PromptLine,
+    pub marks: u64,
+}
+
+/// What Enter would send. For privacy, the line's text never leaves the grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptLine {
+    Empty,
+    Text,
+    #[default]
+    Unchecked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +67,9 @@ pub struct CloseFacts {
     /// Shell marks observed at admission. A later prompt, even idle,
     /// must not silently finalize the earlier prompt's close.
     pub shell_marks: u64,
+    /// Admission's check, if this launch was read as a shell. Departure
+    /// carries it forward without starting another process check.
+    pub shell_child: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,53 +92,142 @@ pub fn session_may_outlive(
 }
 
 fn looks_dead(facts: CloseFacts) -> bool {
-    matches!(
-        facts.status,
-        AgentState::Exited | AgentState::NotRunning | AgentState::Failed
-    )
+    facts.attributable
+        && facts.evidence == CloseEvidence::Process
+        && matches!(
+            facts.status,
+            AgentState::Exited | AgentState::NotRunning | AgentState::Failed
+        )
 }
 
 /// Whether the pane's process is known to be gone, so its close loses nothing.
 /// A tmux pane's exited client may have detached from an agent still running.
 pub fn exit_proves_closed(facts: CloseFacts) -> bool {
-    facts.status == AgentState::Exited && !facts.session_may_outlive
+    facts.status == AgentState::Exited && looks_dead(facts) && !facts.session_may_outlive
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseClass {
+    Quiet,
+    Unknown,
+    Asks,
+}
+
+/// Why the pane cannot be vouched for as idle. The app supplies the wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    Starting,
+    Working,
+    WaitingForAnswer,
+    ReplyDue,
+    AnotherClient,
+    SessionMayOutlive,
+    Command,
+    Job,
+    Background,
+    UnmarkedPrompt,
+    UnobservableWork,
+    UnsentLine,
+    UncheckedLine,
+    UncheckedChild,
+    BellOnly,
+    OutputOnly,
+    StartupReport,
+    ProviderSettling,
+    ProviderError,
+    UnconfirmedIdle,
+}
+
+fn classify_close(facts: CloseFacts) -> (CloseClass, Option<CloseReason>) {
+    use CloseClass::{Asks, Quiet, Unknown};
+    use CloseReason as Why;
+    let asks = |reason| (Asks, Some(reason));
+    if looks_dead(facts) {
+        return if facts.session_may_outlive {
+            asks(Why::SessionMayOutlive)
+        } else {
+            (Quiet, None)
+        };
+    }
+    if facts.another_tmux_client {
+        return asks(Why::AnotherClient);
+    }
+    if facts.awaiting_reply {
+        return asks(Why::ReplyDue);
+    }
+    if !facts.attributable {
+        return asks(Why::ProviderSettling);
+    }
+    match facts.status {
+        AgentState::Starting => return asks(Why::Starting),
+        AgentState::Blocked => return asks(Why::WaitingForAnswer),
+        AgentState::Working => {
+            return asks(match facts.evidence {
+                CloseEvidence::Background => Why::Background,
+                CloseEvidence::Command => Why::Command,
+                CloseEvidence::Job => Why::Job,
+                _ => Why::Working,
+            });
+        }
+        AgentState::Idle | AgentState::Done => {}
+        _ => return asks(Why::UnconfirmedIdle),
+    }
+    // Only the named evidence of rest earns an Undo countdown. For a shell
+    // or a startup report the reader emits Idle. A bell can finish a turn.
+    let idle = facts.status == AgentState::Idle;
+    let why = match facts.evidence {
+        CloseEvidence::Program
+        | CloseEvidence::Hook
+        | CloseEvidence::Title
+        | CloseEvidence::Screen => return (Quiet, None),
+        CloseEvidence::ShellPrompt if idle => return (Quiet, None),
+        CloseEvidence::Bell => Why::BellOnly,
+        CloseEvidence::StartupReport if idle => Why::StartupReport,
+        CloseEvidence::UnmarkedPrompt if idle => Why::UnmarkedPrompt,
+        CloseEvidence::UnsentLine if idle => Why::UnsentLine,
+        CloseEvidence::UncheckedLine if idle => Why::UncheckedLine,
+        CloseEvidence::UncheckedChild if idle => Why::UncheckedChild,
+        CloseEvidence::Marker | CloseEvidence::Output => return asks(Why::OutputOnly),
+        CloseEvidence::Settling => return asks(Why::ProviderSettling),
+        CloseEvidence::ProviderError => return asks(Why::ProviderError),
+        CloseEvidence::UnobservableWork => return asks(Why::UnobservableWork),
+        _ => return asks(Why::UnconfirmedIdle),
+    };
+    (Unknown, Some(why))
+}
+
+pub fn close_class(facts: CloseFacts) -> CloseClass {
+    classify_close(facts).0
+}
+
+pub fn close_reason(facts: CloseFacts) -> Option<CloseReason> {
+    classify_close(facts).1
 }
 
 pub fn decide(facts: CloseFacts, ask_busy: bool) -> CloseDecision {
-    if looks_dead(facts) {
-        if !facts.session_may_outlive {
-            return CloseDecision::Immediate;
-        }
-        // The session may still hold the agent; closing would kill it.
-        return if ask_busy {
-            CloseDecision::Ask
-        } else {
-            CloseDecision::Hold { forced: true }
-        };
+    if looks_dead(facts) && !facts.session_may_outlive {
+        return CloseDecision::Immediate;
     }
-    let quiet = matches!(facts.status, AgentState::Idle | AgentState::Done)
-        && facts.attributable
-        && !facts.awaiting_reply
-        && !facts.another_tmux_client
-        && matches!(
-            facts.evidence,
-            CloseEvidence::Program
-                | CloseEvidence::Hook
-                | CloseEvidence::Title
-                | CloseEvidence::Screen
-                | CloseEvidence::ShellPrompt
-        );
-    if quiet {
-        CloseDecision::Hold { forced: false }
-    } else if ask_busy {
-        CloseDecision::Ask
-    } else {
-        CloseDecision::Hold { forced: true }
+    match close_class(facts) {
+        CloseClass::Quiet => CloseDecision::Hold { forced: false },
+        CloseClass::Unknown => CloseDecision::Hold { forced: !ask_busy },
+        CloseClass::Asks if ask_busy => CloseDecision::Ask,
+        CloseClass::Asks => CloseDecision::Hold { forced: true },
     }
 }
 
 pub fn may_finalize(before: CloseFacts, now: CloseFacts, forced: bool) -> bool {
-    forced || before == now && decide(now, true) == CloseDecision::Hold { forced: false }
+    forced
+        || before.launch_id == now.launch_id
+            && before.binding_rev == now.binding_rev
+            && before.input_rev == now.input_rev
+            && before.completion_rev == now.completion_rev
+            && before.shell_marks == now.shell_marks
+            && !matches!(
+                now.evidence,
+                CloseEvidence::UncheckedChild | CloseEvidence::StartupReport
+            )
+            && decide(now, true) == CloseDecision::Hold { forced: false }
 }
 
 /// Where a close group is in its life.
@@ -147,9 +243,9 @@ pub enum CloseStage {
     Undoing,
 }
 
-/// Leaving the workspace (quit, logout, switch) finishes only a running
-/// countdown. A group being checked, waiting for Close / Keep, or being
-/// restored keeps its panes: nobody decided to close what they now hold.
+/// Only a running countdown can finish on departure. The app keeps any
+/// unforced member that still needs a work check, and any group whose shared
+/// layout cannot be checked before leaving.
 pub fn departure_finalizes(stage: CloseStage) -> bool {
     stage == CloseStage::CountingDown
 }
@@ -315,7 +411,7 @@ mod recoverable_close_policy_tests {
         CloseDecision, CloseEvidence, CloseFacts, CloseStage, ExpiredCloseSync, HeldLaunch,
         HeldView, LAYOUT_READ_WAIT, LayoutReads, LayoutWait, UndoLaunch, decide,
         departure_finalizes, exit_proves_closed, expired_close_sync, held_launch, may_finalize,
-        rehide_held, session_may_outlive, shell_close_evidence, undo_launch,
+        rehide_held, session_may_outlive, undo_launch,
     };
     use crate::control::AgentState;
     use crate::{PaneNode, SplitDirection, TerminalLaunchReason, split};
@@ -335,88 +431,387 @@ mod recoverable_close_policy_tests {
             input_rev: 7,
             completion_rev: 2,
             shell_marks: 0,
+            shell_child: None,
         }
     }
 
     #[test]
-    fn non_agent_foreground_ownership_does_not_prove_a_shell_prompt() {
-        for program in ["ssh", "python", "node", "wrapper.sh", "bash"] {
-            let evidence = shell_close_evidence(Some(program), false, Some(true), false);
-            assert_eq!(evidence, CloseEvidence::Quiet, "explicit program {program}");
-            assert_eq!(
-                decide(
-                    CloseFacts {
-                        evidence,
-                        ..quiet()
-                    },
-                    true
-                ),
-                CloseDecision::Ask
-            );
-        }
-    }
+    fn an_explicit_startup_command_needs_a_marked_prompt_before_undo() {
+        use super::{PromptLine, ShellReading};
+        use crate::pane_work::{LaunchWork, ShellFacts, close_reading, non_agent_facts};
 
-    #[test]
-    fn default_shell_foreground_proof_excludes_tmux_and_remote_clients() {
-        assert_eq!(
-            shell_close_evidence(None, false, Some(true), false),
-            CloseEvidence::ShellPrompt
-        );
-        for unknown in [Some(false), None] {
-            assert_eq!(
-                shell_close_evidence(None, false, unknown, false),
-                CloseEvidence::Quiet
-            );
-        }
-        // Both tmux and an SSH connection can own the child foreground group
-        // while a command is running beyond that client.
-        let evidence = shell_close_evidence(None, true, Some(true), false);
-        assert_eq!(evidence, CloseEvidence::Quiet);
-        assert_eq!(
-            decide(
-                CloseFacts {
-                    evidence,
-                    ..quiet()
-                },
-                true
+        for (program, args) in [
+            (
+                "pwsh",
+                &["-NoProfile", "-NoExit", "-Command", "Start-Sleep 90"][..],
             ),
-            CloseDecision::Ask
+            ("cmd", &["/k", "set /p answer="]),
+            ("fish", &["-iC", "read answer"]),
+            ("nu", &["--execute", "input"]),
+        ] {
+            let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let read = |at_prompt| {
+                let pane =
+                    non_agent_facts(LaunchWork::for_command(Some(program), &args), None, || {
+                        ShellFacts {
+                            reading: ShellReading {
+                                at_prompt,
+                                prompt_expected: at_prompt,
+                                busy: false,
+                                line: PromptLine::Empty,
+                                marks: u64::from(at_prompt),
+                            },
+                            child: Some(false),
+                            command_started: false,
+                            prompt_by_foreground: false,
+                        }
+                    });
+                let (status, evidence, attributable) = close_reading(&pane);
+                CloseFacts {
+                    status,
+                    evidence,
+                    attributable,
+                    ..quiet()
+                }
+            };
+            let starting = read(false);
+            assert_eq!(
+                decide(starting, true),
+                CloseDecision::Ask,
+                "{program}: startup command before its first prompt"
+            );
+            assert!(!may_finalize(starting, starting, false));
+            let returned = read(true);
+            assert_eq!(returned.evidence, CloseEvidence::ShellPrompt);
+            assert_eq!(
+                decide(returned, true),
+                CloseDecision::Hold { forced: false }
+            );
+        }
+    }
+
+    #[test]
+    fn every_evidence_and_agent_state_has_an_explicit_close_class() {
+        use super::{
+            CloseClass::{Asks, Quiet, Unknown},
+            close_class,
+        };
+        // The match makes a missing row or column a compile error. The
+        // entries also supply the actual values exercised by the test.
+        macro_rules! axis {
+            ($axis:ident { $($name:ident => $value:expr),+ $(,)? }) => {
+                [$($axis::$name),+].map(|variant| (variant, match variant {
+                    $($axis::$name => $value),+
+                }))
+            };
+        }
+        let columns = axis!(AgentState {
+            Idle => 0, Done => 1, Working => 2, Blocked => 3, Starting => 4,
+            Exited => 5, NotRunning => 6, Failed => 7,
+        });
+        let ask = [Asks; 8];
+        let ended_process = [Asks, Asks, Asks, Asks, Asks, Quiet, Quiet, Quiet];
+        let verified_report = [Quiet, Quiet, Asks, Asks, Asks, Asks, Asks, Asks];
+        let verified_prompt = [Quiet, Asks, Asks, Asks, Asks, Asks, Asks, Asks];
+        let reasoned_idle = [Unknown, Asks, Asks, Asks, Asks, Asks, Asks, Asks];
+        let bell = [Unknown, Unknown, Asks, Asks, Asks, Asks, Asks, Asks];
+        let rows = axis!(CloseEvidence {
+            Process => ended_process,
+            Program => verified_report,
+            StartupReport => reasoned_idle,
+            Hook => verified_report,
+            Title => verified_report,
+            Screen => verified_report,
+            Marker => ask,
+            Bell => bell,
+            Output => ask,
+            Quiet => ask,
+            Settling => ask,
+            ShellPrompt => verified_prompt,
+            Background => ask,
+            Command => ask,
+            Job => ask,
+            UnmarkedPrompt => reasoned_idle,
+            UnobservableWork => ask,
+            UnsentLine => reasoned_idle,
+            UncheckedLine => reasoned_idle,
+            UncheckedChild => reasoned_idle,
+            ProviderError => ask,
+        });
+        let pane = quiet();
+        let mut mismatches = Vec::new();
+        for (evidence, row) in rows {
+            for (status, column) in columns {
+                for attributable in [true, false] {
+                    let expected = if attributable { row[column] } else { Asks };
+                    let actual = close_class(CloseFacts {
+                        status,
+                        evidence,
+                        attributable,
+                        ..pane
+                    });
+                    if actual != expected {
+                        mismatches.push((evidence, status, attributable, actual, expected));
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "evidence, state, attributable, actual, expected: {mismatches:?}"
         );
     }
 
     #[test]
-    fn an_osc133_prompt_needs_an_idle_shell_where_one_can_be_checked() {
-        for program in [None, Some("custom-shell"), Some("wrapper.sh")] {
-            for via_client in [false, true] {
-                // Unix with the shell idle, and Windows, which can't check.
-                for foreground_idle in [Some(true), None] {
-                    let evidence = shell_close_evidence(program, via_client, foreground_idle, true);
-                    assert_eq!(evidence, CloseEvidence::ShellPrompt);
-                    assert_eq!(
-                        decide(
-                            CloseFacts {
-                                evidence,
-                                ..quiet()
-                            },
-                            true
-                        ),
-                        CloseDecision::Hold { forced: false }
-                    );
-                }
-                // Unix with a job behind the prompt, or an unreadable tree.
-                let evidence = shell_close_evidence(program, via_client, Some(false), true);
-                assert_eq!(evidence, CloseEvidence::Quiet);
-                assert_eq!(
-                    decide(
-                        CloseFacts {
-                            evidence,
-                            ..quiet()
-                        },
-                        true
-                    ),
-                    CloseDecision::Ask
-                );
-            }
+    fn uncertain_close_rechecks_unless_busy_confirmation_is_off() {
+        let facts = CloseFacts {
+            evidence: CloseEvidence::Bell,
+            ..quiet()
+        };
+        assert_eq!(decide(facts, true), CloseDecision::Hold { forced: false });
+        assert_eq!(decide(facts, false), CloseDecision::Hold { forced: true });
+        assert!(may_finalize(facts, facts, false));
+        assert!(!may_finalize(
+            facts,
+            CloseFacts {
+                input_rev: 8,
+                ..facts
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn shell_work_requires_a_checked_empty_prompt_for_idle_only() {
+        use super::{CloseClass, CloseReason, PromptLine, ShellReading, close_class, close_reason};
+        use crate::pane_work::{PaneFacts, ShellFacts, close_reading};
+
+        let at_prompt = ShellReading {
+            at_prompt: true,
+            prompt_expected: true,
+            busy: false,
+            line: PromptLine::Empty,
+            marks: 4,
+        };
+        let marked = ShellFacts {
+            reading: at_prompt,
+            command_started: false,
+            child: Some(false),
+            prompt_by_foreground: false,
+        };
+        let unmarked = ShellFacts {
+            reading: ShellReading {
+                at_prompt: false,
+                prompt_expected: false,
+                marks: 0,
+                ..at_prompt
+            },
+            ..marked
+        };
+        for (shell, class, reason) in [
+            (marked, CloseClass::Quiet, None),
+            (
+                ShellFacts {
+                    prompt_by_foreground: true,
+                    ..unmarked
+                },
+                CloseClass::Quiet,
+                None,
+            ),
+            (
+                unmarked,
+                CloseClass::Unknown,
+                Some(CloseReason::UnmarkedPrompt),
+            ),
+            (
+                ShellFacts {
+                    reading: ShellReading {
+                        prompt_expected: true,
+                        ..unmarked.reading
+                    },
+                    prompt_by_foreground: true,
+                    ..unmarked
+                },
+                CloseClass::Asks,
+                Some(CloseReason::UnobservableWork),
+            ),
+            (
+                ShellFacts {
+                    child: None,
+                    ..unmarked
+                },
+                CloseClass::Asks,
+                Some(CloseReason::UnobservableWork),
+            ),
+            (
+                ShellFacts {
+                    child: None,
+                    ..marked
+                },
+                CloseClass::Unknown,
+                Some(CloseReason::UncheckedChild),
+            ),
+            (
+                ShellFacts {
+                    reading: ShellReading {
+                        line: PromptLine::Text,
+                        ..at_prompt
+                    },
+                    ..marked
+                },
+                CloseClass::Unknown,
+                Some(CloseReason::UnsentLine),
+            ),
+            (
+                ShellFacts {
+                    reading: ShellReading {
+                        line: PromptLine::Unchecked,
+                        ..at_prompt
+                    },
+                    ..marked
+                },
+                CloseClass::Unknown,
+                Some(CloseReason::UncheckedLine),
+            ),
+            (
+                ShellFacts {
+                    command_started: true,
+                    ..unmarked
+                },
+                CloseClass::Asks,
+                Some(CloseReason::Command),
+            ),
+            (
+                ShellFacts {
+                    child: Some(true),
+                    ..marked
+                },
+                CloseClass::Asks,
+                Some(CloseReason::Command),
+            ),
+            (
+                ShellFacts {
+                    reading: ShellReading {
+                        busy: true,
+                        ..at_prompt
+                    },
+                    ..marked
+                },
+                CloseClass::Asks,
+                Some(CloseReason::Background),
+            ),
+        ] {
+            let (status, evidence, attributable) = close_reading(&PaneFacts::Shell {
+                facts: shell,
+                via_client: false,
+                report: None,
+            });
+            let facts = CloseFacts {
+                status,
+                evidence,
+                attributable,
+                ..quiet()
+            };
+            assert_eq!(close_class(facts), class);
+            assert_eq!(close_reason(facts), reason);
+            let decision = if class == CloseClass::Asks {
+                CloseDecision::Ask
+            } else {
+                CloseDecision::Hold { forced: false }
+            };
+            assert_eq!(decide(facts, true), decision);
+        }
+    }
+
+    #[test]
+    fn provider_switches_ask_and_only_startup_reports_get_the_startup_countdown() {
+        use super::{CloseClass, CloseReason, close_class, close_reason};
+        use crate::AgentActivityState;
+        use crate::pane_work::{PaneFacts, Report, close_reading};
+        let settling = Report {
+            level: AgentActivityState::Idle,
+            source: CloseEvidence::Hook,
+            attributable: false,
+            background: false,
+            startup_working: false,
+        };
+        for (report, class, reason) in [
+            (settling, CloseClass::Asks, CloseReason::ProviderSettling),
+            (
+                Report {
+                    level: AgentActivityState::Working,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::ProviderSettling,
+            ),
+            (
+                Report {
+                    level: AgentActivityState::Blocked,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::ProviderSettling,
+            ),
+            (
+                Report {
+                    source: CloseEvidence::Bell,
+                    attributable: true,
+                    level: AgentActivityState::Done,
+                    ..settling
+                },
+                CloseClass::Unknown,
+                CloseReason::BellOnly,
+            ),
+            (
+                Report {
+                    attributable: true,
+                    level: AgentActivityState::Working,
+                    source: CloseEvidence::Program,
+                    startup_working: true,
+                    ..settling
+                },
+                CloseClass::Unknown,
+                CloseReason::StartupReport,
+            ),
+            (
+                Report {
+                    attributable: true,
+                    level: AgentActivityState::Working,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::Working,
+            ),
+            (
+                Report {
+                    attributable: true,
+                    level: AgentActivityState::Working,
+                    source: CloseEvidence::Marker,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::Working,
+            ),
+            (
+                Report {
+                    attributable: true,
+                    background: true,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::Background,
+            ),
+        ] {
+            let (status, evidence, attributable) = close_reading(&PaneFacts::Agent(report));
+            let facts = CloseFacts {
+                status,
+                evidence,
+                attributable,
+                ..quiet()
+            };
+            assert_eq!(close_class(facts), class);
+            assert_eq!(close_reason(facts), Some(reason));
         }
     }
 
@@ -451,52 +846,6 @@ mod recoverable_close_policy_tests {
     }
 
     #[test]
-    fn settling_quiet_or_bell_only_agent_asks() {
-        for evidence in [
-            CloseEvidence::Settling,
-            CloseEvidence::Quiet,
-            CloseEvidence::Bell,
-            CloseEvidence::Output,
-        ] {
-            let facts = CloseFacts {
-                evidence,
-                ..quiet()
-            };
-            assert_eq!(decide(facts, true), CloseDecision::Ask, "{evidence:?}");
-        }
-        assert_eq!(
-            decide(
-                CloseFacts {
-                    attributable: false,
-                    ..quiet()
-                },
-                true
-            ),
-            CloseDecision::Ask
-        );
-        assert_eq!(
-            decide(
-                CloseFacts {
-                    status: AgentState::Starting,
-                    ..quiet()
-                },
-                true
-            ),
-            CloseDecision::Ask
-        );
-        assert_eq!(
-            decide(
-                CloseFacts {
-                    status: AgentState::Blocked,
-                    ..quiet()
-                },
-                true
-            ),
-            CloseDecision::Ask
-        );
-    }
-
-    #[test]
     fn busy_close_with_setting_off_counts_down_without_asking() {
         assert_eq!(
             decide(
@@ -523,10 +872,6 @@ mod recoverable_close_policy_tests {
                 ..before
             },
             CloseFacts {
-                status: AgentState::Done,
-                ..before
-            },
-            CloseFacts {
                 binding_rev: 4,
                 ..before
             },
@@ -547,7 +892,7 @@ mod recoverable_close_policy_tests {
                 ..before
             },
             CloseFacts {
-                attributable: false,
+                evidence: CloseEvidence::UncheckedChild,
                 ..before
             },
             CloseFacts {
@@ -561,6 +906,43 @@ mod recoverable_close_policy_tests {
         ] {
             assert!(!may_finalize(before, now, false), "{now:?}");
         }
+    }
+
+    #[test]
+    fn expiry_accepts_inconclusive_evidence_that_settles_without_new_work() {
+        let prompt = quiet();
+        let before = CloseFacts {
+            evidence: CloseEvidence::UncheckedLine,
+            ..prompt
+        };
+        assert!(may_finalize(before, prompt, false));
+        assert!(may_finalize(
+            prompt,
+            CloseFacts {
+                status: AgentState::Done,
+                ..prompt
+            },
+            false
+        ));
+        let missed = CloseFacts {
+            evidence: CloseEvidence::UncheckedChild,
+            ..prompt
+        };
+        assert!(!may_finalize(missed, missed, false));
+    }
+
+    #[test]
+    fn startup_working_is_never_rest_at_expiry() {
+        let before = quiet();
+        let working = CloseFacts {
+            evidence: CloseEvidence::StartupReport,
+            ..before
+        };
+        assert_eq!(decide(working, true), CloseDecision::Hold { forced: false });
+        assert!(!may_finalize(before, working, false));
+        assert!(!may_finalize(working, working, false));
+        assert!(may_finalize(working, before, false));
+        assert!(may_finalize(before, working, true));
     }
 
     #[test]

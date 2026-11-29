@@ -1,9 +1,11 @@
 use super::MuxelApp;
+use super::recoverable_close_ui::close_reason_text;
 use crate::i18n::{t, tf};
 use gpui::App;
 use muxel_core::InstanceKind;
-use muxel_core::recoverable_close::{CloseDecision, decide, departure_finalizes};
-use std::{cell::Cell, future::Future, rc::Rc};
+use muxel_core::recoverable_close::{close_reason, departure_finalizes};
+use muxel_terminal::ShellCloseCheck;
+use std::{cell::Cell, collections::HashSet, future::Future, rc::Rc};
 
 /// Count a native picker from the moment it opens until its result is taken
 /// or its task is dropped. Restart cannot hand off a pending file selection.
@@ -59,9 +61,19 @@ impl MuxelApp {
                 )
             }));
         }
+        let shell_check = ShellCloseCheck::default();
+        let counting_groups: HashSet<_> = self
+            .close_groups
+            .iter()
+            .filter(|group| departure_finalizes(group.stage()))
+            .map(|group| group.id)
+            .collect();
         for instance in &self.workspace.instances {
             let iid = instance.id;
-            if self.is_closing(iid) {
+            let held = self.closing.get(&iid);
+            if held.is_some_and(|held| {
+                !counting_groups.contains(&held.group) || self.departure_can_finish(iid, held, cx)
+            }) {
                 continue;
             }
             let reason = if let Some(ticket) = self.terminal_launching.get(&iid)
@@ -79,9 +91,14 @@ impl MuxelApp {
             } else if instance.kind == InstanceKind::Terminal
                 && let Some(view) = self.terminal_view(iid)
                 && !view.read(cx).session().delivers_through_tmux()
-                && decide(self.close_facts(iid, cx), true) == CloseDecision::Ask
             {
-                t("Terminal may have work in progress")
+                match close_reason(self.close_facts_in(iid, cx, &shell_check)) {
+                    Some(reason) => close_reason_text(reason),
+                    // Even a quiet pane may have changed launches or received
+                    // input since its countdown began.
+                    None if held.is_some() => t("Terminal may have work in progress"),
+                    None => continue,
+                }
             } else {
                 continue;
             };
@@ -93,11 +110,7 @@ impl MuxelApp {
         if !self.pending_editor_rebuild.is_empty() || !self.pending_editor_redock.is_empty() {
             rows.push(t("An editor is moving between windows.").to_string());
         }
-        if self
-            .close_groups
-            .iter()
-            .any(|group| !departure_finalizes(group.stage()))
-        {
+        if counting_groups.len() < self.close_groups.len() {
             rows.push(t("A pane close is still being decided.").to_string());
         }
         rows.sort_unstable();

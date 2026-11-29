@@ -149,21 +149,36 @@ feature is added or changed, update the matching entry here in the same change**
   that pane's stale finished or needs-input card.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process;
-  a popped-out terminal returns to the main window. Busy or uncertain terminals
-  ask first; confirmed busy closes still get Undo. Quiet closes recheck launch,
-  binding, input, completion, shell marks and children before expiry; changed work gets Close / Keep.
-  On Linux and macOS, a shell prompt counts as idle only when the shell owns
-  the foreground group, still runs its launched executable (or another
-  interactive shell it exec'd, like `exec zsh` in a `.bashrc`) and has no child
-  process in its own session. Background jobs and `exec` into any other
-  executable ask before closing, even with OSC 133 marks; incomplete process
-  information asks too. A child running on a terminal of its own, such as the
-  zpty worker zsh-async prompts keep, doesn't count. tmux and SSH panes also
-  need their local client childless, so an SSH ProxyJump asks. On the BSDs a
-  shell close always asks.
-  An OSC 7501 report counts as quiet only while idle or finished; an `error`
-  report asks, and any turn a report finishes during the countdown is changed
-  work. Batch closes offer Close all, Close only the idle ones, or Cancel; a
+  a popped-out terminal returns to the main window. With confirmation enabled,
+  a verified idle terminal gets Undo. The countdown shows a reason for a draft,
+  an unreadable line or an inconclusive child check at a marked prompt, an
+  interactive local shell with no marks and a completed child check that found
+  nothing, a bell with no later text, or a known agent that reports working
+  during startup before muxel sees a submitted turn. Other live terminals ask.
+  This includes a running command from a preset, a missing prompt in a shell
+  that supplies marks, a waiting question, a launch in progress, an outstanding
+  ctl reply, a provider switch still settling, and shells whose work muxel
+  can't see. A right prompt already drawn on the row doesn't count as typed
+  text. **Close only the idle ones** takes verified idle panes. At expiry, an
+  unforced close asks Close / Keep if the launch,
+  binding, input, completion or prompt changed, work is now visible, the
+  startup report still says working, or a required process check still has no
+  answer. Confirming Close all gives every
+  member Undo and skips the work recheck. Turning off busy confirmation also
+  gives uncertain and busy closes a forced countdown.
+  On Linux and macOS, foreground ownership and an empty process tree can
+  identify the direct default shell at its prompt. Background jobs and an
+  `exec` into a program that isn't a shell ask before closing. On BSD, a
+  foreground process group other than the shell's shows that a command is
+  running even without process identification. With no such evidence and no
+  prompt marks, an unidentified shell still asks. A child on a
+  terminal of its own, such as a zpty prompt worker, doesn't count. A child
+  of an SSH client, such as ProxyJump, does. An agent's OSC 7501 idle or
+  finished report counts as quiet. In a shell, an earlier program's idle
+  report cannot vouch for an unmarked prompt or hide a running command. A
+  program error, quiet activity alone, and output or marker activity alone
+  ask for confirmation.
+  Batch closes offer Close all, Close only the idle ones, or Cancel. A
   file answer needs the close to take every pane of its worktree, so leaving
   one open, or one exiting or closed by a peer before the close is accepted,
   drops the answer and that worktree asks again later.
@@ -173,11 +188,9 @@ feature is added or changed, update the matching entry here in the same change**
   still work. `undo_until` is present only during the countdown; checks,
   Close / Keep and restoration report their state without an expired deadline.
   If the pane disappears while `wait` polls or collects its result, `wait`
-  returns `exited` with an explanation. A shell counts down only with prompt
-  evidence, so local tmux shells on Unix, which can't pass OSC 133 through,
-  always ask. On Windows, muxel adds invisible prompt and command-start marks
-  to the interactive PowerShell it launches. PowerShell loads your profile
-  before installing the helper. The helper uses plain `-Command` text so it is
+  returns `exited` with an explanation. On Windows, muxel adds invisible prompt
+  and command-start marks to the interactive PowerShell it launches. PowerShell
+  loads your profile before installing the helper. It uses plain `-Command` text so it is
   readable in a process listing. PowerShell omits its startup banner for this
   kind of launch. Close offers Undo at an idle prompt and asks while a command
   runs. An unfinished job, an extra runspace or an event subscriber makes the
@@ -185,9 +198,13 @@ feature is added or changed, update the matching entry here in the same change**
   Close checks child processes again at expiry. Work that starts inside
   PowerShell after the last prompt can escape that check.
   The helper leaves the prompt and line reader alone in constrained language
-  mode. A theme that replaces the prompt later also stops supplying the marks,
-  so Close asks. The wrapper skips cmd, scripted PowerShell and exact-argument
-  launches.
+  mode. A theme that replaces the prompt later can also stop supplying the marks.
+  The wrapper skips cmd, scripted PowerShell and exact-argument launches.
+  A PowerShell command or script launch without `-NoExit` counts as a job,
+  including in-process work, as do script-file launches in other shells.
+  When a shell starts with a command and stays open afterward (PowerShell
+  `-NoExit`, cmd `/K`, fish `-C`, or nu `--execute`), Close asks about the
+  command until it sees a marked prompt or the program reports its status.
   A tmux pane that only looks dead here (never connected, a
   failed restart, a detached client) asks too, since closing it kills a
   session that may still run its agent; its client exiting mid-countdown also
@@ -215,8 +232,10 @@ feature is added or changed, update the matching entry here in the same change**
   Client checks show progress, beside any running countdown, with their own
   Cancel; a batch member closed during the check leaves the others to their
   decision. Ordinary saves preserve held panes for crash recovery; workspace
-  switch and quit (or logout) finish unshared running countdowns, but keep shared
-  closes until a fresh layout read can run on the next visit. A layout is shared
+  switch and quit (or logout) finish unshared forced countdowns. For an
+  unconfirmed quiet pane they recheck its current work and revisions using
+  the shell process answer from admission. They keep panes that changed or
+  still need a decision, and shared closes that need a fresh layout read. A layout is shared
   for a remote project and whenever the tmux setting is on, which is the default,
   so unshared means a local project with that setting off. An explicit Close of a
   shared pane also waits for the next layout read. They also keep a pane
@@ -2642,8 +2661,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **In-app updates** — check for and apply updates from within the app: it
   fetches the latest GitHub Release and self-replaces in place (the AppImage, the
   portable binary, the Windows `.exe`, or the macOS `.app`). **Restart now**
-  asks for confirmation when work or input could be interrupted. A quiet
-  workspace restarts with one click, including one with workflows defined but
+  asks for confirmation when work or input could be interrupted. For local
+  terminals that will stop on restart, the question lists every pane Close
+  could not verify idle, with the same reasons. This includes panes that
+  resumed work during Undo. A quiet workspace restarts with one click,
+  including one with workflows defined but
   idle. Running workflows appear by name, even during a command with no pane.
   Restart holds new runs and steps through handoff. A failed restart lets a
   prepared step continue. Close open file pickers first. Restart cancels pending
@@ -2658,9 +2680,10 @@ feature is added or changed, update the matching entry here in the same change**
   that it accepted the request. New input stays held through that verdict.
   A timeout or failure keeps the workspace open, lists cancelled input and
   restores the remaining time on Undo countdowns. Once the replacement starts,
-  muxel finishes closes and saves under the workspace lock. The replacement
-  waits up to 30 seconds for that lock before opening its first window. If
-  this wait expires, the workspace selector shows the reason.
+  muxel handles pending closes as it does on Quit. It rechecks unconfirmed
+  quiet panes, keeps those whose work changed, and saves under the workspace
+  lock. The replacement waits up to 30 seconds for that lock before opening
+  its first window. If this wait expires, the workspace selector shows the reason.
   Package-managed installs get the right upgrade command instead. The update
   dialog shows the release's full changelog rendered as markdown, and is
   resizable.
