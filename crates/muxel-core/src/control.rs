@@ -350,8 +350,8 @@ fn known_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorCod
 /// script can act on; `error` says the same for people and may be reworded. Other
 /// failures (a bad command line, no agent by that name) carry only `error`.
 ///
-/// These refusals type nothing, except `input_changed` (its prompt was pasted,
-/// but Enter was withheld) and `keys_partly_pressed` (some keys went in). A lost
+/// These refusals type nothing, except `input_changed` (the prompt may already
+/// have been pasted) and `keys_partly_pressed` (some keys went in). A lost
 /// reply after sending has an uncertain outcome;
 /// inspect the agent before retrying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -394,7 +394,7 @@ pub enum ErrorCode {
     ClaimedElsewhere,
     /// The pane's terminal was replaced since the caller inspected it.
     LaunchMismatch,
-    /// The prompt was pasted but its delayed Enter was withheld.
+    /// Closing cancelled queued input, or prompt input intervened before Enter.
     InputChanged,
     /// The provider cannot insert these characters literally. Nothing was typed.
     UnsupportedInput,
@@ -2083,11 +2083,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   or multi-line text, pass `-` and pipe the text on stdin. Use `--` before
   literal prompt text that starts with `-`; `-h` and `--help` before `--` refuse
   with exit 2 and are never typed. Use `muxel ctl help COMMAND` for help.
-  The reply waits for Enter. If keys, pastes, mouse or wheel reports reach the
-  pane after the paste, Enter is withheld and `send` fails with the prompt left
-  in its input. A closed or restarted terminal also withholds Enter. Check
-  `screen` before sending again. Focus reports, terminal replies and local scrollback do not
-  count; input from another tmux client is outside this local guard.
+  The reply waits for Enter. If muxel observes another input attempt for the
+  pane after the paste, `send` withholds Enter. Of forwarded pointer events,
+  only motion with no button held lets Enter proceed. Focus reports, terminal
+  replies and local scrollback do not count. Closing or restarting the terminal
+  also withholds Enter. Check `screen` before sending again. Input from another
+  tmux client is outside this guard.
   Add `--launch-id ID` with the full ID from `panes` or `status` to refuse a replaced
   terminal. This guard is checked again immediately before pasting after any
   asynchronous claim work, and `--force` never bypasses it. A successful reply
@@ -2103,7 +2104,7 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   Codex, Claude and Grok sends also observe provider acceptance for up to sixty
   seconds (three more after a retry). `submission_confirmed` is true only for a fresh provider receipt and
   false when acceptance remains unknown, with `unconfirmed_reason` `timed_out`,
-  `input_changed` (other input arrived; no further Enter is sent),
+  `input_changed` (muxel observed other input and withheld any further Enter),
   `interrupted` (the pane closed, restarted, switched conversation or lost
   permission) or `retry_unanswered` (tmux didn't answer whether it pressed the
   retry Enter, so it may have arrived). Once Enter is in, the reply is this
@@ -2230,8 +2231,11 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   `send` to the agent hasn't pressed Enter yet.
 - `closing` - input is refused while a pane is held for close. Reads (`status`, `show`, `screen`, `wait`) still work by id/name. `undo_until` is the countdown deadline (unix ms); once that clock deadline expires it is omitted and `reason` is `counting_down`, `checking`, `awaiting_decision` or `restoring`. Use Keep or Undo in muxel, or wait for restoration, before sending input. If the pane closes while `wait` polls or collects its result, it returns `exited` with an explanation instead of waiting indefinitely.
 - `launch_mismatch` - the terminal was replaced since the supplied `launch_id`.
-- `input_changed` - the prompt was pasted but Enter was withheld. Inspect
-  `screen` before retrying; the input is still there.
+- `input_changed` - closing cancelled queued input, or muxel observed another
+  input attempt after the paste and withheld Enter. Of forwarded pointer events,
+  only motion with no button held is exempt. If `pasted` is true, inspect `screen`
+  before retrying. On success, `sent: true` records local admission. Check
+  `submission_confirmed` for provider acceptance.
 - `unsupported_input` - the native provider cannot insert the supplied control
   characters or its multiline protocol could not be verified. Nothing was typed.
 - `tmux_pane_unresolved` - the agent's tmux pane, which takes its input, is

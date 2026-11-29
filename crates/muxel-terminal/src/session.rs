@@ -1086,6 +1086,9 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(60);
 /// Sentinel for `mouse_pressed_button` meaning "no button press is outstanding".
 const NO_MOUSE_PRESS: u8 = u8::MAX;
 
+/// Xterm button code for motion without an encodable button.
+pub(crate) const NO_BUTTON_CODE: u8 = 3;
+
 /// `Write` adapter that queues bytes to the dedicated PTY writer thread.
 /// `write` never blocks (unbounded channel); byte order is preserved. Errors
 /// once input closes or the worker exits, mirroring a broken pipe. Profiling
@@ -1545,6 +1548,8 @@ pub struct TerminalSession {
     /// draft bit. The low bit is the draft flag; the remaining bits are the
     /// revision, advanced for each input write (see [`Self::input_snapshot`]).
     input_state: AtomicU64,
+    /// Revision of local input attempts that withhold a control send's first Enter.
+    prompt_input_rev: AtomicU64,
     /// Coalesced wakeup for the view's runtime reducer. Capacity one makes a
     /// burst of keys/resizes one reconciliation request instead of an event log.
     runtime_trigger: async_channel::Sender<()>,
@@ -2192,6 +2197,7 @@ impl TerminalSession {
             last_user_input: Mutex::new(None),
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
+            prompt_input_rev: AtomicU64::new(0),
             runtime_trigger,
             runtime_events,
             content_gen: AtomicU64::new(1),
@@ -2599,7 +2605,7 @@ impl TerminalSession {
         self.scroll_input_to_bottom();
         if nonempty {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
-            self.advance_input(Some(submitted_enter));
+            self.advance_input(Some(submitted_enter), true);
             if submitted_enter {
                 self.trigger_runtime();
             }
@@ -2653,7 +2659,7 @@ impl TerminalSession {
             }
         }
         self.turn_submitted.store(true, Ordering::Relaxed);
-        self.advance_input(Some(true));
+        self.advance_input(Some(true), true);
         self.mark_interactive();
         self.trigger_runtime();
     }
@@ -2747,6 +2753,11 @@ impl TerminalSession {
     /// Input from another client of the same tmux session is not counted.
     pub fn input_rev(&self) -> u64 {
         self.input_snapshot().0
+    }
+
+    /// Input attempts since launch, excluding reported motion with no button held.
+    pub fn prompt_input_rev(&self) -> u64 {
+        self.prompt_input_rev.load(Ordering::Relaxed)
     }
 
     /// Hide-time cancellation: old queued input stays invalid after Undo.
@@ -2890,7 +2901,10 @@ impl TerminalSession {
         *self.last_user_input.lock()
     }
 
-    fn advance_input(&self, submitted: Option<bool>) {
+    fn advance_input(&self, submitted: Option<bool>, affects_prompt: bool) {
+        if affects_prompt {
+            self.prompt_input_rev.fetch_add(1, Ordering::Relaxed);
+        }
         let _ = self
             .input_state
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
@@ -3019,15 +3033,13 @@ impl TerminalSession {
         Ok(())
     }
 
-    /// Send a mouse or wheel report. It reaches the program as input, so it
-    /// advances the input revision, but it isn't text: the draft bit and the
-    /// scroll position stay as they were.
-    fn write_pointer(&self, data: &[u8]) {
+    /// Forwarded pointer input preserves the draft latch and scroll position.
+    fn write_pointer(&self, data: &[u8], affects_prompt: bool) {
         if !self.accepts_input_epoch(self.input_epoch()) {
             return;
         }
         if !data.is_empty() {
-            self.advance_input(None);
+            self.advance_input(None, affects_prompt);
         }
         self.write_raw(data);
     }
@@ -3112,7 +3124,7 @@ impl TerminalSession {
                 for _ in 0..count {
                     push_wheel_report(&mut buf, lines > 0, col, row, sgr);
                 }
-                self.write_pointer(&buf);
+                self.write_pointer(&buf, true);
             }
             Wheel::Arrows { app_cursor } => {
                 let seq: &[u8] = match (lines > 0, app_cursor) {
@@ -3122,7 +3134,7 @@ impl TerminalSession {
                     (false, false) => b"\x1b[B",
                 };
                 for _ in 0..count {
-                    self.write_pointer(seq);
+                    self.write_pointer(seq, true);
                 }
             }
         }
@@ -3904,7 +3916,7 @@ impl TerminalSession {
         let mut buf = Vec::with_capacity(24);
         push_mouse_report(&mut buf, button + mods, col, row, pressed, sgr);
         self.mark_user_input();
-        self.write_pointer(&buf);
+        self.write_pointer(&buf, true);
         // Remember an outstanding press so the matching release is guaranteed.
         self.mouse_pressed_button.store(
             if pressed { button } else { NO_MOUSE_PRESS },
@@ -3921,9 +3933,8 @@ impl TerminalSession {
         }
     }
 
-    /// Send a mouse motion event. `button` is the pressed button (0/1/2) or `None`
-    /// for motion with no button. Only emitted when the app asked for drag/motion
-    /// reports. Button-held motion uses code 32+button (SGR motion encoding).
+    /// Send a mouse motion event. `button` is None for hover or the held button's
+    /// terminal code (0/1/2 for left/middle/right, 3 for an unencoded button).
     #[allow(clippy::too_many_arguments)]
     pub fn report_mouse_motion(
         &self,
@@ -3940,19 +3951,16 @@ impl TerminalSession {
             if !mode.intersects(TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG) {
                 return;
             }
-            // Drag mode only reports motion while a button is held.
+            // Drag-only mode reports motion with an encodable button.
+            let code = button.unwrap_or(NO_BUTTON_CODE);
             if mode.contains(TermMode::MOUSE_DRAG)
                 && !mode.contains(TermMode::MOUSE_MOTION)
-                && button.is_none()
+                && code == NO_BUTTON_CODE
             {
                 return;
             }
             let sgr = mode.contains(TermMode::SGR_MOUSE);
-            let base = match button {
-                Some(b) => 32 + b, // button-held motion
-                None => 35,        // motion with no button
-            };
-            (sgr, base)
+            (sgr, 32 + code)
         };
         let mods = (if shift { 4 } else { 0 })
             + (if alt { 8 } else { 0 })
@@ -3961,7 +3969,7 @@ impl TerminalSession {
         // Motion is always "press" encoding in SGR (`M`).
         push_mouse_report(&mut buf, base + mods, col, row, true, sgr);
         self.mark_user_input();
-        self.write_pointer(&buf);
+        self.write_pointer(&buf, button.is_some());
     }
 }
 
@@ -8625,12 +8633,28 @@ mod input_rev_tests {
         // Mouse-mode wheel reports reach the child, as do alternate-screen
         // wheel turns translated to arrows. Both move the input revision.
         session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
+        let prompt = session.prompt_input_rev();
         session.scroll_wheel(-40.0, 20.0, 0, 0);
         assert_ne!(session.input_rev(), clicked);
+        assert_eq!(session.prompt_input_rev(), prompt + 1, "one wheel report");
         let wheeled = session.input_rev();
+        let prompt = session.prompt_input_rev();
         session.process_probe_output(b"\x1b[?1000l\x1b[?1049h\x1b[?1007h");
         session.scroll_wheel(-40.0, 20.0, 0, 0);
         assert_ne!(session.input_rev(), wheeled);
+        assert_eq!(session.prompt_input_rev(), prompt + 2, "two arrow keys");
+
+        // A side button has no left/middle/right code. Its motion uses the
+        // hover encoding in all-motion mode and sends nothing in drag-only mode.
+        session.process_probe_output(b"\x1b[?1003h");
+        let prompt = session.prompt_input_rev();
+        let side_button = Some(super::NO_BUTTON_CODE);
+        session.report_mouse_motion(1, 0, side_button, false, false, false);
+        assert_eq!(session.prompt_input_rev(), prompt + 1);
+        let reported = session.input_rev();
+        session.process_probe_output(b"\x1b[?1003l\x1b[?1002h");
+        session.report_mouse_motion(2, 0, side_button, false, false, false);
+        assert_eq!(session.input_rev(), reported);
         session.kill();
     }
 }

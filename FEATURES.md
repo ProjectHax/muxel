@@ -1323,10 +1323,14 @@ feature is added or changed, update the matching entry here in the same change**
   recheck the shell-input grant and terminal/session availability before writing.
   Revocation does not stop processes
   or undo input already delivered.
-  `send` waits for its delayed Enter and withholds it if local input changes or
-  the pane closes or restarts. A failure that typed nothing (before a paste, or
-  a paste tmux refused) releases only its own tmux claim; once a prompt or key
-  may have reached the agent it keeps the claim under the normal aging rules.
+  After pasting, `send` withholds Enter with `input_changed` if muxel observes
+  another input attempt for the pane. Of forwarded pointer events, only motion
+  with no button held lets Enter proceed. Closing or restarting the pane also
+  withholds Enter. On success, `sent: true` records local admission. Check
+  `submission_confirmed` for provider acceptance. A failure that typed nothing
+  (before a paste, or a paste tmux refused) releases only its own tmux claim;
+  once a prompt or key may have reached the agent it keeps the claim under the
+  normal aging rules.
   Timeout, command failure or older tmux can also leave the claim in place.
 - **Typed through tmux, not its client** — for a pane kept in tmux, local or
   over SSH, every `ctl` write (`send`'s paste and Enter and its one Codex retry,
@@ -1412,12 +1416,13 @@ feature is added or changed, update the matching entry here in the same change**
   status reports (tmux hides both) with a Grok, multi-paragraph or repeated
   prompt — and reports null. Turning outside control off stops the
   later Enters and keys of `send`, `answer` and `keys`. Only Windows Codex may
-  receive one extra Enter after five seconds, with the same launch, permission
-  and input guards and an exact fully visible ASCII prose draft in its idle
-  composer. A compact composer frame captured before paste and an added blank
-  cursor line must prove that its first Enter was consumed, with no resize or
-  later title change. Learning the first provider thread does not cancel the
-  confirmation. Switch and input protection covers muxel-observed changes;
+  receive one extra Enter after five seconds, with the same launch and permission,
+  no intervening local input (including mouse reports), and an exact fully
+  visible ASCII prose draft in its idle composer. A compact composer frame
+  captured before paste and an added blank cursor line must prove that its
+  first Enter was consumed, with no resize or later title change. Learning the
+  first provider thread does not cancel the confirmation. Switch and input
+  protection covers muxel-observed changes;
   another tmux client's input is untracked. Wrapped prose is supported;
   clipped, multiline, Unicode,
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
