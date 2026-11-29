@@ -133,10 +133,12 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
     // look successful. Require the child to reach its final assertion.
     const RECEIPT: &str = "MUXEL_TEST_UPDATE_RESTART_RECEIPT";
     let Some(receipt) = std::env::var_os(RECEIPT) else {
-        let root = std::env::temp_dir().join(format!("muxel-restart-{}", Uuid::new_v4()));
+        let run = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("muxel-restart-{run}"));
         std::fs::create_dir(&root).unwrap();
         let _temp = super::codex_capture_tests::TempRoot(root.clone());
-        let receipt = root.join("finished");
+        let image_name = format!("staged update {run}");
+        let receipt = root.join(&image_name);
         let output = muxel_core::child_env::command(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("app::recoverable_close_tests::restart_now_checks_the_start_before_finishing_a_close")
@@ -145,6 +147,21 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
             .env(muxel_store::USER_DATA_DIR_ENV, &root)
             .output()
             .unwrap();
+        // The launcher detaches the replacement. Wait for this fixture's
+        // uniquely named process before TempRoot removes its executable.
+        if receipt.with_extension("exe").is_file() {
+            let wait = muxel_core::child_env::command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Diagnostics.Process]::GetProcessesByName($env:MUXEL_TEST_UPDATE_NAME) | Wait-Process -Timeout 10 -ErrorAction Stop",
+                ])
+                .env("MUXEL_TEST_UPDATE_NAME", image_name)
+                .status()
+                .unwrap();
+            assert!(wait.success(), "replacement did not exit");
+        }
         assert!(
             output.status.success(),
             "{}",
@@ -157,7 +174,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
         return;
     };
 
-    let update = Path::new(&receipt).with_file_name("staged update.exe");
+    let update = Path::new(&receipt).with_extension("exe");
     with_app(|cx, window| {
         let pid = project(cx, window);
         let (gate, waiting) = async_channel::bounded::<()>(1);
@@ -208,7 +225,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                 else {
                     panic!("a failed start should offer Restart again and explain why");
                 };
-                assert!(message.contains("staged update.exe"), "{message}");
+                assert!(message.contains(update.to_str().unwrap()), "{message}");
                 assert!(app.show_update_modal);
                 assert!(!app.confirm_quit);
                 assert!(app.closing.contains_key(&pane));
@@ -220,20 +237,31 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
             .unwrap();
         cx.run_until_parked();
         window
-            .read_with(cx, |app, _| {
+            .update(cx, |app, _, _| {
                 assert!(app.confirm_quit);
                 assert!(matches!(
                     app.close_departure,
                     Some(super::recoverable_close::CloseDeparture::Quit)
                 ));
+                let saved = muxel_store::load_workspace_from(&doc).unwrap();
+                assert_eq!(saved.project(pid).unwrap().name, "last save");
+                app.workspace.project_mut(pid).unwrap().name = "saved after cleanup".into();
             })
             .unwrap();
         gate.send_blocking(()).unwrap();
-        cx.quit(); // GPUI's test platform delivers the native shutdown event explicitly.
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        // The test platform's quit request is a no-op. Observe the final save
+        // made by quit_after_closes before delivering the native shutdown.
+        let saved = muxel_store::load_workspace_from(&doc).unwrap();
+        assert_eq!(saved.project(pid).unwrap().name, "saved after cleanup");
+        assert!(endpoint.is_file());
+        cx.quit();
         assert!(!endpoint.exists());
         let reopened = muxel_store::load_workspace_from(&doc).unwrap();
         assert!(reopened.instance(pane).is_none());
-        assert_eq!(reopened.project(pid).unwrap().name, "last save");
+        assert_eq!(reopened.project(pid).unwrap().name, "saved after cleanup");
     });
     std::fs::write(receipt, "").unwrap();
 }

@@ -2457,8 +2457,9 @@ feature is added or changed, update the matching entry here in the same change**
   portable binary, the Windows `.exe`, or the macOS `.app`). **Restart now**
   keeps muxel open and shows the reason if the new version cannot start. Once
   it starts, muxel finishes closes still in their Undo countdown and saves the
-  workspace as it does on Quit. The new version waits up to 30 seconds for the
-  workspace to unlock.
+  workspace as it does on Quit. The new version starts, then waits up to 30
+  seconds for the workspace to unlock before opening its first window. If the
+  wait expires, the workspace selector shows the reason.
   Package-managed installs get the right upgrade command instead. The update
   dialog shows the release's full changelog rendered as markdown, and is
   resizable.

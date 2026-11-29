@@ -25,8 +25,13 @@ pub(crate) fn take(args: &mut Vec<OsString>) -> Option<Uuid> {
     if args.first().is_none_or(|arg| arg != FLAG) {
         return None;
     }
-    let count = args.len().min(2);
-    args.drain(..count).nth(1)?.to_str()?.parse().ok()
+    let workspace = args
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.parse().ok());
+    let count = if workspace.is_some() { 2 } else { 1 };
+    args.drain(..count);
+    workspace
 }
 
 #[cfg(test)]
@@ -46,8 +51,11 @@ mod tests {
         let mut args = ctl.to_vec();
         assert_eq!(take(&mut args), None);
         assert_eq!(args, ctl);
+        let mut help = [FLAG, "--help"].map(OsString::from).to_vec();
+        assert_eq!(take(&mut help), None);
+        assert_eq!(help, [OsString::from("--help")]);
         let mut bad = [FLAG, "bad-id", "--help"].map(OsString::from).to_vec();
         assert_eq!(take(&mut bad), None);
-        assert_eq!(bad, [OsString::from("--help")]);
+        assert_eq!(bad, ["bad-id", "--help"].map(OsString::from));
     }
 }
