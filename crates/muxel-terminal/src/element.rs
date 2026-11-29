@@ -2399,6 +2399,7 @@ mod tests {
         };
 
         let rev_before = session.input_rev();
+        let prompt_before = session.prompt_input_rev();
         window
             .update(&mut cx, |_, window, cx| {
                 // Step-by-step Chinese pinyin preedit updates must NOT write to the PTY.
@@ -2430,17 +2431,20 @@ mod tests {
                     rev_before,
                     "IME preedit updates must never write intermediate text to the PTY"
                 );
+                assert_eq!(session.prompt_input_rev(), prompt_before);
 
                 // Cancelling with empty replacement clears preedit without writing.
                 handler.replace_text_in_range(None, "", window, cx);
                 assert_eq!(handler.marked_text_range(window, cx), None);
                 assert_eq!(session.input_rev(), rev_before);
+                assert_eq!(session.prompt_input_rev(), prompt_before);
 
                 // Compose again and commit final Chinese text: writes exactly once.
                 handler.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
                 handler.replace_text_in_range(None, "你好", window, cx);
                 assert_eq!(handler.marked_text_range(window, cx), None);
                 assert_eq!(session.input_rev(), rev_before + 1);
+                assert_eq!(session.prompt_input_rev(), prompt_before + 1);
             })
             .unwrap();
 

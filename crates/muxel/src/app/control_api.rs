@@ -1831,7 +1831,7 @@ impl MuxelApp {
                         Ok(pasted) => pasted,
                         Err(error) => return Task::ready(Err(error)),
                     };
-                let pasted = session.input_rev();
+                let pasted = session.prompt_input_rev();
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     // A paste through tmux is in only once tmux has run it.
                     // Until then there is no receipt and nothing to press
@@ -1850,7 +1850,7 @@ impl MuxelApp {
                     let enter = this.update(cx, |app, cx| -> CtlResult<ControlWrite> {
                         if !session.accepts_input_epoch(input_epoch) { return Err(ctl::Error::new(ErrorCode::InputChanged, "closing cancelled this queued Enter").after_paste()); }
                         let live = app.control_writable(iid, cx);
-                        enter_verdict(live, &session, pasted, session.input_rev())?;
+                        enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
                         if attempt.as_ref().is_some_and(|attempt| {
                             app.terminal_view(iid).is_none_or(|view| {
                                 view.read(cx).observe_prompt_submission(attempt)
@@ -1905,12 +1905,12 @@ impl MuxelApp {
                                 }
                                 let action = confirmation.observe(started.elapsed(), observation);
                                 let retry = if action == PromptConfirmationAction::RetryEnter {
-                                    // Observation and admission share this UI turn. The
-                                    // same permission, launch and input guards still apply.
-                                    Some(
-                                        press_prompt_enter(&session, revision)
-                                            .map_err(|_| Unconfirmed::Interrupted)?,
-                                    )
+                                    // Recheck all input after the first Enter, including
+                                    // pointer reports, before admitting a retry.
+                                    if session.input_rev() != revision {
+                                        return Err(Unconfirmed::Interrupted);
+                                    }
+                                    Some(write_prompt_enter(&session).map_err(|_| Unconfirmed::Interrupted)?)
                                 } else {
                                     None
                                 };
@@ -2278,10 +2278,19 @@ fn release_claim_after_result(result: &CtlResult<Value>) -> bool {
         .is_some_and(|error| error.pasted != Some(true))
 }
 
-/// The Enter after a paste, or its one retry. Through tmux it is admitted once
-/// [`ControlWrite::finish`] succeeds.
+/// Recheck for prompt input immediately before the first Enter.
 fn press_prompt_enter(session: &Arc<TerminalSession>, pasted: u64) -> CtlResult<ControlWrite> {
-    enter_verdict(Ok(session.clone()), session, pasted, session.input_rev())?;
+    enter_verdict(
+        Ok(session.clone()),
+        session,
+        pasted,
+        session.prompt_input_rev(),
+    )?;
+    write_prompt_enter(session)
+}
+
+/// Through tmux, the Enter is admitted once [`ControlWrite::finish`] succeeds.
+fn write_prompt_enter(session: &Arc<TerminalSession>) -> CtlResult<ControlWrite> {
     let enter = session.control_write(ControlInput::Submit);
     if let Some(Err(error)) = enter.ready() {
         return Err(enter_failed(error));
@@ -3243,7 +3252,7 @@ mod prompt_submission_tests {
         let (session, _rx, answer) = tmux_routed_terminal();
         let pane = Uuid::new_v4();
         let in_flight = SendInFlight::begin(pane, false).unwrap();
-        let pasted = session.input_rev();
+        let pasted = session.prompt_input_rev();
         let enter = press_prompt_enter(&session, pasted).unwrap();
         assert!(enter.is_queued());
         let mut finishing = std::pin::pin!(finish_prompt_enter(enter, Some(in_flight), || {}));
@@ -3262,7 +3271,7 @@ mod prompt_submission_tests {
         drop(SendInFlight::begin(pane, false).expect("the Enter is in"));
 
         let in_flight = SendInFlight::begin(pane, false).unwrap();
-        let enter = press_prompt_enter(&session, session.input_rev()).unwrap();
+        let enter = press_prompt_enter(&session, session.prompt_input_rev()).unwrap();
         answer.send(Some(false)).unwrap();
         let refused = drive(finish_prompt_enter(enter, Some(in_flight), || {
             panic!("a refused Enter must not note a turn")
@@ -3278,7 +3287,7 @@ mod prompt_submission_tests {
         let (session, _rx, answer) = tmux_routed_terminal();
         let pane = Uuid::new_v4();
         let in_flight = SendInFlight::begin(pane, false).unwrap();
-        let enter = press_prompt_enter(&session, session.input_rev()).unwrap();
+        let enter = press_prompt_enter(&session, session.prompt_input_rev()).unwrap();
         answer.send(None).unwrap();
         let noted = std::cell::Cell::new(false);
         let result = drive(super::finish_prompt_enter(enter, Some(in_flight), || {
@@ -3466,14 +3475,14 @@ mod prompt_submission_tests {
     /// The marker is taken when `send` is admitted and given back at its Enter.
     #[cfg(windows)]
     #[test]
-    fn control_send_holds_its_pane_from_admission_until_enter() {
+    fn control_send_holds_its_pane_and_submits_through_mouse_reports() {
         use gpui::AppContext as _;
         use muxel_core::{Instance, Project};
         use muxel_terminal::{TerminalLaunch, TerminalView};
         use std::time::Instant;
 
         super::super::popout_lifecycle_tests::with_app(|cx, window| {
-            let (pane, sent) = window
+            let (pane, session, sent) = window
                 .update(cx, |app, window, cx| {
                     let root = muxel_store::data_dir().unwrap().join("control-in-flight");
                     std::fs::create_dir_all(&root).unwrap();
@@ -3489,6 +3498,9 @@ mod prompt_submission_tests {
                     let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
                     let view =
                         cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+                    let session = view.read(cx).session().clone();
+                    session.process_probe_output(b"\x1b[?1003h\x1b[?1006h");
+                    session.report_mouse_motion(0, 0, None, false, false, false);
                     app.terminals.insert(pane, view);
                     // A fresh shell pane can report Working, which only
                     // `--force` passes. A forced send still takes the marker.
@@ -3503,7 +3515,7 @@ mod prompt_submission_tests {
                         tx.send(pressed.await).unwrap();
                     })
                     .detach();
-                    (pane, rx)
+                    (pane, session, rx)
                 })
                 .unwrap();
             cx.run_until_parked();
@@ -3511,11 +3523,21 @@ mod prompt_submission_tests {
                 SendInFlight::begin(pane, false).is_err(),
                 "the pasted prompt released its pane before Enter"
             );
+            let pasted = session.input_rev();
+            session.report_mouse_motion(1, 0, None, false, false, false);
+            session.report_mouse_button(1, 0, 0, true, false, false, false);
+            session.scroll_wheel(20.0, 20.0, 1, 0);
+            assert_eq!(
+                session.input_rev(),
+                pasted + 3,
+                "all three reports reached the terminal"
+            );
             cx.executor()
                 .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
             cx.run_until_parked();
             let sent = sent.try_recv().expect("the send finished");
             assert!(sent.is_ok(), "{sent:?}");
+            assert!(session.has_submitted_turn());
             assert!(SendInFlight::begin(pane, false).is_ok());
         });
     }
@@ -3739,19 +3761,23 @@ mod prompt_submission_tests {
             CommandSpec::program("/bin/cat", vec![])
         };
         let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn PTY");
-        session.paste("a prompt");
-        let pasted = session.input_rev();
-        session.write_input(b"x");
-        let entered = press_prompt_enter(&session, pasted);
-        let submitted = session.has_submitted_turn();
-        let revision = session.input_rev();
+        let check_edit = |edit: fn(&TerminalSession)| {
+            session.paste("a prompt");
+            let pasted = session.prompt_input_rev();
+            edit(&session);
+            let error = press_prompt_enter(&session, pasted).unwrap_err();
+            assert_eq!(error.code, Some(ErrorCode::InputChanged));
+            assert_eq!(error.pasted, Some(true));
+            assert!(!session.has_submitted_turn());
+            assert_eq!(
+                session.prompt_input_rev(),
+                pasted + 1,
+                "only the edit was written"
+            );
+        };
+        check_edit(|session| session.write_user_input(b"x"));
+        check_edit(|session| session.paste("another paste"));
         session.kill();
-        assert!(
-            entered.is_err(),
-            "intervening input was submitted: {entered:?}"
-        );
-        assert!(!submitted);
-        assert_eq!(revision, pasted + 1, "withholding must not queue Enter");
     }
 
     #[test]
@@ -3764,8 +3790,9 @@ mod prompt_submission_tests {
         let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn PTY");
         let events = session.runtime_events();
         session.paste("prompt");
-        let pasted = session.input_rev();
-        assert_eq!(session.input_snapshot(), (pasted, true));
+        let pasted = session.prompt_input_rev();
+        let (before_enter, draft) = session.input_snapshot();
+        assert!(draft);
         assert!(events.is_empty());
 
         let entered = press_prompt_enter(&session, pasted).map(|enter| enter.ready());
@@ -3777,10 +3804,10 @@ mod prompt_submission_tests {
         session.kill();
 
         assert_eq!(entered, Ok(Some(Ok(()))));
-        assert_eq!(submitted, (pasted + 1, false));
+        assert_eq!(submitted, (before_enter + 1, false));
         assert_eq!(notified, Ok(()));
         assert!(has_submitted);
-        assert_eq!(next_draft, (pasted + 2, true));
+        assert_eq!(next_draft, (before_enter + 2, true));
         assert!(events.is_empty(), "ordinary typing must not submit a turn");
     }
 
