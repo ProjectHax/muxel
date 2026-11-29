@@ -2642,11 +2642,25 @@ feature is added or changed, update the matching entry here in the same change**
 - **In-app updates** — check for and apply updates from within the app: it
   fetches the latest GitHub Release and self-replaces in place (the AppImage, the
   portable binary, the Windows `.exe`, or the macOS `.app`). **Restart now**
-  keeps muxel open and shows the reason if the new version cannot start. Once
-  it starts, muxel finishes closes still in their Undo countdown and saves the
-  workspace as it does on Quit. The new version starts, then waits up to 30
-  seconds for the workspace to unlock before opening its first window. If the
-  wait expires, the workspace selector shows the reason.
+  asks for confirmation when work or input could be interrupted. A quiet
+  workspace restarts with one click, including one with workflows defined but
+  idle. Running workflows appear by name, even during a command with no pane.
+  Restart holds new runs and steps through handoff. A failed restart lets a
+  prepared step continue. Close open file pickers first. Restart cancels pending
+  input, including startup tasks carried in a child process's arguments.
+  Quit also lists those tasks until the child starts. If Restart cancels such
+  a launch and then fails, the pane opens without the cancelled task.
+  The update dialog shows the current wait. Launches and
+  editor moves have 5 seconds to finish, queued terminal writes have 2 seconds,
+  and cleanup already underway has 10 seconds. Muxel saves the workspace
+  before launching the replacement. On Windows and Linux the OS spawn result
+  is the launch verdict. On macOS the launcher has up to 10 seconds to confirm
+  that it accepted the request. New input stays held through that verdict.
+  A timeout or failure keeps the workspace open, lists cancelled input and
+  restores the remaining time on Undo countdowns. Once the replacement starts,
+  muxel finishes closes and saves under the workspace lock. The replacement
+  waits up to 30 seconds for that lock before opening its first window. If
+  this wait expires, the workspace selector shows the reason.
   Package-managed installs get the right upgrade command instead. The update
   dialog shows the release's full changelog rendered as markdown, and is
   resizable.

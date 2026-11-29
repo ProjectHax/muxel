@@ -9,25 +9,42 @@ use std::time::Instant;
 #[derive(Default)]
 pub(crate) struct InputGate(AtomicU64);
 
+const CLOSE: u64 = 1;
+const DEPARTURE: u64 = 2;
+const EPOCH_SHIFT: u32 = 2;
+
 impl InputGate {
     pub fn epoch(&self) -> u64 {
-        self.0.load(Ordering::Acquire) >> 1
+        self.0.load(Ordering::Acquire) >> EPOCH_SHIFT
     }
 
     pub fn accepts(&self, epoch: u64) -> bool {
-        self.0.load(Ordering::Acquire) == epoch << 1
+        self.0.load(Ordering::Acquire) == epoch << EPOCH_SHIFT
+    }
+
+    /// Departure closes admission while already-admitted writes drain.
+    pub fn current(&self, epoch: u64) -> bool {
+        self.epoch() == epoch
     }
 
     pub fn hold(&self) {
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(state.wrapping_add(2) | 1)
+                Some(state.wrapping_add(1 << EPOCH_SHIFT) | CLOSE)
             })
             .expect("input gate update always succeeds");
     }
 
     pub fn resume(&self) {
-        self.0.fetch_and(!1, Ordering::AcqRel);
+        self.0.fetch_and(!CLOSE, Ordering::AcqRel);
+    }
+
+    pub fn hold_departure(&self) {
+        self.0.fetch_or(DEPARTURE, Ordering::AcqRel);
+    }
+
+    pub fn release_departure(&self) {
+        self.0.fetch_and(!DEPARTURE, Ordering::AcqRel);
     }
 }
 
@@ -294,6 +311,25 @@ mod tests {
         gate.resume();
         assert!(!gate.accepts(queued));
         assert!(gate.accepts(gate.epoch()));
+    }
+
+    #[test]
+    fn departure_drains_its_epoch_and_releases_independently_of_close() {
+        let gate = InputGate::default();
+        let pending = gate.epoch();
+        gate.hold_departure();
+        assert!(gate.current(pending));
+        assert!(!gate.accepts(pending));
+        gate.hold();
+        assert!(!gate.current(pending));
+        gate.release_departure();
+        assert!(!gate.accepts(gate.epoch()));
+        gate.hold_departure();
+        gate.resume();
+        assert!(!gate.accepts(gate.epoch()));
+        gate.release_departure();
+        assert!(gate.accepts(gate.epoch()));
+        assert!(!gate.current(pending));
     }
 
     #[test]

@@ -84,11 +84,22 @@ impl PendingInputs {
     }
 
     pub(super) fn pending(&self) -> Vec<PendingEntry> {
-        self.registry().live.values().map(|op| op.entry).collect()
+        self.registry()
+            .live
+            .values()
+            .filter(|op| !op.interrupted.load(Ordering::Acquire))
+            .map(|op| op.entry)
+            .collect()
     }
 
     pub(super) fn departing(&self) -> bool {
         self.registry().departing
+    }
+
+    /// A restart gave up. New operations can be admitted, while every
+    /// interrupted operation retains its own cancellation flag.
+    pub(super) fn resume(&self) {
+        self.registry().departing = false;
     }
 
     pub(super) fn depart(&self) -> Vec<PendingEntry> {

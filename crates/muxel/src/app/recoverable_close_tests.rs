@@ -175,12 +175,16 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
     };
 
     let update = Path::new(&receipt).with_extension("exe");
-    with_app(|cx, window| {
+    super::popout_lifecycle_tests::with_app_drawing(true, |cx, window| {
         let pid = project(cx, window);
         let (gate, waiting) = async_channel::bounded::<()>(1);
+        let (failed_gate, waiting_to_fail) = async_channel::bounded::<()>(1);
         let (pane, doc, endpoint) = window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
+                app._update_timer = gpui::Task::ready(());
+                app.show_terms = false;
+                app.show_workspace_selector = false;
                 let shell = Instance::shell(pid);
                 let pane = shell.id;
                 app.workspace.add_instance(shell);
@@ -203,18 +207,57 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                     .unwrap()
                     .join(muxel_core::control::ENDPOINT_FILE);
                 assert!(endpoint.is_file());
-                app.close_tmux_kills
-                    .push(cx.background_executor().spawn(async move {
-                        waiting.recv().await.unwrap();
-                    }));
                 app.update_state = super::UpdateState::Ready {
                     plan: crate::update::RelaunchPlan::Executable(update.clone()),
                     error: None,
                 };
-                app.apply_update_restart(cx);
+                app.close_tmux_kills
+                    .push(cx.background_executor().spawn(async move {
+                        waiting_to_fail.recv().await.unwrap();
+                    }));
+                app.show_update_modal = true;
                 (pane, doc, endpoint)
             })
             .unwrap();
+        super::restart_pending_tests::restart(cx, window);
+        let (remaining, late_pane) = window
+            .update(cx, |app, _, cx| {
+                assert!(app.restart_preparing);
+                let remaining = app.close_groups[0].countdown_remaining(Instant::now());
+                // A close admitted after Restart's initial pause needs its
+                // own full duration when the attempt fails.
+                let late = Instance::shell(pid);
+                let late_pane = late.id;
+                app.workspace.add_instance(late);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(late_pane));
+                let late_group = app.hold_closes(vec![(late_pane, false)], None, cx).unwrap();
+                let after_deadline = app.close_groups[1].deadline + Duration::from_secs(1);
+                app.expire_closes(after_deadline, cx);
+                assert!(
+                    app.closing_until(pane).is_some(),
+                    "Undo expired during Restart"
+                );
+                assert_eq!(
+                    app.close_groups[0].countdown_remaining(after_deadline),
+                    remaining,
+                    "Restart consumed some of the Undo countdown",
+                );
+                let late_group = app
+                    .close_groups
+                    .iter()
+                    .find(|g| g.id == late_group)
+                    .unwrap();
+                assert!(app.closing_until(late_pane).is_some());
+                assert_eq!(
+                    late_group.countdown_remaining(after_deadline),
+                    super::recoverable_close::CLOSE_GRACE
+                );
+                (remaining, late_pane)
+            })
+            .unwrap();
+        failed_gate.send_blocking(()).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
         window
             .update(cx, |app, _, cx| {
@@ -228,23 +271,33 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
                 assert!(message.contains(update.to_str().unwrap()), "{message}");
                 assert!(app.show_update_modal);
                 assert!(!app.confirm_quit);
-                assert!(app.closing.contains_key(&pane));
+                let group = &app.close_groups[0];
+                let now = Instant::now();
+                assert!(app.closing_until(pane).is_some(), "Undo did not resume");
+                assert!(group.countdown_remaining(now) <= remaining);
+                assert!(group.countdown_remaining(group.deadline).is_zero());
+                let late_group = &app.close_groups[1];
+                assert!(late_group.members.contains(&late_pane));
+                assert!(app.closing_until(late_pane).is_some());
+                assert!(late_group.countdown_remaining(now) > Duration::from_secs(14));
+                assert!(
+                    late_group
+                        .countdown_remaining(late_group.deadline)
+                        .is_zero()
+                );
                 // Supply a short-lived native executable at the same path, then retry.
                 let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
                 std::fs::copy(system.join("System32/where.exe"), &update).unwrap();
-                app.apply_update_restart(cx);
+                app.close_tmux_kills
+                    .push(cx.background_executor().spawn(async move {
+                        waiting.recv().await.unwrap();
+                    }));
             })
             .unwrap();
-        cx.run_until_parked();
+        super::restart_pending_tests::restart(cx, window);
         window
             .update(cx, |app, _, _| {
-                assert!(app.confirm_quit);
-                assert!(matches!(
-                    app.close_departure,
-                    Some(super::recoverable_close::CloseDeparture::Quit)
-                ));
-                let saved = muxel_store::load_workspace_from(&doc).unwrap();
-                assert_eq!(saved.project(pid).unwrap().name, "last save");
+                assert!(!app.confirm_quit, "Restart started before cleanup finished");
                 app.workspace.project_mut(pid).unwrap().name = "saved after cleanup".into();
             })
             .unwrap();
@@ -252,10 +305,16 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
-        // The test platform's quit request is a no-op. Observe the final save
-        // made by quit_after_closes before delivering the native shutdown.
+        assert!(window.read_with(cx, |app, _| app.confirm_quit).unwrap());
         let saved = muxel_store::load_workspace_from(&doc).unwrap();
         assert_eq!(saved.project(pid).unwrap().name, "saved after cleanup");
+        assert!(saved.instance(pane).is_none());
+        window
+            .update(cx, |app, _, _| {
+                app.workspace.project_mut(pid).unwrap().name = "after relaunch".into();
+                app.persist();
+            })
+            .unwrap();
         assert!(endpoint.is_file());
         cx.quit();
         assert!(!endpoint.exists());

@@ -30,7 +30,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -1000,29 +1000,33 @@ impl CommandSpec {
         self
     }
 
-    fn materialize_startup_argument(&mut self, _resolved_program: &str, now: i64) -> bool {
-        let Some(task) = self.startup_argument.take() else {
-            return false;
-        };
-        let Some(owner) = &self.startup_turn else {
-            return false;
+    fn materialize_startup_argument(
+        &mut self,
+        _resolved_program: &str,
+        builder: &mut CommandBuilder,
+    ) -> Result<bool> {
+        let (Some(task), Some(owner)) = (self.startup_argument.take(), &self.startup_turn) else {
+            return Ok(false);
         };
         #[cfg(windows)]
         if is_windows_batch_program(_resolved_program) {
             owner.fail(muxel_core::control::StartupFailure::UnsupportedProvider);
-            return false;
+            return Ok(false);
         }
-        if !owner.argument_admitted(now) {
-            return false;
-        }
-        let position = self
-            .args
+        let argv = builder.get_argv_mut();
+        // The native program's original args are the suffix, even when a
+        // launch prefix added a separate delimiter before that program.
+        let first_arg = argv.len() - self.args.len();
+        let position = argv[first_arg..]
             .iter()
             .position(|arg| arg == "--")
-            .unwrap_or(self.args.len());
-        self.args
-            .insert(position, format!("--prompt-interactive={task}"));
-        true
+            .map_or(argv.len(), |position| first_arg + position);
+        let argument = format!("--prompt-interactive={task}").into();
+        if !owner.argument_admitted() {
+            return Err(StartupLaunchCancelled.into());
+        }
+        argv.insert(position, argument);
+        Ok(true)
     }
 
     fn spawn_command_error(error: anyhow::Error, task_in_argv: bool) -> anyhow::Error {
@@ -1106,37 +1110,150 @@ struct QueuedWrite {
     bytes: Vec<u8>,
     queued_at: Option<Instant>,
     /// Protocol query replies have no actor epoch and keep flowing while held.
-    epoch: Option<u64>,
+    actor: Option<ActorWrite>,
 }
 
 impl QueuedWrite {
     fn admitted(&self, gate: &InputGate) -> bool {
-        self.epoch.is_none_or(|epoch| gate.accepts(epoch))
+        self.actor
+            .as_ref()
+            .is_none_or(|write| gate.current(write.epoch))
+    }
+
+    fn accounted_for(&mut self) {
+        if let Some(write) = &mut self.actor {
+            write.accounted = true;
+        }
+    }
+}
+
+/// Distinguishes a normally exited PTY from one that lost actor input.
+#[derive(Default)]
+struct ActorWrites {
+    outstanding: AtomicUsize,
+    lost: AtomicUsize,
+}
+
+impl ActorWrites {
+    fn begin(self: &Arc<Self>, epoch: u64) -> ActorWrite {
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        ActorWrite {
+            writes: self.clone(),
+            epoch,
+            accounted: false,
+        }
+    }
+
+    fn loss_generation(&self) -> usize {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    fn accounted_for_since(&self, generation: usize) -> bool {
+        self.outstanding.load(Ordering::Acquire) == 0 && self.loss_generation() == generation
+    }
+}
+
+struct ActorWrite {
+    writes: Arc<ActorWrites>,
+    epoch: u64,
+    accounted: bool,
+}
+
+impl Drop for ActorWrite {
+    fn drop(&mut self) {
+        if !self.accounted {
+            self.writes.lost.fetch_add(1, Ordering::AcqRel);
+        }
+        self.writes.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum PtyInput {
+    Write(QueuedWrite),
+    Fence(async_channel::Sender<()>),
+    Stop,
+}
+
+fn fence_pty(
+    writer: &SharedWriter,
+    gate: &InputGate,
+    queue: &std::sync::mpsc::Sender<PtyInput>,
+    actor_writes: &ActorWrites,
+) -> (async_channel::Receiver<()>, usize) {
+    let (done, acked) = async_channel::bounded(1);
+    // Actor writes check admission and queue under this same lock.
+    let _writer = writer.lock();
+    let loss_at_hold = actor_writes.loss_generation();
+    gate.hold_departure();
+    let _ = queue.send(PtyInput::Fence(done));
+    (acked, loss_at_hold)
+}
+
+/// Acknowledges the input queued on both routes before a departure hold.
+/// Dropping this waiter leaves the hold in effect until explicitly released.
+pub struct InputFence {
+    pty: async_channel::Receiver<()>,
+    input_closed: Arc<AtomicBool>,
+    actor_writes: Arc<ActorWrites>,
+    loss_at_hold: usize,
+    tmux: Option<async_channel::Receiver<std::io::Result<()>>>,
+}
+
+impl InputFence {
+    /// Wait for both writers. A child that already exited can still have a
+    /// tmux route that needs to drain. Only actor input outstanding or lost
+    /// during this hold makes a closed PTY fail its fence.
+    pub async fn acked(self) -> std::io::Result<()> {
+        let pty = self.pty.recv().await.or_else(|_| {
+            if self.input_closed.load(Ordering::Acquire)
+                && self.actor_writes.accounted_for_since(self.loss_at_hold)
+            {
+                return Ok(());
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the terminal's PTY writer stopped before acknowledging its queued input",
+            ))
+        });
+        let tmux = match self.tmux {
+            Some(acked) => acked.recv().await.unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the terminal's tmux input worker stopped before acknowledging its queued input",
+                ))
+            }),
+            None => Ok(()),
+        };
+        pty.and(tmux)
     }
 }
 
 #[cfg(test)]
 mod input_hold_queue_tests {
-    use super::{ChannelWriter, InputGate, QueuedWrite};
-    use std::io::Write;
-    use std::sync::Arc;
+    use super::{
+        ActorWrites, ChannelWriter, InputGate, PtyInput, SharedWriter, fence_pty, write_queued,
+    };
+    use parking_lot::Mutex;
+    use std::io::{self, Write};
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn queued_ctl_writes_die_with_the_close_even_after_undo() {
         let gate = Arc::new(InputGate::default());
-        let (tx, rx) = std::sync::mpsc::channel::<Option<QueuedWrite>>();
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut actor = ChannelWriter {
             tx: tx.clone(),
             profile: false,
             closed: Arc::new(AtomicBool::new(false)),
-            gate: Some(gate.clone()),
+            actor: Some((gate.clone(), Arc::default())),
         };
         let mut protocol = ChannelWriter {
             tx,
             profile: false,
             closed: actor.closed.clone(),
-            gate: None,
+            actor: None,
         };
         actor.write_all(b"queued keys").unwrap();
         actor.write_all(b"\r").unwrap();
@@ -1147,11 +1264,123 @@ mod input_hold_queue_tests {
         actor.write_all(b"new input").unwrap();
         let accepted: Vec<_> = rx
             .try_iter()
-            .flatten()
+            .filter_map(|input| match input {
+                PtyInput::Write(write) => Some(write),
+                _ => None,
+            })
             .filter(|write| write.admitted(&gate))
             .map(|write| write.bytes)
             .collect();
         assert_eq!(accepted, [b"\x1b[0n".to_vec(), b"new input".to_vec()]);
+    }
+
+    #[test]
+    fn a_pty_fence_drains_prior_actor_input_and_allows_protocol_replies() {
+        struct PacedPipe {
+            written: mpsc::Sender<Vec<u8>>,
+            permit: mpsc::Receiver<()>,
+        }
+        impl Write for PacedPipe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.written.send(bytes.to_vec()).unwrap();
+                self.permit.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new(InputGate::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let writes = Arc::new(ActorWrites::default());
+        let actor: SharedWriter = Arc::new(Mutex::new(Box::new(ChannelWriter {
+            tx: tx.clone(),
+            profile: false,
+            closed: closed.clone(),
+            actor: Some((gate.clone(), writes.clone())),
+        })));
+        let mut protocol = ChannelWriter {
+            tx: tx.clone(),
+            profile: false,
+            closed: closed.clone(),
+            actor: None,
+        };
+        let (written, seen) = mpsc::channel();
+        let (permit, allowed) = mpsc::channel();
+        let worker_gate = gate.clone();
+        let worker = std::thread::spawn(move || {
+            let pipe = PacedPipe {
+                written,
+                permit: allowed,
+            };
+            write_queued(pipe, rx, &worker_gate, &closed, None);
+        });
+        let wait_for_write = |bytes: &[u8]| {
+            assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), bytes);
+        };
+
+        actor.lock().write_all(b"queued").unwrap();
+        let (abandoned, _) = fence_pty(&actor, &gate, &tx, &writes);
+        wait_for_write(b"queued");
+        assert_eq!(
+            abandoned.try_recv(),
+            Err(async_channel::TryRecvError::Empty)
+        );
+        assert_eq!(
+            actor.lock().write_all(b"blocked").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        protocol.write_all(b"\x1b[0n").unwrap();
+
+        drop(abandoned);
+        gate.release_departure();
+        actor.lock().write_all(b"next attempt").unwrap();
+        let (retry, _) = fence_pty(&actor, &gate, &tx, &writes);
+        permit.send(()).unwrap();
+        wait_for_write(b"\x1b[0n");
+        permit.send(()).unwrap();
+        wait_for_write(b"next attempt");
+        assert_eq!(retry.try_recv(), Err(async_channel::TryRecvError::Empty));
+        permit.send(()).unwrap();
+        assert!(tx.send(PtyInput::Stop).is_ok());
+        worker.join().unwrap();
+        assert_eq!(retry.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_pty_writer_that_fails_before_the_fence_cannot_acknowledge_it() {
+        struct FailsFlush;
+        impl Write for FailsFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let gate = Arc::new(InputGate::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let writes = Arc::<ActorWrites>::default();
+        let actor: SharedWriter = Arc::new(Mutex::new(Box::new(ChannelWriter {
+            tx: tx.clone(),
+            profile: false,
+            closed: closed.clone(),
+            actor: Some((gate.clone(), writes.clone())),
+        })));
+        actor.lock().write_all(b"queued").unwrap();
+        let (fenced, loss_at_hold) = fence_pty(&actor, &gate, &tx, &writes);
+        assert!(tx.send(PtyInput::Stop).is_ok());
+        write_queued(FailsFlush, rx, &gate, &closed, None);
+        assert_eq!(fenced.try_recv(), Err(async_channel::TryRecvError::Closed));
+        assert!(
+            !writes.accounted_for_since(loss_at_hold),
+            "the failed actor write stays unaccounted"
+        );
     }
 }
 
@@ -1169,11 +1398,62 @@ fn queue_delay_excluding_profiler(
     raw.saturating_sub(overlap_finished.saturating_duration_since(overlap_started))
 }
 
+fn write_queued(
+    mut pipe: impl Write,
+    input: std::sync::mpsc::Receiver<PtyInput>,
+    gate: &InputGate,
+    closed: &AtomicBool,
+    profile_writes: Option<Uuid>,
+) {
+    let mut prior_profiler_interval = None;
+    while let Ok(input) = input.recv() {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        let mut write = match input {
+            PtyInput::Write(write) => write,
+            PtyInput::Fence(done) => {
+                let _ = done.try_send(());
+                continue;
+            }
+            PtyInput::Stop => break,
+        };
+        let queue_delay = write.queued_at.map(|queued_at| {
+            queue_delay_excluding_profiler(queued_at, Instant::now(), prior_profiler_interval)
+        });
+        let write_started = write.queued_at.map(|_| Instant::now());
+        if !write.admitted(gate) {
+            // A close or Undo intentionally invalidated this actor epoch.
+            write.accounted_for();
+            continue;
+        }
+        let result = pipe.write_all(&write.bytes).and_then(|_| pipe.flush());
+        if let (Some(instance_id), Some(queue_delay), Some(write_started)) =
+            (profile_writes, queue_delay, write_started)
+        {
+            let profile_started = Instant::now();
+            crate::profile::pty_write(
+                instance_id,
+                write.bytes.len(),
+                queue_delay,
+                write_started.elapsed(),
+            );
+            prior_profiler_interval = Some((profile_started, Instant::now()));
+        }
+        if result.is_err() {
+            // Dropping the receiver also drops unanswered fences. The caller
+            // cannot tell how much of a failed write reached the child.
+            break;
+        }
+        write.accounted_for();
+    }
+}
+
 struct ChannelWriter {
-    tx: std::sync::mpsc::Sender<Option<QueuedWrite>>,
+    tx: std::sync::mpsc::Sender<PtyInput>,
     profile: bool,
     closed: Arc<AtomicBool>,
-    gate: Option<Arc<InputGate>>,
+    actor: Option<(Arc<InputGate>, Arc<ActorWrites>)>,
 }
 
 impl Write for ChannelWriter {
@@ -1184,25 +1464,33 @@ impl Write for ChannelWriter {
                 "pty child exited",
             ));
         }
-        let epoch = self.gate.as_ref().map(|gate| gate.epoch());
-        if self
-            .gate
-            .as_ref()
-            .zip(epoch)
-            .is_some_and(|(gate, epoch)| !gate.accepts(epoch))
+        let actor = if let Some((gate, writes)) = &self.actor {
+            let epoch = gate.epoch();
+            if !gate.accepts(epoch) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "terminal input is held",
+                ));
+            }
+            Some(writes.begin(epoch))
+        } else {
+            None
+        };
+        let write = QueuedWrite {
+            bytes: buf.to_vec(),
+            queued_at: self.profile.then(Instant::now),
+            actor,
+        };
+        if let Err(std::sync::mpsc::SendError(PtyInput::Write(mut write))) =
+            self.tx.send(PtyInput::Write(write))
         {
+            // A write the queue refused was never admitted.
+            write.accounted_for();
             return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "terminal is closing",
+                std::io::ErrorKind::BrokenPipe,
+                "pty writer gone",
             ));
         }
-        self.tx
-            .send(Some(QueuedWrite {
-                bytes: buf.to_vec(),
-                queued_at: self.profile.then(Instant::now),
-                epoch,
-            }))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty writer gone"))?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1462,9 +1750,10 @@ pub struct TerminalSession {
     /// on Unix the reader harvests the child status after EOF.
     killer: SharedChildKiller,
     input_closed: Arc<AtomicBool>,
+    actor_writes: Arc<ActorWrites>,
     input_gate: Arc<InputGate>,
     shell_prompt: Arc<ShellPrompt>,
-    input_stop: std::sync::mpsc::Sender<Option<QueuedWrite>>,
+    input_stop: std::sync::mpsc::Sender<PtyInput>,
     /// The PTY child's pid (the shell/agent), captured at spawn. Compared against
     /// the terminal's foreground process group to tell whether the child is idle
     /// at its prompt vs. running a foreground command (see `is_idle_foreground`).
@@ -1846,15 +2135,6 @@ impl TerminalSession {
                 0,
             );
         }
-        let task_in_argv = if spec.startup_argument.is_some() {
-            let now = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            spec.materialize_startup_argument(&program, now)
-        } else {
-            false
-        };
         // Append the helper only to an interactive Windows PowerShell.
         // Exact argv and scripted launches retain their original arguments.
         #[cfg(windows)]
@@ -1926,10 +2206,17 @@ impl TerminalSession {
         }
 
         let phase = std::time::Instant::now();
-        let child = pair
-            .slave
-            .spawn_command(builder)
-            .map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
+        let task_in_argv = spec.materialize_startup_argument(&program, &mut builder)?;
+        let child = pair.slave.spawn_command(builder);
+        if task_in_argv && let Some(owner) = &spec.startup_turn {
+            owner.argument_finished(child.as_ref().ok().map(|_| {
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64
+            }));
+        }
+        let child = child.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
         // portable-pty retries without a job Windows refused; only a child
         // really inside it is limited.
         #[cfg(windows)]
@@ -1979,62 +2266,32 @@ impl TerminalSession {
         // key release. The writer thread absorbs the stall; callers (key
         // handler, mouse reports, the VTE listener's query replies) just queue
         // bytes. Windows Terminal threads its PTY input for the same reason.
-        let mut pipe_writer = pair.master.take_writer().context("take pty writer")?;
+        let pipe_writer = pair.master.take_writer().context("take pty writer")?;
         let profile_writes = instance_id.filter(|_| crate::profile::is_enabled());
-        let (write_tx, write_rx) = std::sync::mpsc::channel::<Option<QueuedWrite>>();
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
         let input_closed = Arc::new(AtomicBool::new(false));
         let input_gate = Arc::new(InputGate::default());
+        let actor_writes = Arc::new(ActorWrites::default());
         let worker_gate = input_gate.clone();
         let shell_prompt = Arc::new(ShellPrompt::new(prompt_token));
         let worker_closed = input_closed.clone();
         let writer_handle = std::thread::Builder::new()
             .name("muxel-pty-writer".to_string())
             .spawn(move || {
-                // Exits when every sender is gone (session dropped) or the
-                // pipe breaks (child gone).
-                let mut prior_profiler_interval = None;
-                while let Ok(Some(write)) = write_rx.recv() {
-                    if worker_closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let queue_delay = write.queued_at.map(|queued_at| {
-                        queue_delay_excluding_profiler(
-                            queued_at,
-                            Instant::now(),
-                            prior_profiler_interval,
-                        )
-                    });
-                    let write_started = write.queued_at.map(|_| Instant::now());
-                    if !write.admitted(&worker_gate) {
-                        continue;
-                    }
-                    let result = pipe_writer.write_all(&write.bytes);
-                    if result.is_ok() {
-                        let _ = pipe_writer.flush();
-                    }
-                    if let (Some(instance_id), Some(queue_delay), Some(write_started)) =
-                        (profile_writes, queue_delay, write_started)
-                    {
-                        let profile_started = Instant::now();
-                        crate::profile::pty_write(
-                            instance_id,
-                            write.bytes.len(),
-                            queue_delay,
-                            write_started.elapsed(),
-                        );
-                        prior_profiler_interval = Some((profile_started, Instant::now()));
-                    }
-                    if result.is_err() {
-                        break;
-                    }
-                }
+                write_queued(
+                    pipe_writer,
+                    write_rx,
+                    &worker_gate,
+                    &worker_closed,
+                    profile_writes,
+                );
             })
             .context("spawn pty writer thread")?;
         let writer: SharedWriter = Arc::new(Mutex::new(Box::new(ChannelWriter {
             tx: write_tx.clone(),
             profile: profile_writes.is_some(),
             closed: input_closed.clone(),
-            gate: Some(input_gate.clone()),
+            actor: Some((input_gate.clone(), actor_writes.clone())),
         })));
         // The Windows slave shares ConPTY ownership with the master. Release
         // it before the monitor can close the console after a fast child exit.
@@ -2059,7 +2316,7 @@ impl TerminalSession {
             tx: write_tx.clone(),
             profile: profile_writes.is_some(),
             closed: input_closed.clone(),
-            gate: None,
+            actor: None,
         })));
         let replies = Arc::new(Replies::new(reply_writer));
         let program_status = Arc::new(Mutex::new(ProgramStatusSnapshot::default()));
@@ -2116,7 +2373,7 @@ impl TerminalSession {
                     let mut child = child;
                     let status = child.wait();
                     monitor_closed.store(true, Ordering::Release);
-                    let _ = monitor_stop.send(None);
+                    let _ = monitor_stop.send(PtyInput::Stop);
                     // Publish before close: the reader emits Exit only after
                     // draining all output produced before the child died.
                     let _ = exit_tx.send(status);
@@ -2127,7 +2384,7 @@ impl TerminalSession {
             monitor_spawn_result(monitor, &output_queue, || {
                 let _ = killer.lock().kill();
                 input_closed.store(true, Ordering::Release);
-                let _ = write_tx.send(None);
+                let _ = write_tx.send(PtyInput::Stop);
                 master.close();
             })
             .context("spawn PTY child monitor")?
@@ -2181,6 +2438,7 @@ impl TerminalSession {
             output_queue,
             killer,
             input_closed,
+            actor_writes,
             input_gate: input_gate.clone(),
             shell_prompt,
             input_stop: write_tx,
@@ -2618,28 +2876,29 @@ impl TerminalSession {
     /// PTY. An error means the terminal's writer is gone (its program exited and
     /// a write has already failed); `Ok` only means the bytes were queued.
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
-        self.check_input_gate()?;
-        self.admit_input(!data.is_empty());
         let mut writer = self.writer.lock();
+        self.check_input_gate()?;
+        // A local edit withholds ctl's delayed Enter even if the PTY refuses
+        // it. The departure fence separately tracks bytes the writer accepted.
+        self.admit_input(!data.is_empty());
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
         })
     }
 
-    /// Refuse input while the terminal is held for closing.
+    /// Refuse actor input while the terminal is held.
     fn check_input_gate(&self) -> std::io::Result<()> {
         if self.accepts_input_epoch(self.input_epoch()) {
             Ok(())
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "terminal is closing",
+                "terminal input is held",
             ))
         }
     }
 
-    /// The bookkeeping every input write does before its bytes go anywhere.
     fn admit_input(&self, nonempty: bool) {
         self.scroll_input_to_bottom();
         if nonempty {
@@ -2648,8 +2907,6 @@ impl TerminalSession {
             if submitted_enter {
                 self.trigger_runtime();
             }
-            // A TUI reaction will follow; prioritize output during this short
-            // interaction window even if stream output is already queued.
             self.mark_interactive();
         }
     }
@@ -2668,9 +2925,9 @@ impl TerminalSession {
     /// [`Self::try_submit_input`], committing a prompt submission when `prompt`
     /// and a plain one otherwise.
     fn try_submit(&self, data: &[u8], prompt: bool) -> std::io::Result<()> {
+        let mut writer = self.writer.lock();
         self.check_input_gate()?;
         self.scroll_input_to_bottom();
-        let mut writer = self.writer.lock();
         // The child can react as soon as write_all publishes bytes. Keep the
         // input time before any resume hook it causes, but commit no facts
         // until writer admission succeeds.
@@ -2751,31 +3008,29 @@ impl TerminalSession {
                 written.map_err(|error| ControlWriteError::Closed(error.to_string())),
             );
         };
-        // Held for closing, the pane takes no ctl input by this route either.
-        // A write queued before the hold dies on the worker, even after Undo.
         let epoch = self.input_epoch();
-        if !self.accepts_input_epoch(epoch) {
-            return ControlWrite::done(Err(ControlWriteError::Closed(
-                "terminal is closing".into(),
-            )));
-        }
-        let submit = match &input {
+        let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
+        let mut submit = None;
+        let nonempty = match &input {
+            ControlInput::Paste(text) => !text.is_empty(),
+            ControlInput::Keys { keys, .. } => !keys.is_empty(),
             ControlInput::Submit | ControlInput::SubmitKey => {
-                self.scroll_input_to_bottom();
-                self.submission_pending.store(false, Ordering::Release);
-                let prompt = input == ControlInput::Submit;
-                Some((Arc::downgrade(self), SystemTime::now(), prompt))
-            }
-            ControlInput::Paste(text) => {
-                self.admit_input(!text.is_empty());
-                None
-            }
-            ControlInput::Keys { keys, .. } => {
-                self.admit_input(!keys.is_empty());
-                None
+                submit = Some((
+                    Arc::downgrade(self),
+                    SystemTime::now(),
+                    input == ControlInput::Submit,
+                ));
+                true
             }
         };
-        match tmux.deliver(input, epoch, submit, tracked) {
+        match tmux.deliver(input, epoch, submit, tracked, || {
+            if submitted {
+                self.scroll_input_to_bottom();
+                self.submission_pending.store(false, Ordering::Release);
+            } else {
+                self.admit_input(nonempty);
+            }
+        }) {
             Ok(write) => write,
             Err(error) => ControlWrite::done(Err(error)),
         }
@@ -2805,11 +3060,20 @@ impl TerminalSession {
     }
 
     /// Stop startup automation and tmux writes that haven't started.
-    /// A tmux write already in flight reports its actual outcome.
-    pub fn interrupt_pending_input(&self) {
+    /// Returns the number of standalone tmux jobs stopped before dispatch.
+    pub fn interrupt_pending_input(&self) -> usize {
+        self.suppress_startup();
+        self.tmux_input.as_ref().map_or(0, |tmux| tmux.interrupt())
+    }
+
+    pub(crate) fn suppress_startup(&self) {
         self.pending_startup.interrupt();
+    }
+
+    /// Reopen tmux admission after an abandoned departure.
+    pub fn resume_pending_input(&self) {
         if let Some(tmux) = &self.tmux_input {
-            tmux.interrupt();
+            tmux.resume_departure();
         }
     }
 
@@ -2859,6 +3123,35 @@ impl TerminalSession {
 
     pub fn resume_input(&self) {
         self.input_gate.resume();
+    }
+
+    /// Refuse further actor input and fence what both writers already accepted.
+    /// Terminal protocol replies can continue to reach the PTY.
+    pub fn hold_for_departure(&self) -> InputFence {
+        let hold = || {
+            fence_pty(
+                &self.writer,
+                &self.input_gate,
+                &self.input_stop,
+                &self.actor_writes,
+            )
+        };
+        let ((pty, loss_at_hold), tmux) = match &self.tmux_input {
+            Some(tmux) => tmux.fence_after(hold),
+            None => (hold(), None),
+        };
+        InputFence {
+            pty,
+            input_closed: self.input_closed.clone(),
+            actor_writes: self.actor_writes.clone(),
+            loss_at_hold,
+            tmux,
+        }
+    }
+
+    /// Undo the departure hold while preserving any close hold.
+    pub fn release_departure(&self) {
+        self.input_gate.release_departure();
     }
 
     pub fn input_epoch(&self) -> u64 {
@@ -3126,13 +3419,14 @@ impl TerminalSession {
 
     /// Forwarded pointer input preserves the draft latch and scroll position.
     fn write_pointer(&self, data: &[u8], affects_prompt: bool) {
-        if !self.accepts_input_epoch(self.input_epoch()) {
+        let mut writer = self.writer.lock();
+        if self.check_input_gate().is_err() {
             return;
         }
         if !data.is_empty() {
             self.advance_input(None, affects_prompt);
         }
-        self.write_raw(data);
+        let _ = writer.write_all(data).and_then(|_| writer.flush());
     }
 
     /// Write bytes to the PTY without touching the scroll position (used for
@@ -4250,6 +4544,17 @@ pub fn muse_config_supported(program: &str) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct StartupLaunchCancelled;
+
+impl std::fmt::Display for StartupLaunchCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("startup prompt cancelled before launching the child")
+    }
+}
+
+impl std::error::Error for StartupLaunchCancelled {}
+
 fn command_builder_for_spawn(program: &str, args: &[String]) -> CommandBuilder {
     #[cfg(not(windows))]
     {
@@ -4644,7 +4949,7 @@ fn appimage_env_fixups(
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.input_closed.store(true, Ordering::Release);
-        let _ = self.input_stop.send(None);
+        let _ = self.input_stop.send(PtyInput::Stop);
         // Release a reader parked on a full output queue before the `master`
         // field drops and closes the platform PTY; a receiver that outlives
         // the session must not hold that close hostage.
@@ -4911,7 +5216,7 @@ impl HangupChild {
 /// before reaping the child; OSC 133 evidence is observed before UI admission.
 struct InputShutdown {
     closed: Arc<AtomicBool>,
-    stop: std::sync::mpsc::Sender<Option<QueuedWrite>>,
+    stop: std::sync::mpsc::Sender<PtyInput>,
     shell_prompt: Arc<ShellPrompt>,
 }
 
@@ -5004,7 +5309,7 @@ fn read_loop(
         }
     }
     input_shutdown.closed.store(true, Ordering::Release);
-    let _ = input_shutdown.stop.send(None);
+    let _ = input_shutdown.stop.send(PtyInput::Stop);
     // The reader's master-fd dups are no longer needed; free them before the
     // (potentially long) reap below so closed sessions don't hold PTYs open.
     drop(reader);
@@ -6381,7 +6686,7 @@ mod windows_child_exit_tests {
     }
 
     #[test]
-    fn killed_child_reports_exit_even_with_blocked_input() {
+    fn an_exited_child_with_lost_queued_keys_does_not_block_later_departures() {
         let (session, rx) = spawn("[Console]::WriteLine('FIXTURE_READY'); Start-Sleep -Seconds 60");
         wait_ready(&session, &rx);
         session
@@ -6392,9 +6697,32 @@ mod windows_child_exit_tests {
         // The child deliberately never reads stdin: this is much larger than
         // its pipe buffer and lets the worker enter a blocking WriteFile.
         std::thread::sleep(Duration::from_millis(100));
+        session.try_write_input(b"queued keys\r").unwrap();
+        let interrupted = session.hold_for_departure();
         session.kill();
         let (code, _) = wait_exit(&session, &rx);
         assert!(code.is_some());
+
+        let mut acked = std::pin::pin!(interrupted.acked());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            if let std::task::Poll::Ready(result) = acked.as_mut().poll(&mut cx) {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "the PTY writer didn't finish");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_ne!(session.actor_writes.loss_generation(), 0);
+
+        // The exited pane remains open. Its lost keys were before the next hold.
+        session.release_departure();
+        let mut retry = std::pin::pin!(session.hold_for_departure().acked());
+        assert!(matches!(
+            retry.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 
     #[test]
@@ -7600,6 +7928,26 @@ mod runtime_fact_tests {
     }
 
     #[test]
+    fn refused_pty_input_still_guards_a_delayed_enter_until_restart_holds_input() {
+        let session = fixture();
+        session.input_closed.store(true, Ordering::Release);
+        let revisions = || (session.input_rev(), session.prompt_input_rev());
+        assert!(session.try_write_input(b"x").is_err());
+        assert_eq!(revisions(), (1, 1));
+        session.process_probe_output(b"\x1b[?1003h");
+        session.report_mouse_motion(1, 0, None, false, false, false);
+        assert_eq!(revisions(), (2, 1), "hover permits the first Enter");
+        session.report_mouse_button(1, 0, 0, true, false, false, false);
+        assert_eq!(revisions(), (3, 2), "a press withholds Enter");
+
+        let _fence = session.hold_for_departure();
+        assert!(session.try_write_input(b"y").is_err());
+        session.report_mouse_button(1, 0, 0, false, false, false, false);
+        assert_eq!(revisions(), (3, 2), "Restart holds both input routes");
+        session.kill();
+    }
+
+    #[test]
     fn pointer_reports_advance_the_input_revision_but_not_the_draft() {
         let session = fixture();
         session.write_input(b"x");
@@ -8719,7 +9067,7 @@ mod issue_hover_tests {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::{CommandSpec, TerminalSession};
+    use super::{CommandSpec, StartupLaunchCancelled, TerminalSession, command_builder_for_spawn};
     use crate::startup::Guard;
     use std::{sync::atomic::Ordering, time::Duration};
 
@@ -8743,10 +9091,28 @@ mod startup_tests {
         let turn = StartupTurn::default();
         spec.startup_turn = turn.claim();
         spec.startup_argument = Some(task.into());
-        spec.materialize_startup_argument("agy.exe", 10);
+        let mut builder = command_builder_for_spawn("agy.exe", &spec.args);
+        builder
+            .get_argv_mut()
+            .splice(0..0, ["wrapper".into(), "--".into()]);
+        assert!(
+            spec.materialize_startup_argument("agy.exe", &mut builder)
+                .unwrap()
+        );
+        spec.startup_turn
+            .as_ref()
+            .unwrap()
+            .argument_finished(Some(10));
         assert_eq!(
-            spec.args,
+            builder
+                .get_argv()
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>(),
             [
+                "wrapper",
+                "--",
+                "agy.exe",
                 "--mode",
                 "plan",
                 &format!("--prompt-interactive={task}"),
@@ -8755,16 +9121,30 @@ mod startup_tests {
             ]
         );
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(10));
-        spec.materialize_startup_argument("agy.exe", 11);
-        assert_eq!(spec.args.len(), 5);
+        assert!(
+            !spec
+                .materialize_startup_argument("agy.exe", &mut builder)
+                .unwrap()
+        );
+        assert_eq!(builder.get_argv().len(), 8);
 
         let mut cancelled = CommandSpec::program("agy", Vec::new());
         let cancelled_turn = StartupTurn::default();
         cancelled.startup_turn = cancelled_turn.claim();
         cancelled.startup_argument = Some(task.into());
-        cancelled_turn.cancel();
-        cancelled.materialize_startup_argument("agy.exe", 12);
-        assert!(cancelled.args.is_empty());
+        assert!(
+            cancelled
+                .startup_turn
+                .as_ref()
+                .unwrap()
+                .cancel_for_departure()
+        );
+        let mut builder = command_builder_for_spawn("agy.exe", &cancelled.args);
+        let error = cancelled
+            .materialize_startup_argument("agy.exe", &mut builder)
+            .unwrap_err();
+        assert!(error.is::<StartupLaunchCancelled>());
+        assert_eq!(builder.get_argv().len(), 1);
     }
 
     #[test]

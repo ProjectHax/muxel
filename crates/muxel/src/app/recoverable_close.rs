@@ -32,6 +32,8 @@ pub(super) struct CloseGroup {
     pub members: Vec<Uuid>,
     pub deadline: Instant,
     pub undo_until: i64,
+    /// Monotonic and wall-clock time remaining while Restart prepares.
+    paused_countdown: Option<(Duration, i64)>,
     pub needs_decision: bool,
     pub checking: bool,
     /// Explicit Close is waiting for a fresh layout read, then skips the work check.
@@ -51,6 +53,25 @@ pub(super) struct CloseGroup {
 }
 
 impl CloseGroup {
+    fn pause_countdown(&mut self, now: Instant, wall_now: i64) {
+        if self.stage() == CloseStage::CountingDown
+            && !self.finalizing
+            && self.paused_countdown.is_none()
+        {
+            self.paused_countdown = Some((
+                self.countdown_remaining(now),
+                self.undo_until.saturating_sub(wall_now).max(0),
+            ));
+        }
+    }
+
+    pub fn countdown_remaining(&self, now: Instant) -> Duration {
+        self.paused_countdown.map_or_else(
+            || self.deadline.saturating_duration_since(now),
+            |(remaining, _)| remaining,
+        )
+    }
+
     /// Waiting to read what peers did to the shared layout, before expiry or
     /// an explicit Close can finish.
     pub fn syncing(&self) -> bool {
@@ -143,16 +164,36 @@ impl MuxelApp {
 
     pub(super) fn closing_until(&self, iid: Uuid) -> Option<i64> {
         let held = self.closing.get(&iid)?;
-        self.close_groups
-            .iter()
-            .find(|g| g.id == held.group)
-            .filter(|g| {
-                g.stage() == CloseStage::CountingDown
-                    && !g.syncing()
-                    && Instant::now() < g.deadline
-                    && chrono::Local::now().timestamp_millis() < g.undo_until
-            })
-            .map(|g| g.undo_until)
+        let group = self.close_groups.iter().find(|g| g.id == held.group)?;
+        let wall_now = chrono::Local::now().timestamp_millis();
+        let until = group
+            .paused_countdown
+            .map_or(group.undo_until, |(_, remaining)| {
+                wall_now.saturating_add(remaining)
+            });
+        (group.stage() == CloseStage::CountingDown
+            && !group.countdown_remaining(Instant::now()).is_zero()
+            && wall_now < until)
+            .then_some(until)
+    }
+
+    pub(super) fn pause_close_countdowns(&mut self) {
+        let now = Instant::now();
+        let wall_now = chrono::Local::now().timestamp_millis();
+        for group in &mut self.close_groups {
+            group.pause_countdown(now, wall_now);
+        }
+    }
+
+    pub(super) fn resume_close_countdowns(&mut self) {
+        let now = Instant::now();
+        let wall_now = chrono::Local::now().timestamp_millis();
+        for group in &mut self.close_groups {
+            if let Some((remaining, wall_remaining)) = group.paused_countdown.take() {
+                group.deadline = now + remaining;
+                group.undo_until = wall_now.saturating_add(wall_remaining);
+            }
+        }
     }
 
     pub(super) fn closing_control_error(&self, iid: Uuid) -> Option<muxel_core::control::Error> {
@@ -218,7 +259,6 @@ impl MuxelApp {
         session_may_outlive(inst.literal_argv, remote_unix, inst.tmux_session.is_some())
     }
 
-    #[cfg(all(test, windows))]
     pub(super) fn close_facts(&self, iid: Uuid, cx: &App) -> CloseFacts {
         self.close_facts_in(iid, cx, &ShellCloseCheck::default())
     }
@@ -614,11 +654,14 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         let durable = self.workspace_with_closes_restored();
+        let now = Instant::now();
+        let wall_now = chrono::Local::now().timestamp_millis();
         let mut group = CloseGroup {
             id: Uuid::new_v4(),
             members: Vec::new(),
-            deadline: Instant::now() + CLOSE_GRACE,
-            undo_until: chrono::Local::now().timestamp_millis() + CLOSE_GRACE.as_millis() as i64,
+            deadline: now + CLOSE_GRACE,
+            undo_until: wall_now + CLOSE_GRACE.as_millis() as i64,
+            paused_countdown: None,
             needs_decision: false,
             checking: false,
             finalizing: false,
@@ -630,6 +673,9 @@ impl MuxelApp {
             focus: self.active_instance,
             caller,
         };
+        if self.restart_preparing {
+            group.pause_countdown(now, wall_now);
+        }
         for (iid, forced, facts) in ids {
             if self.is_closing(iid) {
                 continue;
@@ -1055,7 +1101,7 @@ impl MuxelApp {
                 !g.needs_decision
                     && !g.checking
                     && !g.undoing
-                    && (g.finalizing || now >= g.deadline)
+                    && (g.finalizing || (g.paused_countdown.is_none() && now >= g.deadline))
             })
             .map(|g| g.id)
             .collect();
@@ -1400,7 +1446,7 @@ impl MuxelApp {
         }
     }
 
-    pub(super) fn quit_after_closes(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_closes_for_quit(&mut self, cx: &mut Context<Self>) {
         self.interrupt_pending_input(cx);
         // Every way of quitting passes here, and none can be taken back from here.
         self.interrupt_workflows(None, cx);
@@ -1412,6 +1458,12 @@ impl MuxelApp {
         self.finalize_all_closes(cx);
         // Save failures are reported, but must not make an explicit Quit a no-op.
         self.try_persist();
+    }
+
+    pub(super) fn quit_after_closes(&mut self, cx: &mut Context<Self>) {
+        if !self.restart_committed {
+            self.save_closes_for_quit(cx);
+        }
         self.close_tmux_kills.retain(|task| !task.is_ready());
         if self.close_tmux_kills.is_empty() && !self.pending_inputs.writing_replies() {
             cx.quit();
@@ -1661,7 +1713,9 @@ impl MuxelApp {
                 .and_then(|inst| self.workspace.project(inst.project_id))
                 .map(|project| project.root_path.clone())
                 .unwrap_or_default();
-            let picked = cx.prompt_for_new_path(&dir, None);
+            let Some(picked) = self.file_dialog(|| cx.prompt_for_new_path(&dir, None)) else {
+                return;
+            };
             cx.spawn(async move |this, cx| {
                 let Ok(Ok(Some(path))) = picked.await else {
                     return;
@@ -1839,6 +1893,7 @@ mod tests {
             members: Vec::new(),
             deadline: Instant::now(),
             undo_until: 0,
+            paused_countdown: None,
             needs_decision: false,
             checking: false,
             finalizing: false,

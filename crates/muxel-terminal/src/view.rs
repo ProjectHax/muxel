@@ -3401,6 +3401,15 @@ struct DrainTransport {
 }
 
 impl TerminalLaunch {
+    pub fn is_startup_cancelled(error: &anyhow::Error) -> bool {
+        error.is::<crate::session::StartupLaunchCancelled>()
+    }
+
+    /// Discard the startup prompt of a late launch while keeping its new route usable.
+    pub fn suppress_startup(&self) {
+        self.session.suppress_startup();
+    }
+
     /// Suppress startup typing when installing this launch during departure.
     pub fn interrupt_pending_input(&self) {
         self.session.interrupt_pending_input();
@@ -3436,6 +3445,14 @@ impl TerminalLaunch {
         (cols, rows): (u16, u16),
         instance_id: Option<Uuid>,
     ) -> anyhow::Result<Self> {
+        if spec.startup_argument.is_some()
+            && spec
+                .startup_turn
+                .as_ref()
+                .is_some_and(|owner| !owner.is_pending())
+        {
+            return Err(crate::session::StartupLaunchCancelled.into());
+        }
         let spawn = |spec| TerminalSession::spawn_internal(spec, cols, rows, instance_id);
         let result = spawn(spec.clone());
         spec.task_launch_token = None;
@@ -3446,7 +3463,13 @@ impl TerminalLaunch {
                 rx,
                 launch_error: None,
             }),
-            Err(e) if spec.literal_argv || !spec.allow_shell_fallback => Err(e),
+            Err(e)
+                if Self::is_startup_cancelled(&e)
+                    || spec.literal_argv
+                    || !spec.allow_shell_fallback =>
+            {
+                Err(e)
+            }
             Err(e) => {
                 // Capture the full error (incl. the OS code) for the dev console.
                 let launch_error = format!("{e:#}");
