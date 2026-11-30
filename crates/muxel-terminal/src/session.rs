@@ -1530,6 +1530,16 @@ pub struct TerminalSession {
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
     /// locally with no cwd set, so their relative paths stay unresolvable.
     cwd: Option<std::path::PathBuf>,
+    /// The repository of `cwd` on a known code host, read on first use: what
+    /// `#12` links to.
+    issue_repo: std::sync::OnceLock<crate::git_remote::IssueRepoLookup>,
+    /// Whether `Ctrl`/`Cmd` link-hover is currently active over this terminal
+    /// (used so a pending background issue-repo lookup only refreshes the hover
+    /// underline if the pointer is still holding the modifier over the grid).
+    hover_modifiers_active: AtomicBool,
+    /// Ensures at most one foreground waiter is spawned to refresh hover when
+    /// the session's background issue-repo lookup finishes.
+    issue_hover_wait_spawned: AtomicBool,
     /// The link span under a ctrl+hover, if any; the element paints an underline
     /// over it and shows a pointing-hand cursor (mirrors the `search` pattern).
     hovered_link: Mutex<Option<HoveredLink>>,
@@ -2211,6 +2221,9 @@ impl TerminalSession {
             paste_shell: spec.paste_shell,
             control_paste,
             cwd,
+            issue_repo: std::sync::OnceLock::new(),
+            hover_modifiers_active: AtomicBool::new(false),
+            issue_hover_wait_spawned: AtomicBool::new(false),
             hovered_link: Mutex::new(None),
             pointer_hit: Mutex::new(None),
             last_output: Mutex::new(Instant::now()),
@@ -3309,6 +3322,55 @@ impl TerminalSession {
     /// The local working directory the child was spawned in, if any.
     pub fn cwd(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
+    }
+
+    /// Start discovery once, on the background executor. Both successful and
+    /// absent results stay for the session's life; changed remotes take effect
+    /// in the next session.
+    pub fn load_issue_repo(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> &crate::git_remote::IssueRepoLookup {
+        self.issue_repo
+            .get_or_init(|| crate::git_remote::IssueRepoLookup::new(self.cwd.clone(), executor))
+    }
+
+    /// The completed repository lookup, without doing any filesystem work.
+    /// Pending lookups and remote panes have no issue source yet.
+    pub fn issue_repo(&self) -> Option<&crate::git_remote::IssueRepo> {
+        self.issue_repo.get()?.repo()
+    }
+
+    /// Where issue links in this session's output come from.
+    pub fn issue_sources(&self) -> Vec<crate::links::IssueSource<'_>> {
+        self.issue_repo()
+            .map(crate::links::IssueSource::Repo)
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn set_hover_modifiers_active(&self, active: bool) {
+        self.hover_modifiers_active.store(active, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hover_modifiers_active(&self) -> bool {
+        self.hover_modifiers_active.load(Ordering::Relaxed)
+    }
+
+    /// If a background issue-repo lookup is currently in flight and no hover
+    /// refresh waiter has been spawned yet, claim the one-shot waiter slot and
+    /// return the lookup handle.
+    pub(crate) fn take_pending_issue_repo_wait(
+        &self,
+    ) -> Option<crate::git_remote::IssueRepoLookup> {
+        let lookup = self.issue_repo.get()?;
+        if lookup.is_ready() {
+            return None;
+        }
+        self.issue_hover_wait_spawned
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(lookup.clone())
     }
 
     /// The ctrl-hovered link span, if any (painted as an underline).
@@ -8482,6 +8544,176 @@ mod tests {
             "the direct child should be the foreground process group"
         );
         session.kill();
+    }
+}
+
+#[cfg(test)]
+mod issue_hover_tests {
+    use super::{CommandSpec, TerminalSession};
+    use crate::element::LinkScope;
+    use gpui::{TestAppContext, point, px};
+
+    #[test]
+    fn ordinary_hover_never_starts_a_git_lookup() {
+        let cx = TestAppContext::single();
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+        .with_cwd(std::env::temp_dir().to_string_lossy());
+        let (session, _output) = TerminalSession::spawn(spec, 40, 12).unwrap();
+        session.process_probe_output(b"\x1b[2J\x1b[Hordinary #12");
+        assert!(
+            crate::element::link_at(
+                &session,
+                point(px(2.), px(2.)),
+                px(8.),
+                px(16.),
+                40,
+                12,
+                LinkScope::WithIssues,
+                &cx.background_executor
+            )
+            .is_none()
+        );
+        let started = session.issue_repo.get().is_some();
+        session.kill();
+        assert!(!started, "hovering an ordinary word reached Git discovery");
+    }
+
+    #[test]
+    fn issue_hover_uses_only_background_git_results() {
+        let cx = TestAppContext::single();
+        let root = std::env::temp_dir().join(format!("muxel-issue-hover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n url = https://github.com/acme/widgets.git\n",
+        )
+        .unwrap();
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+        .with_cwd(root.to_string_lossy());
+        let (session, _output) = TerminalSession::spawn(spec, 40, 12).unwrap();
+        session.process_probe_output(b"\x1b[2J\x1b[H#12 https://example.com");
+        let pending = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::WithIssues,
+            &cx.background_executor,
+        );
+        let was_pending = pending.is_none();
+        cx.run_until_parked();
+        let ready = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::WithIssues,
+            &cx.background_executor,
+        );
+        // Standard scope (middle-click / right-click) ignores `#12` while still
+        // matching ordinary URLs.
+        let standard_issue = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::Standard,
+            &cx.background_executor,
+        );
+        let standard_url = crate::element::link_at(
+            &session,
+            point(px(40.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::Standard,
+            &cx.background_executor,
+        );
+        session.kill();
+        // The owned PTY may still have its working directory open on Windows.
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            was_pending,
+            "issue hover read Git configuration synchronously"
+        );
+        assert_eq!(
+            ready.map(|link| link.url),
+            Some("https://github.com/acme/widgets/issues/12".into())
+        );
+        assert!(
+            standard_issue.is_none(),
+            "Standard link scope (middle/right click) must not match #12"
+        );
+        assert_eq!(
+            standard_url.map(|link| link.url),
+            Some("https://example.com".into())
+        );
+    }
+
+    #[test]
+    fn remote_pane_offers_no_issue_link() {
+        let cx = TestAppContext::single();
+        // Remote SSH panes spawn with no local `cwd` (`cwd: None`).
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _output) = TerminalSession::spawn(spec, 40, 12).unwrap();
+        assert!(session.cwd().is_none());
+        session.process_probe_output(b"\x1b[2J\x1b[H#12 acme/widgets#7");
+        let _ = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::WithIssues,
+            &cx.background_executor,
+        );
+        cx.run_until_parked();
+        let bare = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::WithIssues,
+            &cx.background_executor,
+        );
+        let qualified = crate::element::link_at(
+            &session,
+            point(px(48.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            LinkScope::WithIssues,
+            &cx.background_executor,
+        );
+        session.kill();
+        assert!(bare.is_none(), "remote pane must not link bare #12");
+        assert!(
+            qualified.is_none(),
+            "remote pane must not link owner/repo#7"
+        );
     }
 }
 

@@ -85,6 +85,8 @@ mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
+#[cfg(test)]
+mod issue_palette_tests;
 mod libraries_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
@@ -4056,7 +4058,7 @@ fn terminal_pane_element(
         .size_full()
         .child(terminal)
         .context_menu(move |mut menu, window, cx| {
-            if let Some(url) = view.read(cx).link_at_pointer() {
+            if let Some(url) = view.read(cx).link_at_pointer(cx) {
                 let foreground_url = url.clone();
                 menu = menu.item(
                     PopupMenuItem::new(t("Open link")).on_click(window.listener_for(
@@ -7338,6 +7340,11 @@ pub struct MuxelApp {
     /// Runtime-only click approvals; no connection waits for the human.
     control_approvals: muxel_core::control::ApprovalQueue<control_api::PreparedCreation>,
     control_approval_notified: Option<Uuid>,
+    /// The repository of each folder the palette has read an issue number
+    /// in, read once per folder (a terminal's session keeps its own).
+    issue_repos: HashMap<PathBuf, muxel_terminal::IssueRepoLookup>,
+    /// Only the current palette query waits to refresh its issue row.
+    issue_repo_refresh: Option<Task<()>>,
 }
 
 /// One content-search match (file + 0-based line + the matched line text).
@@ -7359,6 +7366,9 @@ enum SearchItem {
     CreateFile(PathBuf),
     /// Run an app command/action.
     RunCommand(PaletteCommand),
+    /// Open an issue or pull request page: `issue` as typed (`#12`), `url`
+    /// its page in the active session's repository.
+    OpenIssue { issue: String, url: String },
 }
 
 /// Active terminal-scrollback search: the searching pane's match lines (buffer
@@ -9751,6 +9761,8 @@ impl MuxelApp {
             control_turns: HashMap::new(),
             control_approvals: Default::default(),
             control_approval_notified: None,
+            issue_repos: HashMap::new(),
+            issue_repo_refresh: None,
         };
 
         // Flush any coalesced auto-title before shutdown. On Unix, muxel also
@@ -19409,10 +19421,34 @@ impl MuxelApp {
 
     /// Recompute the filtered palette results for `query`.
     fn update_search_results(&mut self, query: String, cx: &mut Context<Self>) {
+        self.issue_repo_refresh = None;
         self.search_query = query.clone();
         let q = query.trim().to_lowercase();
         let active_pid = self.workspace.active_project;
         let mut results: Vec<SearchItem> = Vec::new();
+
+        // `#12` or `owner/repo#12`: the issue's page, in the repository of the
+        // active session's folder, found as that session's links find it.
+        let (issue, issue_pending) = if muxel_terminal::is_issue_query(&query) {
+            let lookup = self.palette_repo(cx);
+            let pending = lookup.as_ref().is_some_and(|lookup| !lookup.is_ready());
+            let repo = lookup
+                .as_ref()
+                .and_then(muxel_terminal::IssueRepoLookup::repo);
+            let sources: Vec<_> = repo
+                .into_iter()
+                .map(muxel_terminal::IssueSource::Repo)
+                .collect();
+            (muxel_terminal::issue_query(&query, &sources), pending)
+        } else {
+            (None, false)
+        };
+        if let Some((issue, url)) = &issue {
+            results.push(SearchItem::OpenIssue {
+                issue: issue.clone(),
+                url: url.clone(),
+            });
+        }
 
         // Named instances (active project first), matched on custom name/title.
         let mut instances: Vec<(Uuid, String, bool)> = self
@@ -19454,6 +19490,8 @@ impl MuxelApp {
         // Offer to create a new file when the query looks like a path + matched none.
         if !q.is_empty()
             && !matched_file
+            && issue.is_none()
+            && !issue_pending
             && looks_like_path(&query)
             && let Some(root) = self.workspace.active().map(|p| p.root_path.clone())
         {
@@ -19463,6 +19501,59 @@ impl MuxelApp {
         self.search_results = results;
         self.search_selected = 0;
         cx.notify();
+    }
+
+    /// The repository the palette opens an issue number in: the active
+    /// terminal's, as its links use, else that of the active pane's folder or
+    /// the active project's, read once per folder. A remote project's folders
+    /// aren't on this machine, so it has none.
+    fn palette_repo(&mut self, cx: &mut Context<Self>) -> Option<muxel_terminal::IssueRepoLookup> {
+        let lookup = if let Some(view) = self
+            .active_instance
+            .and_then(|iid| self.terminals.get(&iid))
+        {
+            view.read(cx)
+                .session()
+                .load_issue_repo(cx.background_executor())
+                .clone()
+        } else {
+            let project = self.workspace.active()?;
+            if project.is_remote() {
+                return None;
+            }
+            let folder = self
+                .active_instance
+                .and_then(|iid| self.workspace.instance(iid))
+                .filter(|instance| instance.project_id == project.id)
+                .and_then(|instance| instance.working_directory())
+                .unwrap_or(&project.root_path)
+                .to_path_buf();
+            self.issue_repos
+                .entry(folder)
+                .or_insert_with_key(|folder| {
+                    muxel_terminal::IssueRepoLookup::new(
+                        Some(folder.clone()),
+                        cx.background_executor(),
+                    )
+                })
+                .clone()
+        };
+        if !lookup.is_ready() {
+            let completed = lookup.clone();
+            self.issue_repo_refresh = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                completed.wait().await;
+                let _ = this.update(cx, |this, cx| {
+                    // Detach this completing waiter before recomputing clears its handle.
+                    if let Some(task) = this.issue_repo_refresh.take() {
+                        task.detach();
+                    }
+                    if this.show_search_palette {
+                        this.update_search_results(this.search_query.clone(), cx);
+                    }
+                });
+            }));
+        }
+        Some(lookup)
     }
 
     fn move_search_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -19507,6 +19598,11 @@ impl MuxelApp {
                 }
             }
             SearchItem::RunCommand(cmd) => self.run_palette_command(cmd, window, cx),
+            // Opened as a link from the active pane, so it goes where that
+            // pane's links go: the built-in browser when it's on.
+            SearchItem::OpenIssue { url, .. } => {
+                self.open_link_from(&url, self.active_instance, OpenFocus::Focus, window, cx);
+            }
         }
         cx.notify();
     }
@@ -31504,6 +31600,7 @@ impl MuxelApp {
                 SearchItem::FocusInstance(_) => t("Projects & panes"),
                 SearchItem::RunCommand(_) => t("Commands"),
                 SearchItem::OpenFile(_) | SearchItem::CreateFile(_) => t("Files"),
+                SearchItem::OpenIssue { .. } => t("Issues"),
             };
             if last_section.as_ref() != Some(&section) {
                 last_section = Some(section.clone());
@@ -31537,6 +31634,9 @@ impl MuxelApp {
                 .into_any_element(),
                 SearchItem::RunCommand(_) => {
                     Icon::new(IconName::ChevronRight).small().into_any_element()
+                }
+                SearchItem::OpenIssue { .. } => {
+                    Icon::new(IconName::ExternalLink).small().into_any_element()
                 }
                 _ => Icon::new(IconName::File).small().into_any_element(),
             };
@@ -31578,6 +31678,10 @@ impl MuxelApp {
                 SearchItem::RunCommand(cmd) => {
                     (self.palette_command_label(*cmd), "command".to_string())
                 }
+                SearchItem::OpenIssue { issue, url } => (
+                    tf("Open issue {issue}", &[("issue", issue)]),
+                    url.trim_start_matches("https://").to_string(),
+                ),
             };
             let item_clone = item.clone();
             list = list.child(
