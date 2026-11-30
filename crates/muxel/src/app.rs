@@ -93,6 +93,10 @@ mod notification_feed_tests;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
+mod pending_input;
+mod pending_quit;
+#[cfg(all(test, windows))]
+mod pending_quit_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
@@ -699,6 +703,8 @@ struct LaunchTicket {
     reason: muxel_core::TerminalLaunchReason,
     since: Instant,
     startup: Option<muxel_core::control::StartupTurnOwner>,
+    /// Resolved in command preparation, before the PTY worker starts.
+    pending_startup: Option<bool>,
 }
 
 /// Whether a running launch still holds restore admission at `now`.
@@ -4251,30 +4257,7 @@ pub fn register_actions(cx: &mut App) {
             return;
         };
         if let Some(app) = weak.upgrade() {
-            app.update(cx, |this, cx| {
-                // Quit outright when there's nothing to confirm: the first-run
-                // screens (nothing running yet), or a second Cmd+Q while the
-                // confirm modal is already up — same as clicking its Quit button.
-                if this.show_terms || this.show_workspace_selector || this.show_quit_confirm {
-                    if this.show_quit_confirm {
-                        this.kill_checked_tmux_sessions();
-                    }
-                    this.confirm_quit = true;
-                    this.quit_after_closes(cx);
-                } else {
-                    this.quit_kill_tmux_local = false;
-                    this.quit_kill_tmux_remote = false;
-                    this.show_quit_confirm = true;
-                    // The confirmation renders in the main window, which may be
-                    // minimized (to the tray, say) or behind a pop-out when this
-                    // comes from the menu bar or a pop-out's Cmd+Q — raise it so
-                    // the question is actually seen.
-                    if let Some(main) = this.main_window {
-                        let _ = main.update(cx, |_, window, _| window.activate_window());
-                    }
-                    cx.notify();
-                }
-            });
+            app.update(cx, |this, cx| this.request_quit(cx));
         }
     });
     // The macOS app menu's Hide / Hide Others / Show All (see `install_app_menu`).
@@ -7210,6 +7193,7 @@ pub struct MuxelApp {
     pending_browser_redock: Vec<(Uuid, String, crate::browser::NewWindowQueues, RedockAnchor)>,
     /// Whether the "Quit?" confirmation modal is shown (close was intercepted).
     show_quit_confirm: bool,
+    pending_inputs: pending_input::PendingInputs,
     /// Quit dialog: also kill muxel's LOCAL tmux sessions (off by default;
     /// reset each time the dialog opens).
     quit_kill_tmux_local: bool,
@@ -7228,7 +7212,7 @@ pub struct MuxelApp {
     /// Speech-to-text dictation state (idle / recording / transcribing / error).
     stt_state: SttState,
     /// The in-flight microphone capture, held while `stt_state == Recording`.
-    stt_recording: Option<crate::stt::Recording>,
+    stt_recording: Option<(crate::stt::Recording, pending_input::PendingInput)>,
     /// True while a push-to-hold dictation is active (started on the hold chord's
     /// key-down, stopped on the next key-up).
     stt_hold: bool,
@@ -9633,6 +9617,7 @@ impl MuxelApp {
             pending_editor_redock: Vec::new(),
             pending_browser_redock: Vec::new(),
             show_quit_confirm: false,
+            pending_inputs: Default::default(),
             quit_kill_tmux_local: false,
             quit_kill_tmux_remote: false,
             show_keys: false,
@@ -9771,6 +9756,8 @@ impl MuxelApp {
         // Flush any coalesced auto-title before shutdown. On Unix, muxel also
         // hands tmux's exit policy back so it exits with its last session.
         cx.on_app_quit(|this, cx| {
+            this.interrupt_pending_input(cx);
+            let replies = this.pending_inputs.take_reply_writes();
             this.finalize_all_closes(cx);
             this.persist();
             this.close_departure = None;
@@ -9781,10 +9768,16 @@ impl MuxelApp {
             if cfg!(unix) {
                 integrations::restore_tmux_exit_empty();
             }
+            let replies = cx.background_executor().spawn(async move {
+                for written in replies {
+                    let _ = written.recv().await;
+                }
+            });
             async move {
                 for kill in kills {
                     kill.await;
                 }
+                replies.await;
             }
         })
         .detach();
@@ -11256,6 +11249,7 @@ impl MuxelApp {
                 reason,
                 since: Instant::now(),
                 startup,
+                pending_startup: None,
             },
         );
         self.reset_terminal_runtime(instance_id);
@@ -11362,6 +11356,7 @@ impl MuxelApp {
                         reason,
                         since: Instant::now(),
                         startup: None,
+                        pending_startup: None,
                     },
                 );
                 token
@@ -11509,7 +11504,6 @@ impl MuxelApp {
         // Owner discovery retains a ticket without owning the first task. Claim
         // it only after preparation succeeds, without re-reserving the launch.
         self.claim_reserved_control_startup(instance_id, token);
-        let started = self.terminal_launching.get(&instance_id)?.since;
         let (spec, task_launch_hash) = match self.command_for(instance_id, resume_cwd) {
             Ok(spec) => spec,
             Err(error) => {
@@ -11517,6 +11511,9 @@ impl MuxelApp {
                 return None;
             }
         };
+        let ticket = self.terminal_launching.get_mut(&instance_id)?;
+        ticket.pending_startup = Some(spec.startup_input.is_some() || spec.auto_mode_presses > 0);
+        let started = ticket.since;
         let program = spec.program.clone();
         let cwd = spec.cwd.clone().unwrap_or_default();
         let meta = TerminalSpawnMeta {
@@ -11707,6 +11704,11 @@ impl MuxelApp {
                 return;
             }
         };
+        if self.pending_inputs.departing() {
+            // Startup is armed by the view constructor. A PTY already
+            // launching at confirmation must carry the interrupt into it.
+            launch.interrupt_pending_input();
+        }
         muxel_terminal::startup_event(instance_id, &program, "pty-spawn", started.elapsed(), 0);
         self.failed_launches.remove(&instance_id);
         let task_launch_hash = if let Some(error) = launch.launch_error().map(str::to_string) {
@@ -11757,6 +11759,7 @@ impl MuxelApp {
         if self.remote_host_for_instance(instance_id).is_some() {
             let origin = Arc::downgrade(view.read(cx).session());
             let app = cx.weak_entity();
+            let inputs = self.pending_inputs.clone();
             let handler: muxel_terminal::LocalPasteHandler = Arc::new(move |paste, cx: &App| {
                 let Some(session) = origin.upgrade() else {
                     return;
@@ -11767,21 +11770,24 @@ impl MuxelApp {
                 if !session.accepts_input_epoch(input_epoch) {
                     return;
                 }
+                let Ok(pending) =
+                    inputs.begin(pending_input::PendingKind::Upload, Some(instance_id))
+                else {
+                    return;
+                };
                 let app = app.clone();
-                let origin = origin.clone();
+                let admission = TerminalInputAdmission {
+                    iid: instance_id,
+                    session: origin.clone(),
+                    epoch: input_epoch,
+                };
                 cx.spawn(async move |cx| {
                     let _ = app.update(cx, |this, cx| {
-                        let Some(origin) = origin.upgrade() else {
-                            return;
-                        };
-                        if !this
-                            .paste_session(instance_id, cx)
-                            .is_some_and(|current| Arc::ptr_eq(&current, &origin))
-                            || !origin.accepts_input_epoch(input_epoch)
+                        if pending.interrupted() || this.admitted_terminal(&admission, cx).is_none()
                         {
                             return;
                         }
-                        this.paste_into_remote(instance_id, paste, &origin, input_epoch, cx);
+                        this.paste_into_remote(paste, admission, pending, cx);
                     });
                 })
                 .detach();
@@ -11869,22 +11875,14 @@ impl MuxelApp {
     /// pasted.
     fn paste_into_remote(
         &mut self,
-        iid: Uuid,
         paste: muxel_terminal::LocalPaste,
-        origin: &Arc<TerminalSession>,
-        input_epoch: u64,
+        admission: TerminalInputAdmission,
+        pending: pending_input::PendingInput,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .paste_session(iid, cx)
-            .is_some_and(|current| Arc::ptr_eq(&current, origin))
-            || !origin.accepts_input_epoch(input_epoch)
-        {
-            return;
-        }
         let Some(loc) = self
             .workspace
-            .instance(iid)
+            .instance(admission.iid)
             .and_then(|i| self.repo_loc(i.project_id))
         else {
             return;
@@ -11892,19 +11890,25 @@ impl MuxelApp {
         let integrations::RepoLoc::Remote(_) = &loc else {
             return;
         };
-        let session = Arc::downgrade(origin);
         let unique = format!(
             "{}-{}",
             chrono::Local::now().format("%Y%m%d-%H%M%S"),
             &Uuid::new_v4().simple().to_string()[..6]
         );
         cx.spawn(async move |this, cx| {
+            let upload = pending.clone();
             let (paths, mut failed) = cx
                 .background_executor()
                 .spawn(async move {
+                    if upload.interrupted() {
+                        return (Vec::new(), Vec::new());
+                    }
                     let (files, mut failed) = crate::remote_paste::paste_files(paste, &unique);
                     let mut paths = Vec::new();
                     for file in files {
+                        if upload.interrupted() {
+                            break;
+                        }
                         match integrations::upload_paste(&loc, &file.name, &file.bytes) {
                             Ok(path) => paths.push(path),
                             Err(e) => failed.push(format!("{}: {e:#}", file.name)),
@@ -11914,16 +11918,12 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(session) = session.upgrade() else {
-                    return;
-                };
-                if !this
-                    .paste_session(iid, cx)
-                    .is_some_and(|current| Arc::ptr_eq(&current, &session))
-                    || !session.accepts_input_epoch(input_epoch)
-                {
+                if pending.interrupted() {
                     return;
                 }
+                let Some(session) = this.admitted_terminal(&admission, cx) else {
+                    return;
+                };
                 let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
                 if let Err(error) = session.paste_path_strings(&paths) {
                     failed.push(path_paste_error(error).to_string());
@@ -16013,6 +16013,9 @@ impl MuxelApp {
     /// the agent's deliberate "I need you" signal (e.g. Claude on a permission
     /// prompt), so it's precise — no guessing from idle time.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_quit_confirm {
+            cx.notify();
+        }
         self.expire_closes(Instant::now(), cx);
         self.observe_running_loops(cx);
         if self.check_pane_memory_kills() {
@@ -16970,7 +16973,7 @@ impl MuxelApp {
     /// resume a stalled-but-unfinished agent, or stand down when it's clearly
     /// getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
-        if self.auto.is_empty() {
+        if self.auto.is_empty() || self.pending_inputs.departing() {
             return;
         }
         // Snapshot (activity, screen) for the armed panes first, so the mutable
@@ -25508,6 +25511,9 @@ impl MuxelApp {
     /// recording — the words may be the wake phrase, whose whole job is to bring
     /// dead panes back, not to be typed into one.
     fn start_recording(&mut self, cx: &mut Context<Self>) {
+        if self.pending_inputs.departing() {
+            return;
+        }
         if !self.has_dictation_target() && !self.settings.stt_wake_command {
             self.stt_state = SttState::Error {
                 message: t("Focus an agent pane first").to_string(),
@@ -25516,9 +25522,15 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        let Ok(pending) = self
+            .pending_inputs
+            .begin(pending_input::PendingKind::Dictation, None)
+        else {
+            return;
+        };
         match crate::stt::start_capture() {
             Ok(rec) => {
-                self.stt_recording = Some(rec);
+                self.stt_recording = Some((rec, pending));
                 self.stt_state = SttState::Recording;
             }
             Err(e) => self.stt_state = SttState::error(&e),
@@ -25529,7 +25541,7 @@ impl MuxelApp {
     /// Stop capture, transcribe off the UI thread (local whisper.cpp or the
     /// provider), then paste the transcript into the focused pane.
     fn stop_and_transcribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rec) = self.stt_recording.take() else {
+        let Some((rec, pending)) = self.stt_recording.take() else {
             self.stt_state = SttState::Idle;
             cx.notify();
             return;
@@ -25564,10 +25576,14 @@ impl MuxelApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+            let transcribing = pending.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let (samples, rate, channels) = rec.stop()?;
+                    if transcribing.interrupted() {
+                        anyhow::bail!("dictation interrupted");
+                    }
                     let audio = muxel_core::stt::resample_to_16k_mono(&samples, rate, channels);
                     if audio.len() < (muxel_core::stt::WHISPER_RATE / 5) as usize {
                         anyhow::bail!("no speech captured");
@@ -25580,6 +25596,9 @@ impl MuxelApp {
                             let dir =
                                 models_dir.ok_or_else(|| anyhow::anyhow!("no data directory"))?;
                             let path = crate::stt::ensure_model(&model, &dir)?;
+                            if transcribing.interrupted() {
+                                anyhow::bail!("dictation interrupted");
+                            }
                             crate::stt::transcribe_local(&audio, &path, &language)
                         }
                         muxel_core::SttEngine::Provider => {
@@ -25587,6 +25606,9 @@ impl MuxelApp {
                                 anyhow::bail!("set a provider API key in Settings → Dictation");
                             }
                             let wav = muxel_core::stt::encode_wav_16k_mono(&audio);
+                            if transcribing.interrupted() {
+                                anyhow::bail!("dictation interrupted");
+                            }
                             crate::stt::transcribe_provider(
                                 &wav,
                                 &provider_url,
@@ -25599,6 +25621,9 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if pending.interrupted() {
+                    return;
+                }
                 match result {
                     Ok(text) if !text.is_empty() => {
                         this.stt_state = SttState::Idle;
@@ -26145,6 +26170,12 @@ impl MuxelApp {
         if targets.is_empty() {
             return; // nothing in this workspace has a process to wake
         }
+        let Ok(pending) = self
+            .pending_inputs
+            .begin(pending_input::PendingKind::WakeSweep, None)
+        else {
+            return;
+        };
 
         let home_pid = self.workspace.active_project;
         let home_iid = self.active_instance;
@@ -26154,6 +26185,9 @@ impl MuxelApp {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let mut relaunched = 0usize;
             for (pid, iid, admission) in targets {
+                if pending.interrupted() {
+                    break;
+                }
                 let Ok(was_dead) = this.update_in(cx, |this, window, cx| {
                     if this.current_workspace != workspace
                         || !this.launch_permitted(iid, muxel_core::TerminalLaunchReason::Wake)
@@ -26183,7 +26217,7 @@ impl MuxelApp {
 
             let _ = this.update_in(cx, |this, window, cx| {
                 this.waking = false;
-                if this.current_workspace != workspace {
+                if pending.interrupted() || this.current_workspace != workspace {
                     return;
                 }
                 // Back to the pane the user was on when they spoke.
@@ -26725,8 +26759,18 @@ impl MuxelApp {
                 }
             }
             muxel_tray::TrayAction::Quit => {
-                self.confirm_quit = true;
-                self.quit_after_closes(cx);
+                if self.confirm_quit {
+                    return;
+                }
+                if self.show_quit_confirm {
+                    window.activate_window();
+                } else if self.quit_pending_input_rows(cx).is_empty() {
+                    self.confirm_quit = true;
+                    self.quit_after_closes(cx);
+                } else {
+                    self.open_quit_dialog(cx);
+                    window.activate_window();
+                }
             }
         }
     }
@@ -34619,6 +34663,8 @@ impl MuxelApp {
     }
 
     fn render_quit_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let heading = t("Quit muxel?");
+        let description = t("Running terminals will be closed.");
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
@@ -34640,13 +34686,21 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .child(div().text_lg().font_semibold().child(t("Quit muxel?")))
                     .child(
                         div()
+                            .debug_selector(|| heading.to_string())
+                            .text_lg()
+                            .font_semibold()
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| description.to_string())
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t("Running terminals will be closed.")),
+                            .child(description),
                     )
+                    .children(self.render_quit_pending_input(cx))
                     // tmux-backed panes survive a quit by design; offer cleanup
                     // per scope (local vs remote sessions).
                     .children({
@@ -34712,14 +34766,65 @@ impl MuxelApp {
                                     .danger()
                                     .label(t("Quit"))
                                     .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.kill_checked_tmux_sessions();
-                                        this.confirm_quit = true;
-                                        this.quit_after_closes(cx);
+                                        this.confirm_quit_dialog(cx);
                                     })),
                             ),
                     ),
             )
             .into_any_element()
+    }
+
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.show_quit_confirm {
+            self.confirm_quit_dialog(cx);
+        } else if self.show_terms || self.show_workspace_selector {
+            self.confirm_quit = true;
+            self.quit_after_closes(cx);
+        } else {
+            self.open_quit_dialog(cx);
+            // The confirmation is drawn in the main window even when the user
+            // asks from the tray, menu bar, or a pop-out.
+            if let Some(main) = self.main_window {
+                let _ = main.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+    }
+
+    fn open_quit_dialog(&mut self, cx: &mut Context<Self>) {
+        self.quit_kill_tmux_local = false;
+        self.quit_kill_tmux_remote = false;
+        self.show_quit_confirm = true;
+        cx.notify();
+    }
+
+    fn confirm_quit_dialog(&mut self, cx: &mut Context<Self>) {
+        self.interrupt_pending_input(cx);
+        self.kill_checked_tmux_sessions();
+        self.confirm_quit = true;
+        self.quit_after_closes(cx);
+    }
+
+    fn render_quit_pending_input(&self, cx: &App) -> Option<impl IntoElement> {
+        let rows = self.quit_pending_input_rows(cx);
+        (!rows.is_empty()).then(|| {
+            div()
+                .debug_selector(|| "quit-pending-input".to_string())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_sm()
+                .child(t("Quitting will interrupt this input."))
+                .child(
+                    div()
+                        .id("quit-pending-input")
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .children(
+                            rows.into_iter()
+                                .map(|row| div().debug_selector(|| row.clone()).child(row)),
+                        ),
+                )
+        })
     }
 
     /// The floating terminal-search bar (shown while `term_search` is Some).
@@ -36456,6 +36561,7 @@ mod restore_wave_policy_tests {
                         reason: muxel_core::TerminalLaunchReason::Restore,
                         since,
                         startup: None,
+                        pending_startup: None,
                     },
                 )
             })
@@ -36474,6 +36580,7 @@ mod restore_wave_policy_tests {
                 reason: muxel_core::TerminalLaunchReason::NewPane,
                 since: Instant::now(),
                 startup: old.claim(),
+                pending_startup: None,
             },
         )]);
         let command = tickets[&iid].startup.clone();
@@ -36489,6 +36596,7 @@ mod restore_wave_policy_tests {
                 reason: muxel_core::TerminalLaunchReason::NewPane,
                 since: Instant::now(),
                 startup: current.claim(),
+                pending_startup: None,
             },
         );
         assert!(!release_launch_token(&mut tickets, iid, 1));
@@ -36826,6 +36934,7 @@ mod restore_wave_policy_tests {
                 reason: muxel_core::TerminalLaunchReason::Restore,
                 since: deadline,
                 startup: None,
+                pending_startup: None,
             },
         );
         assert!(!launch_token_current(&launching, a, 7));

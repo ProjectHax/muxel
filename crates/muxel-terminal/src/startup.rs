@@ -1,6 +1,60 @@
 //! Guards for a startup turn. PTY silence is not an application's input-ready signal.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+
+const IDLE: u8 = 0;
+const PENDING: u8 = 1;
+const INTERRUPTED: u8 = 2;
+
+/// A launch can be interrupted before its view arms startup automation.
+#[derive(Default)]
+pub(crate) struct InputState(AtomicU8);
+
+impl InputState {
+    pub(crate) fn begin(self: &Arc<Self>) -> PendingInput {
+        let _ = self
+            .0
+            .compare_exchange(IDLE, PENDING, Ordering::AcqRel, Ordering::Acquire);
+        PendingInput {
+            state: self.clone(),
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) == PENDING
+    }
+
+    pub(crate) fn interrupt(&self) {
+        self.0.store(INTERRUPTED, Ordering::Release);
+    }
+}
+
+/// Owned by the automation while it can still write.
+pub(crate) struct PendingInput {
+    state: Arc<InputState>,
+}
+
+impl PendingInput {
+    pub(crate) fn interrupted(&self) -> bool {
+        self.state.0.load(Ordering::Acquire) == INTERRUPTED
+    }
+}
+
+impl Drop for PendingInput {
+    fn drop(&mut self) {
+        let _ = self
+            .state
+            .0
+            .compare_exchange(PENDING, IDLE, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
@@ -28,6 +82,10 @@ pub(crate) struct Acceptance {
 }
 
 impl Acceptance {
+    pub(crate) fn can_retry(&self) -> bool {
+        !self.considered_retry
+    }
+
     /// A positive provider receipt wins. Missing evidence never becomes success,
     /// and the one retry requires a provider-specific retained-editor proof.
     pub(crate) fn observe(
@@ -59,6 +117,7 @@ pub(crate) struct Guard {
     stopped: Option<Stop>,
     control_turn: Option<muxel_core::control::StartupTurnOwner>,
     launch: Option<uuid::Uuid>,
+    pending_input: Option<PendingInput>,
 }
 
 impl Guard {
@@ -70,7 +129,17 @@ impl Guard {
             stopped: None,
             control_turn: None,
             launch: None,
+            pending_input: None,
         }
+    }
+
+    pub(crate) fn with_pending_input(mut self, pending: PendingInput) -> Self {
+        self.pending_input = Some(pending);
+        self
+    }
+
+    pub(crate) fn input_finished(&mut self) {
+        self.pending_input = None;
     }
 
     pub(crate) fn with_control_turn(
@@ -147,9 +216,13 @@ impl Guard {
             return Err(reason);
         }
         let reason = if self
-            .control_turn
+            .pending_input
             .as_ref()
-            .is_some_and(|owner| !owner.is_pending())
+            .is_some_and(|pending| pending.interrupted())
+            || self
+                .control_turn
+                .as_ref()
+                .is_some_and(|owner| !owner.is_pending())
             || revision != self.expected_revision
         {
             Some(Stop::Interrupted)

@@ -21,8 +21,8 @@ use std::{
     io,
     process::Output,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -149,6 +149,8 @@ pub enum ControlWriteError {
     InvalidInput(String),
     /// The terminal's PTY writer is gone.
     Closed(String),
+    /// Departure stopped this write before the worker started it.
+    Departing,
     /// The agent's tmux pane couldn't be found, or has gone. Nothing was typed.
     Unresolved(String),
     /// A pane mode (such as copy mode) is open. Nothing was typed.
@@ -175,6 +177,7 @@ impl std::fmt::Display for ControlWriteError {
         match self {
             Self::InvalidInput(why) => write!(f, "{why}"),
             Self::Closed(why) => write!(f, "the terminal's input is closed ({why})"),
+            Self::Departing => write!(f, "muxel is quitting or restarting; nothing was typed"),
             Self::Unresolved(why) => write!(f, "{why}"),
             Self::InMode(why) => write!(f, "{why}"),
             Self::Refused(why) => write!(f, "tmux refused it ({why}), so nothing was typed"),
@@ -191,18 +194,15 @@ type Delivered = Result<(), ControlWriteError>;
 
 /// A ctl write, done at once for a terminal muxel writes to itself, or queued
 /// on its tmux route. Await [`Self::finish`] before the next write that depends
-/// on it: a queued submit records its facts there.
-#[must_use = "a queued ctl write reports, and a submit records, only when finished"]
+/// on its outcome.
+#[must_use = "await finish to learn whether the write was delivered"]
 pub struct ControlWrite(WriteState);
 
 impl std::fmt::Debug for ControlWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             WriteState::Done(result) => f.debug_tuple("Done").field(result).finish(),
-            WriteState::Queued { submit, .. } => f
-                .debug_struct("Queued")
-                .field("submit", &submit.is_some())
-                .finish(),
+            WriteState::Queued { .. } => f.write_str("Queued"),
         }
     }
 }
@@ -211,9 +211,51 @@ enum WriteState {
     Done(Delivered),
     Queued {
         delivered: async_channel::Receiver<Delivered>,
-        /// A submit's terminal, input time and whether it follows a prompt.
-        submit: Option<(Arc<crate::TerminalSession>, SystemTime, bool)>,
+        progress: QueuedWriteProgress,
     },
+}
+
+/// What the ordered tmux worker can still do with a queued write.
+#[derive(Clone, Default)]
+pub struct QueuedWriteProgress(Arc<Mutex<WriteProgress>>);
+
+#[derive(Default)]
+enum WriteProgress {
+    #[default]
+    Queued,
+    Started,
+    Finished(Delivered),
+}
+
+impl QueuedWriteProgress {
+    /// Cancel an unstarted write and report its refusal, or report an
+    /// existing outcome. Returns `None` while a started write is unresolved.
+    pub fn departure_result(&self) -> Option<Result<(), ControlWriteError>> {
+        let mut progress = self.0.lock();
+        match &*progress {
+            WriteProgress::Started => None,
+            WriteProgress::Finished(result) => Some(result.clone()),
+            WriteProgress::Queued => {
+                *progress = WriteProgress::Finished(Err(ControlWriteError::Departing));
+                Some(Err(ControlWriteError::Departing))
+            }
+        }
+    }
+
+    fn start(&self, departure: &AtomicU64, generation: u64) -> bool {
+        let mut progress = self.0.lock();
+        if !matches!(*progress, WriteProgress::Queued)
+            || departure.load(Ordering::Acquire) != generation
+        {
+            return false;
+        }
+        *progress = WriteProgress::Started;
+        true
+    }
+
+    fn finish(&self, result: Delivered) {
+        *self.0.lock() = WriteProgress::Finished(result);
+    }
 }
 
 impl ControlWrite {
@@ -221,11 +263,14 @@ impl ControlWrite {
         Self(WriteState::Done(result))
     }
 
-    pub(crate) fn queued(
+    fn queued(
         delivered: async_channel::Receiver<Delivered>,
-        submit: Option<(Arc<crate::TerminalSession>, SystemTime, bool)>,
+        progress: QueuedWriteProgress,
     ) -> Self {
-        Self(WriteState::Queued { delivered, submit })
+        Self(WriteState::Queued {
+            delivered,
+            progress,
+        })
     }
 
     /// Whether this write went to tmux rather than to the PTY.
@@ -241,24 +286,25 @@ impl ControlWrite {
         }
     }
 
+    /// A handle that can distinguish an unstarted, running or finished write
+    /// when a departure interrupts the operation awaiting it.
+    pub fn queued_progress(&self) -> Option<QueuedWriteProgress> {
+        match &self.0 {
+            WriteState::Queued { progress, .. } => Some(progress.clone()),
+            WriteState::Done(_) => None,
+        }
+    }
+
     /// The write's outcome. A direct write is already done; a queued one waits
     /// for tmux to answer.
     pub async fn finish(self) -> Delivered {
         match self.0 {
             WriteState::Done(result) => result,
-            WriteState::Queued { delivered, submit } => {
-                let result = delivered.recv().await.unwrap_or_else(|_| {
-                    Err(ControlWriteError::Unknown(
-                        "the terminal closed before tmux answered".into(),
-                    ))
-                });
-                if result.is_ok()
-                    && let Some((session, at, prompt)) = submit
-                {
-                    session.commit_submission(at, prompt);
-                }
-                result
-            }
+            WriteState::Queued { delivered, .. } => delivered.recv().await.unwrap_or_else(|_| {
+                Err(ControlWriteError::Unknown(
+                    "the terminal closed before tmux answered".into(),
+                ))
+            }),
         }
     }
 }
@@ -279,9 +325,39 @@ struct Shared {
     /// The terminal's close hold. A job admitted in an epoch the hold has
     /// since ended is never delivered.
     gate: Arc<crate::session::InputGate>,
+    pending: AtomicUsize,
+    untracked: AtomicUsize,
+    /// The low bit holds admission closed. Jobs also carry the generation so
+    /// reopening after an aborted departure cannot revive cancelled jobs.
+    departure: AtomicU64,
 }
 
-struct Job(ControlInput, u64, async_channel::Sender<Delivered>);
+/// The submitting terminal, admission time and whether this follows a prompt.
+type Submission = (Weak<crate::TerminalSession>, SystemTime, bool);
+
+struct PendingWrite {
+    shared: Arc<Shared>,
+    untracked: bool,
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        if self.untracked {
+            self.shared.untracked.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Job {
+    input: ControlInput,
+    epoch: u64,
+    departure: u64,
+    done: async_channel::Sender<Delivered>,
+    submit: Option<Submission>,
+    pending: PendingWrite,
+    progress: QueuedWriteProgress,
+}
 
 /// A terminal's tmux route and its ordered input worker. ctl writes to one
 /// terminal run one at a time, in the order they were made.
@@ -300,6 +376,9 @@ impl TmuxInput {
                 backoff: Mutex::new(PinBackoff::default()),
                 closed: AtomicBool::new(false),
                 gate,
+                pending: AtomicUsize::new(0),
+                untracked: AtomicUsize::new(0),
+                departure: AtomicU64::new(0),
             }),
             worker: Mutex::new(None),
         }
@@ -314,20 +393,56 @@ impl TmuxInput {
         self.route.task_target.as_ref()
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        self.shared.pending.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn untracked_pending(&self) -> usize {
+        self.shared.untracked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn interrupt(&self) {
+        self.shared.departure.fetch_or(1, Ordering::AcqRel);
+    }
+
     /// Queue `input`, admitted in input `epoch`, for the agent's pane, which
     /// the first write looks up.
     pub(crate) fn deliver(
         &self,
         input: ControlInput,
         epoch: u64,
-    ) -> async_channel::Receiver<Delivered> {
-        let (tx, rx) = async_channel::bounded(1);
-        if let Err(Job(_, _, tx)) = self.send(Job(input, epoch, tx)) {
-            let _ = tx.try_send(Err(ControlWriteError::Refused(
-                "muxel couldn't start its tmux input worker".into(),
-            )));
+        submit: Option<Submission>,
+        tracked: bool,
+    ) -> Result<ControlWrite, ControlWriteError> {
+        let departure = self.shared.departure.load(Ordering::Acquire);
+        if departure & 1 != 0 {
+            return Err(ControlWriteError::Departing);
         }
-        rx
+        let (tx, rx) = async_channel::bounded(1);
+        self.shared.pending.fetch_add(1, Ordering::AcqRel);
+        if !tracked {
+            self.shared.untracked.fetch_add(1, Ordering::AcqRel);
+        }
+        let progress = QueuedWriteProgress::default();
+        let job = Job {
+            input,
+            epoch,
+            departure,
+            done: tx,
+            submit,
+            pending: PendingWrite {
+                shared: self.shared.clone(),
+                untracked: !tracked,
+            },
+            progress: progress.clone(),
+        };
+        if let Err(job) = self.send(job) {
+            drop(job);
+            return Err(ControlWriteError::Refused(
+                "muxel couldn't start its tmux input worker".into(),
+            ));
+        }
+        Ok(ControlWrite::queued(rx, progress))
     }
 
     fn send(&self, job: Job) -> Result<(), Job> {
@@ -361,8 +476,19 @@ impl Drop for TmuxInput {
 }
 
 fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Job>) {
-    while let Ok(Job(input, epoch, done)) = jobs.recv() {
-        let result = if shared.closed.load(Ordering::Acquire) {
+    while let Ok(Job {
+        input,
+        epoch,
+        departure,
+        done,
+        submit,
+        pending,
+        progress,
+    }) = jobs.recv()
+    {
+        let result = if !progress.start(&shared.departure, departure) {
+            Err(ControlWriteError::Departing)
+        } else if shared.closed.load(Ordering::Acquire) {
             Err(ControlWriteError::Refused("the terminal closed".into()))
         } else if !shared.gate.accepts(epoch) {
             // As a held PTY write fails: the pane closed, or was closed and
@@ -372,6 +498,14 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Job>) {
             pinned_pane(route, shared, Instant::now())
                 .and_then(|pane| deliver(&route.run, &pane.id, &input, pane.atomic_mode_guard))
         };
+        if result.is_ok()
+            && let Some((session, at, prompt)) = submit
+            && let Some(session) = session.upgrade()
+        {
+            session.commit_submission(at, prompt);
+        }
+        progress.finish(result.clone());
+        drop(pending);
         let _ = done.try_send(result);
     }
 }
@@ -508,6 +642,7 @@ fn partial(error: ControlWriteError) -> ControlWriteError {
         ControlWriteError::Closed(why)
         | ControlWriteError::Partial(why)
         | ControlWriteError::InvalidInput(why) => why,
+        ControlWriteError::Departing => error.to_string(),
     })
 }
 
@@ -611,6 +746,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
         },
         time::{Duration, Instant},
     };
@@ -684,7 +820,7 @@ mod tests {
     }
 
     fn deliver(input: &TmuxInput, write: ControlInput) -> Result<(), ControlWriteError> {
-        input.deliver(write, 0).recv_blocking().unwrap()
+        finish(input.deliver(write, 0, None, false)?)
     }
 
     /// Drive a write to its end, as the app's foreground task awaits it.
@@ -1072,6 +1208,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_tmux_submit_stays_pending_after_its_reply_is_dropped() {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let route = TmuxInputRoute::new("muxel_p_1", true, move |args, _| {
+            Ok(match admitted_args(args)[0].as_str() {
+                "list-panes" => output(0, AGENT_PANES, ""),
+                "send-keys" => {
+                    started.send(()).unwrap();
+                    released.lock().recv().unwrap();
+                    output(0, "", "")
+                }
+                _ => output(0, "", ""),
+            })
+        });
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) =
+            TerminalSession::spawn(spec.with_tmux_input(route), 80, 24).expect("spawn PTY");
+        let write = session.control_write(ControlInput::Submit);
+        start.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(session.pending_tmux_input());
+        drop(write);
+        session.interrupt_pending_input();
+        assert!(session.pending_tmux_input());
+        assert!(!session.has_submitted_turn());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while session.pending_tmux_input() {
+            assert!(Instant::now() < deadline, "the tmux write never settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.has_submitted_turn());
+        session.kill();
+    }
+
+    #[test]
+    fn departure_finishes_the_in_flight_tmux_write_and_refuses_the_two_behind_it() {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_in_worker = writes.clone();
+        let route = TmuxInputRoute::new("muxel_p_1", true, move |args, _| {
+            Ok(match admitted_args(args)[0].as_str() {
+                "list-panes" => output(0, AGENT_PANES, ""),
+                "send-keys" => {
+                    if writes_in_worker.fetch_add(1, Ordering::AcqRel) == 0 {
+                        started.send(()).unwrap();
+                        released.lock().recv().unwrap();
+                    }
+                    output(0, "", "")
+                }
+                _ => output(0, "", ""),
+            })
+        });
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) =
+            TerminalSession::spawn(spec.with_tmux_input(route), 80, 24).expect("spawn PTY");
+        let first = session.control_write(ControlInput::Submit);
+        let in_flight = first.queued_progress().unwrap();
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = session.control_write_tracked(ControlInput::SubmitKey);
+        let third = session.control_write(ControlInput::SubmitKey);
+        assert_eq!(session.untracked_tmux_input_count(), 2);
+
+        session.interrupt_pending_input();
+        assert_eq!(in_flight.departure_result(), None);
+        assert_eq!(
+            second.queued_progress().unwrap().departure_result(),
+            Some(Err(ControlWriteError::Departing)),
+        );
+        let refused = session.control_write(ControlInput::Submit);
+        assert_eq!(refused.ready(), Some(Err(ControlWriteError::Departing)));
+
+        release.send(()).unwrap();
+        assert_eq!(finish(first), Ok(()));
+        assert_eq!(in_flight.departure_result(), Some(Ok(())));
+        assert!(session.has_submitted_turn());
+        assert_eq!(finish(second), Err(ControlWriteError::Departing));
+        assert_eq!(finish(third), Err(ControlWriteError::Departing));
+        assert_eq!(writes.load(Ordering::Acquire), 1);
+        assert_eq!(session.untracked_tmux_input_count(), 0);
+        session.kill();
+    }
+
     /// Held for closing, a tmux client's pane takes no ctl input, and a write
     /// queued before the hold stays dead after Undo, as a PTY write does.
     #[test]
@@ -1302,6 +1532,9 @@ mod tests {
             backoff: Mutex::new(PinBackoff::default()),
             closed: AtomicBool::new(false),
             gate: Arc::default(),
+            pending: AtomicUsize::new(0),
+            untracked: AtomicUsize::new(0),
+            departure: Default::default(),
         };
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);

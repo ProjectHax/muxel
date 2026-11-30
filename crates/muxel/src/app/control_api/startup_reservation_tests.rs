@@ -21,6 +21,7 @@ fn retained_tmux_reservation_claims_the_first_task_once_for_its_generation() {
                     reason: TerminalLaunchReason::NewPane,
                     since: Instant::now(),
                     startup: None,
+                    pending_startup: None,
                 },
             );
             app.claim_reserved_control_startup(iid, 16);
@@ -72,6 +73,7 @@ fn retained_reservation_refusal_cancels_its_unclaimed_task_before_preparation() 
                     reason: TerminalLaunchReason::Restore,
                     since: Instant::now(),
                     startup: None,
+                    pending_startup: None,
                 },
             );
 
@@ -104,6 +106,7 @@ fn tmux_preparation_failure_cancels_a_task_before_or_after_claiming_it() {
                         reason: TerminalLaunchReason::NewPane,
                         since: Instant::now(),
                         startup,
+                        pending_startup: None,
                     },
                 );
                 app.fail_tmux_launch(iid, "owner preparation refused".into());
@@ -162,6 +165,7 @@ fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
                     reason: TerminalLaunchReason::NewPane,
                     since: Instant::now(),
                     startup: owner,
+                    pending_startup: None,
                 },
             );
             let cases: [(&str, Uuid, Option<&str>, &[&str]); 5] = [

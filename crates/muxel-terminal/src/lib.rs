@@ -35,7 +35,8 @@ mod view;
 
 pub use colors::TerminalPalette;
 pub use control_input::{
-    ControlInput, ControlWrite, ControlWriteError, TmuxInputRoute, TmuxRunner, TmuxTaskTarget,
+    ControlInput, ControlWrite, ControlWriteError, QueuedWriteProgress, TmuxInputRoute, TmuxRunner,
+    TmuxTaskTarget,
 };
 pub use links::{FileLinkTarget, file_target_from_uri, file_uri, path_from_file_uri};
 pub use pane_job::{HitStatus, MemoryLimitHit};

@@ -1159,11 +1159,13 @@ feature is added or changed, update the matching entry here in the same change**
 - **System tray** (Settings → General → "Minimize to the system tray on close") —
   closing the window iconifies muxel to a tray icon instead of quitting. The tray
   menu lists every agent with its live status and the most recent notifications;
-  clicking one restores muxel and focuses that project + pane, and "Quit" exits for
-  real. Linux uses StatusNotifierItem (needs an AppIndicator/SNI host — standard on
-  KDE, the AppIndicator extension on GNOME); Windows/macOS use the notification-area
-  / status-bar item. (Stock GPUI can only iconify, so the window still appears in the
-  taskbar; restoring from the tray is best-effort on Wayland — the dash always works.)
+  clicking one restores muxel and focuses that project + pane. Tray Quit exits
+  immediately when no input is pending. Otherwise it opens the Quit confirmation.
+  Linux uses StatusNotifierItem (needs an AppIndicator/SNI
+  host — standard on KDE, the AppIndicator extension on GNOME); Windows/macOS
+  use the notification-area / status-bar item. (Stock GPUI can only iconify, so
+  the window still appears in the taskbar; restoring from the tray is best-effort
+  on Wayland — the dash always works.)
 - **Developer console** (Settings → General → "Developer console", toggled with F12) —
   an opt-in popped-out window logging errors as they happen. A failed agent launch
   shows the program it tried, the working directory, and the OS error/code; git, save,
@@ -2415,6 +2417,14 @@ feature is added or changed, update the matching entry here in the same change**
   kill remote tmux sessions** — both off by default; the kills are
   fire-and-forget (remote ones reuse the warm SSH connection), so quitting never
   waits on a slow host.
+- **Pending input on Quit** — the confirmation lists any input muxel is still
+  preparing or typing, including control sends and keys, dictation, remote upload
+  pastes, startup prompts, the wake sweep, and queued tmux input. Confirming
+  interrupts the operations registered at that moment. A tmux job already in
+  progress may finish. The worker drops later jobs before typing them.
+  A control caller gets `departing` if nothing was typed. If some input may
+  have reached the pane, it gets `input_changed` with `pasted: true` and
+  should inspect the pane before retrying.
 
 ## Localization
 

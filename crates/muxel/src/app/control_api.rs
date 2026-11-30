@@ -9,6 +9,7 @@
 //! check, before typing into an agent, that muxel on another computer sharing its
 //! tmux session isn't mid-turn with it (see [`claim_agent`]).
 
+use super::pending_input::{PendingInput, PendingKind};
 use super::*;
 use muxel_core::ReadAloudScope;
 use muxel_core::control::{self as ctl, AgentEntry, AgentInfo, AgentState, Command, ErrorCode};
@@ -27,6 +28,8 @@ pub(super) use approval::PreparedCreation;
 #[cfg(test)]
 #[path = "control_api/new_tests.rs"]
 mod new_tests;
+#[cfg(test)]
+mod pending_input_tests;
 #[cfg(all(test, windows))]
 mod startup_reservation_tests;
 
@@ -293,6 +296,7 @@ struct ClaimStart {
 /// Typing into an agent, already checked against the agent's own state.
 pub(super) struct Typing {
     iid: Uuid,
+    pending: PendingInput,
     input_epoch: u64,
     admitted_launch: Uuid,
     input: Input,
@@ -958,6 +962,7 @@ impl MuxelApp {
             caller_instance_id,
             task_launch_hash,
             reply,
+            written,
         } = incoming;
         let respond = |result: CtlResult<Value>| match result {
             Ok(value) => ctl::Response::ok(value),
@@ -978,11 +983,13 @@ impl MuxelApp {
                     .detach();
             }
             Answer::Type(mut typing) => {
+                let pending = typing.pending.clone();
+                pending.attach_caller(reply, written, ctl::Response::err(departing()));
                 let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
                     // No tmux session (so nothing to share), or keys that start no turn.
                     let pressed = self.control_press(*typing, None, None, cx);
                     cx.spawn(async move |_this: WeakEntity<Self>, _cx| {
-                        let _ = reply.send(respond(pressed.await));
+                        pending.answer(respond(pressed.await));
                     })
                     .detach();
                     return;
@@ -1030,6 +1037,7 @@ impl MuxelApp {
                                     .as_ref()
                                     .is_none_or(|published| published.load(Ordering::Acquire))
                             {
+                                pending.on_interrupt(|| respond(sent.clone()));
                                 cx.background_executor()
                                     .spawn(async move {
                                         restore_claim(&site, &claim, previous.as_ref())
@@ -1040,7 +1048,7 @@ impl MuxelApp {
                         }
                         Err(error) => Err(error),
                     };
-                    let _ = reply.send(respond(result));
+                    pending.answer(respond(result));
                 })
                 .detach();
             }
@@ -1062,6 +1070,14 @@ impl MuxelApp {
         // can reach the app while a local task pane is live.
         if !self.settings.control_enabled && !command.is_task() {
             return Answer::Now(Err(ctl::creation_refusal(ErrorCode::ControlDisabled)));
+        }
+        if self.pending_inputs.departing()
+            && matches!(
+                command,
+                Command::Send { .. } | Command::Keys { .. } | Command::Answer { .. }
+            )
+        {
+            return Answer::Now(Err(departing()));
         }
         if matches!(&command, Command::New { .. })
             && self.settings.control_allow_new == ctl::CreationPolicy::Off
@@ -1586,8 +1602,17 @@ impl MuxelApp {
     ) -> CtlResult<Typing> {
         let inst = self.workspace.instance(iid).ok_or_else(just_closed)?;
         let admitted = self.control_writable(iid, cx)?;
+        let kind = match input {
+            Input::Prompt(_) => PendingKind::CtlSend,
+            Input::Keys { .. } => PendingKind::CtlKeys,
+        };
+        let pending = self
+            .pending_inputs
+            .begin(kind, Some(iid))
+            .map_err(|_| departing())?;
         Ok(Typing {
             iid,
+            pending,
             input_epoch: admitted.input_epoch(),
             admitted_launch: admitted.id,
             input,
@@ -1791,6 +1816,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Task<CtlResult<Value>> {
         // The pane may have closed while another muxel's claim was checked.
+        if typing.pending.interrupted() {
+            return Task::ready(Err(departing()));
+        }
         let session = match self.control_writable(typing.iid, cx) {
             Ok(session) => session,
             Err(error) => return Task::ready(Err(error)),
@@ -1804,6 +1832,7 @@ impl MuxelApp {
             launch_id,
             force,
             in_flight,
+            pending,
             ..
         } = typing;
         if session.id != admitted_launch {
@@ -1832,11 +1861,21 @@ impl MuxelApp {
                         Err(error) => return Task::ready(Err(error)),
                     };
                 let pasted = session.prompt_input_rev();
+                if let Some(progress) = paste.queued_progress() {
+                    pending.on_interrupt_with(move || match progress.departure_result() {
+                        Some(Ok(())) => cancelled_enter_reply(),
+                        Some(Err(error)) => ctl::Response::err(paste_failed(error)),
+                        None => tmux_write_unconfirmed("the paste"),
+                    });
+                } else {
+                    pending.on_interrupt(cancelled_enter_reply);
+                }
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     // A paste through tmux is in only once tmux has run it.
                     // Until then there is no receipt and nothing to press
                     // Enter on. A direct paste is already in.
                     paste.finish().await.map_err(paste_failed)?;
+                    pending.on_interrupt(cancelled_enter_reply);
                     // A forced claim goes up only over a paste that is in: one
                     // tmux refused typed nothing and leaves the earlier claim.
                     if let Some((site, deferred)) = deferred {
@@ -1848,6 +1887,9 @@ impl MuxelApp {
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
                     let enter = this.update(cx, |app, cx| -> CtlResult<ControlWrite> {
+                        if pending.interrupted() {
+                            return Err(departure_cancelled("this queued Enter").after_paste());
+                        }
                         if !session.accepts_input_epoch(input_epoch) { return Err(ctl::Error::new(ErrorCode::InputChanged, "closing cancelled this queued Enter").after_paste()); }
                         let live = app.control_writable(iid, cx);
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
@@ -1864,7 +1906,18 @@ impl MuxelApp {
                         if let Some(attempt) = attempt.as_mut() {
                             attempt.enter_pressed();
                         }
-                        press_prompt_enter(&session, pasted)
+                        let enter = press_prompt_enter(&session, pasted)?;
+                        if let Some(progress) = enter.queued_progress() {
+                            let receipt = reply.clone();
+                            pending.on_interrupt_with(move || match progress.departure_result() {
+                                Some(Ok(())) => interrupted_receipt(&receipt, 0),
+                                Some(Err(error)) => ctl::Response::err(enter_failed(error)),
+                                None => tmux_write_unconfirmed("Enter"),
+                            });
+                        } else {
+                            pending.on_interrupt(|| interrupted_receipt(&reply, 0));
+                        }
+                        Ok(enter)
                     })
                     .unwrap_or_else(|_| Err(ctl::Error::from("muxel is shutting down").after_paste()))?;
                     // Note a turn whose Enter was admitted or may have landed
@@ -1872,6 +1925,7 @@ impl MuxelApp {
                     finish_prompt_enter(enter, in_flight, || {
                         let _ = this.update(cx, |app, _| app.note_control_turn(iid, turn, now_ms()));
                     }).await?;
+                    pending.on_interrupt(|| interrupted_receipt(&reply, 0));
                     // Claim timestamps predict settlement. Local wait starts
                     // at the actual Enter admission, never at the prediction.
                     let revision = this.update(cx, |_, _| {
@@ -1891,7 +1945,7 @@ impl MuxelApp {
                     loop {
                         let action = this
                             .update(cx, |app, cx| -> Result<_, Unconfirmed> {
-                                if !session.accepts_input_epoch(input_epoch) { return Err(Unconfirmed::Interrupted); }
+                                if pending.interrupted() || !session.accepts_input_epoch(input_epoch) { return Err(Unconfirmed::Interrupted); }
                                 confirmation_verdict(
                                     app.control_writable(iid, cx),
                                     &session,
@@ -1922,6 +1976,7 @@ impl MuxelApp {
                                 Ok(()) => {
                                     revision = session.input_rev();
                                     retries += 1;
+                                    pending.on_interrupt(|| interrupted_receipt(&reply, retries));
                                     Ok(action)
                                 }
                                 // The retry may have been pressed.
@@ -1982,6 +2037,9 @@ impl MuxelApp {
                         // must not receive input meant for its previous session.
                         let write = this
                             .update(cx, |app, cx| -> CtlResult<ControlWrite> {
+                                if pending.interrupted() {
+                                    return Err(departing());
+                                }
                                 let current_session = app.control_writable(iid, cx)?;
                                 if !Arc::ptr_eq(&session, &current_session) {
                                     return Err(ctl::Error::new(
@@ -2005,7 +2063,34 @@ impl MuxelApp {
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
-                                Ok(session.control_write(input))
+                                let write = session.control_write_tracked(input);
+                                if let Some(progress) = write.queued_progress() {
+                                    let receipt = receipt.clone();
+                                    pending.on_interrupt_with(move || {
+                                        match progress.departure_result() {
+                                            Some(Ok(())) => after_key_press(&receipt, i + 1, total),
+                                            Some(Err(error)) => ctl::Response::err(keys_stopped(
+                                                keys_failed(error, i),
+                                                i,
+                                                total,
+                                            )),
+                                            None => tmux_write_unconfirmed(&format!(
+                                                "key {} of {total} ({i} confirmed)",
+                                                i + 1
+                                            )),
+                                        }
+                                    });
+                                } else if let Some(result) = write.ready() {
+                                    pending.on_interrupt(|| match result {
+                                        Ok(()) => after_key_press(&receipt, i + 1, total),
+                                        Err(error) => ctl::Response::err(keys_stopped(
+                                            keys_failed(error, i),
+                                            i,
+                                            total,
+                                        )),
+                                    });
+                                }
+                                Ok(write)
                             })
                             .unwrap_or_else(|_| Err("muxel is shutting down".into()));
                         let written = match write {
@@ -2017,6 +2102,7 @@ impl MuxelApp {
                         if let Err(error) = written {
                             return Err(keys_stopped(error, i, total));
                         }
+                        pending.on_interrupt(|| after_key_press(&receipt, i + 1, total));
                     }
                     Ok(receipt)
                 });
@@ -2225,6 +2311,45 @@ fn typed(typing: CtlResult<Typing>) -> Answer {
     }
 }
 
+fn departing() -> ctl::Error {
+    ctl::Error::new(
+        ErrorCode::Departing,
+        "muxel is quitting or restarting; nothing was typed",
+    )
+}
+
+fn tmux_write_unconfirmed(step: &str) -> ctl::Response {
+    ctl::Response::err(ctl::Error::new(
+        ErrorCode::InputChanged,
+        format!("muxel is quitting or restarting before tmux confirmed {step}. Check its `screen` before sending again"),
+    ).after_paste())
+}
+
+fn departure_cancelled(what: &str) -> ctl::Error {
+    ctl::Error::new(
+        ErrorCode::InputChanged,
+        format!("quitting or restarting muxel cancelled {what}"),
+    )
+}
+
+fn cancelled_enter_reply() -> ctl::Response {
+    ctl::Response::err(departure_cancelled("this queued Enter").after_paste())
+}
+
+fn after_key_press(receipt: &Value, pressed: usize, total: usize) -> ctl::Response {
+    if pressed == total {
+        ctl::Response::ok(receipt.clone())
+    } else {
+        ctl::Response::err(keys_stopped(departing(), pressed, total))
+    }
+}
+
+fn interrupted_receipt(reply: &Value, retries: u8) -> ctl::Response {
+    let mut reply = reply.clone();
+    submission_receipt(&mut reply, Some(Err(Unconfirmed::Interrupted)), retries);
+    ctl::Response::ok(reply)
+}
+
 fn enter_verdict<T>(
     live: CtlResult<Arc<T>>,
     pasted_into: &Arc<T>,
@@ -2261,7 +2386,7 @@ fn paste_prompt(
 ) -> CtlResult<(Value, ControlWrite)> {
     check_send_state(admission)?;
     ctl::check_launch_id(expected_launch, Some(session.id))?;
-    let paste = session.control_write(ControlInput::Paste(text.to_string()));
+    let paste = session.control_write_tracked(ControlInput::Paste(text.to_string()));
     if let Some(Err(error)) = paste.ready() {
         return Err(paste_failed(error));
     }
@@ -2291,7 +2416,7 @@ fn press_prompt_enter(session: &Arc<TerminalSession>, pasted: u64) -> CtlResult<
 
 /// Through tmux, the Enter is admitted once [`ControlWrite::finish`] succeeds.
 fn write_prompt_enter(session: &Arc<TerminalSession>) -> CtlResult<ControlWrite> {
-    let enter = session.control_write(ControlInput::Submit);
+    let enter = session.control_write_tracked(ControlInput::Submit);
     if let Some(Err(error)) = enter.ready() {
         return Err(enter_failed(error));
     }
@@ -2321,6 +2446,7 @@ async fn finish_prompt_enter(
 fn paste_failed(error: ControlWriteError) -> ctl::Error {
     let typed = error.may_have_typed();
     let failed: ctl::Error = match error {
+        ControlWriteError::Departing => departing(),
         ControlWriteError::InvalidInput(why) => ctl::Error::new(ErrorCode::UnsupportedInput, why),
         ControlWriteError::Closed(why) => format!(
             "couldn't finish pasting the prompt ({why}); input may be partial: check its `screen`"
@@ -2347,6 +2473,7 @@ fn paste_failed(error: ControlWriteError) -> ctl::Error {
 /// fails with `pasted: true`.
 fn enter_failed(error: ControlWriteError) -> ctl::Error {
     ctl::Error::from(match error {
+        ControlWriteError::Departing => return departure_cancelled("this queued Enter").after_paste(),
         ControlWriteError::InvalidInput(why) => why,
         ControlWriteError::Closed(why) => {
             format!("the prompt was pasted but Enter couldn't be admitted ({why}): check its `screen`")
@@ -2367,6 +2494,15 @@ fn enter_failed(error: ControlWriteError) -> ctl::Error {
 /// a refusal's own code would say nothing was typed. A closing pane's undo
 /// deadline still applies.
 fn keys_stopped(error: ctl::Error, i: usize, total: usize) -> ctl::Error {
+    if error.code == Some(ErrorCode::Departing) {
+        if i == 0 {
+            return error;
+        }
+        return ctl::Error::new(
+            ErrorCode::InputChanged,
+            format!("quitting or restarting muxel stopped these keys after {i} of {total} keys were pressed"),
+        ).after_paste();
+    }
     let message = format!(
         "{}; {i} of {total} keys were pressed before it",
         error.message
@@ -2386,9 +2522,13 @@ fn keys_stopped(error: ctl::Error, i: usize, total: usize) -> ctl::Error {
 /// it is `keys_partly_pressed`, whatever stopped the rest. Whenever a key may
 /// have gone in, it fails with `pasted: true`, so the claim stays.
 fn keys_failed(error: ControlWriteError, pressed_before: usize) -> ctl::Error {
+    if matches!(error, ControlWriteError::Departing) {
+        return departing();
+    }
     let typed = pressed_before > 0 || error.may_have_typed();
     let failed = if pressed_before > 0 || matches!(error, ControlWriteError::Partial(_)) {
         let then = match error {
+            ControlWriteError::Departing => unreachable!(),
             ControlWriteError::InvalidInput(why) => why,
             ControlWriteError::Refused(why)
             | ControlWriteError::Unresolved(why)
