@@ -3357,16 +3357,10 @@ impl TerminalSession {
         self.hover_modifiers_active.load(Ordering::Relaxed)
     }
 
-    /// If a background issue-repo lookup is currently in flight and no hover
-    /// refresh waiter has been spawned yet, claim the one-shot waiter slot and
-    /// return the lookup handle.
-    pub(crate) fn take_pending_issue_repo_wait(
-        &self,
-    ) -> Option<crate::git_remote::IssueRepoLookup> {
+    /// Refresh once after a hover misses. The lookup can finish between the
+    /// hit test and this call, in which case `wait()` returns immediately.
+    pub(crate) fn take_issue_hover_lookup(&self) -> Option<crate::git_remote::IssueRepoLookup> {
         let lookup = self.issue_repo.get()?;
-        if lookup.is_ready() {
-            return None;
-        }
         self.issue_hover_wait_spawned
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
@@ -8612,6 +8606,10 @@ mod issue_hover_tests {
         );
         let was_pending = pending.is_none();
         cx.run_until_parked();
+        // Discovery finished between the first hit test and waiter registration.
+        // The stationary pointer still needs exactly one refresh.
+        let refresh = session.take_issue_hover_lookup();
+        let duplicate = session.take_issue_hover_lookup();
         let ready = crate::element::link_at(
             &session,
             point(px(2.), px(2.)),
@@ -8651,6 +8649,11 @@ mod issue_hover_tests {
             was_pending,
             "issue hover read Git configuration synchronously"
         );
+        assert!(
+            refresh.is_some(),
+            "completed lookup missed the hover refresh"
+        );
+        assert!(duplicate.is_none(), "hover refresh was claimed twice");
         assert_eq!(
             ready.map(|link| link.url),
             Some("https://github.com/acme/widgets/issues/12".into())
