@@ -278,6 +278,468 @@ fn wait_for_exit(cx: &mut TestAppContext, child: &OwnedChild) {
     }
 }
 
+fn powershell_programs() -> impl Iterator<Item = PathBuf> {
+    let system_root = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+    let desktop = system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let program_files = PathBuf::from(std::env::var_os("ProgramFiles").expect("ProgramFiles"));
+    let modern = program_files.join("PowerShell/7/pwsh.exe");
+    std::iter::once(desktop).chain(modern.is_file().then_some(modern))
+}
+
+fn with_interactive_powershell(
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Uuid, &Entity<TerminalView>, &OwnedChild),
+) {
+    for program in powershell_programs() {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (iid, view, process) = window
+                .update(cx, |app, window, cx| {
+                    let root = &app.workspace.project(pid).unwrap().root_path;
+                    let mut instance = Instance::shell(pid);
+                    let program = program.to_str().expect("PowerShell executable path");
+                    instance.program = Some(program.into());
+                    instance.args = vec!["-NoLogo".into(), "-NoProfile".into()];
+                    let mut spec = CommandSpec::program(program, instance.args.clone());
+                    spec.env
+                        .push(("APPDATA".into(), root.to_string_lossy().into_owned()));
+                    let iid = instance.id;
+                    let launch = TerminalLaunch::spawn(spec, (120, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    let process = OwnedChild::new(view.read(cx).session().clone());
+                    app.workspace.add_instance(instance);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.active_instance = Some(iid);
+                    app.terminals.insert(iid, view.clone());
+                    app._status_timer = gpui::Task::ready(());
+                    (iid, view, process)
+                })
+                .unwrap();
+            wait_for_view(cx, window, &view, |view| {
+                view.visible_text().trim_end().ends_with('>')
+            });
+            test(cx, window, iid, &view, &process);
+        });
+    }
+}
+
+#[test]
+fn interactive_powershell_idle_close_enters_undo() {
+    use muxel_core::recoverable_close::CloseEvidence;
+    with_interactive_powershell(|cx, window, iid, _, process| {
+        window
+            .update(cx, |app, window, cx| {
+                let evidence = app.close_facts(iid, cx).evidence;
+                app.request_close_instance(iid, cx);
+                assert!(
+                    app.is_closing(iid),
+                    "the idle PowerShell close should go straight to Undo with prompt evidence, got {evidence:?}"
+                );
+                assert_eq!(evidence, CloseEvidence::ShellPrompt);
+                assert!(app.confirm.is_none());
+                assert!(!app.closing[&iid].forced);
+                app.undo_latest_close(window, cx);
+                assert!(!app.is_closing(iid));
+                assert!(!process.exited());
+            })
+            .unwrap();
+    });
+}
+
+fn assert_powershell_close_asks(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    iid: Uuid,
+) {
+    window
+        .update(cx, |app, _, cx| {
+            app.request_close_instance(iid, cx);
+            assert!(matches!(
+                app.confirm.as_ref().map(|pending| &pending.action),
+                Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]
+            ));
+            assert!(!app.is_closing(iid));
+        })
+        .unwrap();
+}
+
+#[test]
+fn interactive_powershell_cmdlet_after_transient_prompt_still_asks() {
+    with_interactive_powershell(|cx, window, iid, view, process| {
+        process.session.write_input(
+            concat!(
+                "Import-Module PSReadLine -ErrorAction Stop; ",
+                "Set-PSReadLineOption -HistorySaveStyle SaveNothing; ",
+                "Set-PSReadLineKeyHandler -Key Enter -ScriptBlock { ",
+                "[Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt(); ",
+                "[Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine() } -ErrorAction Stop; ",
+                "'TRANSIENT' + 'READY'\r",
+            )
+            .as_bytes(),
+        );
+        wait_for_view(cx, window, view, |view| {
+            let text = view.visible_text();
+            text.contains("TRANSIENTREADY") && text.trim_end().ends_with('>')
+        });
+        let before = process.session.shell_close_reading().marks;
+        // Start-Sleep runs in this PowerShell; no child process exposes it.
+        process
+            .session
+            .write_input(b"'CMDLET' + 'RUNNING'; Start-Sleep -Seconds 60\r");
+        wait_for_view(cx, window, view, |view| {
+            view.visible_text().contains("CMDLETRUNNING")
+        });
+        let running = process.session.shell_close_reading();
+        assert_powershell_close_asks(cx, window, iid);
+        assert!(
+            running.marks >= before + 3,
+            "the transient prompt's A/B must be followed by a command-start mark"
+        );
+        assert!(
+            !running.idle,
+            "the preceding redraw is no longer an idle prompt"
+        );
+        assert!(!process.exited());
+    });
+}
+
+#[test]
+fn interactive_powershell_subscriber_keeps_a_drawn_prompt_busy() {
+    with_interactive_powershell(|cx, window, iid, view, process| {
+        let before = process.session.shell_close_reading().marks;
+        process.session.write_input(
+            concat!(
+                "Set-PSReadLineOption -HistorySaveStyle SaveNothing; ",
+                "$timer = New-Object Timers.Timer; ",
+                "$null = Register-ObjectEvent $timer Elapsed -SourceIdentifier muxel.fixture ",
+                "-ErrorAction Stop; 'EVENT' + 'REGISTERED'\r",
+            )
+            .as_bytes(),
+        );
+        wait_for_view(cx, window, view, |view| {
+            let text = view.visible_text();
+            text.contains("EVENTREGISTERED") && text.trim_end().ends_with('>')
+        });
+        let registered = process.session.shell_close_reading();
+        assert_powershell_close_asks(cx, window, iid);
+        assert!(registered.marks >= before + 2, "the new prompt is marked");
+        assert!(
+            !registered.idle,
+            "a standing subscriber is work inside PowerShell"
+        );
+        assert!(!process.exited());
+    });
+}
+
+mod powershell_profile_tests {
+    use super::{CommandSpec, Duration, Instant, OwnedChild, Path, PathBuf, TerminalSession, Uuid};
+    use muxel_terminal::{PtyChunk, PtyReceiver};
+
+    struct ProfileRoot(PathBuf);
+
+    impl ProfileRoot {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("muxel-profile-{}", Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for ProfileRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_bootstrap(program: &str, profile: &Path) -> String {
+        let launch = muxel_core::prompt_marks::for_launch(program, &[], false).unwrap();
+        let wrapper = launch.args.last().expect("generated PowerShell command");
+        let profile = profile.to_string_lossy().replace('\'', "''");
+        format!(". '{profile}'\n{wrapper}\n")
+    }
+
+    struct Shell {
+        child: OwnedChild,
+        rx: PtyReceiver,
+        output: String,
+        _root: ProfileRoot,
+    }
+
+    impl Shell {
+        fn with_profile(program: &str, content: &str) -> Self {
+            let root = ProfileRoot::new();
+            let profile = root.0.join("profile.ps1");
+            std::fs::write(&profile, content).unwrap();
+            let bootstrap = root.0.join("bootstrap.ps1");
+            std::fs::write(&bootstrap, fixture_bootstrap(program, &profile)).unwrap();
+            // Windows uses a known folder for the automatic user profile.
+            // Dot-source our fixture at the same point, before the exact
+            // generated wrapper, without accessing any automatic profile.
+            let mut spec = CommandSpec::program(
+                program,
+                vec![
+                    "-NoLogo".into(),
+                    "-NoProfile".into(),
+                    "-NoExit".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-File".into(),
+                    bootstrap.to_string_lossy().into_owned(),
+                ],
+            );
+            spec.env
+                .push(("APPDATA".into(), root.0.to_string_lossy().into_owned()));
+            let (session, rx) = TerminalSession::spawn(spec, 120, 24).unwrap();
+            Self {
+                child: OwnedChild::new(session),
+                rx,
+                output: String::new(),
+                _root: root,
+            }
+        }
+
+        fn until(&mut self, ready: impl Fn(&str) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                while let Ok(chunk) = self.rx.try_recv() {
+                    match chunk {
+                        PtyChunk::Output(bytes) => {
+                            self.output.push_str(&String::from_utf8_lossy(&bytes))
+                        }
+                        PtyChunk::Exit { .. } => {
+                            panic!("PowerShell fixture exited: {:?}", self.output)
+                        }
+                    }
+                }
+                if ready(&self.output) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "unfinished PowerShell fixture output: {:?}",
+                    self.output
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn expect_marked_prompt(&mut self) {
+            self.until(|output| output.contains("FIXTURE>") && has_end_mark(output));
+        }
+
+        fn send(&mut self, command: &str) {
+            self.output.clear();
+            self.child
+                .session
+                .write_input(format!("{command}\r").as_bytes());
+        }
+    }
+
+    fn has_end_mark(output: &str) -> bool {
+        output
+            .split_once("\x1b]133;B;muxel=")
+            .is_some_and(|(_, tail)| tail.contains("\x1b\\"))
+    }
+
+    const PROFILE: &str = r#"
+Import-Module PSReadLine -ErrorAction Stop
+Set-PSReadLineOption -HistorySaveStyle SaveNothing
+function global:prompt {
+    $ok = $global:?
+    'FIXTURE> '
+    if (-not $ok) { Write-Error fixture -ErrorAction Ignore }
+}
+"#;
+
+    fn each_powershell(test: impl Fn(&str)) {
+        for program in super::powershell_programs() {
+            test(program.to_str().expect("PowerShell executable path"));
+        }
+    }
+
+    #[test]
+    fn powershell_review_strict_profile_stays_idle_without_prompt_errors() {
+        each_powershell(|program| {
+            let profile = format!(
+                "{PROFILE}\nSet-StrictMode -Version Latest\n$global:fixture_errors = $Error.Count\n"
+            );
+            let mut shell = Shell::with_profile(program, &profile);
+            shell.expect_marked_prompt();
+            let idle = shell.output.contains("\x1b]133;B;muxel=idle");
+            shell.send("'ERROR' + 'SAME=' + ($Error.Count -eq $global:fixture_errors)");
+            shell.until(|output| {
+                output.contains("ERRORSAME=") && output.contains("\x1b]133;B;muxel=")
+            });
+            assert!(
+                idle,
+                "strict-mode profile must reach a marked idle prompt in {program}: {:?}",
+                shell.output
+            );
+            assert!(
+                shell.output.contains("ERRORSAME=True"),
+                "$Error changed in {program}: {:?}",
+                shell.output
+            );
+        });
+    }
+
+    #[test]
+    fn powershell_review_preserves_the_first_prompt_object_after_global_cleanup() {
+        each_powershell(|program| {
+            let mut shell = Shell::with_profile(
+                program,
+                "function global:prompt { 'FIXTURE> '; 'extra prompt output' }",
+            );
+            shell.expect_marked_prompt();
+            assert!(
+                !shell.output.contains("extra prompt output"),
+                "{program}: {:?}",
+                shell.output
+            );
+            shell.send("Remove-Variable '__muxel_*' -Scope Global -ErrorAction Ignore");
+            shell.expect_marked_prompt();
+        });
+    }
+
+    #[test]
+    fn powershell_review_reader_observes_command_status_without_losing_native_exit_code() {
+        const READER: &str = r#"
+$global:fixture_reader = $function:PSConsoleHostReadLine
+function global:PSConsoleHostReadLine {
+    $ok = $global:?
+    [Console]::WriteLine(('READER={0};EXIT={1};END' -f $ok, $global:LASTEXITCODE))
+    & $global:fixture_reader
+}
+"#;
+        each_powershell(|program| {
+            let mut shell = Shell::with_profile(program, &format!("{PROFILE}{READER}"));
+            shell.until(|output| output.contains("READER=") && output.contains(";END"));
+            shell.send("cmd.exe /d /c exit 23");
+            shell.until(|output| output.contains(";EXIT=23;END"));
+            let failing_status = shell.output.contains("READER=False;EXIT=23;END");
+            shell.send("$null = 1");
+            shell.until(|output| output.contains(";EXIT=23;END"));
+            assert!(
+                failing_status,
+                "the wrapped reader lost failing status in {program}"
+            );
+            assert!(
+                shell.output.contains("READER=True;EXIT=23;END"),
+                "{program}: {:?}",
+                shell.output
+            );
+
+            // ConsoleHost restores status for its own reader. A direct call
+            // from the caller's scope also has to preserve the status.
+            const READ_PROMPT_STATUS: &str = concat!(
+                "$value = prompt; $after = $?; ",
+                "[Console]::WriteLine(('MUXEL-' + 'DIRECT:{0}:{1}:END' -f $after, $LASTEXITCODE))",
+            );
+            shell.send(&format!("& cmd.exe /d /c exit 23; {READ_PROMPT_STATUS}"));
+            shell.until(|output| output.contains("MUXEL-DIRECT:") && output.contains(":END"));
+            let failed = std::mem::take(&mut shell.output);
+            shell.send(&format!("$null = 1; {READ_PROMPT_STATUS}"));
+            shell.until(|output| output.contains("MUXEL-DIRECT:") && output.contains(":END"));
+            assert!(
+                failed.contains("MUXEL-DIRECT:False:23:END"),
+                "a direct prompt call lost failing status or native exit code in {program}: {failed:?}"
+            );
+            assert!(
+                shell.output.contains("MUXEL-DIRECT:True:23:END"),
+                "{program}: {:?}",
+                shell.output
+            );
+        });
+    }
+
+    #[test]
+    fn powershell_review_removing_psreadline_restores_the_host_reader() {
+        each_powershell(|program| {
+            let mut shell = Shell::with_profile(program, PROFILE);
+            shell.expect_marked_prompt();
+            shell.send("Remove-Module PSReadLine -ErrorAction Stop; 'EDITOR' + 'REMOVED'");
+            shell.until(|output| output.contains("EDITORREMOVED") && output.contains("FIXTURE>"));
+            shell.send("'READER' + 'PRESENT=' + (Test-Path Function:PSConsoleHostReadLine)");
+            shell.until(|output| {
+                output.contains("READERPRESENT=True") || output.contains("READERPRESENT=False")
+            });
+            assert!(
+                shell.output.contains("READERPRESENT=False"),
+                "{program}: {:?}",
+                shell.output
+            );
+        });
+    }
+
+    #[test]
+    fn powershell_review_non_full_language_keeps_the_profile_prompt_unmarked() {
+        each_powershell(|program| {
+            let profile = format!(
+                "{PROFILE}\n$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n"
+            );
+            let mut shell = Shell::with_profile(program, &profile);
+            shell.until(|output| output.contains("FIXTURE>"));
+            let marked_before = shell.output.contains("\x1b]133;");
+            shell.send("'PROFILE' + 'MODE=' + $ExecutionContext.SessionState.LanguageMode");
+            shell.until(|output| {
+                output.contains("PROFILEMODE=ConstrainedLanguage") && output.contains("FIXTURE>")
+            });
+            assert!(
+                !marked_before && !shell.output.contains("\x1b]133;"),
+                "{program}: {:?}",
+                shell.output
+            );
+        });
+    }
+
+    #[test]
+    fn powershell_review_control_a_thread_job_marks_the_returned_prompt_busy() {
+        for program in super::powershell_programs().filter(|path| path.ends_with("pwsh.exe")) {
+            let mut shell = Shell::with_profile(program.to_str().unwrap(), PROFILE);
+            shell.expect_marked_prompt();
+            shell.send(concat!(
+                "$job = Start-ThreadJob { Start-Sleep -Seconds 60 } -ErrorAction Stop; ",
+                "while ($job.State -eq 'NotStarted') { Start-Sleep -Milliseconds 10 }; ",
+                "'JOB' + 'STATE=' + $job.State",
+            ));
+            shell.until(|output| output.contains("JOBSTATE=Running") && has_end_mark(output));
+            assert!(
+                shell.output.contains("\x1b]133;B;muxel=busy"),
+                "{:?}",
+                shell.output
+            );
+            shell.send("Stop-Job $job; Remove-Job $job; 'JOB' + 'REMOVED'");
+            shell.until(|output| output.contains("JOBREMOVED") && has_end_mark(output));
+            assert!(
+                shell.output.contains("\x1b]133;B;muxel=idle"),
+                "{:?}",
+                shell.output
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_review_control_a_replacement_reader_is_wrapped_on_the_next_prompt() {
+        each_powershell(|program| {
+            let mut shell = Shell::with_profile(program, PROFILE);
+            shell.expect_marked_prompt();
+            shell.send(concat!(
+                "$global:fixture_original = (Get-Command PSReadLine\\PSConsoleHostReadLine).ScriptBlock; ",
+                "function global:PSConsoleHostReadLine { [Console]::WriteLine('HOOK' + 'READ'); & $global:fixture_original }; ",
+                "'HOOK' + 'INSTALLED'",
+            ));
+            shell.until(|output| output.contains("HOOKINSTALLED") && output.contains("HOOKREAD"));
+            shell.send("'HOOK' + 'RESULT'");
+            shell.until(|output| output.contains("HOOKRESULT"));
+            assert!(
+                shell.output.contains("\x1b]133;C"),
+                "{program}: {:?}",
+                shell.output
+            );
+        });
+    }
+}
+
 /// A line editor may already hold a line when close hides the pane. The next
 /// prompt must invalidate that close even if the shell becomes idle again.
 #[test]

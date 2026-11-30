@@ -82,6 +82,7 @@ fn expiry_reading_requires_a_fresh_snapshot_of_the_same_launch_and_prompt() {
         idle: true,
         marks: 2,
         observed: Some(started),
+        revision: 1,
     };
     let mut expiry = ExpiryShellReadings {
         started: Some(started),
@@ -91,6 +92,14 @@ fn expiry_reading_requires_a_fresh_snapshot_of_the_same_launch_and_prompt() {
     assert!(!expiry.certifies(id, prompt, started + Duration::from_millis(101)));
     assert!(!expiry.certifies(Uuid::new_v4(), prompt, started));
     assert!(!expiry.certifies(id, ShellCloseReading { marks: 3, ..prompt }, started,));
+    assert!(!expiry.certifies(
+        id,
+        ShellCloseReading {
+            revision: 2,
+            ..prompt
+        },
+        started,
+    ));
     expiry.started = None;
     assert!(!expiry.certifies(id, prompt, started));
 }
@@ -1835,6 +1844,19 @@ impl TerminalSession {
         } else {
             false
         };
+        // Append the helper only to an interactive Windows PowerShell.
+        // Exact argv and scripted launches retain their original arguments.
+        #[cfg(windows)]
+        let prompt_token = if let Some(launch) =
+            muxel_core::prompt_marks::for_launch(&program, &spec.args, spec.literal_argv)
+        {
+            spec.args.extend(launch.args);
+            Some(launch.token)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let prompt_token = None;
         let mut builder = command_builder_for_spawn(&program, &spec.args);
         // Remembered for resolving relative file paths on ctrl+click.
         let cwd = spec.cwd.as_ref().map(std::path::PathBuf::from);
@@ -1952,7 +1974,7 @@ impl TerminalSession {
         let input_closed = Arc::new(AtomicBool::new(false));
         let input_gate = Arc::new(InputGate::default());
         let worker_gate = input_gate.clone();
-        let shell_prompt = Arc::new(ShellPrompt::default());
+        let shell_prompt = Arc::new(ShellPrompt::new(prompt_token));
         let worker_closed = input_closed.clone();
         let writer_handle = std::thread::Builder::new()
             .name("muxel-pty-writer".to_string())
@@ -2583,9 +2605,11 @@ impl TerminalSession {
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
         self.check_input_gate()?;
         self.admit_input(!data.is_empty());
-        self.try_write_raw(data)?;
-        self.shell_prompt.submitted(data);
-        Ok(())
+        let mut writer = self.writer.lock();
+        self.shell_prompt.write(data, || {
+            writer.write_all(data)?;
+            writer.flush()
+        })
     }
 
     /// Refuse input while the terminal is held for closing.
@@ -2637,9 +2661,10 @@ impl TerminalSession {
         // until writer admission succeeds.
         let submitted_at = SystemTime::now();
         self.submission_pending.store(false, Ordering::Release);
-        writer.write_all(data)?;
-        writer.flush()?;
-        self.shell_prompt.submitted(data);
+        self.shell_prompt.write(data, || {
+            writer.write_all(data)?;
+            writer.flush()
+        })?;
         if !data.is_empty() {
             self.commit_submission(submitted_at, prompt);
         }
@@ -2778,8 +2803,8 @@ impl TerminalSession {
         self.input_gate.accepts(epoch)
     }
 
-    /// Only launch-local OSC 133 A/B establish a shell prompt. No output means
-    /// unknown, including Windows shells without shell integration.
+    /// Launch-local OSC 133 evidence says the shell is at an idle prompt.
+    /// Wrapped PowerShell waits for its own end mark, after its busy checks.
     pub fn shell_at_prompt(&self) -> bool {
         self.shell_prompt.at_prompt()
     }

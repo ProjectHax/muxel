@@ -1,5 +1,6 @@
 //! Launch-local input cancellation and bounded OSC 133 shell evidence.
 
+use muxel_core::prompt_marks::{BUSY_MARK, IDLE_MARK, PromptToken, TOKEN_LEN};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
@@ -37,41 +38,100 @@ pub struct ShellCloseReading {
     pub marks: u64,
     #[cfg(windows)]
     pub(crate) observed: Option<Instant>,
+    #[cfg(windows)]
+    pub(super) revision: u64,
 }
 
 #[derive(Default)]
-pub(super) struct ShellPrompt(Mutex<ShellCloseReading>);
+struct PromptObservation {
+    stable: ShellCloseReading,
+    partial: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ShellPrompt {
+    reading: Mutex<PromptObservation>,
+    token: Option<PromptToken>,
+}
 
 impl ShellPrompt {
+    pub fn new(token: Option<PromptToken>) -> Self {
+        Self {
+            token,
+            ..Self::default()
+        }
+    }
+
     pub fn at_prompt(&self) -> bool {
-        self.0.lock().idle
+        self.reading().idle
     }
 
     pub fn reading(&self) -> ShellCloseReading {
-        *self.0.lock()
+        let observation = self.reading.lock();
+        let mut reading = observation.stable;
+        reading.idle &= !observation.partial;
+        reading
     }
 
-    pub fn submitted(&self, bytes: &[u8]) {
-        if bytes.iter().any(|&byte| matches!(byte, b'\r' | b'\n')) {
-            let mut reading = self.0.lock();
-            reading.idle = false;
-            #[cfg(windows)]
-            {
-                reading.observed = Some(Instant::now());
-            }
+    /// Queue the input before publishing the submission, while excluding a
+    /// racing output mark. `send` must queue bytes without doing PTY I/O.
+    pub fn write(
+        &self,
+        bytes: &[u8],
+        send: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if !bytes.iter().any(|&byte| matches!(byte, b'\r' | b'\n')) {
+            return send();
         }
+        let mut reading = self.reading.lock();
+        send()?;
+        reading.stable.idle = false;
+        Self::record_observation(&mut reading.stable);
+        Ok(())
     }
 
-    fn mark(&self, at_prompt: bool) {
-        let mut reading = self.0.lock();
-        reading.idle = at_prompt;
-        reading.marks = reading.marks.wrapping_add(1);
+    #[cfg(test)]
+    fn submitted(&self, bytes: &[u8]) {
+        self.write(bytes, || Ok(())).unwrap();
+    }
+
+    fn observe(&self, mark: Option<PromptMark>, marks: u64, partial: bool) {
+        let mut observation = self.reading.lock();
+        observation.partial = partial;
+        if let Some(mark) = mark {
+            observation.stable.idle = match mark {
+                PromptMark::WrappedIdle => true,
+                PromptMark::Prompt => self.token.is_none(),
+                PromptMark::WrappedBusy | PromptMark::Other => false,
+            };
+            observation.stable.marks = observation.stable.marks.wrapping_add(marks);
+        }
+        Self::record_observation(&mut observation.stable);
+    }
+
+    fn record_observation(_reading: &mut ShellCloseReading) {
         #[cfg(windows)]
         {
-            reading.observed = Some(Instant::now());
+            _reading.observed = Some(Instant::now());
+            _reading.revision = _reading.revision.wrapping_add(1);
         }
     }
 }
+
+enum PromptMark {
+    Prompt,
+    WrappedIdle,
+    WrappedBusy,
+    Other,
+}
+
+const OSC_133: &[u8] = b"133;";
+const MARK_PREFIX_LEN: usize = TOKEN_LEN
+    + if BUSY_MARK.len() > IDLE_MARK.len() {
+        BUSY_MARK.len()
+    } else {
+        IDLE_MARK.len()
+    };
 
 #[derive(Default)]
 enum State {
@@ -79,7 +139,7 @@ enum State {
     Ground,
     Escape,
     Osc {
-        prefix: [u8; 6],
+        prefix: [u8; MARK_PREFIX_LEN],
         len: usize,
         escaped: bool,
     },
@@ -88,7 +148,7 @@ enum State {
     },
 }
 
-/// Retains at most six bytes, regardless of the size of an OSC payload.
+/// Keeps only the bytes needed to recognize the wrapper's final prompt marks.
 #[derive(Default)]
 pub(super) struct ShellMarks {
     state: State,
@@ -96,6 +156,10 @@ pub(super) struct ShellMarks {
 
 impl ShellMarks {
     pub fn advance(&mut self, bytes: &[u8], prompt: &ShellPrompt) {
+        let wrapped = prompt.token.is_some();
+        let was_partial = wrapped && self.could_be_shell_mark();
+        let mut marks = 0u64;
+        let mut last = None;
         for &byte in bytes {
             let state = std::mem::take(&mut self.state);
             self.state = match state {
@@ -124,9 +188,25 @@ impl ShellMarks {
                     if matches!(byte, 0x18 | 0x1a) {
                         State::Ground
                     } else if (!escaped && byte == 0x07) || (escaped && byte == b'\\') {
-                        if len >= 5 && &prefix[..4] == b"133;" {
+                        if len >= 5 && prefix.starts_with(OSC_133) {
                             let valid = len == 5 || prefix[5] == b';';
-                            prompt.mark(valid && matches!(prefix[4], b'A' | b'B'));
+                            let mark =
+                                if matches_token(&prefix, len, IDLE_MARK, prompt.token.as_ref()) {
+                                    PromptMark::WrappedIdle
+                                } else if matches_token(
+                                    &prefix,
+                                    len,
+                                    BUSY_MARK,
+                                    prompt.token.as_ref(),
+                                ) {
+                                    PromptMark::WrappedBusy
+                                } else if valid && matches!(prefix[4], b'A' | b'B') {
+                                    PromptMark::Prompt
+                                } else {
+                                    PromptMark::Other
+                                };
+                            last = Some(mark);
+                            marks = marks.wrapping_add(1);
                         }
                         State::Ground
                     } else if escaped {
@@ -140,8 +220,8 @@ impl ShellMarks {
                     } else {
                         if len < prefix.len() {
                             prefix[len] = byte;
-                            len += 1;
                         }
+                        len = len.saturating_add(1);
                         State::Osc {
                             prefix,
                             len,
@@ -151,12 +231,30 @@ impl ShellMarks {
                 }
             };
         }
+        let partial = wrapped && self.could_be_shell_mark();
+        if last.is_some() || was_partial != partial {
+            prompt.observe(last, marks, partial);
+        }
+    }
+
+    // PowerShell can already have started the command while only the start
+    // of C has arrived. Even a lone ESC can still begin that mark.
+    fn could_be_shell_mark(&self) -> bool {
+        match &self.state {
+            State::Escape => true,
+            State::Osc {
+                prefix,
+                len,
+                escaped,
+            } => *escaped || OSC_133.starts_with(&prefix[..(*len).min(OSC_133.len())]),
+            State::Ground | State::String { .. } => false,
+        }
     }
 
     fn escape(byte: u8) -> State {
         match byte {
             b']' => State::Osc {
-                prefix: [0; 6],
+                prefix: [0; MARK_PREFIX_LEN],
                 len: 0,
                 escaped: false,
             },
@@ -169,9 +267,21 @@ impl ShellMarks {
     }
 }
 
+fn matches_token(bytes: &[u8], len: usize, status: &str, token: Option<&PromptToken>) -> bool {
+    token.is_some_and(|token| {
+        len == status.len() + TOKEN_LEN
+            && bytes.starts_with(status.as_bytes())
+            && &bytes[status.len()..len] == token
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{InputGate, ShellMarks, ShellPrompt};
+
+    const TEST_TOKEN: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+    const TEST_IDLE: &[u8] = b"\x1b]133;B;muxel=idle;0123456789abcdef0123456789abcdef\x1b\\";
+    const TEST_BUSY: &[u8] = b"\x1b]133;B;muxel=busy;0123456789abcdef0123456789abcdef\x07";
 
     #[test]
     fn hold_changes_the_epoch_and_resume_only_clears_the_hold() {
@@ -215,6 +325,162 @@ mod tests {
                 assert!(!prompt.at_prompt());
             }
         }
+    }
+
+    #[test]
+    fn wrapped_powershell_waits_for_its_final_mark_and_revokes_partial_command_start() {
+        let prompt = ShellPrompt::new(Some(TEST_TOKEN));
+        let mut marks = ShellMarks::default();
+        marks.advance(b"\x1b]133;A\x1b\\PS> \x1b]133;B;aid=profile\x07", &prompt);
+        assert!(
+            !prompt.reading().idle,
+            "a theme's end mark precedes the wrapper's checks"
+        );
+        marks.advance(TEST_BUSY, &prompt);
+        assert!(
+            !prompt.reading().idle,
+            "the wrapper found work in the shell"
+        );
+
+        marks.advance(&TEST_IDLE[..TEST_IDLE.len() - 1], &prompt);
+        assert!(!prompt.reading().idle, "the wrapper's mark is incomplete");
+        marks.advance(b"\\", &prompt);
+        let ready = prompt.reading();
+        assert!(ready.idle, "the wrapper finished its idle checks");
+
+        marks.advance(b"\x1b]133;C", &prompt);
+        assert!(!prompt.reading().idle, "a command can start across reads");
+        assert_eq!(prompt.reading().marks, ready.marks);
+        marks.advance(b"\x07", &prompt);
+        assert!(!prompt.reading().idle);
+        assert_eq!(prompt.reading().marks, ready.marks + 1);
+    }
+
+    #[test]
+    fn wrapped_powershell_accepts_only_this_launchs_token() {
+        let prompt = ShellPrompt::new(Some(TEST_TOKEN));
+        let mut marks = ShellMarks::default();
+        for mark in [
+            b"\x1b]133;B;muxel=idle\x07".as_slice(),
+            b"\x1b]133;B;muxel=idle;0123456789abcdef0123456789abcdee\x07",
+            b"\x1b]133;B;muxel=idle;0123456789abcdef0123456789abcdef;extra\x07",
+        ] {
+            marks.advance(mark, &prompt);
+            assert!(!prompt.at_prompt(), "untrusted mark {mark:?}");
+        }
+        for split in 0..=TEST_IDLE.len() {
+            marks.advance(&TEST_IDLE[..split], &prompt);
+            marks.advance(&TEST_IDLE[split..], &prompt);
+            assert!(
+                prompt.at_prompt(),
+                "this launch's idle mark split at {split}"
+            );
+            marks.advance(TEST_BUSY, &prompt);
+            assert!(!prompt.at_prompt());
+        }
+    }
+
+    #[test]
+    fn wrapped_powershell_withdraws_idle_at_every_command_mark_prefix() {
+        let command = b"\x1b]133;C\x1b\\";
+        for split in 1..command.len() {
+            let prompt = ShellPrompt::new(Some(TEST_TOKEN));
+            let mut marks = ShellMarks::default();
+            marks.advance(TEST_IDLE, &prompt);
+            let ready = prompt.reading();
+            assert!(ready.idle);
+
+            marks.advance(&command[..split], &prompt);
+            assert!(
+                !prompt.at_prompt(),
+                "pending command mark after {split} bytes"
+            );
+            assert_eq!(prompt.reading().marks, ready.marks);
+            marks.advance(&command[split..], &prompt);
+            assert!(!prompt.at_prompt());
+            assert_eq!(prompt.reading().marks, ready.marks + 1);
+        }
+    }
+
+    #[test]
+    fn wrapped_powershell_restores_idle_when_a_partial_escape_is_unrelated() {
+        let prompt = ShellPrompt::new(Some(TEST_TOKEN));
+        let mut marks = ShellMarks::default();
+        marks.advance(&[TEST_IDLE, b"\x1b]133;"].concat(), &prompt);
+        assert!(!prompt.at_prompt());
+        assert_eq!(prompt.reading().marks, 1);
+
+        marks.advance(b"\x18", &prompt);
+        assert!(
+            prompt.at_prompt(),
+            "cancelling OSC reveals the completed idle mark"
+        );
+        let ready = prompt.reading();
+        marks.advance(b"\x1b", &prompt);
+        assert!(!prompt.at_prompt());
+        marks.advance(b"[?25h", &prompt);
+        assert!(
+            prompt.at_prompt(),
+            "a cursor control does not end the prompt"
+        );
+        assert_eq!(prompt.reading().marks, ready.marks);
+        #[cfg(windows)]
+        assert_ne!(prompt.reading(), ready);
+
+        marks.advance(b"\x1b]", &prompt);
+        prompt.submitted(b"command\r");
+        marks.advance(b"2;title\x07", &prompt);
+        assert!(
+            !prompt.at_prompt(),
+            "an unrelated escape cannot undo an Enter"
+        );
+    }
+
+    #[test]
+    fn submitting_input_and_withdrawing_idle_are_one_observation() {
+        use std::sync::mpsc::{channel, sync_channel};
+
+        const READY: &[u8] = b"\x1b]133;B\x07";
+        let prompt = ShellPrompt::default();
+        ShellMarks::default().advance(READY, &prompt);
+        let before = prompt.reading();
+        assert!(before.idle);
+
+        let (tx, rx) = channel::<()>();
+        drop(rx);
+        let failure = prompt.write(b"\r", || tx.send(()).map_err(std::io::Error::other));
+        assert!(failure.is_err());
+        assert_eq!(
+            prompt.reading(),
+            before,
+            "refused input must preserve prompt evidence"
+        );
+
+        let excluded = std::thread::scope(|scope| {
+            let (queued, dequeue) = sync_channel(0);
+            let (probed, checked) = sync_channel(0);
+            let prompt = &prompt;
+            scope.spawn(move || {
+                dequeue.recv().unwrap();
+                probed.send(prompt.reading.try_lock().is_none()).unwrap();
+                ShellMarks::default().advance(READY, prompt);
+            });
+            let mut excluded = false;
+            prompt
+                .write(b"\r", || {
+                    queued.send(()).unwrap();
+                    excluded = checked.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            excluded
+        });
+        assert!(
+            excluded,
+            "the reader can run after queueing and before idle is withdrawn"
+        );
+        assert!(prompt.at_prompt(), "the reader's newer prompt must be kept");
+        assert_eq!(prompt.reading().marks, before.marks + 1);
     }
 
     #[test]

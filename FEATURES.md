@@ -174,7 +174,20 @@ feature is added or changed, update the matching entry here in the same change**
   If the pane disappears while `wait` polls or collects its result, `wait`
   returns `exited` with an explanation. A shell counts down only with prompt
   evidence, so local tmux shells on Unix, which can't pass OSC 133 through,
-  always ask. A tmux pane that only looks dead here (never connected, a
+  always ask. On Windows, muxel adds invisible prompt and command-start marks
+  to the interactive PowerShell it launches. PowerShell loads your profile
+  before installing the helper. The helper uses plain `-Command` text so it is
+  readable in a process listing. PowerShell omits its startup banner for this
+  kind of launch. Close offers Undo at an idle prompt and asks while a command
+  runs. An unfinished job, an extra runspace or an event subscriber makes the
+  prompt report busy, including an idle runspace kept by a prompt module.
+  Close checks child processes again at expiry. Work that starts inside
+  PowerShell after the last prompt can escape that check.
+  The helper leaves the prompt and line reader alone in constrained language
+  mode. A theme that replaces the prompt later also stops supplying the marks,
+  so Close asks. The wrapper skips cmd, scripted PowerShell and exact-argument
+  launches.
+  A tmux pane that only looks dead here (never connected, a
   failed restart, a detached client) asks too, since closing it kills a
   session that may still run its agent; its client exiting mid-countdown also
   turns into Close / Keep. Undo reattaches a pane whose launch or reconnect was
