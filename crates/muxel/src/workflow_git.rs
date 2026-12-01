@@ -176,20 +176,23 @@ fn run(mut cmd: Command, stdin: Option<&[u8]>, deadline: Instant) -> Result<Fini
     let what = describe(&cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            // A missing working folder fails the spawn the same way a missing
-            // program does.
+        Err(e) => {
+            // A missing working folder fails the spawn: on Unix the same way a
+            // missing program does ("not found"), on Windows with an error of
+            // its own ("the directory name is invalid"). Say what it is on both.
             if let Some(dir) = cmd.get_current_dir()
                 && !dir.exists()
             {
                 bail!("`{what}` was not run: {} does not exist", dir.display());
             }
-            bail!(
-                "`{}` was not found (is it installed and on PATH?)",
-                cmd.get_program().to_string_lossy()
-            );
+            if e.kind() == ErrorKind::NotFound {
+                bail!(
+                    "`{}` was not found (is it installed and on PATH?)",
+                    cmd.get_program().to_string_lossy()
+                );
+            }
+            return Err(e).with_context(|| format!("starting `{what}`"));
         }
-        Err(e) => return Err(e).with_context(|| format!("starting `{what}`")),
     };
 
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
