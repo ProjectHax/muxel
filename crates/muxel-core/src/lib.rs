@@ -47,23 +47,24 @@ pub mod tmux_install;
 pub mod tts;
 pub mod url;
 pub mod winshell;
+pub mod workflow;
 pub mod worktree;
 
 pub use agent::{
     ACCOMPLISHMENTS_FILE, AgentPreset, ClaudeSession, ClaudeSessionRequest, CodexHintMiss,
-    CodexResumePath, CodexSession, CodexSessionNames, EnvVar, InjectionMode, MEMORY_DIR,
-    MEMORY_FILE, PresetKind, REMINDERS_FILE, ResolvedLaunch, accomplishments_header,
-    accomplishments_instruction, antigravity_has_conversation_arg, append_agent_instruction,
-    claude_session_cwd, claude_session_cwd_with_len, claude_session_path,
+    CodexResumePath, CodexSession, CodexSessionNames, EnvVar, InjectionMode, LaunchParam,
+    MEMORY_DIR, MEMORY_FILE, OverrideError, PresetKind, REMINDERS_FILE, ResolvedLaunch,
+    accomplishments_header, accomplishments_instruction, antigravity_has_conversation_arg,
+    append_agent_instruction, claude_session_cwd, claude_session_cwd_with_len, claude_session_path,
     codex_developer_instructions_override, codex_latest_session_id, codex_latest_sessions,
     codex_resume_path, codex_rollout_by_walk, codex_session_from_hint,
     codex_session_hint_from_title, codex_session_id_from_hint, codex_session_names,
     codex_terminal_title_override, discover_claude_sessions, file_link_instruction,
-    find_claude_session_path, git_bash_program, is_antigravity_program, is_known_agent_program,
-    launches_known_agent, memory_header, memory_instruction, memory_reference,
-    muxel_file_reference, prepend_codex_pane_env, reminders_header, reminders_instruction,
-    resolve_launch, resolve_launch_for_session, resolved_git_bash_program, session_resume_args,
-    stored_claude_session_path,
+    find_claude_session_path, git_bash_program, has_verified_startup, is_antigravity_program,
+    is_known_agent_program, launch_value_ok, launches_known_agent, memory_header,
+    memory_instruction, memory_reference, muxel_file_reference, prepend_codex_pane_env,
+    reminders_header, reminders_instruction, resolve_launch, resolve_launch_for_session,
+    resolved_git_bash_program, session_resume_args, stored_claude_session_path,
 };
 pub use appimage::{foreign_muxel_appimage_mounts, own_appimage};
 pub use diff::{SplitRow, split_diff};
@@ -2916,6 +2917,17 @@ pub struct Settings {
     /// Scheduled task launchers (run a prompt on a timer).
     #[serde(default)]
     pub loops: Vec<Loop>,
+    /// Scheduled author-and-review runs (see [`workflow`]).
+    #[serde(default)]
+    pub workflows: Vec<workflow::Workflow>,
+    /// Whether the muxel that last wrote this file knows workflows. Every build
+    /// that does writes `true`; one that does not has no such field, drops it
+    /// along with `workflows` whenever it saves, and so leaves a file that reads
+    /// `false` here. A copy of the settings with `false` says nothing about the
+    /// workflows: they are not deleted, they were lost by a muxel that could not
+    /// see them. A new profile, and [`Settings::default`], are `true`.
+    #[serde(default)]
+    pub workflows_saved: bool,
     /// Extra key chords that, while a terminal is focused, are sent to the PTY
     /// instead of muxel's shortcut. Plain `ctrl-<letter>` app bindings already
     /// yield to the terminal by default (see `install_keybindings`); use this
@@ -3079,6 +3091,13 @@ pub struct Settings {
     /// Show a desktop notification for new tasks.
     #[serde(default = "default_true")]
     pub task_notify: bool,
+    // --- Workflows ---
+    /// Show a desktop notification when a workflow run finishes or needs you.
+    #[serde(default = "default_true")]
+    pub workflow_notify: bool,
+    /// Chime when a workflow run needs you.
+    #[serde(default = "default_true")]
+    pub workflow_sound: bool,
     // --- Outside control (`muxel ctl`; see `control`) ---
     /// Let other programs on this computer (an orchestrating agent such as Grok
     /// Bot) list and drive the agents through `muxel ctl`. Off by default.
@@ -3104,6 +3123,10 @@ pub struct Settings {
     /// Shared loops the user switched on, with the content they approved.
     #[serde(default)]
     pub shared_loops: Vec<library::SharedLoopState>,
+    /// Shared workflows the user has switched on at least once, with the content
+    /// they approved. A state outlives being switched off.
+    #[serde(default)]
+    pub shared_workflows: Vec<library::SharedWorkflowState>,
     /// Shared runners the user confirmed, with the content they confirmed.
     #[serde(default)]
     pub shared_runner_confirmations: Vec<library::SharedRunnerConfirmation>,
@@ -3449,6 +3472,8 @@ impl Default for Settings {
             runners: Runner::defaults(),
             snippets: Snippet::defaults(),
             loops: Vec::new(),
+            workflows: Vec::new(),
+            workflows_saved: true,
             terminal_passthrough_keys: default_passthrough_keys(),
             remotes: Vec::new(),
             identities: Vec::new(),
@@ -3495,11 +3520,14 @@ impl Default for Settings {
             task_sound: true,
             task_sound_file: None,
             task_notify: true,
+            workflow_notify: true,
+            workflow_sound: true,
             control_enabled: false,
             control_allow_new: control::CreationPolicy::Off,
             control_allow_shells: false,
             libraries: Vec::new(),
             shared_loops: Vec::new(),
+            shared_workflows: Vec::new(),
             shared_runner_confirmations: Vec::new(),
             accomplishment_retention_days: default_accomplishment_retention_days(),
             new_project_memory: false,
@@ -4368,6 +4396,41 @@ mod settings_tests {
         assert_eq!(back.post_run, PostRunAction::Leave);
         // `loops` defaults empty on an old config that lacks the field.
         assert!(Settings::default().loops.is_empty());
+    }
+
+    #[test]
+    fn a_config_from_a_muxel_without_workflows_reads_as_not_saved_by_one_that_has_them() {
+        // An older muxel has no such key to write, so its file reads `false`.
+        let s: Settings = toml::from_str("").expect("parse");
+        assert!(!s.workflows_saved);
+        let s: Settings = serde_json::from_str("{}").expect("parse");
+        assert!(!s.workflows_saved);
+        // Every new profile, and every save by a muxel that has them, says `true`.
+        let d = Settings::default();
+        assert!(d.workflows_saved);
+        let text = toml::to_string_pretty(&d).expect("write");
+        assert!(text.contains("workflows_saved = true"), "{text}");
+        let back: Settings = toml::from_str(&text).expect("parse");
+        assert!(back.workflows_saved);
+    }
+
+    #[test]
+    fn workflows_default_empty_and_notifying_for_old_configs() {
+        // A config from before workflows: none saved, both alerts on.
+        let s: Settings = serde_json::from_str("{}").expect("parse");
+        assert!(s.workflows.is_empty());
+        assert!(s.workflow_notify && s.workflow_sound);
+        let s: Settings = toml::from_str("").expect("parse");
+        assert!(s.workflows.is_empty());
+        assert!(s.workflow_notify && s.workflow_sound);
+        let d = Settings::default();
+        assert!(d.workflows.is_empty());
+        assert!(d.workflow_notify && d.workflow_sound);
+        // Turning them off is kept.
+        let s: Settings =
+            serde_json::from_str(r#"{"workflow_notify": false, "workflow_sound": false}"#)
+                .expect("parse");
+        assert!(!s.workflow_notify && !s.workflow_sound);
     }
 
     #[test]

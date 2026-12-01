@@ -812,6 +812,21 @@ pub(super) fn title_button(id: &'static str, label: SharedString) -> Button {
     Button::new(id).outline().small().label(label)
 }
 
+impl Form {
+    /// A form `w` wide for a view outside Settings (the Workflows cards), sized by
+    /// `rem` — the window's — and coloured from the active theme.
+    pub(super) fn standalone(w: Pixels, rem: Pixels, cx: &App) -> Self {
+        Self {
+            pal: Pal::of(cx),
+            w,
+            rem,
+            radius: cx.theme().radius,
+            radius_lg: cx.theme().radius_lg,
+            control_share: 0.42,
+        }
+    }
+}
+
 impl MuxelApp {
     /// The form a section's page is laid out with: the content pane's width,
     /// capped so a wide window doesn't stretch a label away from its control.

@@ -626,6 +626,47 @@ impl AgentPreset {
         out
     }
 
+    /// A copy of this preset with the given model and/or effort set, for a
+    /// launch that overrides what the preset configures. Each value is checked
+    /// with [`launch_value_ok`], then needs a program to receive it and its flag
+    /// filled in and not already spelled out in Extra args. Model is checked
+    /// before Effort. With both `None` the copy is identical.
+    pub fn with_launch_overrides(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<AgentPreset, OverrideError> {
+        let mut preset = self.clone();
+        for (param, value, flag, target) in [
+            (
+                LaunchParam::Model,
+                model,
+                &self.model_flag,
+                &mut preset.model,
+            ),
+            (
+                LaunchParam::Effort,
+                effort,
+                &self.effort_flag,
+                &mut preset.effort,
+            ),
+        ] {
+            let Some(value) = value else { continue };
+            if !launch_value_ok(value) {
+                return Err(OverrideError::BadValue(param));
+            }
+            if self.program.is_none() {
+                return Err(OverrideError::NoProgram(param));
+            }
+            let flag = flag.as_deref().filter(|flag| !flag.trim().is_empty());
+            if flag.is_none_or(|flag| parameter_in_args(&self.args, flag)) {
+                return Err(OverrideError::NoFlag(param));
+            }
+            *target = Some(value.to_string());
+        }
+        Ok(preset)
+    }
+
     /// Muse presets saved by v18 predate capture support. Detect the capability
     /// without replaying settings migrations or rewriting users' presets.
     pub fn effective_resume_flag(&self) -> Option<&str> {
@@ -657,10 +698,100 @@ impl AgentPreset {
     }
 }
 
+/// A preset parameter a launch can override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchParam {
+    Model,
+    Effort,
+}
+
+impl LaunchParam {
+    pub fn label(self) -> &'static str {
+        match self {
+            LaunchParam::Model => "Model",
+            LaunchParam::Effort => "Effort",
+        }
+    }
+}
+
+/// Why [`AgentPreset::with_launch_overrides`] refused an override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverrideError {
+    /// The value isn't acceptable to [`launch_value_ok`].
+    BadValue(LaunchParam),
+    /// The preset has no program (the default shell) to receive the value.
+    NoProgram(LaunchParam),
+    /// The preset's flag for this parameter is blank, or already in Extra args.
+    NoFlag(LaunchParam),
+}
+
+/// Whether `value` may be passed as a model or effort: 1 to 64 bytes from
+/// `[A-Za-z0-9._:/@+-]`, without a leading `-` so it can't read as another flag.
+pub fn launch_value_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+}
+
+pub(crate) fn parameter_in_args(args: &[String], flag: &str) -> bool {
+    fn config_value(arg: &str) -> Option<&str> {
+        arg.strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("--config "))
+            .or_else(|| arg.strip_prefix("-c"))
+            .map(str::trim_start)
+    }
+    if let Some(key) =
+        config_value(flag).and_then(|value| value.split_once('=').map(|(key, _)| key))
+    {
+        return args.iter().enumerate().any(|(index, arg)| {
+            let value = if arg == "-c" || arg == "--config" {
+                args.get(index + 1).map(String::as_str)
+            } else {
+                config_value(arg)
+            };
+            value
+                .and_then(|value| value.split_once('='))
+                .is_some_and(|(existing, _)| existing.trim() == key)
+        });
+    }
+    let matches = |arg: &str| {
+        if let Some((prefix, suffix)) = flag.split_once("{}") {
+            (arg.starts_with(prefix) && arg.ends_with(suffix))
+                || prefix.strip_suffix('=').is_some_and(|flag| arg == flag)
+        } else {
+            arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|tail| tail.starts_with('='))
+        }
+    };
+    args.iter().enumerate().any(|(index, arg)| {
+        matches(arg)
+            || flag.contains(' ')
+                && args
+                    .get(index + 1)
+                    .is_some_and(|next| matches(&format!("{arg} {next}")))
+    })
+}
+
 pub fn is_antigravity_program(program: Option<&str>) -> bool {
     matches!(
         program.and_then(program_stem).as_deref(),
         Some("agy" | "antigravity")
+    )
+}
+
+/// Whether `program` is an agent with a verified prompt-delivery protocol:
+/// Claude, Codex, Grok or Antigravity. Matched on the executable's basename like
+/// [`is_known_agent_program`], and the same rule as the terminal's title
+/// provider. Anything else (including other known agents) is not.
+pub fn has_verified_startup(program: Option<&str>) -> bool {
+    matches!(
+        program.and_then(program_stem).as_deref(),
+        Some("claude" | "codex" | "grok" | "agy" | "antigravity")
     )
 }
 
@@ -1782,6 +1913,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verified_startup_is_claude_codex_grok_and_antigravity() {
+        for program in [
+            "claude",
+            "codex",
+            "grok",
+            "agy",
+            "antigravity",
+            "/usr/local/bin/codex",
+            r"C:\Users\me\AppData\Roaming\npm\Claude.EXE",
+            "codex.cmd",
+            "agy.cmd",
+            "ANTIGRAVITY",
+            "  GROK  ",
+        ] {
+            assert!(has_verified_startup(Some(program)), "{program}");
+        }
+        for program in [
+            None,
+            Some(""),
+            Some("opencode"),
+            Some("amp"),
+            Some("gemini"),
+            Some("muse"),
+            Some("bash"),
+            Some("npx"),
+            Some("claude-wrapper"),
+        ] {
+            assert!(!has_verified_startup(program), "{program:?}");
+        }
+    }
+
     fn instance(preset: &AgentPreset, prompt: Option<&str>) -> Instance {
         let mut i = Instance::from_preset(Uuid::new_v4(), preset);
         i.system_prompt = prompt.map(|p| p.to_string());
@@ -2802,6 +2965,229 @@ mod tests {
     fn compose_args_skips_unset_model_and_effort() {
         // Configured flags without values add no arguments.
         assert!(AgentPreset::claude().compose_args().is_empty());
+    }
+
+    #[test]
+    fn launch_param_labels() {
+        assert_eq!(LaunchParam::Model.label(), "Model");
+        assert_eq!(LaunchParam::Effort.label(), "Effort");
+    }
+
+    #[test]
+    fn launch_value_ok_edge_cases() {
+        let longest = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        for good in [
+            "o",
+            "opus",
+            "claude-opus-4-8",
+            "gpt-5.1:high",
+            "provider/model@2+x_y",
+            "x-",
+            longest.as_str(),
+        ] {
+            assert!(launch_value_ok(good), "{good:?} should be accepted");
+        }
+        for bad in [
+            "",
+            too_long.as_str(),
+            "-x",
+            "-",
+            "--dangerously-skip-permissions",
+            "two words",
+            " opus",
+            "opus\n",
+            "o\0pus",
+            "modèl",
+            "模型",
+            "a=b",
+            "a;b",
+        ] {
+            assert!(!launch_value_ok(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn launch_overrides_with_nothing_to_set_is_an_identical_clone() {
+        let mut preset = AgentPreset::claude();
+        preset.model = Some("old-model".into());
+        preset.effort = Some("low".into());
+        preset.args = vec!["--model".into(), "kept".into()];
+        assert_eq!(preset.with_launch_overrides(None, None), Ok(preset.clone()));
+        // Nothing is asked of a preset that couldn't take a value, either.
+        let shell = AgentPreset::shell();
+        assert_eq!(shell.with_launch_overrides(None, None), Ok(shell.clone()));
+    }
+
+    #[test]
+    fn launch_overrides_refuse_bad_values_for_both_parameters() {
+        let preset = AgentPreset::claude();
+        for value in ["", "-x", "--dangerously-skip-permissions", "a b"] {
+            assert_eq!(
+                preset.with_launch_overrides(Some(value), None),
+                Err(OverrideError::BadValue(LaunchParam::Model)),
+                "{value:?}"
+            );
+            assert_eq!(
+                preset.with_launch_overrides(None, Some(value)),
+                Err(OverrideError::BadValue(LaunchParam::Effort)),
+                "{value:?}"
+            );
+        }
+        // The value is judged before the preset: no program and no flag still
+        // report the bad value.
+        let mut shell = AgentPreset::shell();
+        shell.model_flag = None;
+        assert_eq!(
+            shell.with_launch_overrides(Some("-x"), None),
+            Err(OverrideError::BadValue(LaunchParam::Model))
+        );
+    }
+
+    #[test]
+    fn launch_overrides_need_a_program_for_both_parameters() {
+        // The default shell has a program of `None` (and no flags either, so
+        // this also shows the program is checked before the flag).
+        let shell = AgentPreset::shell();
+        assert_eq!(
+            shell.with_launch_overrides(Some("opus"), None),
+            Err(OverrideError::NoProgram(LaunchParam::Model))
+        );
+        assert_eq!(
+            shell.with_launch_overrides(None, Some("high")),
+            Err(OverrideError::NoProgram(LaunchParam::Effort))
+        );
+        let programless_claude = AgentPreset {
+            program: None,
+            ..AgentPreset::claude()
+        };
+        assert_eq!(
+            programless_claude.with_launch_overrides(Some("opus"), Some("high")),
+            Err(OverrideError::NoProgram(LaunchParam::Model))
+        );
+    }
+
+    #[test]
+    fn launch_overrides_need_a_filled_in_flag_for_both_parameters() {
+        for missing in [None, Some(String::new()), Some("  ".to_string())] {
+            let mut preset = AgentPreset::claude();
+            preset.model_flag = missing.clone();
+            assert_eq!(
+                preset.with_launch_overrides(Some("opus"), None),
+                Err(OverrideError::NoFlag(LaunchParam::Model)),
+                "{missing:?}"
+            );
+            // The other parameter is unaffected by it.
+            assert!(preset.with_launch_overrides(None, Some("high")).is_ok());
+
+            let mut preset = AgentPreset::claude();
+            preset.effort_flag = missing.clone();
+            assert_eq!(
+                preset.with_launch_overrides(None, Some("high")),
+                Err(OverrideError::NoFlag(LaunchParam::Effort)),
+                "{missing:?}"
+            );
+            assert!(preset.with_launch_overrides(Some("opus"), None).is_ok());
+        }
+    }
+
+    #[test]
+    fn launch_overrides_refuse_a_flag_already_in_extra_args() {
+        use LaunchParam::{Effort, Model};
+        for (args, model_flag, effort_flag, taken) in [
+            (&["--model", "mine"][..], "--model", "--effort", Model),
+            (&["--model=mine"][..], "--model", "--effort", Model),
+            (&["--model=mine"][..], "--model={}", "--effort", Model),
+            (&["--effort", "mine"][..], "--model", "--effort", Effort),
+            (&["--effort=mine"][..], "--model", "--effort={}", Effort),
+            (
+                &["-c", "model_reasoning_effort=low"][..],
+                "--model",
+                "--config=model_reasoning_effort={}",
+                Effort,
+            ),
+        ] {
+            let mut preset = AgentPreset::claude();
+            preset.model_flag = Some(model_flag.into());
+            preset.effort_flag = Some(effort_flag.into());
+            preset.args = args.iter().map(ToString::to_string).collect();
+            let model = preset.with_launch_overrides(Some("opus"), None);
+            let effort = preset.with_launch_overrides(None, Some("high"));
+            // Only the parameter whose flag the user already wrote is refused.
+            let (refused, allowed) = match taken {
+                Model => (model, effort),
+                Effort => (effort, model),
+            };
+            assert_eq!(refused, Err(OverrideError::NoFlag(taken)), "{args:?}");
+            assert!(allowed.is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn launch_overrides_check_model_before_effort() {
+        let mut preset = AgentPreset::claude();
+        preset.model_flag = None;
+        assert_eq!(
+            preset.with_launch_overrides(Some("opus"), Some("-x")),
+            Err(OverrideError::NoFlag(LaunchParam::Model))
+        );
+        preset.model_flag = default_model_flag();
+        assert_eq!(
+            preset.with_launch_overrides(Some("opus"), Some("-x")),
+            Err(OverrideError::BadValue(LaunchParam::Effort))
+        );
+    }
+
+    #[test]
+    fn launch_overrides_show_up_in_compose_args_for_separate_and_inline_flags() {
+        let mut preset = AgentPreset::claude();
+        preset.model = Some("old-model".into());
+        preset.args = vec!["--verbose".into()];
+        let separate = preset
+            .with_launch_overrides(Some("claude-opus-4-8"), Some("high"))
+            .unwrap();
+        assert_eq!(separate.model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(separate.effort.as_deref(), Some("high"));
+        assert_eq!(
+            separate.compose_args(),
+            [
+                "--model",
+                "claude-opus-4-8",
+                "--effort",
+                "high",
+                "--verbose"
+            ]
+        );
+        // Only the copy changed.
+        assert_eq!(preset.model.as_deref(), Some("old-model"));
+        assert_eq!(preset.effort, None);
+
+        preset.model_flag = Some("--model={}".into());
+        preset.effort_flag = Some("--config=model_reasoning_effort={}".into());
+        let inline = preset
+            .with_launch_overrides(Some("gpt-5.1"), Some("xhigh"))
+            .unwrap();
+        assert_eq!(
+            inline.compose_args(),
+            [
+                "--model=gpt-5.1",
+                "--config=model_reasoning_effort=xhigh",
+                "--verbose"
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_overrides_leave_the_other_value_alone() {
+        let mut preset = AgentPreset::claude();
+        preset.model = Some("kept-model".into());
+        preset.effort = Some("kept-effort".into());
+        let only_model = preset.with_launch_overrides(Some("new"), None).unwrap();
+        assert_eq!(only_model.model.as_deref(), Some("new"));
+        assert_eq!(only_model.effort.as_deref(), Some("kept-effort"));
+        let only_effort = preset.with_launch_overrides(None, Some("new")).unwrap();
+        assert_eq!(only_effort.model.as_deref(), Some("kept-model"));
+        assert_eq!(only_effort.effort.as_deref(), Some("new"));
     }
 
     #[test]

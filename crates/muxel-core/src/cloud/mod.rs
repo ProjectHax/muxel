@@ -75,6 +75,9 @@ pub struct SyncCategories {
     /// Personal tasks (team tasks follow the workspace's team binding).
     #[serde(default = "two_way")]
     pub tasks: SyncMode,
+    /// Workflows. Like loops they never arrive switched on.
+    #[serde(default = "two_way")]
+    pub workflows: SyncMode,
 }
 
 fn two_way() -> SyncMode {
@@ -91,6 +94,7 @@ impl Default for SyncCategories {
             appearance: SyncMode::TwoWay,
             keybindings: SyncMode::Off,
             tasks: SyncMode::TwoWay,
+            workflows: SyncMode::TwoWay,
         }
     }
 }
@@ -107,6 +111,7 @@ impl SyncCategories {
             C::Appearance => self.appearance,
             C::Keybindings => self.keybindings,
             C::Tasks => self.tasks,
+            C::Workflows => self.workflows,
         }
     }
 }
@@ -273,7 +278,8 @@ impl ProjectCloud {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloudSettings, ProjectCloud, SyncMode, Tristate, WorkspaceCloud};
+    use super::items::Collection;
+    use super::{CloudSettings, ProjectCloud, SyncCategories, SyncMode, Tristate, WorkspaceCloud};
     use uuid::Uuid;
 
     #[test]
@@ -326,5 +332,51 @@ mod tests {
         assert!(s.enabled);
         assert_eq!(s.categories.loops, SyncMode::Pull);
         assert_eq!(s.categories.runners, SyncMode::TwoWay);
+    }
+
+    #[test]
+    fn an_old_config_without_workflows_syncs_them_two_way() {
+        // A config written before workflows existed has no such key.
+        let s: CloudSettings = toml::from_str(
+            "enabled = true\n[categories]\nrunners = \"pull\"\nloops = \"off\"\nkeybindings = \"push\"",
+        )
+        .unwrap();
+        assert_eq!(s.categories.workflows, SyncMode::TwoWay);
+        assert_eq!(s.categories.mode(Collection::Workflows), SyncMode::TwoWay);
+        // The keys it does have are as written.
+        assert_eq!(s.categories.runners, SyncMode::Pull);
+        assert_eq!(s.categories.loops, SyncMode::Off);
+        assert_eq!(s.categories.keybindings, SyncMode::Push);
+        // An empty `[categories]` and a missing one agree.
+        let s: CloudSettings = toml::from_str("[categories]").unwrap();
+        assert_eq!(s.categories.workflows, SyncMode::TwoWay);
+        assert_eq!(SyncCategories::default().workflows, SyncMode::TwoWay);
+        // The same from JSON, which the engine's state may carry.
+        let c: SyncCategories = serde_json::from_str(r#"{"loops":"pull"}"#).unwrap();
+        assert_eq!(c.workflows, SyncMode::TwoWay);
+    }
+
+    #[test]
+    fn workflows_follow_their_own_mode() {
+        let mut c = SyncCategories::default();
+        assert_eq!(c.mode(Collection::Workflows), SyncMode::TwoWay);
+        c.workflows = SyncMode::Pull;
+        assert_eq!(c.mode(Collection::Workflows), SyncMode::Pull);
+        // Not tied to loops, which they resemble, or to anything else.
+        assert_eq!(c.mode(Collection::Loops), SyncMode::TwoWay);
+        c.loops = SyncMode::Off;
+        assert_eq!(c.mode(Collection::Workflows), SyncMode::Pull);
+        c.workflows = SyncMode::Off;
+        assert_eq!(c.mode(Collection::Workflows), SyncMode::Off);
+        assert_eq!(c.mode(Collection::Runners), SyncMode::TwoWay);
+        assert_eq!(c.mode(Collection::Tasks), SyncMode::TwoWay);
+        // It survives a round trip through the config file.
+        let cloud = CloudSettings {
+            categories: c,
+            ..CloudSettings::default()
+        };
+        let text = toml::to_string(&cloud).unwrap();
+        let back: CloudSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.categories.workflows, SyncMode::Off);
     }
 }

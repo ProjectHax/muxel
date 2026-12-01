@@ -6,16 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use muxel_cloud::api::{ApiError, Client, Transport};
+use muxel_cloud::api::{ApiError, Client, ItemWrite, ScopeKind, Transport};
 use muxel_cloud::crypto;
 use muxel_cloud::engine::{
     Engine, EngineState, Input, MemberDecision, Output, Session, TaskDeletion,
 };
 use muxel_core::Settings;
-use muxel_core::cloud::CloudSettings;
 use muxel_core::cloud::activity::{AgentActivity, Presence, ProjectActivity};
+use muxel_core::cloud::hlc::Hlc;
+use muxel_core::cloud::items::{Collection, WORKFLOW_ITEM_VERSION};
 use muxel_core::cloud::roles::{Grants, Permission};
+use muxel_core::cloud::state::{ItemState, item_key};
 use muxel_core::cloud::tasks::{ProgressNote, Task};
+use muxel_core::cloud::{CloudSettings, SyncCategories, SyncMode};
+use muxel_core::workflow::{Isolation, ReviewStep, StepAgent, Workflow};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -51,6 +55,16 @@ struct World {
     /// Refuse item writes as the client's cancel does, once this many were
     /// received: sync paused partway through a push.
     cancel_after_puts: Option<usize>,
+    /// The collections `GET /scopes` lists for a personal scope, and which
+    /// writes to one are refused (400) when they aren't among them. Empty: the
+    /// server doesn't say, and takes anything.
+    personal_collections: Vec<String>,
+    /// Every item write received, as `(collection, deleted)`.
+    put_log: Vec<(String, bool)>,
+    /// The cursor of every `GET /changes` received.
+    change_cursors: Vec<u64>,
+    /// A plan without personal sync: `GET /me` says so.
+    no_personal_sync: bool,
 }
 
 impl World {
@@ -134,7 +148,7 @@ impl Transport for Fake {
                     .collect();
                 ok(json!({"user": {"id": user, "email": format!("{user}@x")},
                           "device": {"id": device},
-                          "entitlements": {"personal_sync": true, "read_only": false, "plan": "team"},
+                          "entitlements": {"personal_sync": !w.no_personal_sync, "read_only": false, "plan": "team"},
                           "teams": teams}))
             }
             ("GET", ["scopes"]) => {
@@ -146,8 +160,12 @@ impl Transport for Fake {
                         Some(t) => w.role(t, user).is_some(),
                     })
                     .map(|s| {
-                        json!({"id": s.0, "kind": s.1, "team_id": s.2, "generation": s.3,
-                                    "rotation_required": s.4})
+                        let mut v = json!({"id": s.0, "kind": s.1, "team_id": s.2,
+                                           "generation": s.3, "rotation_required": s.4});
+                        if s.1 == "personal" {
+                            v["collections"] = json!(w.personal_collections);
+                        }
+                        v
                     })
                     .collect();
                 ok(json!(v))
@@ -266,6 +284,7 @@ impl Transport for Fake {
                     .and_then(|r| r.split('&').next())
                     .and_then(|c| c.parse().ok())
                     .unwrap_or(0);
+                w.change_cursors.push(cursor);
                 let mut items: Vec<&Item> = w
                     .items
                     .iter()
@@ -291,6 +310,14 @@ impl Transport for Fake {
                 w.puts += 1;
                 let scope = Uuid::parse_str(scope).unwrap();
                 let id = Uuid::parse_str(id).unwrap();
+                let asked_to_delete = body["deleted"].as_bool().unwrap_or(false);
+                w.put_log.push((collection.to_string(), asked_to_delete));
+                if !w.personal_collections.is_empty()
+                    && w.scopes.iter().any(|x| x.0 == scope && x.1 == "personal")
+                    && !w.personal_collections.iter().any(|c| c == collection)
+                {
+                    return status(400);
+                }
                 let base = body["base_version"].as_u64().unwrap();
                 let current = w
                     .items
@@ -395,6 +422,9 @@ struct Dev {
     deletions: Vec<TaskDeletion>,
     /// The user's answers about members, sent with the next cycle.
     decisions: Vec<MemberDecision>,
+    /// Ask the cycles of `cycle_any` and `cycle_with` to look before deleting
+    /// workflows (`Input::recheck_workflows`).
+    recheck_workflows: bool,
 }
 
 /// A user with a fresh account; returns what any of their devices needs to
@@ -441,6 +471,7 @@ fn device(fake: &Fake, acct: &Account) -> Dev {
         team_tasks: HashMap::new(),
         deletions: Vec::new(),
         decisions: Vec::new(),
+        recheck_workflows: false,
     }
 }
 
@@ -493,6 +524,7 @@ fn cycle_any(d: &mut Dev, presence: &[(Uuid, Presence)]) -> muxel_cloud::engine:
         member_decisions: &d.decisions,
         presence,
         task_deletions: &d.deletions,
+        recheck_workflows: d.recheck_workflows,
         now_ms: 1_700_000_000_000,
     };
     let out = engine.cycle(&input, &mut d.state).expect("cycle");
@@ -1000,6 +1032,7 @@ fn tampered_or_unauthorized_items_are_rejected() {
         member_decisions: &[],
         presence: &[],
         task_deletions: &[],
+        recheck_workflows: false,
         now_ms: 1,
     };
     let engine = Engine {
@@ -1027,6 +1060,7 @@ fn tampered_or_unauthorized_items_are_rejected() {
         member_decisions: &[],
         presence: &[],
         task_deletions: &[],
+        recheck_workflows: false,
         now_ms: 1,
     };
     let out = engine.cycle(&input, &mut o.state).unwrap();
@@ -1102,6 +1136,7 @@ fn an_edit_made_during_a_cycle_is_not_overwritten() {
         member_decisions: &[],
         presence: &[],
         task_deletions: &[],
+        recheck_workflows: false,
         now_ms: 1_700_000_000_000,
     };
     let out = engine.cycle(&input, &mut b.state).unwrap();
@@ -1137,6 +1172,7 @@ fn cycle_writing(
         member_decisions: &[],
         presence: &[],
         task_deletions: &[],
+        recheck_workflows: false,
         now_ms: 1_700_000_000_000,
     };
     let out = engine.cycle(&input, &mut d.state).expect("cycle");
@@ -1796,6 +1832,7 @@ fn a_cycle_cut_short_settles_only_the_shares_that_went_out() {
         member_decisions: &[],
         presence: &[],
         task_deletions: &[],
+        recheck_workflows: false,
         now_ms: 1_700_000_000_000,
     };
     let out = engine.cycle(&input, &mut o.state).expect("cycle");
@@ -1808,4 +1845,1586 @@ fn a_cycle_cut_short_settles_only_the_shares_that_went_out() {
     let w = fake.0.lock().unwrap();
     assert!(w.items.iter().any(|i| i.id == writes[0].id));
     assert!(!w.items.iter().any(|i| i.id == writes[1].id));
+}
+
+// ---------------------------------------------------------------------------
+// Workflows: the `workflows` collection through the engine, items from a newer
+// muxel, a server that doesn't take the collection, and categories switched on
+// later.
+// ---------------------------------------------------------------------------
+
+/// The wall clock every cycle here runs at.
+const NOW_MS: u64 = 1_700_000_000_000;
+/// Later than anything this file's devices stamp: how a newer muxel's device
+/// writes, so its items are newer than anything the others hold.
+const LATER_MS: u64 = 1_800_000_000_000;
+const PROJECT_KEY: &str = "git:github.com/o/widgets";
+
+fn cloud_on() -> CloudSettings {
+    CloudSettings {
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+/// [`cycle`] for a device with its own projects and sync settings. Replays what
+/// came in onto the live settings, as the app does; any error fails the test.
+fn cycle_with(d: &mut Dev, cloud: &CloudSettings, projects: &[(Uuid, String)]) -> Output {
+    let engine = Engine {
+        client: &d.client,
+        session: &d.session,
+    };
+    let input = Input {
+        cloud,
+        settings: &d.settings,
+        projects,
+        personal_tasks: &d.personal_tasks,
+        team_tasks: &d.team_tasks,
+        team_setting_writes: &[],
+        member_decisions: &[],
+        presence: &[],
+        task_deletions: &[],
+        recheck_workflows: d.recheck_workflows,
+        now_ms: NOW_MS,
+    };
+    let out = engine.cycle(&input, &mut d.state).expect("cycle");
+    muxel_cloud::engine::apply_deltas(&mut d.settings, &out.settings_changes, projects, &d.state);
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    out
+}
+
+fn puts(fake: &Fake) -> usize {
+    fake.0.lock().unwrap().puts
+}
+
+/// The collections written so far, with whether each write was a deletion.
+fn put_log(fake: &Fake) -> Vec<(String, bool)> {
+    fake.0.lock().unwrap().put_log.clone()
+}
+
+/// The cursor of the last `GET /changes`.
+fn last_cursor(fake: &Fake) -> u64 {
+    *fake.0.lock().unwrap().change_cursors.last().unwrap()
+}
+
+/// What the server holds for an item: version, deleted, envelope.
+fn server_item(fake: &Fake, id: Uuid) -> Option<(u64, bool, String)> {
+    let w = fake.0.lock().unwrap();
+    let i = w.items.iter().find(|i| i.id == id)?;
+    Some((i.version, i.deleted, i.envelope.clone()))
+}
+
+fn personal_scope(d: &Dev) -> Uuid {
+    d.client
+        .scopes()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.kind == ScopeKind::Personal)
+        .expect("a personal scope")
+        .id
+}
+
+/// What `d` has recorded for a personal-scope item.
+fn recorded(d: &Dev, c: Collection, id: Uuid) -> Option<ItemState> {
+    d.state
+        .sync
+        .scopes
+        .get(&personal_scope(d))
+        .and_then(|s| s.get(c, id))
+        .cloned()
+}
+
+/// Whether `d` holds an item back as too new.
+fn marked_too_new(d: &Dev, c: Collection, id: Uuid) -> bool {
+    d.state
+        .sync
+        .scopes
+        .get(&personal_scope(d))
+        .is_some_and(|s| s.too_new.contains(&item_key(c, id)))
+}
+
+/// Write an item as another device of the account would, bypassing the engine:
+/// sealed and signed with the account's keys and put to the server over the
+/// ordinary client. This is how an item from a newer muxel gets onto the
+/// server, since this build never writes one. `data` of `None` is a deletion.
+/// Returns the item's new version.
+fn write_raw(
+    fake: &Fake,
+    writer: &Dev,
+    collection: &str,
+    id: Uuid,
+    data: Option<Value>,
+    wall_ms: u64,
+) -> u64 {
+    let scope = personal_scope(writer);
+    let grant = writer
+        .client
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|g| g.scope_id == scope)
+        .max_by_key(|g| g.generation)
+        .expect("a key for the personal scope");
+    let key = crypto::open_grant(
+        &writer.session.keys,
+        writer.session.user,
+        scope,
+        grant.generation,
+        &crypto::WireGrant {
+            wrapped_key: grant.wrapped_key.clone(),
+            signature: grant.signature.clone(),
+        },
+        &writer.session.keys.sign_pub(),
+    )
+    .unwrap();
+    let hlc = Hlc {
+        wall_ms,
+        counter: 0,
+        device: writer.session.device,
+    };
+    let deleted = data.is_none();
+    let plain = serde_json::to_vec(&json!({"hlc": hlc, "kind": collection, "data": data})).unwrap();
+    let envelope = crypto::seal_item(
+        crypto::ItemAddr {
+            scope,
+            collection,
+            item: id,
+        },
+        grant.generation,
+        &key,
+        &plain,
+        &writer.session.keys,
+        crypto::Author {
+            user: writer.session.user,
+            device: writer.session.device,
+        },
+        None,
+    )
+    .unwrap();
+    let envelope = B64.encode(serde_json::to_vec(&envelope).unwrap());
+    let base_version = fake
+        .0
+        .lock()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.scope == scope && i.id == id && i.collection == collection)
+        .map_or(0, |i| i.version);
+    writer
+        .client
+        .put_item(
+            scope,
+            collection,
+            id,
+            &ItemWrite {
+                base_version,
+                envelope: &envelope,
+                deleted,
+                assignee: None,
+            },
+        )
+        .unwrap()
+        .version
+}
+
+fn preset_named(s: &Settings, name: &str) -> Uuid {
+    s.presets.iter().find(|p| p.name == name).unwrap().id
+}
+
+/// An account with two devices that have each other's workflow's project (under
+/// different ids) and presets (likewise), and a third that only writes what a
+/// newer muxel would. Device A has an enabled workflow that nobody has synced.
+struct Pair {
+    fake: Fake,
+    a: Dev,
+    b: Dev,
+    /// Writes raw items; never runs a cycle.
+    newer: Dev,
+    proj_a: Vec<(Uuid, String)>,
+    proj_b: Vec<(Uuid, String)>,
+    id: Uuid,
+}
+
+const PROJECT_A: Uuid = Uuid::from_u128(0xa0);
+const PROJECT_B: Uuid = Uuid::from_u128(0xb0);
+const REVIEW_ID: Uuid = Uuid::from_u128(0xa1);
+
+fn workflow_pair() -> Pair {
+    let fake = Fake::default();
+    let acct = user(&fake);
+    let mut a = device(&fake, &acct);
+    let b = device(&fake, &acct);
+    let newer = device(&fake, &acct);
+    let mut w = Workflow::new("Nightly fixer", PROJECT_A);
+    w.id = Uuid::from_u128(0x77);
+    w.project_name = "Widgets".into();
+    w.prompt = "Fix the flaky test.".into();
+    w.author = StepAgent {
+        preset_id: Some(preset_named(&a.settings, "Claude")),
+        model: Some("opus".into()),
+        auto_mode_presses: 2,
+        ..StepAgent::default()
+    };
+    w.reviews = vec![ReviewStep {
+        id: REVIEW_ID,
+        name: "Codex pass".into(),
+        agent: StepAgent {
+            preset_id: Some(preset_named(&a.settings, "Codex")),
+            effort: Some("high".into()),
+            ..StepAgent::default()
+        },
+        prompt: "Review the diff.".into(),
+    }];
+    w.max_fix_rounds = 2;
+    w.enabled = true;
+    let id = w.id;
+    a.settings.workflows.push(w);
+    Pair {
+        fake,
+        a,
+        b,
+        newer,
+        proj_a: vec![(PROJECT_A, PROJECT_KEY.into())],
+        proj_b: vec![(PROJECT_B, PROJECT_KEY.into())],
+        id,
+    }
+}
+
+impl Pair {
+    fn run_a(&mut self) -> Output {
+        cycle_with(&mut self.a, &cloud_on(), &self.proj_a)
+    }
+    fn run_b(&mut self) -> Output {
+        cycle_with(&mut self.b, &cloud_on(), &self.proj_b)
+    }
+    fn on_b(&self) -> &Workflow {
+        &self.b.settings.workflows[0]
+    }
+    fn puts(&self) -> usize {
+        puts(&self.fake)
+    }
+    /// The workflow as a newer muxel writes it: a version this build doesn't read.
+    fn write_newer(&self, wall_ms: u64) -> u64 {
+        let item = json!({
+            "v": 2,
+            "name": "From the future",
+            "project_key": PROJECT_KEY,
+            "schedule": "weekly on fridays",
+            "reviews": {"not": "a list"},
+        });
+        write_raw(
+            &self.fake,
+            &self.newer,
+            "workflows",
+            self.id,
+            Some(item),
+            wall_ms,
+        )
+    }
+}
+
+const ARRIVED_OFF: &str = "Synced workflow \u{201c}Nightly fixer\u{201d} arrived switched off";
+const SWITCHED_OFF: &str = "Synced workflow \u{201c}Nightly fixer\u{201d} was switched off because its update changes where or how it runs here. It can be switched back on after a look.";
+const NEWER_AND_OFF: &str = "Synced workflow \u{201c}From the future\u{201d} was changed by a newer muxel and switched off here. Update muxel to use it.";
+const NEWER: &str = "Synced workflow \u{201c}From the future\u{201d} was changed by a newer muxel. Update muxel to use it.";
+
+fn count(notes: &[String], note: &str) -> usize {
+    notes.iter().filter(|n| *n == note).count()
+}
+
+#[test]
+fn a_workflow_reaches_the_other_device_off_and_settles() {
+    let mut p = workflow_pair();
+    let (claude_a, codex_a) = (
+        preset_named(&p.a.settings, "Claude"),
+        preset_named(&p.a.settings, "Codex"),
+    );
+    let (claude_b, codex_b) = (
+        preset_named(&p.b.settings, "Claude"),
+        preset_named(&p.b.settings, "Codex"),
+    );
+    assert!(
+        claude_a != claude_b && codex_a != codex_b,
+        "ids are per device"
+    );
+
+    p.run_a();
+    let out = p.run_b();
+    assert_eq!(count(&out.notes, ARRIVED_OFF), 1, "{:?}", out.notes);
+
+    let got = p.on_b();
+    assert!(!got.enabled, "a pulled workflow arrives off");
+    assert_eq!(got.id, p.id);
+    assert_eq!(got.project_id, PROJECT_B, "the project under the same key");
+    assert_eq!(got.project_key, None);
+    assert_eq!(got.author.preset_id, Some(claude_b));
+    assert_eq!(got.author.preset_name, None);
+    assert_eq!(got.author.model.as_deref(), Some("opus"));
+    assert_eq!(got.author.auto_mode_presses, 2);
+    assert_eq!(got.reviews.len(), 1);
+    assert_eq!(got.reviews[0].id, REVIEW_ID);
+    assert_eq!(got.reviews[0].agent.preset_id, Some(codex_b));
+    assert_eq!(got.reviews[0].agent.effort.as_deref(), Some("high"));
+    assert_eq!(got.prompt, "Fix the flaky test.");
+    assert_eq!(got.max_fix_rounds, 2);
+    // A's own copy is untouched, on its own ids.
+    let mine = &p.a.settings.workflows[0];
+    assert!(mine.enabled);
+    assert_eq!(mine.author.preset_id, Some(claude_a));
+    assert_eq!(mine.project_id, PROJECT_A);
+
+    // Settled: nothing is written by either device, however often they run
+    // (an item that hashed differently after a round trip would be re-sent).
+    let before = p.puts();
+    for _ in 0..3 {
+        let a = p.run_a();
+        let b = p.run_b();
+        assert!(a.notes.is_empty() && b.notes.is_empty());
+    }
+    assert_eq!(p.puts(), before, "steady state writes nothing");
+    assert_eq!(
+        put_log(&p.fake)
+            .iter()
+            .filter(|(c, _)| c == "workflows")
+            .count(),
+        1,
+        "the one write is A's"
+    );
+    assert!(!p.on_b().enabled);
+}
+
+#[test]
+fn an_edit_keeps_a_workflow_on_and_a_wider_reach_switches_it_off_once() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    // B's user looks it over and switches it on. That is B's alone.
+    p.b.settings.workflows[0].enabled = true;
+    let before = p.puts();
+    assert!(p.run_b().notes.is_empty());
+    assert_eq!(p.puts(), before);
+
+    // A edits the prompt: B gets it and stays on.
+    p.a.settings.workflows[0].prompt = "Fix the flaky test, then the slow one.".into();
+    p.run_a();
+    let out = p.run_b();
+    assert_eq!(p.on_b().prompt, "Fix the flaky test, then the slow one.");
+    assert!(p.on_b().enabled, "a prompt edit doesn't switch it off");
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+
+    // A has it run in the project folder itself: B gets that, and is switched
+    // off, with a note.
+    p.a.settings.workflows[0].isolation = Isolation::InPlace;
+    p.run_a();
+    let out = p.run_b();
+    assert_eq!(p.on_b().isolation, Isolation::InPlace);
+    assert!(!p.on_b().enabled, "it now runs somewhere else");
+    assert_eq!(count(&out.notes, SWITCHED_OFF), 1, "{:?}", out.notes);
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+
+    // The note comes once, and B writes nothing back.
+    let before = p.puts();
+    for _ in 0..3 {
+        assert!(p.run_a().notes.is_empty());
+        assert!(p.run_b().notes.is_empty());
+    }
+    assert_eq!(p.puts(), before);
+    assert!(!p.on_b().enabled);
+    // After a look B switches it back on, and it stays on.
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    p.run_a();
+    p.run_b();
+    assert!(p.on_b().enabled);
+    assert!(p.a.settings.workflows[0].enabled, "A never lost its own");
+}
+
+#[test]
+fn a_deleted_workflow_is_deleted_on_the_other_device_and_stays_deleted() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    assert_eq!(p.b.settings.workflows.len(), 1);
+
+    p.a.settings.workflows.clear();
+    p.run_a();
+    assert!(
+        put_log(&p.fake).contains(&("workflows".to_string(), true)),
+        "A sent a deletion"
+    );
+    p.run_b();
+    assert!(
+        p.b.settings.workflows.is_empty(),
+        "the deletion reached B's live settings, even though B's copy was on"
+    );
+
+    // And it isn't brought back or sent again.
+    let before = p.puts();
+    for _ in 0..3 {
+        p.run_b();
+        p.run_a();
+    }
+    assert!(p.b.settings.workflows.is_empty() && p.a.settings.workflows.is_empty());
+    assert_eq!(p.puts(), before);
+    let (_, deleted, _) = server_item(&p.fake, p.id).unwrap();
+    assert!(deleted, "the server keeps the tombstone");
+}
+
+#[test]
+fn a_preset_this_device_lacks_is_kept_by_name_and_not_erased_for_the_others() {
+    let mut p = workflow_pair();
+    let codex_a = preset_named(&p.a.settings, "Codex");
+    // B has no Codex.
+    p.b.settings.presets.retain(|x| x.name != "Codex");
+    p.run_a();
+    p.run_b();
+    let step = &p.on_b().reviews[0].agent;
+    assert_eq!(
+        step.preset_id,
+        Some(Uuid::nil()),
+        "it resolves to nothing here"
+    );
+    assert_eq!(
+        step.preset_name.as_deref(),
+        Some("Codex"),
+        "but keeps its name"
+    );
+    assert!(!p.on_b().enabled);
+
+    // B changes something that has nothing to do with the step.
+    p.b.settings.workflows[0].prompt = "Tidy up instead.".into();
+    p.run_b();
+    p.run_a();
+    let mine = &p.a.settings.workflows[0];
+    assert_eq!(mine.prompt, "Tidy up instead.", "the change arrived");
+    assert_eq!(
+        mine.reviews[0].agent.preset_id,
+        Some(codex_a),
+        "and Codex is still Codex on A"
+    );
+    assert_eq!(mine.reviews[0].agent.preset_name, None);
+    assert!(mine.enabled, "nothing about where or how it runs changed");
+
+    // Settled, and still named on B after a round trip.
+    let before = p.puts();
+    p.run_b();
+    p.run_a();
+    p.run_b();
+    assert_eq!(p.puts(), before);
+    assert_eq!(
+        p.on_b().reviews[0].agent.preset_name.as_deref(),
+        Some("Codex")
+    );
+}
+
+#[test]
+fn a_newer_workflow_is_never_added_and_never_tombstoned() {
+    let mut p = workflow_pair();
+    p.run_b();
+    p.write_newer(LATER_MS);
+    let held = server_item(&p.fake, p.id).unwrap();
+    let before = p.puts();
+
+    let mut notes = Vec::new();
+    for _ in 0..4 {
+        notes.extend(p.run_b().notes);
+    }
+    assert!(p.b.settings.workflows.is_empty(), "nothing was added");
+    assert_eq!(
+        notes,
+        vec![NEWER.to_string()],
+        "one note for the event, not one per cycle"
+    );
+    assert_eq!(p.puts(), before, "nothing was written");
+    assert!(
+        !put_log(&p.fake).contains(&("workflows".to_string(), true)),
+        "no tombstone"
+    );
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+    assert_eq!(recorded(&p.b, Collection::Workflows, p.id), None);
+
+    // Having it on the server doesn't stop B's other items from syncing.
+    p.b.settings.snippets[0].text = "changed on B".into();
+    p.run_b();
+    assert_eq!(p.puts(), before + 1);
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+}
+
+#[test]
+fn a_workflow_changed_by_a_newer_muxel_is_switched_off_and_never_overwritten() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    let before_copy = p.on_b().clone();
+    let before_state = recorded(&p.b, Collection::Workflows, p.id);
+    assert!(before_state.is_some());
+
+    p.write_newer(LATER_MS);
+    let held = server_item(&p.fake, p.id).unwrap();
+    let before = p.puts();
+
+    let mut notes = p.run_b().notes;
+    assert!(!p.on_b().enabled, "switched off");
+    let mut expect = before_copy.clone();
+    expect.enabled = false;
+    assert_eq!(
+        *p.on_b(),
+        expect,
+        "and nothing else changed: it isn't converted"
+    );
+    for _ in 0..3 {
+        notes.extend(p.run_b().notes);
+    }
+    assert_eq!(notes, vec![NEWER_AND_OFF.to_string()], "the note, once");
+    assert_eq!(
+        recorded(&p.b, Collection::Workflows, p.id),
+        before_state,
+        "nothing is recorded for it"
+    );
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+
+    // A local edit of that copy is not pushed over the newer item…
+    p.b.settings.workflows[0].prompt = "edited on B".into();
+    for _ in 0..3 {
+        assert!(p.run_b().notes.is_empty());
+    }
+    assert_eq!(p.puts(), before);
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    // …and neither is deleting it here.
+    p.b.settings.workflows.clear();
+    for _ in 0..3 {
+        p.run_b();
+    }
+    assert_eq!(p.puts(), before);
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    assert!(!put_log(&p.fake).contains(&("workflows".to_string(), true)));
+
+    // A device that hasn't seen it yet gets the same treatment.
+    let out = p.run_a();
+    assert_eq!(out.notes, vec![NEWER_AND_OFF.to_string()]);
+    assert!(!p.a.settings.workflows[0].enabled);
+    p.a.settings.workflows[0].prompt = "edited on A".into();
+    p.run_a();
+    p.run_a();
+    assert_eq!(p.puts(), before);
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+}
+
+#[test]
+fn an_edit_made_before_a_newer_item_arrives_is_not_pushed_over_it_either() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    // B's user edits the workflow; before B's next cycle a newer muxel
+    // changes it elsewhere.
+    p.b.settings.workflows[0].prompt = "edited on B first".into();
+    p.write_newer(LATER_MS);
+    let held = server_item(&p.fake, p.id).unwrap();
+    let before = p.puts();
+
+    let mut notes = p.run_b().notes;
+    for _ in 0..3 {
+        notes.extend(p.run_b().notes);
+    }
+    assert_eq!(
+        p.puts(),
+        before,
+        "the edit was not pushed over the newer item"
+    );
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+    assert_eq!(notes, vec![NEWER_AND_OFF.to_string()]);
+    assert!(!p.on_b().enabled, "it is off here too");
+    assert_eq!(
+        p.on_b().prompt,
+        "edited on B first",
+        "the edit stays on this computer"
+    );
+}
+
+#[test]
+fn a_workflow_that_arrives_readable_again_is_applied_and_syncs_normally() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    p.write_newer(LATER_MS);
+    p.run_b();
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+    assert!(!p.on_b().enabled);
+
+    // The same item, written again in a version this muxel reads.
+    let readable = json!({
+        "v": 1,
+        "name": "Nightly fixer",
+        "project_key": PROJECT_KEY,
+        "prompt": "Back in a form this muxel reads.",
+        "author": {"preset_name": "Claude", "auto_mode_presses": 0},
+        "reviews": [],
+    });
+    write_raw(
+        &p.fake,
+        &p.newer,
+        "workflows",
+        p.id,
+        Some(readable),
+        LATER_MS + 1_000,
+    );
+    let out = p.run_b();
+    assert_eq!(p.on_b().prompt, "Back in a form this muxel reads.");
+    assert!(p.on_b().reviews.is_empty(), "it is read as it is now");
+    assert!(!p.on_b().enabled, "it was switched off, and stays off");
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert!(!marked_too_new(&p.b, Collection::Workflows, p.id));
+    assert!(recorded(&p.b, Collection::Workflows, p.id).is_some_and(|s| s.version == 3));
+
+    // Normal syncing again: B's edit is pushed, and A gets it.
+    let before = p.puts();
+    p.b.settings.workflows[0].prompt = "Edited on B afterwards.".into();
+    p.run_b();
+    assert_eq!(p.puts(), before + 1, "B's edit goes out");
+    p.run_a();
+    assert_eq!(p.a.settings.workflows[0].prompt, "Edited on B afterwards.");
+    let after = p.puts();
+    p.run_b();
+    p.run_a();
+    assert_eq!(p.puts(), after, "and settles");
+}
+
+#[test]
+fn a_collection_the_server_does_not_list_is_held_back_without_an_error() {
+    let mut p = workflow_pair();
+    const ALL: [&str; 9] = [
+        "runners",
+        "loops",
+        "snippets",
+        "hosts",
+        "identities",
+        "appearance",
+        "keybindings",
+        "tasks",
+        "workflows",
+    ];
+    let listing = |skip: &[&str]| -> Vec<String> {
+        ALL.iter()
+            .filter(|c| !skip.contains(c))
+            .map(|c| c.to_string())
+            .collect()
+    };
+    let list = |p: &Pair, names: Vec<String>| p.fake.0.lock().unwrap().personal_collections = names;
+    let wrote = |p: &Pair, collection: &str| {
+        put_log(&p.fake)
+            .iter()
+            .filter(|(c, _)| c == collection)
+            .count()
+    };
+
+    // The personal scope exists (a device that has just created it hasn't been
+    // told what the server takes), then the server lists all but workflows.
+    p.run_b();
+    list(&p, listing(&["workflows"]));
+    p.a.settings.snippets[0].text = "changed on A".into();
+    let out = p.run_a(); // an error here fails the test
+    assert_eq!(out.unsupported, vec![Collection::Workflows]);
+    assert_eq!(wrote(&p, "workflows"), 0, "no workflows write was made");
+    assert!(wrote(&p, "snippets") > 0, "the others still sync");
+    assert!(out.notes.is_empty());
+    let out = p.run_a();
+    assert_eq!(
+        out.unsupported,
+        vec![Collection::Workflows],
+        "still held back"
+    );
+    assert_eq!(wrote(&p, "workflows"), 0);
+    p.run_b();
+    assert!(
+        p.b.settings
+            .snippets
+            .iter()
+            .any(|s| s.text == "changed on A")
+    );
+    assert!(p.b.settings.workflows.is_empty());
+    assert!(p.run_b().unsupported.is_empty(), "B had nothing to send");
+
+    // The server doesn't say: it is pushed as it always was.
+    list(&p, Vec::new());
+    let out = p.run_a();
+    assert!(out.unsupported.is_empty());
+    assert_eq!(wrote(&p, "workflows"), 1);
+    p.run_b();
+    assert_eq!(p.b.settings.workflows.len(), 1);
+
+    // A deletion is held back too, and the item stays on the server.
+    list(&p, listing(&["workflows"]));
+    p.a.settings.workflows.clear();
+    let out = p.run_a();
+    assert_eq!(out.unsupported, vec![Collection::Workflows]);
+    assert!(!put_log(&p.fake).contains(&("workflows".to_string(), true)));
+    assert!(!server_item(&p.fake, p.id).unwrap().1);
+
+    // Several, in order and once each (a new workflow is a second thing held
+    // back in a collection that already has a deletion waiting).
+    list(&p, listing(&["loops", "workflows"]));
+    p.a.settings
+        .loops
+        .push(muxel_core::Loop::new("nightly", PROJECT_A));
+    p.a.settings
+        .workflows
+        .push(Workflow::new("Another", PROJECT_A));
+    let out = p.run_a();
+    assert_eq!(
+        out.unsupported,
+        vec![Collection::Loops, Collection::Workflows]
+    );
+
+    // Once the server lists it, what was held back goes out, deletion included.
+    list(&p, listing(&[]));
+    let out = p.run_a();
+    assert!(out.unsupported.is_empty());
+    assert!(put_log(&p.fake).contains(&("workflows".to_string(), true)));
+    assert!(server_item(&p.fake, p.id).unwrap().1);
+}
+
+#[test]
+fn a_category_switched_on_later_receives_what_passed_while_it_was_off() {
+    let mut p = workflow_pair();
+    let with = |workflows: SyncMode, loops: SyncMode| CloudSettings {
+        enabled: true,
+        categories: SyncCategories {
+            workflows,
+            loops,
+            ..SyncCategories::default()
+        },
+        ..Default::default()
+    };
+    let off = with(SyncMode::Off, SyncMode::Off);
+    let nightly = muxel_core::Loop::new("nightly", PROJECT_A);
+
+    // B syncs with both categories off, while A makes a workflow and a loop.
+    cycle_with(&mut p.b, &off, &p.proj_b);
+    p.a.settings.loops.push(nightly.clone());
+    p.run_a();
+    for _ in 0..2 {
+        cycle_with(&mut p.b, &off, &p.proj_b);
+    }
+    assert_ne!(last_cursor(&p.fake), 0, "B's cursor has passed them");
+    assert!(p.b.settings.workflows.is_empty());
+    assert!(!p.b.settings.loops.iter().any(|l| l.id == nightly.id));
+
+    // Workflows go to two-way: B receives the workflow on its next cycle.
+    let out = cycle_with(&mut p.b, &with(SyncMode::TwoWay, SyncMode::Off), &p.proj_b);
+    assert_eq!(count(&out.notes, ARRIVED_OFF), 1, "{:?}", out.notes);
+    assert_eq!(p.b.settings.workflows.len(), 1);
+    assert_eq!(p.on_b().project_id, PROJECT_B);
+    assert!(!p.on_b().enabled);
+    assert!(
+        !p.b.settings.loops.iter().any(|l| l.id == nightly.id),
+        "the loops category is still off"
+    );
+
+    // Loops go from off to both: the existing gap is closed the same way.
+    let out = cycle_with(&mut p.b, &cloud_on(), &p.proj_b);
+    let got = p.b.settings.loops.iter().find(|l| l.id == nightly.id);
+    assert!(got.is_some_and(|l| !l.enabled), "the loop arrives, off");
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n == "Synced loop \u{201c}nightly\u{201d} arrived switched off"),
+        "{:?}",
+        out.notes
+    );
+    assert_eq!(p.b.settings.workflows.len(), 1, "and not twice");
+
+    // Then it settles: no more starting over, and nothing written.
+    let before = p.puts();
+    for _ in 0..2 {
+        cycle_with(&mut p.b, &cloud_on(), &p.proj_b);
+        assert_ne!(last_cursor(&p.fake), 0, "no more starting over");
+    }
+    p.run_a();
+    assert_eq!(p.puts(), before);
+}
+
+#[test]
+fn a_state_from_before_pulled_existed_re_reads_once_and_shrinking_never_resets() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.run_b();
+    let seq = p.fake.0.lock().unwrap().seq;
+    assert!(seq > 0);
+    assert_eq!(p.b.state.sync.cursor, seq);
+    assert_eq!(
+        last_cursor(&p.fake),
+        seq,
+        "a settled device asks from where it was"
+    );
+    assert!(p.b.state.pulled.contains(&"workflows".to_string()));
+    let sorted = {
+        let mut s = p.b.state.pulled.clone();
+        s.sort();
+        s
+    };
+    assert_eq!(p.b.state.pulled, sorted, "kept sorted");
+
+    // State as an earlier muxel saved it: no record of what was pulled.
+    p.b.state.pulled.clear();
+    let settings = serde_json::to_value(&p.b.settings).unwrap();
+    let before = p.puts();
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), 0, "it re-reads from the start, once");
+    assert_eq!(p.b.state.sync.cursor, seq);
+    assert!(!p.b.state.pulled.is_empty());
+    assert_eq!(
+        serde_json::to_value(&p.b.settings).unwrap(),
+        settings,
+        "what it already had is stale, and changes nothing"
+    );
+    assert_eq!(p.puts(), before);
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), seq, "and doesn't do it again");
+
+    // Pulling fewer collections is no reason to start over. Pulling one again
+    // is, as for any collection that is new to a cycle.
+    let fewer = CloudSettings {
+        enabled: true,
+        categories: SyncCategories {
+            workflows: SyncMode::Push,
+            ..SyncCategories::default()
+        },
+        ..Default::default()
+    };
+    cycle_with(&mut p.b, &fewer, &p.proj_b);
+    assert_eq!(last_cursor(&p.fake), seq, "shrinking doesn't reset");
+    assert!(!p.b.state.pulled.contains(&"workflows".to_string()));
+    cycle_with(&mut p.b, &cloud_on(), &p.proj_b);
+    assert_eq!(last_cursor(&p.fake), 0, "workflows are pulled again");
+    assert_eq!(p.b.state.sync.cursor, seq);
+    cycle_with(&mut p.b, &cloud_on(), &p.proj_b);
+    assert_eq!(last_cursor(&p.fake), seq);
+    assert_eq!(p.puts(), before, "none of this wrote anything");
+}
+
+// ---------------------------------------------------------------------------
+// A cursor reset (a collection pulled again, or a new key) re-reads everything.
+// What was already applied is stale by its stamp and must change nothing, an
+// unpushed local edit included.
+// ---------------------------------------------------------------------------
+
+/// Make `d`'s next cycle read from the start, one of the two ways it happens:
+/// a collection it didn't pull last time, or a key it didn't hold.
+fn force_a_re_read(d: &mut Dev, how: &str) {
+    match how {
+        "pulled" => d.state.pulled.clear(),
+        "held_keys" => d.state.held_keys.clear(),
+        _ => unreachable!(),
+    }
+}
+
+fn a_personal_task_edit_survives_a_re_read(how: &str) {
+    let fake = Fake::default();
+    let acct = user(&fake);
+    let mut a = device(&fake, &acct);
+    let mut b = device(&fake, &acct);
+    a.personal_tasks = vec![Task::new("original", Some(acct.id), 1)];
+    cycle(&mut a, &[]);
+    cycle(&mut b, &[]);
+    cycle(&mut b, &[]);
+    assert_eq!(b.personal_tasks.len(), 1, "{how}");
+    let settled = puts(&fake);
+
+    // The edit is made after B's last cycle; B's next one starts over.
+    b.personal_tasks[0].title = "edited on B".into();
+    force_a_re_read(&mut b, how);
+    cycle(&mut b, &[]);
+    assert_eq!(
+        last_cursor(&fake),
+        0,
+        "{how}: the cycle read from the start"
+    );
+    cycle(&mut b, &[]);
+    assert!(puts(&fake) > settled, "{how}: the edit was pushed");
+    assert_eq!(b.personal_tasks[0].title, "edited on B", "{how}");
+    cycle(&mut a, &[]);
+    assert_eq!(
+        a.personal_tasks[0].title, "edited on B",
+        "{how}: and it arrived"
+    );
+
+    // And then it is quiet.
+    let after = puts(&fake);
+    cycle(&mut b, &[]);
+    cycle(&mut a, &[]);
+    assert_eq!(puts(&fake), after, "{how}: nothing more to write");
+}
+
+#[test]
+fn a_personal_task_edited_here_and_not_yet_pushed_survives_a_collection_pulled_again() {
+    a_personal_task_edit_survives_a_re_read("pulled");
+}
+
+#[test]
+fn a_personal_task_edited_here_and_not_yet_pushed_survives_a_new_key() {
+    a_personal_task_edit_survives_a_re_read("held_keys");
+}
+
+fn a_team_task_edit_survives_a_re_read(how: &str) {
+    let fake = Fake::default();
+    let (team, oa, mut o) = team_with_owner(&fake);
+    o.team_tasks
+        .insert(team, vec![Task::new("original", Some(oa.id), 1)]);
+    cycle(&mut o, &[]);
+    // The owner's second computer.
+    let mut o2 = device(&fake, &oa);
+    cycle(&mut o2, &[]);
+    cycle(&mut o2, &[]);
+    assert_eq!(o2.team_tasks[&team].len(), 1, "{how}");
+    let settled = puts(&fake);
+
+    o2.team_tasks.get_mut(&team).unwrap()[0].title = "edited on the second".into();
+    force_a_re_read(&mut o2, how);
+    cycle(&mut o2, &[]);
+    assert_eq!(
+        last_cursor(&fake),
+        0,
+        "{how}: the cycle read from the start"
+    );
+    cycle(&mut o2, &[]);
+    assert!(puts(&fake) > settled, "{how}: the edit was pushed");
+    assert_eq!(
+        o2.team_tasks[&team][0].title, "edited on the second",
+        "{how}"
+    );
+    cycle(&mut o, &[]);
+    assert_eq!(
+        o.team_tasks[&team][0].title, "edited on the second",
+        "{how}: and it arrived"
+    );
+
+    let after = puts(&fake);
+    cycle(&mut o2, &[]);
+    cycle(&mut o, &[]);
+    assert_eq!(puts(&fake), after, "{how}: nothing more to write");
+}
+
+#[test]
+fn a_team_task_edited_here_and_not_yet_pushed_survives_a_collection_pulled_again() {
+    a_team_task_edit_survives_a_re_read("pulled");
+}
+
+#[test]
+fn a_team_task_edited_here_and_not_yet_pushed_survives_a_new_key() {
+    a_team_task_edit_survives_a_re_read("held_keys");
+}
+
+// ---------------------------------------------------------------------------
+// A build that reads newer workflow items than the one before it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn engine_state_saved_before_these_fields_loads_with_them_unset() {
+    let old: EngineState = serde_json::from_str(r#"{"sync":{"cursor":3}}"#).unwrap();
+    assert_eq!(old.sync.cursor, 3);
+    assert!(old.pulled.is_empty());
+    assert_eq!(old.workflow_item_version, 0);
+}
+
+#[test]
+fn a_build_that_reads_newer_workflow_items_forgets_its_marks_and_looks_again() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    p.run_b();
+    assert_eq!(p.b.state.workflow_item_version, WORKFLOW_ITEM_VERSION);
+    let seq = p.fake.0.lock().unwrap().seq;
+    let scope = personal_scope(&p.b);
+    let mark = item_key(Collection::Workflows, p.id);
+    let other = item_key(Collection::Loops, Uuid::from_u128(5));
+
+    // The state as an older muxel left it: a mark for an item this build
+    // reads, and the version that muxel could read.
+    {
+        let s = p.b.state.sync.scope(scope);
+        s.too_new.insert(mark.clone());
+        s.too_new.insert(other.clone());
+    }
+    p.b.state.workflow_item_version = 0;
+    let settings = serde_json::to_value(&p.b.settings).unwrap();
+    let before = p.puts();
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), 0, "it reads everything again");
+    assert_eq!(p.b.state.sync.cursor, seq);
+    assert!(
+        !marked_too_new(&p.b, Collection::Workflows, p.id),
+        "cleared"
+    );
+    assert!(
+        p.b.state.sync.scopes[&scope].too_new.contains(&other),
+        "only workflow marks are"
+    );
+    assert_eq!(p.b.state.workflow_item_version, WORKFLOW_ITEM_VERSION);
+    assert_eq!(serde_json::to_value(&p.b.settings).unwrap(), settings);
+    assert_eq!(p.puts(), before);
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), seq, "once");
+
+    // With the current version stored, a mark stays and nothing starts over.
+    p.b.state.sync.scope(scope).too_new.insert(mark.clone());
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), seq);
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+    p.b.state.sync.scope(scope).too_new.remove(&mark);
+
+    // An item that is still too new is marked again by the re-read, and is
+    // neither written over nor deleted.
+    p.write_newer(LATER_MS);
+    let held = server_item(&p.fake, p.id).unwrap();
+    p.run_b();
+    assert!(marked_too_new(&p.b, Collection::Workflows, p.id));
+    p.b.state.workflow_item_version = 0;
+    let before = p.puts();
+    p.run_b();
+    assert_eq!(last_cursor(&p.fake), 0);
+    assert!(
+        marked_too_new(&p.b, Collection::Workflows, p.id),
+        "set again by what it read"
+    );
+    p.b.settings.workflows[0].prompt = "edited on B".into();
+    p.run_b();
+    p.run_b();
+    assert_eq!(p.puts(), before);
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+}
+
+// ---------------------------------------------------------------------------
+// Workflows an older muxel dropped from `config.toml`: looked for on the server
+// before anything is deleted.
+// ---------------------------------------------------------------------------
+
+/// A pair that has synced one workflow, which B's user switched on, and whose
+/// B then has no workflows in its settings, as after a save of `config.toml` by
+/// a muxel that does not know them. B still has what it recorded.
+fn pair_where_b_lost_its_workflow() -> Pair {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    assert_eq!(p.b.settings.workflows.len(), 1);
+    p.b.settings.workflows[0].enabled = true;
+    p.run_b();
+    assert!(recorded(&p.b, Collection::Workflows, p.id).is_some());
+    p.b.settings.workflows.clear();
+    p
+}
+
+const WORKFLOWS: &str = "workflows";
+
+fn tombstoned(fake: &Fake) -> bool {
+    put_log(fake).contains(&(WORKFLOWS.to_string(), true))
+}
+
+#[test]
+fn a_workflow_an_older_muxel_dropped_comes_back_off_and_is_never_deleted() {
+    let mut p = pair_where_b_lost_its_workflow();
+    let held = server_item(&p.fake, p.id).unwrap();
+    let before = p.puts();
+
+    p.b.recheck_workflows = true;
+    let out = p.run_b();
+    assert!(out.workflows_rechecked);
+    assert_eq!(count(&out.notes, ARRIVED_OFF), 1, "{:?}", out.notes);
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    assert_eq!(p.b.settings.workflows.len(), 1);
+    assert_eq!(p.on_b().id, p.id);
+    assert!(!p.on_b().enabled, "it comes back switched off");
+    assert_eq!(p.on_b().prompt, "Fix the flaky test.");
+    assert_eq!(p.on_b().project_id, PROJECT_B);
+
+    // However often the cycles run, with the request still up as it is until a
+    // cycle has saved its state, nothing is written and nothing is announced.
+    for _ in 0..3 {
+        let a = p.run_a();
+        let b = p.run_b();
+        assert!(a.notes.is_empty() && b.notes.is_empty());
+        assert!(!tombstoned(&p.fake), "a deletion was sent");
+    }
+    assert_eq!(
+        p.puts(),
+        before,
+        "nothing was written, not even a tombstone"
+    );
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    assert!(p.a.settings.workflows[0].enabled, "A still has its own");
+    assert_eq!(p.a.settings.workflows.len(), 1);
+
+    // Once the request is down, a further cycle on each writes nothing either.
+    p.b.recheck_workflows = false;
+    for _ in 0..2 {
+        assert!(p.run_a().notes.is_empty());
+        assert!(p.run_b().notes.is_empty());
+    }
+    assert_eq!(p.puts(), before);
+    assert!(!tombstoned(&p.fake));
+    assert_eq!(server_item(&p.fake, p.id).unwrap(), held);
+    assert!(!p.on_b().enabled);
+}
+
+#[test]
+fn the_same_loss_without_the_request_deletes_the_workflow_on_every_device() {
+    let mut p = pair_where_b_lost_its_workflow();
+    let out = p.run_b();
+    assert!(!out.workflows_rechecked);
+    assert!(
+        tombstoned(&p.fake),
+        "today's deletion, which the request stops"
+    );
+    assert!(server_item(&p.fake, p.id).unwrap().1);
+    p.run_a();
+    assert!(p.a.settings.workflows.is_empty());
+}
+
+#[test]
+fn a_recheck_with_nothing_recorded_for_workflows_starts_nothing_over() {
+    let mut p = workflow_pair();
+    p.a.settings.workflows.clear();
+    p.run_a();
+    p.run_b();
+    let cursor = p.b.state.sync.cursor;
+    assert!(cursor > 0, "there is something on the server");
+    let scope = personal_scope(&p.b);
+    let records = p.b.state.sync.scopes[&scope].items.clone();
+    assert!(!records.is_empty());
+    let before = p.puts();
+
+    p.b.recheck_workflows = true;
+    let out = p.run_b();
+    assert!(out.workflows_rechecked, "it ran, and found nothing");
+    assert_eq!(
+        last_cursor(&p.fake),
+        cursor,
+        "not read again from the start"
+    );
+    assert_eq!(p.b.state.sync.scopes[&scope].items, records);
+    assert_eq!(p.puts(), before);
+    assert!(p.b.settings.workflows.is_empty() && out.notes.is_empty());
+}
+
+#[test]
+fn a_recheck_leaves_a_workflow_that_is_here_to_sync_as_usual() {
+    let mut p = workflow_pair();
+    p.run_a();
+    p.run_b();
+    let recorded_before = recorded(&p.b, Collection::Workflows, p.id).unwrap();
+    let version = server_item(&p.fake, p.id).unwrap().0;
+    let cursor = p.b.state.sync.cursor;
+
+    // Both edited the prompt; A's reaches the server first, and B's, not sent
+    // yet, is the one the user made on top of what B saw.
+    p.a.settings.workflows[0].prompt = "Edited on A.".into();
+    p.run_a();
+    p.b.settings.workflows[0].prompt = "Edited on B, not sent yet.".into();
+    let cursor_after_a = p.fake.0.lock().unwrap().seq;
+    assert!(cursor_after_a > cursor);
+    let before = p.puts();
+
+    p.b.recheck_workflows = true;
+    let out = p.run_b();
+    assert!(out.workflows_rechecked);
+    assert_eq!(
+        last_cursor(&p.fake),
+        cursor,
+        "not read again from the start"
+    );
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert!(!tombstoned(&p.fake));
+    assert_eq!(p.puts(), before + 1, "the edit was pushed");
+    assert_eq!(p.on_b().prompt, "Edited on B, not sent yet.");
+    let recorded_after = recorded(&p.b, Collection::Workflows, p.id).unwrap();
+    assert!(recorded_after.version > recorded_before.version);
+    assert_eq!(
+        server_item(&p.fake, p.id).unwrap().0,
+        version + 2,
+        "A's edit, then B's on top of it"
+    );
+
+    p.run_a();
+    assert_eq!(
+        p.a.settings.workflows[0].prompt,
+        "Edited on B, not sent yet."
+    );
+    assert!(p.a.settings.workflows[0].enabled);
+    assert_eq!(p.puts(), before + 1);
+}
+
+#[test]
+fn a_recheck_forgets_only_the_workflow_that_is_missing() {
+    let mut p = workflow_pair();
+    let mut second = p.a.settings.workflows[0].clone();
+    second.id = Uuid::from_u128(0x78);
+    second.name = "Weekly docs".into();
+    p.a.settings.workflows.push(second.clone());
+    p.run_a();
+    p.run_b();
+    assert_eq!(p.b.settings.workflows.len(), 2);
+    // After a look, B's user switched the second on; the first was dropped.
+    p.b.settings
+        .workflows
+        .iter_mut()
+        .for_each(|w| w.enabled = true);
+    p.b.settings.workflows.retain(|w| w.id != p.id);
+    let kept = recorded(&p.b, Collection::Workflows, second.id).unwrap();
+    let held = (
+        server_item(&p.fake, p.id).unwrap(),
+        server_item(&p.fake, second.id).unwrap(),
+    );
+    let before = p.puts();
+
+    p.b.recheck_workflows = true;
+    let out = p.run_b();
+    assert!(out.workflows_rechecked);
+    assert_eq!(last_cursor(&p.fake), 0, "something was forgotten");
+    assert_eq!(count(&out.notes, ARRIVED_OFF), 1, "{:?}", out.notes);
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    let find = |p: &Pair, id: Uuid| p.b.settings.workflows.iter().find(|w| w.id == id).cloned();
+    let (restored, unharmed) = (find(&p, p.id).unwrap(), find(&p, second.id).unwrap());
+    assert!(!restored.enabled, "the forgotten one comes back off");
+    assert!(unharmed.enabled, "the other was not read again");
+    assert_eq!(recorded(&p.b, Collection::Workflows, second.id), Some(kept));
+    assert_eq!(p.puts(), before);
+    assert!(!tombstoned(&p.fake));
+    assert_eq!(
+        (
+            server_item(&p.fake, p.id).unwrap(),
+            server_item(&p.fake, second.id).unwrap()
+        ),
+        held
+    );
+}
+
+#[test]
+fn a_recheck_is_only_done_when_it_is_asked_for_and_there_is_a_personal_scope_to_do_it_in() {
+    let mut p = workflow_pair();
+    assert!(!p.run_a().workflows_rechecked);
+    assert!(!p.run_b().workflows_rechecked);
+    assert!(!p.run_b().workflows_rechecked);
+
+    // A plan without personal sync has no personal scope: nothing was looked at,
+    // so the request must stay.
+    let fake = Fake::default();
+    fake.0.lock().unwrap().no_personal_sync = true;
+    let acct = user(&fake);
+    let mut d = device(&fake, &acct);
+    d.recheck_workflows = true;
+    let out = cycle_with(&mut d, &cloud_on(), &[]);
+    assert!(!out.workflows_rechecked);
+    assert!(
+        d.client
+            .scopes()
+            .unwrap()
+            .iter()
+            .all(|s| s.kind != ScopeKind::Personal)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Workflows shared with a team: the engine sends a team copy without what each
+// member decides for themselves, whatever was queued.
+// ---------------------------------------------------------------------------
+
+use muxel_core::cloud::items::{Resolver, WorkflowItem, extract, team_library};
+use muxel_core::library::WorkflowContent;
+use muxel_core::workflow::{ChainTrigger, ChainWhen, OnPass};
+
+const TEAM_WORKFLOW: Uuid = Uuid::from_u128(0x7e);
+const CHAINED_AFTER: Uuid = Uuid::from_u128(0x7f);
+
+/// What the app queues to share a workflow that has every field a team copy
+/// leaves out set, if nothing cleared them: the workflow as `extract` makes the
+/// item. The fields are checked, so this cannot start passing for nothing.
+fn share_workflow(team: Uuid) -> muxel_cloud::engine::TeamSettingWrite {
+    let mut settings = Settings::default();
+    let mut w = Workflow::new("Nightly fixer", PROJECT_A);
+    w.id = TEAM_WORKFLOW;
+    w.prompt = "Fix the flaky test.".into();
+    w.author = StepAgent {
+        preset_id: Some(preset_named(&settings, "Claude")),
+        model: Some("opus".into()),
+        auto_mode_presses: 2,
+        ..StepAgent::default()
+    };
+    w.reviews = vec![ReviewStep {
+        id: REVIEW_ID,
+        name: "Codex pass".into(),
+        agent: StepAgent {
+            preset_id: Some(preset_named(&settings, "Codex")),
+            effort: Some("high".into()),
+            ..StepAgent::default()
+        },
+        prompt: "Review the diff.".into(),
+    }];
+    w.max_fix_rounds = 2;
+    w.only_when_changed = true;
+    w.max_runs_per_day = 3;
+    w.step_timeout_minutes = 45;
+    w.keep_panes = true;
+    // What each member decides for themselves.
+    w.isolation = Isolation::InPlace;
+    w.on_pass = OnPass::DraftPr;
+    w.task_on_changes = true;
+    w.after = Some(ChainTrigger {
+        workflow_id: CHAINED_AFTER,
+        when: ChainWhen::Passed,
+    });
+    settings.workflows = vec![w];
+    let projects = vec![(PROJECT_A, PROJECT_KEY.to_string())];
+    let carry = HashMap::new();
+    let resolver = Resolver {
+        presets: &settings.presets,
+        projects: &projects,
+        carry: &carry,
+    };
+    let data = extract(&settings, &resolver, &[Collection::Workflows])
+        .remove(0)
+        .data;
+    let item: WorkflowItem = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(item.project_key.as_deref(), Some(PROJECT_KEY));
+    assert_eq!(item.isolation, Isolation::InPlace);
+    assert_eq!(item.on_pass, OnPass::DraftPr);
+    assert!(item.task_on_changes);
+    assert_eq!(item.after.map(|a| a.workflow_id), Some(CHAINED_AFTER));
+    muxel_cloud::engine::TeamSettingWrite {
+        team,
+        collection: Collection::Workflows,
+        id: TEAM_WORKFLOW,
+        data: Some(data),
+    }
+}
+
+/// The five fields of a team copy that each member decides, as the item
+/// carries them, and the rest of it as it was shared.
+fn assert_team_copy(item: &Value) {
+    let item: WorkflowItem = serde_json::from_value(item.clone()).unwrap();
+    assert_eq!(item.project_key, None);
+    assert_eq!(item.isolation, Isolation::default());
+    assert_eq!(item.on_pass, OnPass::default());
+    assert!(!item.task_on_changes);
+    assert_eq!(item.after, None);
+    assert_eq!(item.v, WORKFLOW_ITEM_VERSION);
+    assert_eq!(item.name, "Nightly fixer");
+    assert_eq!(item.prompt, "Fix the flaky test.");
+    assert_eq!(item.author.preset_name.as_deref(), Some("Claude"));
+    assert_eq!(item.author.model.as_deref(), Some("opus"));
+    assert_eq!(item.author.auto_mode_presses, 2);
+    assert_eq!(item.reviews.len(), 1);
+    assert_eq!(item.reviews[0].id, REVIEW_ID);
+    assert_eq!(item.reviews[0].agent.preset_name.as_deref(), Some("Codex"));
+    assert_eq!(item.max_fix_rounds, 2);
+    assert!(item.only_when_changed && item.keep_panes);
+    assert_eq!(item.max_runs_per_day, 3);
+    assert_eq!(item.step_timeout_minutes, 45);
+}
+
+/// A team with an owner and a member who may only read settings, both
+/// synced and granted their keys, and a device of each.
+fn team_with_member(fake: &Fake) -> (Uuid, Dev, Dev) {
+    let (oa, ma) = (user(fake), user(fake));
+    let team = Uuid::new_v4();
+    fake.0.lock().unwrap().teams.insert(
+        team,
+        (
+            "T".into(),
+            vec![(oa.id, "owner".into()), (ma.id, "member".into())],
+        ),
+    );
+    let mut o = device(fake, &oa);
+    let mut m = device(fake, &ma);
+    cycle(&mut o, &[]);
+    cycle(&mut m, &[]);
+    cycle(&mut o, &[]); // grants the member's keys
+    (team, o, m)
+}
+
+/// [`cycle_writing`] that leaves errors to the caller.
+fn cycle_writing_any(
+    d: &mut Dev,
+    writes: &[muxel_cloud::engine::TeamSettingWrite],
+) -> muxel_cloud::engine::Output {
+    let cloud = cloud_on();
+    let engine = Engine {
+        client: &d.client,
+        session: &d.session,
+    };
+    let input = Input {
+        cloud: &cloud,
+        settings: &d.settings,
+        projects: &[],
+        personal_tasks: &d.personal_tasks,
+        team_tasks: &d.team_tasks,
+        team_setting_writes: writes,
+        member_decisions: &[],
+        presence: &[],
+        task_deletions: &[],
+        recheck_workflows: false,
+        now_ms: NOW_MS,
+    };
+    engine.cycle(&input, &mut d.state).expect("cycle")
+}
+
+#[test]
+fn a_shared_workflow_reaches_a_member_without_what_each_member_decides() {
+    let fake = Fake::default();
+    let (team, mut o, mut m) = team_with_member(&fake);
+    let write = share_workflow(team);
+
+    // The sharer's own view of the team holds the same copy the team gets.
+    let out = cycle_writing(&mut o, std::slice::from_ref(&write));
+    assert_eq!(out.teams[0].items["workflows"].len(), 1);
+    assert_team_copy(&out.teams[0].items["workflows"][0].1);
+
+    let out = cycle(&mut m, &[]);
+    let shared = &out.teams[0].items["workflows"];
+    assert_eq!(shared.len(), 1, "the member receives it");
+    assert_eq!(shared[0].0, TEAM_WORKFLOW);
+    // The engine cleared them, though what it was given had them set.
+    assert_team_copy(&shared[0].1);
+
+    // Read as the team's library, it is one workflow with the right content,
+    // the same content as the full item reads as: the five fields change nothing.
+    let library = team_library(&out.teams[0].items);
+    assert_eq!(library.workflows.len(), 1);
+    let got = &library.workflows[0];
+    assert_eq!(got.id, TEAM_WORKFLOW);
+    assert_eq!(got.name, "Nightly fixer");
+    let full: WorkflowItem = serde_json::from_value(write.data.clone().unwrap()).unwrap();
+    assert_eq!(
+        WorkflowContent::from_item(full),
+        Some((got.name.clone(), got.content.clone()))
+    );
+    assert_eq!(got.content.prompt, "Fix the flaky test.");
+    assert_eq!(got.content.author.preset, "Claude");
+    assert_eq!(got.content.author.model.as_deref(), Some("opus"));
+    assert_eq!(got.content.reviews.len(), 1);
+    assert_eq!(got.content.reviews[0].agent.preset, "Codex");
+    assert_eq!(got.content.max_fix_rounds, 2);
+    assert_eq!(got.content.max_runs_per_day, 3);
+    assert_eq!(got.content.step_timeout_minutes, 45);
+
+    // Nothing of it lands in the member's own workflows.
+    assert!(m.settings.workflows.is_empty());
+
+    // Stopping the share removes it for the member, and from the library.
+    let stop = muxel_cloud::engine::TeamSettingWrite {
+        data: None,
+        ..write
+    };
+    cycle_writing(&mut o, std::slice::from_ref(&stop));
+    let out = cycle(&mut m, &[]);
+    assert!(
+        out.teams[0]
+            .items
+            .get("workflows")
+            .is_none_or(|v| v.is_empty()),
+        "{:?}",
+        out.teams[0].items
+    );
+    assert!(team_library(&out.teams[0].items).workflows.is_empty());
+}
+
+#[test]
+fn a_shared_workflow_is_re_sealed_under_a_new_key_as_it_was_cleared() {
+    // A re-seal sends the cached copy again only if its hash is the one
+    // recorded when it was written, so the engine must have hashed, sealed and
+    // cached the same cleared copy.
+    let fake = Fake::default();
+    let (team, mut o, mut m) = team_with_member(&fake);
+    cycle_writing(&mut o, &[share_workflow(team)]);
+    require_rotation(&fake, team);
+    let out = cycle(&mut o, &[]);
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n == "Re-sealed 1 team item under the current key"),
+        "{:?}",
+        out.notes
+    );
+    {
+        let w = fake.0.lock().unwrap();
+        let item = w
+            .items
+            .iter()
+            .find(|i| i.id == TEAM_WORKFLOW)
+            .expect("on the server");
+        let env: Value = serde_json::from_slice(&B64.decode(&item.envelope).unwrap()).unwrap();
+        assert_eq!(env["generation"], 2, "under the new key");
+    }
+    let out = cycle(&mut m, &[]);
+    assert_eq!(out.teams[0].items["workflows"].len(), 1);
+    assert_team_copy(&out.teams[0].items["workflows"][0].1);
+    // Nothing left to re-seal, and nothing to send again.
+    let before = puts(&fake);
+    let out = cycle(&mut o, &[]);
+    assert!(!out.notes.iter().any(|n| n.starts_with("Re-sealed")));
+    assert_eq!(puts(&fake), before);
+}
+
+#[test]
+fn a_member_who_may_not_write_team_settings_cannot_share_a_workflow() {
+    let fake = Fake::default();
+    let (team, mut o, mut m) = team_with_member(&fake);
+    let write = share_workflow(team);
+
+    // The server refuses the write (403), and the member is told.
+    let before = puts(&fake);
+    let out = cycle_writing_any(&mut m, std::slice::from_ref(&write));
+    assert_eq!(puts(&fake), before + 1, "it was sent, and refused");
+    assert!(
+        out.errors.iter().any(|e| e.starts_with("share workflows")),
+        "{:?}",
+        out.errors
+    );
+    assert!(
+        !fake
+            .0
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.collection == "workflows")
+    );
+    let out = cycle(&mut o, &[]);
+    assert!(!out.teams[0].items.contains_key("workflows"));
+
+    // A server that took it anyway is not believed: the team ignores a copy
+    // from someone who may not write settings.
+    fake.0.lock().unwrap().allow_any_write = true;
+    cycle_writing_any(&mut m, std::slice::from_ref(&write));
+    fake.0.lock().unwrap().allow_any_write = false;
+    assert!(
+        fake.0
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.collection == "workflows")
+    );
+    let out = cycle_any(&mut o, &[]);
+    assert!(
+        out.errors.iter().any(|e| e.contains("may not write")),
+        "{:?}",
+        out.errors
+    );
+    assert!(
+        out.teams[0]
+            .items
+            .get("workflows")
+            .is_none_or(|v| v.is_empty())
+    );
+    assert!(team_library(&out.teams[0].items).workflows.is_empty());
 }

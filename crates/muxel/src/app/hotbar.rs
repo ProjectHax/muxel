@@ -1,6 +1,7 @@
 //! The bottom hotbar: one-click, full-size views of things that otherwise live in
 //! side panels or windows — the agent dashboard, the active project's git changes,
-//! shared memory and files, and every project's accomplishments and reminders.
+//! shared memory and files, and every project's accomplishments, reminders and
+//! workflows.
 //!
 //! A view fills everything right of the project sidebar (the docked panels and the
 //! git-diff panel step aside while it's up); clicking its button again returns to
@@ -26,17 +27,19 @@ pub(super) enum MainView {
     Files,
     Accomplishments,
     Reminders,
+    Workflows,
 }
 
 impl MainView {
     /// The hotbar's views, in button order.
-    pub(super) const HOTBAR: [Self; 6] = [
+    pub(super) const HOTBAR: [Self; 7] = [
         Self::Dashboard,
         Self::Changes,
         Self::Memory,
         Self::Files,
         Self::Accomplishments,
         Self::Reminders,
+        Self::Workflows,
     ];
 
     /// The view after clicking `target`'s button: `target`, or back to the panes
@@ -59,6 +62,7 @@ impl MainView {
             Self::Files => t("Files"),
             Self::Accomplishments => t("Accomplishments"),
             Self::Reminders => t("Reminders"),
+            Self::Workflows => t("Workflows"),
         }
     }
 
@@ -71,6 +75,7 @@ impl MainView {
             Self::Files => t("Files in the active project, full view"),
             Self::Accomplishments => t("Accomplishments across all projects, full view"),
             Self::Reminders => t("Reminders across all projects, full view"),
+            Self::Workflows => t("Workflows across all projects, full view"),
         }
     }
 
@@ -83,6 +88,7 @@ impl MainView {
             Self::Files => Icon::empty().path("icons/files.svg"),
             Self::Accomplishments => IconName::CircleCheck.into(),
             Self::Reminders => IconName::Bell.into(),
+            Self::Workflows => Icon::empty().path("icons/workflow.svg"),
         }
     }
 
@@ -95,6 +101,7 @@ impl MainView {
             Self::Files => "hotbar-files",
             Self::Accomplishments => "hotbar-accomplishments",
             Self::Reminders => "hotbar-reminders",
+            Self::Workflows => "hotbar-workflows",
         }
     }
 }
@@ -141,6 +148,7 @@ impl MuxelApp {
                 self.refresh_all_accomplishments(cx);
             }
             MainView::Reminders => self.refresh_all_reminders(cx),
+            MainView::Workflows => self.refresh_workflows_view(cx),
         }
         cx.notify();
     }
@@ -163,6 +171,16 @@ impl MuxelApp {
         }
     }
 
+    /// How many things on `view`'s button want the person: the reminders that are
+    /// ringing, or the workflows that need them. 0 for a view with no count.
+    pub(super) fn hotbar_alerts(&self, view: MainView) -> usize {
+        match view {
+            MainView::Reminders => self.reminders.ringing.len(),
+            MainView::Workflows => self.workflows_ui.attention,
+            _ => 0,
+        }
+    }
+
     /// The hotbar along the bottom of the main window.
     pub(super) fn render_hotbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
@@ -179,14 +197,15 @@ impl MuxelApp {
             .border_t_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar);
-        let ringing = self.reminders.ringing.len();
         for view in MainView::HOTBAR {
             let showing = self.main_view == view;
             let disabled = view.per_project() && project.is_none();
-            // Due reminders show their count on the Reminders button.
-            let alarm = view == MainView::Reminders && ringing > 0;
+            // Due reminders, and workflows that need a person, show their count
+            // on their button.
+            let alerts = self.hotbar_alerts(view);
+            let alarm = alerts > 0;
             let label: SharedString = if alarm {
-                format!("{} · {ringing}", view.label()).into()
+                format!("{} · {alerts}", view.label()).into()
             } else {
                 view.label()
             };
@@ -262,6 +281,7 @@ impl MuxelApp {
 #[cfg(test)]
 mod tests {
     use super::MainView;
+    use std::collections::HashSet;
 
     #[test]
     fn a_button_shows_its_view_and_a_second_click_returns_to_the_panes() {
@@ -278,6 +298,21 @@ mod tests {
             MainView::Memory.toggled(MainView::Changes),
             MainView::Changes
         );
+    }
+
+    #[test]
+    fn workflows_is_the_last_button_and_needs_no_project() {
+        assert_eq!(MainView::HOTBAR.last(), Some(&MainView::Workflows));
+        assert!(!MainView::Workflows.per_project());
+    }
+
+    #[test]
+    fn every_view_has_an_id_of_its_own() {
+        let ids: HashSet<&str> = std::iter::once(MainView::Panes)
+            .chain(MainView::HOTBAR)
+            .map(MainView::id)
+            .collect();
+        assert_eq!(ids.len(), MainView::HOTBAR.len() + 1);
     }
 
     #[test]

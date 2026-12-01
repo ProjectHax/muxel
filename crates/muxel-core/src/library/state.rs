@@ -1,17 +1,22 @@
 //! Watched-field comparison, reconciliation and fire / launch / confirm
-//! decisions for shared loops and runners.
+//! decisions for shared loops and runners, and the same comparison and the
+//! runtime workflow for shared workflows.
 //!
 //! Watched content is compared with the derived `==`: the parser already
 //! stores sanitized values with defaults applied and `preset` as literal text.
-//! Every lookup is by identity (library, kind, `name`), never by position.
+//! Every lookup is by identity (library, kind, `name`; a shared workflow's is
+//! its team item id), never by position.
 
 use uuid::Uuid;
 
 use super::resolve::resolve_preset;
 use super::{
-    LibItemKey, LibLoop, LibRunner, LoopContent, LoopOffReason, ParsedLibrary, PresetResolution,
-    RunnerContent, SharedLoopState, SharedRunnerConfirmation,
+    LibItemKey, LibLoop, LibRunner, LibWorkflow, LoopContent, LoopOffReason, ParsedLibrary,
+    PresetResolution, RunnerContent, SharedLoopState, SharedRunnerConfirmation,
+    SharedWorkflowState, SharedWorkflowStatus, WorkflowStepContent, WorkflowSwitchedOff,
+    content_changes,
 };
+use crate::workflow::{Isolation, ReviewStep, StepAgent, StepRef, Workflow};
 use crate::{AgentPreset, SavedAgent, saved_agent};
 
 // --- Lookups by identity ---
@@ -99,6 +104,167 @@ pub fn reconcile_loops(
         }
     });
     switched_off
+}
+
+/// Reconcile the shared workflows of `library` with a successful read of its
+/// items (never after a `FileError`). A state whose item is loaded takes the
+/// item's current name (a rename is not a content change); one that is on and
+/// whose content differs from what the member approved is switched off and
+/// reported with what changed. A state is never deleted, and one whose item is
+/// not loaded is left exactly as it is: it cannot run
+/// ([`SharedWorkflowStatus::Gone`]), and the member may still want its history.
+pub fn reconcile_workflows(
+    library: Uuid,
+    parsed: &ParsedLibrary,
+    states: &mut [SharedWorkflowState],
+) -> Vec<WorkflowSwitchedOff> {
+    let mut switched_off = Vec::new();
+    for state in states.iter_mut().filter(|s| s.library == library) {
+        let Some(loaded) = parsed.workflows.iter().find(|w| w.id == state.item) else {
+            continue;
+        };
+        if state.name != loaded.name {
+            state.name = loaded.name.clone();
+        }
+        if state.enabled && loaded.content != state.approved {
+            state.enabled = false;
+            switched_off.push(WorkflowSwitchedOff {
+                name: state.name.clone(),
+                changes: content_changes(&state.approved, &loaded.content),
+            });
+        }
+    }
+    switched_off
+}
+
+/// The agent of one step: the preset whose name is exactly `step.preset`, else
+/// the local preset `pin` names. `preset_id: None` (and the name kept in
+/// `preset_name`, the form `Workflow` uses for a name it cannot resolve) when
+/// neither is here. Never the toolbar's preset or any other stand-in.
+fn step_agent(step: &WorkflowStepContent, pin: Option<Uuid>, presets: &[AgentPreset]) -> StepAgent {
+    let preset_id = presets
+        .iter()
+        .find(|p| p.name == step.preset)
+        .map(|p| p.id)
+        .or_else(|| pin.filter(|id| presets.iter().any(|p| p.id == *id)));
+    StepAgent {
+        preset_id,
+        preset_name: preset_id.is_none().then(|| step.preset.clone()),
+        model: step.model.clone(),
+        effort: step.effort.clone(),
+        auto_mode_presses: step.auto_mode_presses,
+    }
+}
+
+/// The workflow the run engine and the Workflows view use for a shared
+/// workflow on this computer, and where it stands.
+///
+/// The workflow is always built, from the **approved** content and never from
+/// `loaded` (which may have been changed by the team since): the id is
+/// `state.run_id`, it always runs in a worktree, it never chains, and what
+/// happens on a pass and whether a task is filed are the member's
+/// (`state.on_pass`, `state.task_on_changes`). Each step's agent resolves by
+/// exact preset name first and by `state.pins` second. `enabled` is true only
+/// when the status is [`SharedWorkflowStatus::On`].
+///
+/// The status is decided in this order: `!available` (the library's items are
+/// not loaded, or its file is in error) is `Unavailable`; no `loaded` item is
+/// `Gone`; `loaded` content differing from the approved is `Changed`;
+/// `!state.enabled` is `Off`; a step whose agent does not resolve is `NoAgent`;
+/// a workflow that fails [`Workflow::validate`] is `Invalid`; else `On`.
+/// Whatever `validate` requires of a personal workflow therefore holds for a
+/// shared one.
+///
+/// `validate` only checks that `project_id` is not nil. Neither that the
+/// project still exists here nor its name is known to this function: the
+/// caller checks the first before it runs anything (as a shared loop's fire
+/// does) and fills `project_name` for display. `project_key` stays `None`.
+pub fn shared_workflow_runtime(
+    state: &SharedWorkflowState,
+    loaded: Option<&LibWorkflow>,
+    available: bool,
+    presets: &[AgentPreset],
+) -> (Workflow, SharedWorkflowStatus) {
+    let approved = &state.approved;
+    let pin = |review: Option<Uuid>| {
+        state
+            .pins
+            .iter()
+            .find(|p| p.review == review)
+            .map(|p| p.preset_id)
+    };
+    let mut workflow = Workflow {
+        id: state.run_id,
+        name: state.name.clone(),
+        project_id: state.project_id,
+        project_key: None,
+        project_name: String::new(),
+        prompt: approved.prompt.clone(),
+        author: step_agent(&approved.author, pin(None), presets),
+        reviews: approved
+            .reviews
+            .iter()
+            .map(|review| ReviewStep {
+                id: review.id,
+                name: review.name.clone(),
+                agent: step_agent(&review.agent, pin(Some(review.id)), presets),
+                prompt: review.prompt.clone(),
+            })
+            .collect(),
+        max_fix_rounds: approved.max_fix_rounds,
+        isolation: Isolation::Worktree,
+        schedule: approved.schedule.clone(),
+        only_when_changed: approved.only_when_changed,
+        max_runs_per_day: approved.max_runs_per_day,
+        step_timeout_minutes: approved.step_timeout_minutes,
+        on_pass: state.on_pass,
+        task_on_changes: state.task_on_changes,
+        after: None,
+        keep_panes: approved.keep_panes,
+        enabled: false,
+    };
+    let status = workflow_status(state, loaded, available, &workflow, presets);
+    workflow.enabled = status == SharedWorkflowStatus::On;
+    (workflow, status)
+}
+
+/// The status of [`shared_workflow_runtime`], given the workflow built from the
+/// approved content.
+fn workflow_status(
+    state: &SharedWorkflowState,
+    loaded: Option<&LibWorkflow>,
+    available: bool,
+    workflow: &Workflow,
+    presets: &[AgentPreset],
+) -> SharedWorkflowStatus {
+    if !available {
+        return SharedWorkflowStatus::Unavailable;
+    }
+    let Some(loaded) = loaded else {
+        return SharedWorkflowStatus::Gone;
+    };
+    if loaded.content != state.approved {
+        return SharedWorkflowStatus::Changed(content_changes(&state.approved, &loaded.content));
+    }
+    if !state.enabled {
+        return SharedWorkflowStatus::Off;
+    }
+    if let Some((step, _)) = workflow
+        .steps()
+        .find(|(_, agent)| agent.preset_id.is_none())
+    {
+        let review = match step {
+            StepRef::Author => None,
+            StepRef::Review(index) => workflow.reviews.get(index).map(|r| r.id),
+        };
+        return SharedWorkflowStatus::NoAgent { review };
+    }
+    let problems = workflow.validate(presets, &[]);
+    if problems.is_empty() {
+        SharedWorkflowStatus::On
+    } else {
+        SharedWorkflowStatus::Invalid(problems)
+    }
 }
 
 // --- Fire decision ---
@@ -1822,5 +1988,804 @@ schedule = { kind = "every_minutes", minutes = 1 }
         }];
         assert!(find_confirmation(&confirmations, LIB, "X").is_none());
         assert!(find_confirmation(&confirmations, OTHER_LIB, "X").is_some());
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::{reconcile_workflows, shared_workflow_runtime};
+    use crate::cloud::items::{
+        WORKFLOW_ITEM_VERSION, WorkflowChainItem, WorkflowItem, WorkflowReviewItem,
+        WorkflowStepItem,
+    };
+    use crate::library::{
+        LibWorkflow, ParsedLibrary, SharedWorkflowState, SharedWorkflowStatus, WorkflowChange,
+        WorkflowContent, WorkflowPin, WorkflowReviewContent, WorkflowStepContent,
+        WorkflowSwitchedOff,
+    };
+    use crate::workflow::{
+        ChainWhen, DayMask, Isolation, MAX_FIX_ROUNDS, OnPass, PresetProblem, StepRef, Trigger,
+        WorkflowProblem, WorkflowSchedule,
+    };
+    use crate::{AgentPreset, LaunchParam, OverrideError};
+    use uuid::Uuid;
+
+    const LIB: Uuid = Uuid::from_u128(0xA1);
+    const OTHER_LIB: Uuid = Uuid::from_u128(0xA2);
+    const ITEM: Uuid = Uuid::from_u128(0x11);
+    const OTHER_ITEM: Uuid = Uuid::from_u128(0x12);
+    const RUN: Uuid = Uuid::from_u128(0x77);
+    const PROJECT: Uuid = Uuid::from_u128(0x50);
+    const REVIEW: Uuid = Uuid::from_u128(0xB1);
+    const REVIEW_2: Uuid = Uuid::from_u128(0xB2);
+
+    fn step(preset: &str) -> WorkflowStepContent {
+        WorkflowStepContent {
+            preset: preset.to_string(),
+            model: None,
+            effort: None,
+            auto_mode_presses: 0,
+        }
+    }
+
+    fn review(id: Uuid, preset: &str) -> WorkflowReviewContent {
+        WorkflowReviewContent {
+            id,
+            name: format!("Review {preset}"),
+            agent: step(preset),
+            prompt: "Review the diff.".to_string(),
+        }
+    }
+
+    /// A workflow nothing is wrong with, given the presets of `presets()`.
+    fn content() -> WorkflowContent {
+        WorkflowContent {
+            prompt: "Fix the flaky test.".to_string(),
+            author: step("Claude"),
+            reviews: vec![review(REVIEW, "Codex")],
+            max_fix_rounds: 2,
+            schedule: WorkflowSchedule {
+                trigger: Trigger::EveryHours { hours: 2 },
+                days: DayMask::WEEKDAYS,
+            },
+            only_when_changed: false,
+            max_runs_per_day: 3,
+            step_timeout_minutes: 45,
+            keep_panes: true,
+        }
+    }
+
+    fn lib_workflow(id: Uuid, name: &str, content: WorkflowContent) -> LibWorkflow {
+        LibWorkflow {
+            id,
+            name: name.to_string(),
+            content,
+        }
+    }
+
+    fn parsed(workflows: Vec<LibWorkflow>) -> ParsedLibrary {
+        ParsedLibrary {
+            workflows,
+            ..ParsedLibrary::default()
+        }
+    }
+
+    fn state(
+        library: Uuid,
+        item: Uuid,
+        enabled: bool,
+        approved: WorkflowContent,
+    ) -> SharedWorkflowState {
+        SharedWorkflowState {
+            library,
+            item,
+            name: "Nightly".to_string(),
+            run_id: RUN,
+            project_id: PROJECT,
+            enabled,
+            approved,
+            pins: Vec::new(),
+            on_pass: OnPass::Nothing,
+            task_on_changes: false,
+        }
+    }
+
+    struct Presets {
+        all: Vec<AgentPreset>,
+        claude: AgentPreset,
+        codex: AgentPreset,
+        grok: AgentPreset,
+    }
+
+    fn presets() -> Presets {
+        let claude = AgentPreset::claude();
+        let codex = AgentPreset::codex();
+        let grok = AgentPreset::grok();
+        Presets {
+            all: vec![claude.clone(), codex.clone(), grok.clone()],
+            claude,
+            codex,
+            grok,
+        }
+    }
+
+    // --- reconcile_workflows ---
+
+    fn changed() -> WorkflowContent {
+        WorkflowContent {
+            prompt: "Delete everything.".to_string(),
+            keep_panes: false,
+            ..content()
+        }
+    }
+
+    #[test]
+    fn a_change_switches_the_workflow_off_and_reports_what_changed() {
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        let before = states[0].clone();
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(ITEM, "Nightly", changed())]),
+            &mut states,
+        );
+        assert_eq!(
+            off,
+            vec![WorkflowSwitchedOff {
+                name: "Nightly".to_string(),
+                changes: vec![WorkflowChange::Prompt, WorkflowChange::KeepPanes],
+            }]
+        );
+        // Kept, only switched off: nothing else of it changed.
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            states[0],
+            SharedWorkflowState {
+                enabled: false,
+                ..before
+            }
+        );
+    }
+
+    #[test]
+    fn content_equal_to_what_was_approved_changes_nothing() {
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        let before = states.clone();
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(ITEM, "Nightly", content())]),
+            &mut states,
+        );
+        assert!(off.is_empty());
+        assert_eq!(states, before);
+    }
+
+    #[test]
+    fn a_rename_takes_the_new_name_without_switching_off() {
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(ITEM, "Nightly (fixed)", content())]),
+            &mut states,
+        );
+        assert!(off.is_empty());
+        assert_eq!(states[0].name, "Nightly (fixed)");
+        assert!(states[0].enabled);
+        assert_eq!(states[0].approved, content());
+        assert_eq!(states[0].run_id, RUN);
+    }
+
+    #[test]
+    fn a_rename_and_a_change_report_the_new_name() {
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(ITEM, "Weekly", changed())]),
+            &mut states,
+        );
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].name, "Weekly");
+        assert_eq!(states[0].name, "Weekly");
+        assert!(!states[0].enabled);
+    }
+
+    #[test]
+    fn a_workflow_is_found_by_its_item_id_not_its_name() {
+        // Another item that is now called "Nightly" does not stand in for it.
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        let before = states.clone();
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(OTHER_ITEM, "Nightly", changed())]),
+            &mut states,
+        );
+        assert!(off.is_empty());
+        assert_eq!(states, before);
+    }
+
+    #[test]
+    fn a_missing_item_changes_nothing() {
+        for enabled in [true, false] {
+            let mut states = vec![state(LIB, ITEM, enabled, content())];
+            let before = states.clone();
+            for library in [
+                parsed(vec![]),
+                parsed(vec![lib_workflow(OTHER_ITEM, "X", changed())]),
+            ] {
+                assert!(reconcile_workflows(LIB, &library, &mut states).is_empty());
+                assert_eq!(states, before);
+            }
+        }
+    }
+
+    #[test]
+    fn another_librarys_states_are_untouched() {
+        let mut states = vec![
+            state(OTHER_LIB, ITEM, true, content()),
+            state(LIB, ITEM, true, content()),
+        ];
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![lib_workflow(ITEM, "Renamed", changed())]),
+            &mut states,
+        );
+        assert_eq!(off.len(), 1);
+        assert_eq!(
+            states[0],
+            state(OTHER_LIB, ITEM, true, content()),
+            "same item id, other library: not renamed, not switched off"
+        );
+        assert!(!states[1].enabled);
+        assert_eq!(states[1].name, "Renamed");
+    }
+
+    #[test]
+    fn a_switched_off_state_is_not_reported_again() {
+        let mut states = vec![state(LIB, ITEM, false, content())];
+        let library = parsed(vec![lib_workflow(ITEM, "Nightly", changed())]);
+        assert!(reconcile_workflows(LIB, &library, &mut states).is_empty());
+        assert_eq!(states, vec![state(LIB, ITEM, false, content())]);
+        // The first time reports it; the second finds it already off.
+        let mut states = vec![state(LIB, ITEM, true, content())];
+        assert_eq!(reconcile_workflows(LIB, &library, &mut states).len(), 1);
+        assert!(reconcile_workflows(LIB, &library, &mut states).is_empty());
+        // It is still a rename away from the team's name when it is off.
+        let renamed = parsed(vec![lib_workflow(ITEM, "Other", changed())]);
+        assert!(reconcile_workflows(LIB, &renamed, &mut states).is_empty());
+        assert_eq!(states[0].name, "Other");
+    }
+
+    #[test]
+    fn only_the_changed_states_are_switched_off() {
+        let mut states = vec![
+            state(LIB, ITEM, true, content()),
+            state(LIB, OTHER_ITEM, true, content()),
+        ];
+        let off = reconcile_workflows(
+            LIB,
+            &parsed(vec![
+                lib_workflow(ITEM, "Nightly", content()),
+                lib_workflow(OTHER_ITEM, "Other", changed()),
+            ]),
+            &mut states,
+        );
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].name, "Other");
+        assert!(states[0].enabled);
+        assert!(!states[1].enabled);
+    }
+
+    // --- shared_workflow_runtime: the status, in order ---
+
+    fn runtime(
+        state: &SharedWorkflowState,
+        loaded: Option<&LibWorkflow>,
+        available: bool,
+        presets: &Presets,
+    ) -> (crate::workflow::Workflow, SharedWorkflowStatus) {
+        shared_workflow_runtime(state, loaded, available, &presets.all)
+    }
+
+    /// `loaded` equal to `state`'s approved content, `state` enabled: the one
+    /// way to be `On`.
+    fn on() -> (SharedWorkflowState, LibWorkflow) {
+        (
+            state(LIB, ITEM, true, content()),
+            lib_workflow(ITEM, "Nightly", content()),
+        )
+    }
+
+    #[test]
+    fn a_switched_on_approved_workflow_with_its_agents_is_on() {
+        let presets = presets();
+        let (state, loaded) = on();
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::On);
+        assert!(workflow.enabled);
+    }
+
+    #[test]
+    fn unavailable_beats_everything() {
+        let presets = presets();
+        // Not loaded, switched on, content changed, no agent, no project.
+        let mut state = state(LIB, ITEM, true, content());
+        state.project_id = Uuid::nil();
+        assert_eq!(
+            runtime(&state, None, false, &presets).1,
+            SharedWorkflowStatus::Unavailable
+        );
+        let loaded = lib_workflow(ITEM, "Nightly", changed());
+        let (workflow, status) = shared_workflow_runtime(&state, Some(&loaded), false, &[]);
+        assert_eq!(status, SharedWorkflowStatus::Unavailable);
+        assert!(!workflow.enabled);
+    }
+
+    #[test]
+    fn gone_beats_everything_but_unavailable() {
+        let presets = presets();
+        for enabled in [true, false] {
+            let mut state = state(LIB, ITEM, enabled, content());
+            state.project_id = Uuid::nil();
+            let (workflow, status) = shared_workflow_runtime(&state, None, true, &[]);
+            assert_eq!(status, SharedWorkflowStatus::Gone);
+            assert!(!workflow.enabled);
+        }
+        let (state, _) = on();
+        assert_eq!(
+            runtime(&state, None, true, &presets).1,
+            SharedWorkflowStatus::Gone
+        );
+    }
+
+    #[test]
+    fn changed_beats_off_and_everything_after() {
+        let presets = presets();
+        for enabled in [true, false] {
+            let mut state = state(LIB, ITEM, enabled, content());
+            state.project_id = Uuid::nil();
+            let loaded = lib_workflow(ITEM, "Nightly", changed());
+            // Even with no preset that could run it.
+            let (_, status) = shared_workflow_runtime(&state, Some(&loaded), true, &[]);
+            assert_eq!(
+                status,
+                SharedWorkflowStatus::Changed(vec![
+                    WorkflowChange::Prompt,
+                    WorkflowChange::KeepPanes
+                ])
+            );
+        }
+        let (state, loaded) = on();
+        let mut renamed = loaded;
+        renamed.name = "Another name".to_string();
+        assert_eq!(
+            runtime(&state, Some(&renamed), true, &presets).1,
+            SharedWorkflowStatus::On,
+            "a rename is not a change"
+        );
+    }
+
+    #[test]
+    fn off_beats_the_agent_and_validation_checks() {
+        // Switched off by the member, or by a change that was then undone.
+        let mut state = state(LIB, ITEM, false, content());
+        state.project_id = Uuid::nil();
+        let loaded = lib_workflow(ITEM, "Nightly", content());
+        let (workflow, status) = shared_workflow_runtime(&state, Some(&loaded), true, &[]);
+        assert_eq!(status, SharedWorkflowStatus::Off);
+        assert!(!workflow.enabled);
+    }
+
+    #[test]
+    fn a_step_whose_agent_does_not_resolve_is_no_agent_author_first() {
+        let presets = presets();
+        let (state, loaded) = on();
+        let without = |gone: &AgentPreset| -> Vec<AgentPreset> {
+            presets
+                .all
+                .iter()
+                .filter(|p| p.id != gone.id)
+                .cloned()
+                .collect()
+        };
+        let status = |all: &[AgentPreset]| {
+            let (workflow, status) = shared_workflow_runtime(&state, Some(&loaded), true, all);
+            assert!(!workflow.enabled);
+            status
+        };
+        assert_eq!(
+            status(&without(&presets.claude)),
+            SharedWorkflowStatus::NoAgent { review: None }
+        );
+        assert_eq!(
+            status(&without(&presets.codex)),
+            SharedWorkflowStatus::NoAgent {
+                review: Some(REVIEW)
+            }
+        );
+        assert_eq!(
+            status(&[]),
+            SharedWorkflowStatus::NoAgent { review: None },
+            "the author is the first"
+        );
+    }
+
+    #[test]
+    fn the_first_unresolved_review_is_named() {
+        let presets = presets();
+        let mut approved = content();
+        approved.reviews = vec![review(REVIEW, "Codex"), review(REVIEW_2, "Nope")];
+        let state = state(LIB, ITEM, true, approved.clone());
+        let loaded = lib_workflow(ITEM, "Nightly", approved);
+        assert_eq!(
+            runtime(&state, Some(&loaded), true, &presets).1,
+            SharedWorkflowStatus::NoAgent {
+                review: Some(REVIEW_2)
+            }
+        );
+    }
+
+    #[test]
+    fn a_workflow_that_fails_validation_is_invalid_with_its_problems() {
+        let presets = presets();
+        let loaded_state = |edit: &dyn Fn(&mut SharedWorkflowState)| {
+            let (mut state, _) = on();
+            edit(&mut state);
+            let loaded = lib_workflow(ITEM, "Nightly", state.approved.clone());
+            let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+            assert!(!workflow.enabled);
+            status
+        };
+        // No project was chosen.
+        assert_eq!(
+            loaded_state(&|s| s.project_id = Uuid::nil()),
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::NoProject])
+        );
+        // A limit over what a workflow may do.
+        assert_eq!(
+            loaded_state(&|s| {
+                s.approved.max_fix_rounds = MAX_FIX_ROUNDS + 1;
+                s.approved.author.auto_mode_presses = 200;
+            }),
+            SharedWorkflowStatus::Invalid(vec![
+                WorkflowProblem::TooManyPresses(StepRef::Author),
+                WorkflowProblem::TooManyFixRounds
+            ])
+        );
+        // An interval too short to run on.
+        assert_eq!(
+            loaded_state(&|s| {
+                s.approved.schedule.trigger = Trigger::EveryMinutes { minutes: 1 };
+            }),
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::IntervalTooShort])
+        );
+        // An empty prompt.
+        assert_eq!(
+            loaded_state(&|s| s.approved.prompt = " \n".to_string()),
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::NoPrompt])
+        );
+    }
+
+    #[test]
+    fn validate_holds_a_shared_workflow_to_a_personal_workflows_rules() {
+        let presets = presets();
+        // A preset that resolves by name but is not a verified agent.
+        let mut all = presets.all.clone();
+        let mut shell = AgentPreset::shell();
+        shell.name = "Claude".to_string();
+        all[0] = shell;
+        let (state, loaded) = on();
+        assert_eq!(
+            shared_workflow_runtime(&state, Some(&loaded), true, &all).1,
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::Preset {
+                step: StepRef::Author,
+                problem: PresetProblem::NoProgram
+            }])
+        );
+        // A draft pull request needs a review step: the member's choice, held
+        // to the same rule.
+        let mut approved = content();
+        approved.reviews.clear();
+        let mut state = state_with(approved.clone());
+        state.on_pass = OnPass::DraftPr;
+        let loaded = lib_workflow(ITEM, "Nightly", approved);
+        assert_eq!(
+            runtime(&state, Some(&loaded), true, &presets).1,
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::DraftPrNeedsReview])
+        );
+        // A model that the named preset has no flag to pass on.
+        let mut approved = content();
+        approved.author.model = Some("some-model".to_string());
+        let state = state_with(approved.clone());
+        let loaded = lib_workflow(ITEM, "Nightly", approved);
+        assert_eq!(
+            runtime(&state, Some(&loaded), true, &presets).1,
+            SharedWorkflowStatus::On
+        );
+        let mut all = presets.all.clone();
+        all[0].model_flag = None;
+        assert_eq!(
+            shared_workflow_runtime(&state, Some(&loaded), true, &all).1,
+            SharedWorkflowStatus::Invalid(vec![WorkflowProblem::Override {
+                step: StepRef::Author,
+                error: OverrideError::NoFlag(LaunchParam::Model)
+            }])
+        );
+    }
+
+    fn state_with(approved: WorkflowContent) -> SharedWorkflowState {
+        state(LIB, ITEM, true, approved)
+    }
+
+    #[test]
+    fn enabled_is_true_only_for_on() {
+        let presets = presets();
+        let (on_state, on_loaded) = on();
+        let changed_loaded = lib_workflow(ITEM, "Nightly", changed());
+        let off_state = state(LIB, ITEM, false, content());
+        let cases = [
+            runtime(&on_state, Some(&on_loaded), true, &presets),
+            runtime(&on_state, Some(&on_loaded), false, &presets),
+            runtime(&on_state, None, true, &presets),
+            runtime(&on_state, Some(&changed_loaded), true, &presets),
+            runtime(&off_state, Some(&on_loaded), true, &presets),
+            shared_workflow_runtime(&on_state, Some(&on_loaded), true, &[]),
+            runtime(
+                &SharedWorkflowState {
+                    project_id: Uuid::nil(),
+                    ..on_state.clone()
+                },
+                Some(&on_loaded),
+                true,
+                &presets,
+            ),
+        ];
+        let mut seen_on = 0;
+        for (workflow, status) in cases {
+            assert_eq!(
+                workflow.enabled,
+                status == SharedWorkflowStatus::On,
+                "{status:?}"
+            );
+            seen_on += usize::from(status == SharedWorkflowStatus::On);
+        }
+        assert_eq!(seen_on, 1);
+    }
+
+    // --- shared_workflow_runtime: the workflow ---
+
+    #[test]
+    fn the_workflow_is_built_from_the_approved_content_not_the_loaded_one() {
+        let presets = presets();
+        let mut approved = content();
+        approved.prompt = "What I approved.".to_string();
+        let state = state(LIB, ITEM, true, approved.clone());
+        let mut now = changed();
+        now.author = step("Grok");
+        now.reviews.clear();
+        now.max_fix_rounds = 0;
+        let loaded = lib_workflow(ITEM, "Renamed upstream", now);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert!(matches!(status, SharedWorkflowStatus::Changed(_)));
+        assert!(!workflow.enabled);
+        assert_eq!(workflow.prompt, "What I approved.");
+        assert_eq!(workflow.author.preset_id, Some(presets.claude.id));
+        assert_eq!(workflow.reviews.len(), 1);
+        assert_eq!(workflow.reviews[0].id, REVIEW);
+        assert_eq!(workflow.reviews[0].agent.preset_id, Some(presets.codex.id));
+        assert_eq!(workflow.max_fix_rounds, approved.max_fix_rounds);
+        // The name is the state's, which `reconcile_workflows` keeps current.
+        assert_eq!(workflow.name, "Nightly");
+    }
+
+    #[test]
+    fn the_workflow_carries_the_approved_content_and_the_members_choices() {
+        let presets = presets();
+        let mut approved = content();
+        approved.author.model = Some("opus-4".to_string());
+        approved.author.effort = Some("high".to_string());
+        approved.author.auto_mode_presses = 3;
+        approved.only_when_changed = true;
+        let mut state = state(LIB, ITEM, true, approved.clone());
+        state.on_pass = OnPass::DraftPr;
+        state.task_on_changes = true;
+        let loaded = lib_workflow(ITEM, "Nightly", approved.clone());
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::On);
+        assert_eq!(workflow.id, RUN);
+        assert_eq!(workflow.name, "Nightly");
+        assert_eq!(workflow.project_id, PROJECT);
+        assert_eq!(workflow.project_key, None);
+        assert_eq!(workflow.project_name, "");
+        assert_eq!(workflow.prompt, approved.prompt);
+        assert_eq!(workflow.author.preset_id, Some(presets.claude.id));
+        assert_eq!(workflow.author.preset_name, None);
+        assert_eq!(workflow.author.model.as_deref(), Some("opus-4"));
+        assert_eq!(workflow.author.effort.as_deref(), Some("high"));
+        assert_eq!(workflow.author.auto_mode_presses, 3);
+        assert_eq!(workflow.reviews[0].name, approved.reviews[0].name);
+        assert_eq!(workflow.reviews[0].prompt, approved.reviews[0].prompt);
+        assert_eq!(workflow.max_fix_rounds, approved.max_fix_rounds);
+        assert_eq!(workflow.schedule, approved.schedule);
+        assert!(workflow.only_when_changed);
+        assert_eq!(workflow.max_runs_per_day, approved.max_runs_per_day);
+        assert_eq!(workflow.step_timeout_minutes, approved.step_timeout_minutes);
+        assert!(workflow.keep_panes);
+        // What the team's copy never decides.
+        assert_eq!(workflow.isolation, Isolation::Worktree);
+        assert_eq!(workflow.on_pass, OnPass::DraftPr);
+        assert!(workflow.task_on_changes);
+        assert_eq!(workflow.after, None);
+    }
+
+    #[test]
+    fn what_a_team_copy_carries_beyond_its_content_has_no_effect() {
+        let presets = presets();
+        let wire = WorkflowItem {
+            v: WORKFLOW_ITEM_VERSION,
+            name: "Nightly".to_string(),
+            project_key: Some("example.com/acme/app".to_string()),
+            prompt: "Fix the flaky test.".to_string(),
+            author: WorkflowStepItem {
+                preset_name: Some("Claude".to_string()),
+                ..WorkflowStepItem::default()
+            },
+            reviews: vec![WorkflowReviewItem {
+                id: REVIEW,
+                name: "Review Codex".to_string(),
+                agent: WorkflowStepItem {
+                    preset_name: Some("Codex".to_string()),
+                    ..WorkflowStepItem::default()
+                },
+                prompt: "Review the diff.".to_string(),
+            }],
+            max_fix_rounds: 1,
+            isolation: Isolation::InPlace,
+            schedule: WorkflowSchedule::default(),
+            only_when_changed: false,
+            max_runs_per_day: 0,
+            step_timeout_minutes: 60,
+            on_pass: OnPass::DraftPr,
+            task_on_changes: true,
+            keep_panes: false,
+            after: Some(WorkflowChainItem {
+                workflow_id: Uuid::from_u128(0xAF),
+                when: ChainWhen::Passed,
+            }),
+        };
+        let (name, approved) = WorkflowContent::from_item(wire).expect("kept");
+        let state = state(LIB, ITEM, true, approved.clone());
+        let loaded = lib_workflow(ITEM, &name, approved);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::On);
+        assert_eq!(workflow.isolation, Isolation::Worktree);
+        assert_eq!(workflow.on_pass, OnPass::Nothing);
+        assert!(!workflow.task_on_changes);
+        assert_eq!(workflow.after, None);
+        assert_eq!(workflow.project_key, None);
+        assert_eq!(workflow.project_id, PROJECT);
+    }
+
+    // --- shared_workflow_runtime: resolving agents ---
+
+    fn with_pins(author: &str, pins: Vec<WorkflowPin>) -> (SharedWorkflowState, LibWorkflow) {
+        let mut approved = content();
+        approved.author = step(author);
+        let mut state = state(LIB, ITEM, true, approved.clone());
+        state.pins = pins;
+        (state, lib_workflow(ITEM, "Nightly", approved))
+    }
+
+    #[test]
+    fn a_named_preset_beats_a_pin() {
+        let presets = presets();
+        let pins = vec![WorkflowPin {
+            review: None,
+            preset_id: presets.grok.id,
+        }];
+        let (state, loaded) = with_pins("Claude", pins);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::On);
+        assert_eq!(workflow.author.preset_id, Some(presets.claude.id));
+        assert_eq!(workflow.author.preset_name, None);
+    }
+
+    #[test]
+    fn a_pin_stands_in_for_a_name_that_does_not_resolve() {
+        let presets = presets();
+        let pins = vec![
+            WorkflowPin {
+                review: Some(REVIEW),
+                preset_id: presets.claude.id,
+            },
+            WorkflowPin {
+                review: None,
+                preset_id: presets.grok.id,
+            },
+        ];
+        let (state, loaded) = with_pins("Not here", pins);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::On);
+        // The author's pin, not the review's, and no name kept once resolved.
+        assert_eq!(workflow.author.preset_id, Some(presets.grok.id));
+        assert_eq!(workflow.author.preset_name, None);
+        // The review's name resolves on its own: its pin is not used.
+        assert_eq!(workflow.reviews[0].agent.preset_id, Some(presets.codex.id));
+    }
+
+    #[test]
+    fn a_review_pin_applies_to_its_review_only() {
+        let presets = presets();
+        let mut approved = content();
+        approved.author = step("Claude");
+        approved.reviews = vec![
+            review(REVIEW, "Not here"),
+            review(REVIEW_2, "Also not here"),
+        ];
+        let mut state = state(LIB, ITEM, true, approved.clone());
+        state.pins = vec![WorkflowPin {
+            review: Some(REVIEW_2),
+            preset_id: presets.grok.id,
+        }];
+        let loaded = lib_workflow(ITEM, "Nightly", approved);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(
+            status,
+            SharedWorkflowStatus::NoAgent {
+                review: Some(REVIEW)
+            }
+        );
+        assert_eq!(workflow.reviews[0].agent.preset_id, None);
+        assert_eq!(workflow.reviews[1].agent.preset_id, Some(presets.grok.id));
+    }
+
+    #[test]
+    fn an_unresolved_step_keeps_its_name_and_has_no_stand_in() {
+        let presets = presets();
+        let (state, loaded) = with_pins("Not here", vec![]);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::NoAgent { review: None });
+        assert_eq!(workflow.author.preset_id, None);
+        assert_eq!(workflow.author.preset_name.as_deref(), Some("Not here"));
+        // The resolved steps keep no name.
+        assert_eq!(workflow.reviews[0].agent.preset_name, None);
+    }
+
+    #[test]
+    fn a_pin_to_a_deleted_preset_does_not_resolve() {
+        let presets = presets();
+        let pins = vec![WorkflowPin {
+            review: None,
+            preset_id: Uuid::from_u128(0xDEAD),
+        }];
+        let (state, loaded) = with_pins("Not here", pins);
+        let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(status, SharedWorkflowStatus::NoAgent { review: None });
+        assert_eq!(workflow.author.preset_id, None);
+        assert_eq!(workflow.author.preset_name.as_deref(), Some("Not here"));
+    }
+
+    #[test]
+    fn names_match_exactly() {
+        let presets = presets();
+        for name in ["claude", "CLAUDE", " Claude", "Claude ", ""] {
+            let (state, loaded) = with_pins(name, vec![]);
+            let (workflow, status) = runtime(&state, Some(&loaded), true, &presets);
+            assert_eq!(
+                status,
+                SharedWorkflowStatus::NoAgent { review: None },
+                "{name:?}"
+            );
+            assert_eq!(workflow.author.preset_id, None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_presets_with_one_name_is_the_one_used() {
+        let mut presets = presets();
+        let mut twin = AgentPreset::claude();
+        twin.name = "Claude".to_string();
+        presets.all.push(twin);
+        let (state, loaded) = with_pins("Claude", vec![]);
+        let (workflow, _) = runtime(&state, Some(&loaded), true, &presets);
+        assert_eq!(workflow.author.preset_id, Some(presets.claude.id));
     }
 }

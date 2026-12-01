@@ -135,6 +135,13 @@ use claude_launch::TerminalPreparation;
 mod tmux_install_modal;
 mod upkeep;
 mod watching;
+mod workflows_ctl;
+mod workflows_host;
+#[cfg(test)]
+mod workflows_host_tests;
+mod workflows_labels;
+mod workflows_settings;
+mod workflows_ui;
 
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
@@ -6550,6 +6557,27 @@ impl ReplySource {
             None => spoken,
         })
     }
+
+    /// The pane's last reply as written, not as it would be spoken: the way
+    /// `ctl show` finds it. The transcript's, while it is the conversation on
+    /// screen; otherwise the screen's. Blocking — call it off the UI thread.
+    fn last_reply(self, scope: muxel_core::ReadAloudScope) -> Option<String> {
+        use muxel_core::readaloud;
+        let screen = self.screen;
+        let transcript = self
+            .transcript
+            .as_deref()
+            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
+            .filter(|jsonl| {
+                // A stale session binding must never answer for another conversation.
+                readaloud::reply_from_claude_transcript(jsonl, scope)
+                    .is_some_and(|reply| readaloud::reply_on_screen(&reply, &screen))
+            });
+        transcript
+            .as_deref()
+            .and_then(|jsonl| readaloud::reply_from_claude_transcript(jsonl, scope))
+            .or_else(|| readaloud::reply_from_screen(&screen, scope))
+    }
 }
 
 /// The last `max` bytes of a file, lossily decoded (a torn first line is the
@@ -7266,6 +7294,20 @@ pub struct MuxelApp {
     snippets: Vec<Snippet>,
     /// Scheduled task launchers (run a prompt on a timer).
     loops: Vec<Loop>,
+    /// Saved workflows: an agent's work on a schedule, with reviewers.
+    workflows: Vec<muxel_core::workflow::Workflow>,
+    /// Runs the workflows; `None` when the data folder cannot be found.
+    workflow_engine: Option<crate::workflow_engine::Engine>,
+    /// Results of workflow work done off the UI thread, applied at the next tick.
+    workflow_inbox: Vec<workflows_host::WorkflowResult>,
+    /// The workflow store's stamp last seen.
+    workflow_stamp: Option<String>,
+    /// How `workflows` stands against `config.toml`'s, which other windows save.
+    workflow_sync: workflows_host::WorkflowSync,
+    /// What the hotbar's Workflows view shows and has open.
+    workflows_ui: workflows_ui::WorkflowsUi,
+    /// Anchor point for the Workflows view's "From template" menu, when open.
+    workflow_template_menu: Option<Point<Pixels>>,
     /// Live loop runs: spawned instance id → run state (for post-run handling).
     running_loops: HashMap<Uuid, LoopRun>,
     /// Saved SSH remote hosts (the host library; edited in settings).
@@ -7404,6 +7446,12 @@ enum PaletteCommand {
     NewWindow,
     RunRunner(usize),
     SendSnippet(usize),
+    OpenWorkflows,
+    NewWorkflow,
+    ToggleWorkflowsPaused,
+    /// Run a saved workflow by hand. By id, not by its place in the list: a
+    /// sync can reorder the list while the palette is open.
+    RunWorkflow(Uuid),
 }
 
 /// The live view backing a pane — a terminal, a code editor, or a browser. Lets
@@ -7899,6 +7947,14 @@ enum ConfirmAction {
     DeleteRunner(usize),
     DeleteSnippet(usize),
     DeleteLoop(usize),
+    DeleteWorkflow(Uuid),
+    /// Throw away what was changed in the Workflows view's editor.
+    DiscardWorkflowEdits(Uuid),
+    /// Take a team's shared workflow, and its run history, off this computer.
+    RemoveSharedWorkflow {
+        library: Uuid,
+        item: Uuid,
+    },
     DeleteRemote(usize),
     DeleteIdentity(usize),
     CloseBatch(Vec<Uuid>),
@@ -9020,6 +9076,7 @@ impl MuxelApp {
                 if view
                     .update_in(cx, |this, window, cx| {
                         this.tick(window, cx);
+                        this.observe_workflows(window, cx);
                         this.tick_libraries(cx);
                         this.handle_notification_click(window, cx);
                         this.pump_tray(window, cx);
@@ -9043,7 +9100,10 @@ impl MuxelApp {
                     .timer(Duration::from_secs(30))
                     .await;
                 if view
-                    .update_in(cx, |this, window, cx| this.tick_loops(window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.tick_loops(window, cx);
+                        this.tick_workflows(window, cx);
+                    })
                     .is_err()
                     && view.upgrade().is_none()
                 {
@@ -9196,6 +9256,13 @@ impl MuxelApp {
 
         let (mut settings, library_config_ok) =
             libraries_ui::startup_settings(muxel_store::try_load_settings());
+        // Before the seed save below, the first that can write `workflows_saved`.
+        let workflows_unsure = cloud_ui::claim_workflows_mark(
+            &mut settings,
+            muxel_store::data_dir()
+                .map(|d| muxel_cloud::store::CloudDir::new(&d))
+                .as_ref(),
+        );
         // Merge in any new built-in presets (e.g. Hermes/Ollama) once. A failed
         // save is reported after construction, once the feed exists.
         let seed_save_error = if settings.seed_builtin_presets() {
@@ -9460,6 +9527,12 @@ impl MuxelApp {
                 lp.last_run = Some(now_arm);
             }
         }
+        let workflows = settings.workflows.clone();
+        let workflow_sync = workflows_host::WorkflowSync::loaded(
+            &workflows,
+            &library_hub.shared_workflows,
+            workflows_unsure,
+        );
         let remotes = settings.remotes.clone();
         let identities = settings.identities.clone();
         // Dir for per-host SSH ControlMaster sockets (created once; the path is
@@ -9677,6 +9750,14 @@ impl MuxelApp {
             runners,
             snippets,
             loops,
+            workflow_sync,
+            workflows,
+            workflow_engine: muxel_store::workflows::WorkflowStore::open()
+                .map(crate::workflow_engine::Engine::new),
+            workflow_inbox: Vec::new(),
+            workflow_stamp: None,
+            workflows_ui: workflows_ui::WorkflowsUi::default(),
+            workflow_template_menu: None,
             running_loops: HashMap::new(),
             remotes,
             identities,
@@ -13598,6 +13679,9 @@ impl MuxelApp {
             self.begin_close_departure(CloseDeparture::Workspace(id), cx);
             return;
         }
+        // The switch is certain. Runs belong to the workspace they started in, so
+        // record them as interrupted while it is still the current one.
+        self.interrupt_workflows(Some(&mut *window), cx);
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
         self.workspace_lock = Some(lock);
@@ -13714,6 +13798,8 @@ impl MuxelApp {
                 self.open_project_on_monitor(pid, display.id(), display_uuid, window, cx);
             }
         }
+        // Settle what a crash left behind in this workspace's workflow runs.
+        self.recover_workflows(window, cx);
         // An empty workspace starts with no projects — the user adds one with the
         // sidebar's New Project button (no auto-creation in the current folder).
         self.show_workspace_selector = false;
@@ -15069,22 +15155,39 @@ impl MuxelApp {
     /// fields are merged into `config.toml` on disk. A success does not clear an
     /// earlier settings save error, since this process's other changes are unsaved.
     fn persist_library_state(&mut self) {
+        // The library fields include the team workflows the member has switched
+        // on, which another window may have changed since this one last looked:
+        // take its list in first, so that this save does not erase it.
+        self.reload_workflows_from_config();
         let saved = muxel_store::settings_path()
             .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))
             .and_then(|path| {
                 libraries_ui::save_library_state_to(&path, self.settings_base(), &self.library_hub)
             });
-        if let Err(e) = saved {
-            log::warn!("failed to save settings: {e}");
-            self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
+        match saved {
+            // Only the team workflows are recorded: the file was not read for the
+            // user's own, nor its stamp taken, so the next tick looks at it once.
+            Ok(()) => self
+                .workflow_sync
+                .library_saved(&self.library_hub.shared_workflows),
+            Err(e) => {
+                log::warn!("failed to save settings: {e}");
+                self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
+            }
         }
     }
 
     /// Save the settings including the team library state.
     fn persist_settings_checked(&mut self) -> anyhow::Result<()> {
+        self.reload_workflows_from_config();
         self.cloud_merge_before_save();
         let settings = libraries_ui::settings_for_save(self.settings_base(), &self.library_hub);
         muxel_store::save_settings(&settings)?;
+        self.workflow_sync.saved(
+            &self.workflows,
+            &self.library_hub.shared_workflows,
+            self.settings.workflows_saved,
+        );
         self.cloud_after_save();
         Ok(())
     }
@@ -15099,6 +15202,7 @@ impl MuxelApp {
             runners: self.runners.clone(),
             snippets: self.snippets.clone(),
             loops: self.loops.clone(),
+            workflows: self.workflows.clone(),
             remotes: self.remotes.clone(),
             identities: self.identities.clone(),
             theme: self.theme.clone(),
@@ -16483,13 +16587,22 @@ impl MuxelApp {
             if effect.completed && self.auto_read_wanted(iid, pane_active) {
                 to_read_aloud.push(iid);
             }
+            // A workflow run's own panes finish a turn at every step, and the
+            // workflow reports once when it ends: their Done alerts are dropped.
+            // Their Blocked alerts go through as for any other pane.
+            let alert = effect.notify.filter(|kind| {
+                *kind != NotifKind::Done
+                    || !self
+                        .workflow_engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.owns_pane(iid))
+            });
             // Chimes are for agents: a shell "finishes" every command it runs.
             let agent = self
                 .workspace
                 .instance(iid)
                 .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
-            let chime = effect
-                .notify
+            let chime = alert
                 .and_then(notif_alert_sound)
                 .filter(|sound| agent && sound.enabled(&self.settings));
             if agent {
@@ -16507,7 +16620,7 @@ impl MuxelApp {
                 }
                 alert_states.insert(iid, status_alert_sound(status));
             }
-            if let Some(kind) = effect.notify {
+            if let Some(kind) = alert {
                 // Collect the in-app entry regardless of the desktop toggle;
                 // only the OS popup respects `notifications_enabled`.
                 self.add_notification(iid, kind, &title, &project);
@@ -18569,6 +18682,7 @@ impl MuxelApp {
             || self.place_menu.is_some()
             || self.runners_menu.is_some()
             || self.loops_menu.is_some()
+            || self.workflow_template_menu.is_some()
             || self.snippets_menu.is_some()
             || self.library_dialog.is_some()
             || self.term_search.is_some()
@@ -19229,6 +19343,17 @@ impl MuxelApp {
         {
             cmds.extend((0..self.snippets.len()).map(SendSnippet));
         }
+        cmds.extend([OpenWorkflows, NewWorkflow, ToggleWorkflowsPaused]);
+        // As the card's Run now: this window's workflows with nothing running or
+        // waiting to start. A refusal is said when it is run.
+        if let Some(engine) = self.workflow_engine.as_ref() {
+            cmds.extend(self.workflows.iter().filter_map(|w| {
+                (self.workspace.project(w.project_id).is_some()
+                    && !engine.is_running(w.id)
+                    && !engine.awaiting_head(w.id))
+                .then_some(RunWorkflow(w.id))
+            }));
+        }
         cmds
     }
 
@@ -19275,6 +19400,26 @@ impl MuxelApp {
                 .snippets
                 .get(i)
                 .map(|s| tf("Send snippet: {name}", &[("name", &s.name.to_string())]))
+                .unwrap_or_default(),
+            PaletteCommand::OpenWorkflows => t("Show workflows (all projects)").into(),
+            PaletteCommand::NewWorkflow => t("New workflow…").into(),
+            PaletteCommand::ToggleWorkflowsPaused => {
+                if self.workflow_engine.as_ref().is_some_and(|e| e.paused()) {
+                    t("Resume workflows").into()
+                } else {
+                    t("Pause all workflows").into()
+                }
+            }
+            PaletteCommand::RunWorkflow(id) => self
+                .workflows
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| {
+                    tf(
+                        "Run workflow: {name}",
+                        &[("name", &settings_shell::unnamed_or(&w.name))],
+                    )
+                })
                 .unwrap_or_default(),
         }
     }
@@ -19330,6 +19475,19 @@ impl MuxelApp {
             PaletteCommand::NewWindow => self.open_new_window(None),
             PaletteCommand::RunRunner(i) => self.run_runner(i, String::new(), window, cx),
             PaletteCommand::SendSnippet(i) => self.send_snippet_to_active(i, window, cx),
+            PaletteCommand::OpenWorkflows => {
+                self.set_main_view(hotbar::MainView::Workflows, window, cx)
+            }
+            PaletteCommand::NewWorkflow => self.add_workflow_and_edit(window, cx),
+            PaletteCommand::ToggleWorkflowsPaused => {
+                let paused = self.workflow_engine.as_ref().is_some_and(|e| e.paused());
+                self.set_workflows_paused(!paused, cx);
+            }
+            PaletteCommand::RunWorkflow(id) => {
+                if self.workflows.iter().any(|w| w.id == id) {
+                    self.run_workflow_now(id, window, cx);
+                }
+            }
         }
     }
 
@@ -24590,6 +24748,11 @@ impl MuxelApp {
             ConfirmAction::DeleteRunner(idx) => self.delete_runner(idx, cx),
             ConfirmAction::DeleteSnippet(idx) => self.delete_snippet(idx, cx),
             ConfirmAction::DeleteLoop(idx) => self.delete_loop(idx, cx),
+            ConfirmAction::DeleteWorkflow(id) => self.delete_workflow(id, cx),
+            ConfirmAction::DiscardWorkflowEdits(id) => self.close_workflow_editor(id, window, cx),
+            ConfirmAction::RemoveSharedWorkflow { library, item } => {
+                self.remove_shared_workflow_confirmed(library, item, cx)
+            }
             ConfirmAction::DeleteRemote(idx) => self.delete_remote(idx, cx),
             ConfirmAction::DeleteIdentity(idx) => self.delete_identity(idx, cx),
             ConfirmAction::CloseBatch(ids) => self.accept_close_request(ids, false, cx),
@@ -35749,6 +35912,8 @@ impl Render for MuxelApp {
             overview.clone().into_any_element()
         } else if self.main_view == hotbar::MainView::Reminders {
             self.render_reminders_view(cx)
+        } else if self.main_view == hotbar::MainView::Workflows {
+            self.render_workflows_view(window, cx)
         } else if let Some((fpid, msg)) = failed_remote {
             self.render_remote_connect_failed(fpid, &msg, cx)
         } else if let Some(leaf) = maximized_here {
@@ -36138,6 +36303,11 @@ impl Render for MuxelApp {
                 self.loops_menu
                     .is_some()
                     .then(|| ov(|| self.render_loops_menu(window, cx))),
+            )
+            .children(
+                self.workflow_template_menu
+                    .is_some()
+                    .then(|| ov(|| self.render_workflow_template_menu(window, cx))),
             )
             .children(
                 self.snippets_menu

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod workflows;
 
 /// Names a directory that holds muxel's settings and its own state in place of
 /// the platform's config and data directories. `muxel --user-data-dir DIR` sets
@@ -186,6 +187,27 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
             res => return res,
         }
     }
+}
+
+/// Write `bytes` to `path` atomically, creating its parent directory: written
+/// and flushed to a uniquely named temporary sibling, then renamed over the
+/// target, so a reader sees the old file or the new one and never half of
+/// either. The temporary file is removed if the write fails.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Unique per write, so two processes writing at once never share it.
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    let written = write_synced(&tmp, bytes, path).and_then(|()| rename_with_retry(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The muxel data directory (e.g. `~/.local/share/muxel` on Linux), or `data`
@@ -1536,5 +1558,43 @@ minute = 30
     fn unset_or_empty_user_data_dir_means_the_platform_dirs() {
         assert_eq!(user_data_subdir(None, "data"), None);
         assert_eq!(user_data_subdir(Some("".into()), "data"), None);
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_atomic_creates_parents_replaces_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("muxel-store-atomic-{}", Uuid::new_v4()));
+        let folder = dir.join("nested").join("deeper");
+        let path = folder.join("file.txt");
+
+        write_atomic(&path, b"first").expect("creates the missing parent directories");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "first");
+        assert_eq!(names_in(&folder), ["file.txt"]);
+
+        write_atomic(&path, b"second and longer").expect("replaces the content");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "second and longer"
+        );
+        write_atomic(&path, b"3").expect("replaces it with less");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "3");
+        assert_eq!(names_in(&folder), ["file.txt"]);
+
+        // A write that cannot replace its target fails and cleans up after itself.
+        let blocked = folder.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("make a directory in the way");
+        assert!(write_atomic(&blocked, b"nope").is_err());
+        assert_eq!(names_in(&folder), ["blocked", "file.txt"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

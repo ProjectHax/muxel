@@ -5,6 +5,10 @@
 //! thread or the gpui executor; results come back over a channel.
 
 use super::settings_kit::{Form, Group, ListItem, Row, add_button, delete_button, title_button};
+use super::workflows_labels::{
+    schedule_summary, shared_status_label, step_label, workflow_changes_label,
+};
+use super::workflows_settings::preset_usable;
 use super::*;
 use crate::libraries::{
     LibraryListMarker, add_error_text, agent_pick_hint_text, branch_text, copy_error_text,
@@ -18,19 +22,21 @@ use muxel_core::library::config::display_name;
 use muxel_core::library::hub::LocalLists;
 use muxel_core::library::hub::{
     CheckDecision, JobKind, JobOutcome, JobSpec, LibraryHub, ResyncRequest, SharedFire,
-    SharedFireOutcome,
+    SharedFireOutcome, SwitchOnWorkflowError,
 };
 use muxel_core::library::resolve::{CopyError, SnippetStep, resolve_preset, snippet_send_action};
 use muxel_core::library::resync::LocalChanges;
 use muxel_core::library::state::{
     FireMode, RunnerConfirm, RunnerLaunch, TurnOn, TurnOnRequest, confirm_runner,
-    find_confirmation, find_shared_loop, loop_row, request_turn_on, runner_launch, turn_off,
-    turn_on,
+    find_confirmation, find_shared_loop, loop_row, request_turn_on, runner_launch,
+    shared_workflow_runtime, turn_off, turn_on,
 };
 use muxel_core::library::{
-    FileError, GitFailure, LibItemKey, LibKind, LoopContent, LoopOffReason, PresetResolution,
-    RunnerContent,
+    FileError, GitFailure, LibItemKey, LibKind, LibWorkflow, LoopContent, LoopOffReason,
+    PresetResolution, RunnerContent, SharedWorkflowState, SharedWorkflowStatus, WorkflowContent,
+    WorkflowPin, WorkflowStepContent, content_changes,
 };
+use muxel_core::workflow::{OnPass, StepRef, Workflow};
 
 /// Settings read at startup, plus whether `config.toml` existed and parsed:
 /// the only case in which `LIB_DIR` may be cleaned up. A missing or invalid
@@ -82,7 +88,7 @@ pub(super) fn save_library_state_to(
 /// `config.toml` as the background save reads it: `Ok(None)` if missing, `Err` if
 /// unreadable, invalid or blank. A blank file is more likely caught mid-write than
 /// truly empty, and merging into its defaults would wipe the user's settings.
-fn load_for_background_save(path: &std::path::Path) -> anyhow::Result<Option<Settings>> {
+pub(super) fn load_for_background_save(path: &std::path::Path) -> anyhow::Result<Option<Settings>> {
     use anyhow::Context as _;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -315,6 +321,9 @@ pub(super) enum LibraryDialog {
         key: LibItemKey,
         shown: RunnerContent,
     },
+    /// Switch on a team's shared workflow, after showing all of it.
+    /// Boxed: a workflow's content is much larger than any other dialog's.
+    WorkflowSwitchOn(Box<WorkflowDialog>),
 }
 
 /// Asking to switch a shared loop on.
@@ -996,6 +1005,9 @@ impl MuxelApp {
         let url = self.settings_ui.lib_url.read(cx).value().to_string();
         let branch = self.settings_ui.lib_branch.read(cx).value().to_string();
         let name = self.settings_ui.lib_name.read(cx).value().to_string();
+        // The save below writes every setting: write the workflows another
+        // window may have saved since this one last looked, not an old copy.
+        self.reload_workflows_from_config();
         let base = self.settings_base();
         let added =
             crate::libraries::add_library(&mut self.library_hub, &url, &branch, &name, |hub| {
@@ -1347,6 +1359,9 @@ impl MuxelApp {
             Some(LibraryDialog::RunnerConfirm { key, shown }) => {
                 return self.render_runner_confirm_dialog(key, shown, cx);
             }
+            Some(LibraryDialog::WorkflowSwitchOn(dialog)) => {
+                return self.render_workflow_switch_on_dialog(dialog, cx);
+            }
             None => return div().into_any_element(),
         };
         let muted = cx.theme().muted_foreground;
@@ -1649,6 +1664,663 @@ impl MuxelApp {
                                     .label(t("Confirm"))
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.confirm_runner_library_dialog(cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared workflows
+// ---------------------------------------------------------------------------
+
+/// The switch-on dialog of a team's shared workflow. It holds the item's identity
+/// and a snapshot of the content it shows, never a list index: what the member
+/// approves is what they were shown, however the team's list moves meanwhile.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WorkflowDialog {
+    pub library: Uuid,
+    pub item: Uuid,
+    /// The team's name for the workflow when it was shown.
+    pub name: String,
+    /// All of what is shown, and what switching on approves.
+    pub shown: WorkflowContent,
+    /// What the member approved before, when they had: the dialog says what
+    /// changed since.
+    pub earlier: Option<WorkflowContent>,
+    /// The project picked. Never preselected the first time.
+    pub project: Option<Uuid>,
+    /// The agents picked for steps whose named agent is not on this computer.
+    pub pins: Vec<WorkflowPin>,
+    pub draft_pr: bool,
+    pub file_task: bool,
+    /// The team changed the workflow while the member was looking: what is shown
+    /// now is the new version.
+    pub changed_meanwhile: bool,
+}
+
+/// The agent on this computer that a step names, by exactly the name the team
+/// gave it: the one a switched-on workflow runs a step on without a pick.
+fn named_agent<'a>(
+    step: &WorkflowStepContent,
+    presets: &'a [AgentPreset],
+) -> Option<&'a AgentPreset> {
+    presets.iter().find(|preset| preset.name == step.preset)
+}
+
+impl WorkflowDialog {
+    /// The dialog for `loaded`, a workflow of library `library` as it is now, with
+    /// the member's `state` of it when they have one. Nothing is preselected the
+    /// first time. Reviewing an existing state starts from its project when that is
+    /// still open here, its agents and its two choices.
+    pub(super) fn open(
+        library: Uuid,
+        loaded: &LibWorkflow,
+        state: Option<&SharedWorkflowState>,
+        project_runs: &dyn Fn(Uuid) -> bool,
+    ) -> Self {
+        Self {
+            library,
+            item: loaded.id,
+            name: loaded.name.clone(),
+            shown: loaded.content.clone(),
+            earlier: state.map(|state| state.approved.clone()),
+            project: state
+                .map(|state| state.project_id)
+                .filter(|project| project_runs(*project)),
+            pins: state.map(|state| state.pins.clone()).unwrap_or_default(),
+            draft_pr: state.is_some_and(|state| state.on_pass == OnPass::DraftPr),
+            file_task: state.is_some_and(|state| state.task_on_changes),
+            changed_meanwhile: false,
+        }
+    }
+
+    /// The steps shown: the author (`None`), then each review by its id.
+    fn steps(&self) -> impl Iterator<Item = (Option<Uuid>, &WorkflowStepContent)> {
+        std::iter::once((None, &self.shown.author)).chain(
+            self.shown
+                .reviews
+                .iter()
+                .map(|review| (Some(review.id), &review.agent)),
+        )
+    }
+
+    /// The agent picked for a step (`None` is the author).
+    pub(super) fn pick_of(&self, review: Option<Uuid>) -> Option<Uuid> {
+        self.pins
+            .iter()
+            .find(|pin| pin.review == review)
+            .map(|pin| pin.preset_id)
+    }
+
+    /// Pick `preset_id` as the agent of a step.
+    pub(super) fn pick(&mut self, review: Option<Uuid>, preset_id: Uuid) {
+        self.pins.retain(|pin| pin.review != review);
+        self.pins.push(WorkflowPin { review, preset_id });
+    }
+
+    /// What is saved as the member's agents: the picks for the steps whose named
+    /// agent is not here, and only agents that are.
+    fn pins_to_save(&self, presets: &[AgentPreset]) -> Vec<WorkflowPin> {
+        self.steps()
+            .filter(|(_, step)| named_agent(step, presets).is_none())
+            .filter_map(|(review, _)| {
+                let preset_id = self
+                    .pick_of(review)
+                    .filter(|id| presets.iter().any(|preset| preset.id == *id))?;
+                Some(WorkflowPin { review, preset_id })
+            })
+            .collect()
+    }
+
+    /// A pull request needs a review to wait for.
+    fn on_pass(&self) -> OnPass {
+        if self.draft_pr && !self.shown.reviews.is_empty() {
+            OnPass::DraftPr
+        } else {
+            OnPass::Nothing
+        }
+    }
+
+    /// The state that confirming would save, switched on.
+    fn candidate(&self, presets: &[AgentPreset]) -> SharedWorkflowState {
+        SharedWorkflowState {
+            library: self.library,
+            item: self.item,
+            name: self.name.clone(),
+            run_id: Uuid::nil(),
+            project_id: self.project.unwrap_or_else(Uuid::nil),
+            enabled: true,
+            approved: self.shown.clone(),
+            pins: self.pins_to_save(presets),
+            on_pass: self.on_pass(),
+            task_on_changes: self.file_task,
+        }
+    }
+
+    /// What the dialog's values would amount to, judged as a saved state is: the
+    /// workflow it would run and its status. The team's workflow is taken to be
+    /// what is shown, so that what is judged is the pick of project and agents;
+    /// whether the team has changed it since is for confirming to find out.
+    pub(super) fn outcome(&self, presets: &[AgentPreset]) -> (Workflow, SharedWorkflowStatus) {
+        let shown = LibWorkflow {
+            id: self.item,
+            name: self.name.clone(),
+            content: self.shown.clone(),
+        };
+        shared_workflow_runtime(&self.candidate(presets), Some(&shown), true, presets)
+    }
+
+    /// Why "Switch on" is not offered yet, or `None` when it is: a project to pick,
+    /// else the first reason the workflow would not be switched on.
+    pub(super) fn blocked_by(
+        &self,
+        presets: &[AgentPreset],
+        project_runs: &dyn Fn(Uuid) -> bool,
+    ) -> Option<String> {
+        if !self.project.is_some_and(project_runs) {
+            return Some(t("Pick the project this workflow runs in").to_string());
+        }
+        let (workflow, status) = self.outcome(presets);
+        (status != SharedWorkflowStatus::On)
+            .then(|| shared_status_label(&status, &workflow.reviews))
+    }
+}
+
+/// What confirming the dialog of a shared workflow does.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum WorkflowConfirm {
+    /// Switched on, as the id it runs under. Save and close.
+    On(Uuid),
+    /// Not offered yet: nothing is done.
+    Blocked,
+    /// The team changed it while the dialog was open: show this instead, and
+    /// change nothing.
+    Reshow(Box<WorkflowDialog>),
+    /// No longer shared, or not loaded: close.
+    Gone,
+}
+
+/// Confirm `dialog`. The hub switches the workflow on only when the team's content
+/// is exactly what the dialog shows.
+pub(super) fn confirm_workflow(
+    hub: &mut LibraryHub,
+    dialog: &WorkflowDialog,
+    presets: &[AgentPreset],
+    project_runs: &dyn Fn(Uuid) -> bool,
+) -> WorkflowConfirm {
+    let Some(project) = dialog
+        .project
+        .filter(|_| dialog.blocked_by(presets, project_runs).is_none())
+    else {
+        return WorkflowConfirm::Blocked;
+    };
+    let switched = hub.switch_on_workflow(
+        dialog.library,
+        dialog.item,
+        &dialog.shown,
+        project,
+        dialog.pins_to_save(presets),
+        dialog.on_pass(),
+        dialog.file_task,
+    );
+    match switched {
+        Ok(run_id) => WorkflowConfirm::On(run_id),
+        Err(SwitchOnWorkflowError::Gone) => WorkflowConfirm::Gone,
+        Err(SwitchOnWorkflowError::Changed) => match hub
+            .loaded_workflow(dialog.library, dialog.item)
+        {
+            Some(loaded) => {
+                let state = hub.shared_workflow(dialog.library, dialog.item);
+                let mut again = WorkflowDialog::open(dialog.library, loaded, state, project_runs);
+                again.changed_meanwhile = true;
+                WorkflowConfirm::Reshow(Box::new(again))
+            }
+            None => WorkflowConfirm::Gone,
+        },
+    }
+}
+
+impl MuxelApp {
+    /// Show the dialog that switches a team's workflow on. Nothing opens for one
+    /// that is not loaded.
+    pub(super) fn open_workflow_switch_on(
+        &mut self,
+        library: Uuid,
+        item: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = &self.workspace;
+        let runs = |pid: Uuid| workspace.project(pid).is_some_and(|p| p.remote.is_none());
+        let dialog = self
+            .library_hub
+            .loaded_workflow(library, item)
+            .map(|loaded| {
+                let state = self.library_hub.shared_workflow(library, item);
+                WorkflowDialog::open(library, loaded, state, &runs)
+            });
+        if let Some(dialog) = dialog {
+            self.library_dialog = Some(LibraryDialog::WorkflowSwitchOn(Box::new(dialog)));
+            cx.notify();
+        }
+    }
+
+    /// Close the workflow dialog when it is about `item`, whose state is gone.
+    pub(super) fn close_workflow_dialog_of(&mut self, library: Uuid, item: Uuid) {
+        if matches!(
+            &self.library_dialog,
+            Some(LibraryDialog::WorkflowSwitchOn(dialog))
+                if dialog.library == library && dialog.item == item
+        ) {
+            self.library_dialog = None;
+        }
+    }
+
+    /// Change what the open workflow dialog has picked.
+    pub(super) fn edit_workflow_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut WorkflowDialog),
+    ) {
+        if let Some(LibraryDialog::WorkflowSwitchOn(dialog)) = self.library_dialog.as_mut() {
+            change(dialog);
+        }
+        cx.notify();
+    }
+
+    /// Switch on with exactly what the dialog shows, or show what the team changed
+    /// it to, or close.
+    pub(super) fn confirm_workflow_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(LibraryDialog::WorkflowSwitchOn(dialog)) = self.library_dialog.clone() else {
+            return;
+        };
+        // Another window may have saved since this one last looked: edit its list.
+        self.reload_workflows_from_config();
+        let workspace = &self.workspace;
+        let runs = |pid: Uuid| workspace.project(pid).is_some_and(|p| p.remote.is_none());
+        match confirm_workflow(&mut self.library_hub, &dialog, &self.presets, &runs) {
+            WorkflowConfirm::On(run_id) => {
+                self.library_dialog = None;
+                self.arm_shared_workflow(run_id);
+                self.shared_workflow_changed(cx);
+            }
+            WorkflowConfirm::Blocked => {}
+            WorkflowConfirm::Reshow(again) => {
+                self.library_dialog = Some(LibraryDialog::WorkflowSwitchOn(again));
+            }
+            WorkflowConfirm::Gone => {
+                self.library_dialog = None;
+                self.add_event(
+                    NotifKind::Error,
+                    tf(
+                        "Can't switch on workflow “{name}”",
+                        &[("name", &dialog.name)],
+                    ),
+                    t("The team no longer shares it.").to_string(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// One step of the workflow as the dialog shows it: the agent the team named and
+    /// the one it is on this computer (a picker when there is none), then its model,
+    /// effort and auto-mode presses when it sets them.
+    fn workflow_dialog_step(
+        &self,
+        dialog: &WorkflowDialog,
+        title: String,
+        review: Option<Uuid>,
+        step: &WorkflowStepContent,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (muted, border, radius) = (
+            cx.theme().muted_foreground,
+            cx.theme().border,
+            cx.theme().radius,
+        );
+        let field = |label: SharedString, value: String| {
+            div()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .child(div().flex_none().text_color(muted).child(label))
+                .child(div().min_w_0().child(value))
+        };
+        let named = named_agent(step, &self.presets);
+        let picked = dialog
+            .pick_of(review)
+            .and_then(|id| self.presets.iter().find(|preset| preset.id == id));
+        let here = match (named, picked) {
+            (Some(preset), _) => preset.name.clone(),
+            (None, Some(preset)) => preset.name.clone(),
+            (None, None) => t("No agent with that name").to_string(),
+        };
+        let mut block = v_flex()
+            .gap_1()
+            .p_2()
+            .border_1()
+            .border_color(border)
+            .rounded(radius)
+            .child(div().text_sm().font_semibold().child(title))
+            .child(field(t("Agent:"), step.preset.clone()))
+            .child(field(t("On this computer:"), here));
+        if named.is_none() {
+            let key = review.map_or_else(|| "author".to_string(), |id| id.simple().to_string());
+            let mut agents = div()
+                .id(SharedString::from(format!("wf-switch-on-agents-{key}")))
+                .flex()
+                .flex_col()
+                .max_h(px(140.0))
+                .overflow_y_scroll();
+            for preset in self
+                .presets
+                .iter()
+                .filter(|preset| preset_usable(&self.presets, preset))
+            {
+                let preset_id = preset.id;
+                let row = self.switch_on_radio_row(
+                    format!("wf-switch-on-agent-{key}-{}", preset_id.simple()),
+                    preset.name.clone(),
+                    picked.is_some_and(|picked| picked.id == preset_id),
+                    cx,
+                );
+                agents = agents.child(row.on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.edit_workflow_dialog(cx, |dialog| dialog.pick(review, preset_id))
+                })));
+            }
+            block = block
+                .child(div().text_sm().text_color(muted).child(t(
+                    "No agent on this computer has that name. Pick the one this step runs on:",
+                )))
+                .child(agents);
+        }
+        block
+            .children(
+                step.model
+                    .as_ref()
+                    .map(|model| field(t("Model:"), model.clone())),
+            )
+            .children(
+                step.effort
+                    .as_ref()
+                    .map(|effort| field(t("Effort:"), effort.clone())),
+            )
+            .children((step.auto_mode_presses > 0).then(|| {
+                field(
+                    t("Auto mode:"),
+                    tf(
+                        "{n} Shift+Tab presses at startup",
+                        &[("n", &step.auto_mode_presses.to_string())],
+                    ),
+                )
+            }))
+    }
+
+    /// The switch-on dialog of a team's workflow: all of it, in full, then the
+    /// project and the two choices that are the member's. "Switch on" waits for a
+    /// project and for a state that would run.
+    fn render_workflow_switch_on_dialog(
+        &self,
+        dialog: &WorkflowDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (muted, border, radius, warning) = (
+            cx.theme().muted_foreground,
+            cx.theme().border,
+            cx.theme().radius,
+            cx.theme().warning,
+        );
+        let mono = cx.theme().mono_font_family.clone();
+        let shown = &dialog.shown;
+        let field = |label: SharedString, value: String| {
+            div()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .child(div().flex_none().text_color(muted).child(label))
+                .child(div().min_w_0().child(value))
+        };
+        let prompt_box = |id: String, text: String| {
+            div()
+                .id(SharedString::from(id))
+                .min_h(px(48.0))
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .p_2()
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .text_sm()
+                .font_family(mono.clone())
+                .child(text)
+        };
+        let yes_no = |on: bool| if on { t("Yes") } else { t("No") }.to_string();
+
+        let changes = dialog
+            .earlier
+            .as_ref()
+            .map(|earlier| content_changes(earlier, shown))
+            .unwrap_or_default();
+        let mut body = v_flex()
+            .id("wf-switch-on-body")
+            .min_h_0()
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .gap_3()
+            .pr_2();
+        if !changes.is_empty() {
+            body = body.child(div().text_sm().text_color(warning).child(tf(
+                "Since you approved it, its {changes} changed.",
+                &[("changes", &workflow_changes_label(&changes))],
+            )));
+        }
+        body = body
+            .child(div().text_xs().text_color(muted).child(t("Prompt")))
+            .child(prompt_box(
+                "wf-switch-on-prompt".into(),
+                shown.prompt.clone(),
+            ))
+            .child(self.workflow_dialog_step(
+                dialog,
+                step_label(StepRef::Author),
+                None,
+                &shown.author,
+                cx,
+            ));
+        for (index, review) in shown.reviews.iter().enumerate() {
+            let mut title = step_label(StepRef::Review(index));
+            if !review.name.trim().is_empty() {
+                title = format!("{title} · {}", review.name.trim());
+            }
+            body = body
+                .child(self.workflow_dialog_step(dialog, title, Some(review.id), &review.agent, cx))
+                .child(div().text_xs().text_color(muted).child(t("Prompt")))
+                .child(prompt_box(
+                    format!("wf-switch-on-review-prompt-{}", review.id.simple()),
+                    review.prompt.clone(),
+                ));
+        }
+        body = body
+            .child(field(t("Schedule:"), schedule_summary(&shown.schedule)))
+            .child(field(t("Fix rounds:"), shown.max_fix_rounds.to_string()))
+            .child(field(
+                t("Runs per day:"),
+                if shown.max_runs_per_day == 0 {
+                    t("No limit").to_string()
+                } else {
+                    shown.max_runs_per_day.to_string()
+                },
+            ))
+            .child(field(
+                t("Step time limit (minutes):"),
+                shown.step_timeout_minutes.to_string(),
+            ))
+            .child(field(
+                t("Only when the project changed:"),
+                yes_no(shown.only_when_changed),
+            ))
+            .child(field(
+                t("Keep the run's panes open:"),
+                yes_no(shown.keep_panes),
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .child(t("Runs in a new worktree of the project each time.")),
+            );
+
+        // The project: this window's local projects, none picked until the member does.
+        let mut projects = div()
+            .id("wf-switch-on-projects")
+            .flex()
+            .flex_col()
+            .max_h(px(180.0))
+            .overflow_y_scroll();
+        let mut any_project = false;
+        for project in self
+            .workspace
+            .projects
+            .iter()
+            .filter(|p| p.remote.is_none())
+        {
+            any_project = true;
+            let pid = project.id;
+            let row = self.switch_on_radio_row(
+                format!("wf-switch-on-proj-{}", pid.simple()),
+                project.name.clone(),
+                dialog.project == Some(pid),
+                cx,
+            );
+            projects = projects.child(row.on_click(cx.listener(move |this, _e, _w, cx| {
+                this.edit_workflow_dialog(cx, |dialog| dialog.project = Some(pid))
+            })));
+        }
+        body = body
+            .child(div().text_xs().text_color(muted).child(t("Project")))
+            .children((!any_project).then(|| {
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t("Open a local project first."))
+            }))
+            .child(projects);
+
+        // What a team copy never decides: the member does.
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Checkbox::new("wf-switch-on-pr")
+                        .checked(dialog.draft_pr && !shown.reviews.is_empty())
+                        .disabled(shown.reviews.is_empty())
+                        .on_click(cx.listener(|this, on: &bool, _w, cx| {
+                            let on = *on;
+                            this.edit_workflow_dialog(cx, move |dialog| dialog.draft_pr = on)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(t("Open a draft pull request when every review passes")),
+                ),
+        );
+        if self.tasks_available() || dialog.file_task {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("wf-switch-on-task")
+                            .checked(dialog.file_task)
+                            .on_click(cx.listener(|this, on: &bool, _w, cx| {
+                                let on = *on;
+                                this.edit_workflow_dialog(cx, move |dialog| dialog.file_task = on)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(t("File a task when a review asks for changes")),
+                    ),
+            );
+        }
+
+        let workspace = &self.workspace;
+        let runs = |pid: Uuid| workspace.project(pid).is_some_and(|p| p.remote.is_none());
+        let blocked = dialog.blocked_by(&self.presets, &runs);
+        modal_backdrop()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| this.close_library_dialog(cx)),
+            )
+            .child(
+                div()
+                    .w(px(640.0))
+                    .max_w(relative(0.95))
+                    .max_h(relative(0.9))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius_lg)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .debug_selector(|| "workflow switch-on dialog".to_string())
+                    .child(div().text_lg().font_semibold().child(tf(
+                        "Switch on workflow “{name}”",
+                        &[("name", &dialog.name)],
+                    )))
+                    .child(div().text_sm().text_color(muted).child(tf(
+                        "This workflow comes from {team}. It will run in the project you pick, on the schedule below, and nothing of it is left out. Check all of it:",
+                        &[("team", &self.shared_team_name(dialog.library))],
+                    )))
+                    .children(dialog.changed_meanwhile.then(|| {
+                        div().text_sm().text_color(warning).child(t(
+                            "Your team changed this workflow while you were looking. This is the new version.",
+                        ))
+                    }))
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .pt_2()
+                            .debug_selector(|| "workflow switch-on footer".to_string())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .children(blocked.clone()),
+                            )
+                            .child(
+                                Button::new("wf-switch-on-cancel")
+                                    .ghost()
+                                    .label(t("Cancel"))
+                                    .on_click(
+                                        cx.listener(|this, _e, _w, cx| this.close_library_dialog(cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("wf-switch-on-confirm")
+                                    .primary()
+                                    .label(t("Switch on"))
+                                    .disabled(blocked.is_some())
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.confirm_workflow_dialog(cx)
                                     })),
                             ),
                     ),

@@ -340,6 +340,37 @@ impl MuxelApp {
                     .keywords("task notification cloud"),
                 ],
             )),
+            Block::Group(Group::new(
+                t("Workflows"),
+                vec![
+                    Row::narrow(
+                        t("Chime when a workflow needs you"),
+                        self.setting_switch(
+                            form,
+                            "workflow-sound",
+                            settings.workflow_sound,
+                            cx,
+                            |s, on| s.workflow_sound = on,
+                        ),
+                    )
+                    .desc(t(
+                        "When a run stops for you: a review wants changes, an agent asks a question, or a step could not go on. Uses the volume above.",
+                    ))
+                    .keywords("workflow sound alert chime"),
+                    Row::narrow(
+                        t("Desktop notification for workflow results"),
+                        self.setting_switch(
+                            form,
+                            "workflow-notify",
+                            settings.workflow_notify,
+                            cx,
+                            |s, on| s.workflow_notify = on,
+                        ),
+                    )
+                    .desc(t("When a run finishes or needs you."))
+                    .keywords("workflow notification result"),
+                ],
+            )),
             Block::Note(t(
                 "Your own sound can be WAV, AIFF, MP3, OGG, FLAC or M4A. Anything longer than 10 seconds is cut short.",
             )),

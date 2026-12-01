@@ -93,13 +93,26 @@ impl ControlTurn {
             .and_then(ctl::StartupTurn::startup_error)
     }
 
-    fn startup(prompt: String) -> Self {
+    pub(super) fn startup(prompt: String) -> Self {
         Self {
             prompt: Some(prompt),
             sent_at: 0,
             grace_ms: ctl::REPLY_GRACE_MS,
             startup: Some(ctl::StartupTurn::default()),
         }
+    }
+
+    /// Where the startup task stands. `None` once a later prompt or answer has
+    /// replaced it, or when this turn never carried one.
+    pub(super) fn startup_state(&self) -> Option<ctl::StartupTurnState> {
+        self.startup.as_ref().map(ctl::StartupTurn::state)
+    }
+
+    /// What the agent stopped at before taking the startup task, when it did.
+    pub(super) fn startup_blocker(&self) -> Option<ctl::StartupBlockerKind> {
+        self.startup
+            .as_ref()
+            .and_then(|startup| startup.delivery("", false).blocked_by)
     }
 
     pub(super) fn awaiting_reply(
@@ -383,7 +396,7 @@ const LOCAL_CLAIM_PENDING_MS: i64 = 2_000;
 
 /// Give the child a head start before its first Enter. This pause does not
 /// establish consumption; provider acceptance is checked separately below.
-const SUBMIT_DELAY_MS: u64 = 400;
+pub(super) const SUBMIT_DELAY_MS: u64 = 400;
 /// These are observation allowances, not a bound on the child's input queue.
 /// Codex 0.163's Windows detector needs >60ms of processed-character quiet;
 /// sleeping before a pipe write cannot establish that. Retry only visible proof.
@@ -1151,6 +1164,12 @@ impl MuxelApp {
                 None,
                 cx,
             )),
+            command @ (Command::WorkflowList
+            | Command::WorkflowStatus { .. }
+            | Command::WorkflowRun { .. }
+            | Command::WorkflowStop { .. }
+            | Command::WorkflowEnable { .. }
+            | Command::WorkflowPause { .. }) => Answer::Now(self.control_workflow(command, cx)),
         }
     }
 

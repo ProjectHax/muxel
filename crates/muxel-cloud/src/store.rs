@@ -207,6 +207,9 @@ pub struct WindowPresence {
 /// How long a window's presence file counts as live.
 pub const PRESENCE_TTL_SECS: u64 = 120;
 
+/// The file whose presence is the request to look before deleting workflows.
+const WORKFLOW_RECHECK: &str = "workflow-recheck";
+
 pub struct CloudDir {
     root: PathBuf,
 }
@@ -339,6 +342,28 @@ impl CloudDir {
         }
         let _ = fs::remove_dir_all(self.path("outbox"));
         let _ = fs::remove_dir_all(self.path("presence"));
+    }
+
+    /// Ask the sync cycle to look at the server before it deletes any workflow:
+    /// workflows missing here are then read from the server again, not taken for
+    /// deleted here (see `Input::recheck_workflows`). Made when `config.toml`
+    /// turns out to have been last written by a muxel that does not know
+    /// workflows, which drops them. It lives in this folder, not in the config,
+    /// so that saving the config cannot lose it. Fine if it is already made;
+    /// [`Self::clear`] leaves it alone, as it does `trust.json`.
+    pub fn request_workflow_recheck(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        write_atomic(&self.path(WORKFLOW_RECHECK), b"")
+    }
+
+    /// Whether [`Self::request_workflow_recheck`] has been made and not cleared.
+    pub fn workflow_recheck_requested(&self) -> bool {
+        self.path(WORKFLOW_RECHECK).exists()
+    }
+
+    /// Drop the request, once a cycle that carried it has saved its state.
+    pub fn clear_workflow_recheck(&self) {
+        let _ = fs::remove_file(self.path(WORKFLOW_RECHECK));
     }
 
     /// The stamp's content (changes on every bump; cheap to poll each second).
@@ -516,6 +541,51 @@ mod tests {
         assert_eq!(back.sync.cursor, 0, "the sync state starts over");
         assert_eq!(back.trust[&team].approved.get(&member), Some(&keys));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_workflow_recheck_is_asked_for_kept_and_cleared() {
+        let d = tmp();
+        let dir = CloudDir::new(&d);
+        assert!(!dir.workflow_recheck_requested());
+        // Nothing to clear is fine.
+        dir.clear_workflow_recheck();
+        // The folder need not exist yet.
+        assert!(!dir.root().exists());
+        dir.request_workflow_recheck().unwrap();
+        assert!(dir.workflow_recheck_requested());
+        // A second window's request is fine too, and a new handle sees it.
+        dir.request_workflow_recheck().unwrap();
+        assert!(CloudDir::new(&d).workflow_recheck_requested());
+        // Nothing else the folder keeps is touched by it, or touches it.
+        let mut state = EngineState::default();
+        state.sync.cursor = 3;
+        dir.save_state(&state).unwrap();
+        dir.bump_stamp();
+        assert!(dir.workflow_recheck_requested());
+        dir.clear_workflow_recheck();
+        assert!(!dir.workflow_recheck_requested());
+        assert_eq!(dir.load_state().sync.cursor, 3);
+        dir.clear_workflow_recheck();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_workflow_recheck_survives_signing_out_and_a_failed_request_is_an_error() {
+        let d = tmp();
+        let dir = CloudDir::new(&d);
+        dir.request_workflow_recheck().unwrap();
+        dir.clear();
+        assert!(dir.workflow_recheck_requested());
+
+        // A folder that cannot be made: the caller is told, and nothing is requested.
+        let blocked = tmp();
+        std::fs::write(blocked.join("cloud"), b"a file, not a folder").unwrap();
+        let dir = CloudDir::new(&blocked);
+        assert!(dir.request_workflow_recheck().is_err());
+        assert!(!dir.workflow_recheck_requested());
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(blocked);
     }
 
     #[test]

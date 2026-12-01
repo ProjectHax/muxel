@@ -15,13 +15,15 @@ use super::resolve::{CopyError, local_loop_copy, local_runner_copy, local_snippe
 use super::resync::{LocalChanges, ResyncConfirm, confirmation_for};
 use super::state::{
     FireCheck, FireMode, find_loop, find_runner, find_shared_loop, loop_fire_check,
-    reconcile_loops, turn_off,
+    reconcile_loops, reconcile_workflows, shared_workflow_runtime, turn_off,
 };
 use super::{
-    FileError, GitFailure, LibItemKey, LibKind, LibLoop, LibRunner, LibSnippet, LibraryConfig,
-    LoopContent, LoopOffReason, PULL_INTERVAL_SECS, ParsedLibrary, SharedLoopState,
-    SharedRunnerConfirmation,
+    FileError, GitFailure, LibItemKey, LibKind, LibLoop, LibRunner, LibSnippet, LibWorkflow,
+    LibraryConfig, LoopContent, LoopOffReason, PULL_INTERVAL_SECS, ParsedLibrary, SharedLoopState,
+    SharedRunnerConfirmation, SharedWorkflowState, SharedWorkflowStatus, WorkflowContent,
+    WorkflowPin, WorkflowSwitchedOff,
 };
+use crate::workflow::{OnPass, Workflow};
 use crate::{AgentPreset, Loop, Runner, Settings, Snippet};
 
 /// The git operation running (or requested) on a library.
@@ -72,6 +74,9 @@ pub struct JobOutcome {
 pub struct Effects {
     /// Shared loops switched off because their content changed.
     pub switched_off: Vec<String>,
+    /// Shared workflows switched off because their content changed. Their
+    /// states are kept (switched off), unlike a shared loop's.
+    pub workflows_off: Vec<WorkflowSwitchedOff>,
 }
 
 /// Which actions of a library's Settings row are enabled.
@@ -111,6 +116,16 @@ pub enum RemoveError {
     /// An operation is in progress, or the startup cleanup holds it.
     Busy,
     NotFound,
+}
+
+/// Why a shared workflow could not be switched on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchOnWorkflowError {
+    /// The item is not loaded: no longer shared, or its library is not loaded.
+    Gone,
+    /// The loaded content differs from the content the member was shown: they
+    /// approve what they saw, not what arrived meanwhile.
+    Changed,
 }
 
 /// The app's private lists a local copy is appended to.
@@ -185,13 +200,19 @@ pub struct MenuSection<'a> {
 pub struct LibraryHub {
     pub configs: Vec<LibraryConfig>,
     pub shared_loops: Vec<SharedLoopState>,
+    /// Shared workflows the member has switched on at least once. Unlike
+    /// `shared_loops`, a state stays when it is switched off, when the team
+    /// changes the workflow, when the item is no longer shared, and when its
+    /// library is hidden: only [`Self::remove_shared_workflow`] deletes it.
+    pub shared_workflows: Vec<SharedWorkflowState>,
     pub runner_confirmations: Vec<SharedRunnerConfirmation>,
     runtime: HashMap<Uuid, LibRuntime>,
     startup_hold: bool,
     /// Libraries whose items come from muxel Cloud (a team's shared runners,
-    /// snippets and loops) rather than git. Runtime only: never saved, never
-    /// pulled, not listed in Settings → Libraries. Their shared-loop and
-    /// runner confirmations are kept like any library's.
+    /// snippets, loops and workflows) rather than git. Runtime only: never
+    /// saved, never pulled, not listed in Settings → Libraries. Their
+    /// shared-loop, shared-workflow and runner-confirmation state is kept like
+    /// any library's.
     cloud: Vec<LibraryConfig>,
 }
 
@@ -203,6 +224,7 @@ impl LibraryHub {
         Self {
             configs: std::mem::take(&mut settings.libraries),
             shared_loops: std::mem::take(&mut settings.shared_loops),
+            shared_workflows: std::mem::take(&mut settings.shared_workflows),
             runner_confirmations: std::mem::take(&mut settings.shared_runner_confirmations),
             runtime: HashMap::new(),
             startup_hold: false,
@@ -213,6 +235,7 @@ impl LibraryHub {
     pub fn write_into(&self, settings: &mut Settings) {
         settings.libraries = self.configs.clone();
         settings.shared_loops = self.shared_loops.clone();
+        settings.shared_workflows = self.shared_workflows.clone();
         settings.shared_runner_confirmations = self.runner_confirmations.clone();
     }
 
@@ -234,8 +257,9 @@ impl LibraryHub {
     }
 
     /// Show (`Some`) or hide (`None`) a muxel Cloud library. Showing new items
-    /// reconciles its shared loops like a pull: a changed loop switches off.
-    /// Hiding keeps their state, since another window may still show it.
+    /// reconciles its shared loops and workflows like a pull: a changed loop
+    /// loses its state, a changed workflow is switched off and keeps it.
+    /// Hiding keeps both states, since another window may still show it.
     pub fn set_cloud_library(
         &mut self,
         id: Uuid,
@@ -264,8 +288,12 @@ impl LibraryHub {
             return Effects::default();
         }
         let switched_off = reconcile_loops(id, &parsed, &mut self.shared_loops);
+        let workflows_off = reconcile_workflows(id, &parsed, &mut self.shared_workflows);
         rt.items = Some(parsed);
-        Effects { switched_off }
+        Effects {
+            switched_off,
+            workflows_off,
+        }
     }
 
     pub fn runtime(&self, id: Uuid) -> Option<&LibRuntime> {
@@ -309,6 +337,19 @@ impl LibraryHub {
             return None;
         }
         find_loop(self.items(key.library)?, &key.name)
+    }
+
+    /// The loaded shared workflow `item` of library `library`, by its team item
+    /// id.
+    pub fn loaded_workflow(&self, library: Uuid, item: Uuid) -> Option<&LibWorkflow> {
+        self.items(library)?.workflows.iter().find(|w| w.id == item)
+    }
+
+    /// The member's state of shared workflow `item` of library `library`.
+    pub fn shared_workflow(&self, library: Uuid, item: Uuid) -> Option<&SharedWorkflowState> {
+        self.shared_workflows
+            .iter()
+            .find(|s| s.library == library && s.item == item)
     }
 
     /// Libraries, in add order, with at least one loaded item of `kind`, so a
@@ -511,9 +552,13 @@ impl LibraryHub {
         match outcome.read {
             Ok(parsed) => {
                 let switched_off = reconcile_loops(id, &parsed, &mut self.shared_loops);
+                let workflows_off = reconcile_workflows(id, &parsed, &mut self.shared_workflows);
                 rt.items = Some(parsed);
                 rt.file_error = None;
-                Effects { switched_off }
+                Effects {
+                    switched_off,
+                    workflows_off,
+                }
             }
             Err(e) => {
                 rt.items = Some(ParsedLibrary::default());
@@ -611,6 +656,106 @@ impl LibraryHub {
             }
             FireCheck::Skip(_) => SharedFireOutcome::Skip,
         }
+    }
+
+    // --- Shared workflows ---
+
+    /// Every shared workflow state with the workflow the run engine and the
+    /// Workflows view use for it on this computer and its status
+    /// ([`shared_workflow_runtime`]), ordered by library, then name, then item.
+    pub fn shared_workflow_runtimes(
+        &self,
+        presets: &[AgentPreset],
+    ) -> Vec<(SharedWorkflowState, Workflow, SharedWorkflowStatus)> {
+        let mut states: Vec<&SharedWorkflowState> = self.shared_workflows.iter().collect();
+        states.sort_by(|a, b| (a.library, &a.name, a.item).cmp(&(b.library, &b.name, b.item)));
+        states
+            .into_iter()
+            .map(|state| {
+                let available = self.items(state.library).is_some() && self.file_ok(state.library);
+                let (workflow, status) = shared_workflow_runtime(
+                    state,
+                    self.loaded_workflow(state.library, state.item),
+                    available,
+                    presets,
+                );
+                (state.clone(), workflow, status)
+            })
+            .collect()
+    }
+
+    /// Switch shared workflow `item` of `library` on with the content the
+    /// member was `shown`, in `project_id`, with their agent `pins` and their
+    /// choices for what happens on a pass and for tasks. Refused when the item
+    /// is not loaded, and when the loaded content is no longer what was shown.
+    /// Creates the state the first time; later it updates the existing one,
+    /// keeping its `run_id`. Returns the `run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_on_workflow(
+        &mut self,
+        library: Uuid,
+        item: Uuid,
+        shown: &WorkflowContent,
+        project_id: Uuid,
+        pins: Vec<WorkflowPin>,
+        on_pass: OnPass,
+        task_on_changes: bool,
+    ) -> Result<Uuid, SwitchOnWorkflowError> {
+        let loaded = self
+            .loaded_workflow(library, item)
+            .ok_or(SwitchOnWorkflowError::Gone)?;
+        if loaded.content != *shown {
+            return Err(SwitchOnWorkflowError::Changed);
+        }
+        let name = loaded.name.clone();
+        let position = self
+            .shared_workflows
+            .iter()
+            .position(|s| s.library == library && s.item == item);
+        // The one thing an earlier state keeps is its `run_id`, so the run
+        // history and the kept worktrees stay with it. Every other field is
+        // set here, so a field added to the state is decided here.
+        let run_id = position.map_or_else(Uuid::new_v4, |i| self.shared_workflows[i].run_id);
+        let state = SharedWorkflowState {
+            library,
+            item,
+            name,
+            run_id,
+            project_id,
+            enabled: true,
+            approved: shown.clone(),
+            pins,
+            on_pass,
+            task_on_changes,
+        };
+        match position {
+            Some(i) => self.shared_workflows[i] = state,
+            None => self.shared_workflows.push(state),
+        }
+        Ok(run_id)
+    }
+
+    /// Switch a shared workflow off. Always allowed. The state, its approved
+    /// content and its `run_id` are kept. Returns whether it was on.
+    pub fn switch_off_workflow(&mut self, library: Uuid, item: Uuid) -> bool {
+        match self
+            .shared_workflows
+            .iter_mut()
+            .find(|s| s.library == library && s.item == item)
+        {
+            Some(state) => std::mem::replace(&mut state.enabled, false),
+            None => false,
+        }
+    }
+
+    /// Delete a shared workflow's state, as the member removing it. Returns its
+    /// `run_id` so the caller can remove its run history.
+    pub fn remove_shared_workflow(&mut self, library: Uuid, item: Uuid) -> Option<Uuid> {
+        let pos = self
+            .shared_workflows
+            .iter()
+            .position(|s| s.library == library && s.item == item)?;
+        Some(self.shared_workflows.remove(pos).run_id)
     }
 }
 
@@ -1951,5 +2096,681 @@ post_run = "exit"
         assert!(!hub.is_cloud(team));
         assert!(hub.library_menu_sections(LibKind::Loop).is_empty());
         assert_eq!(hub.shared_loops.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::{JobKind, JobOutcome, LibraryHub, SwitchOnWorkflowError};
+    use crate::library::{
+        FileError, LibWorkflow, ParsedLibrary, SharedWorkflowState, SharedWorkflowStatus,
+        WorkflowChange, WorkflowContent, WorkflowPin, WorkflowReviewContent, WorkflowStepContent,
+        WorkflowSwitchedOff,
+    };
+    use crate::workflow::{DayMask, OnPass, Trigger, WorkflowSchedule};
+    use crate::{AgentPreset, Settings};
+    use uuid::Uuid;
+
+    const TEAM: Uuid = Uuid::from_u128(0x7EA);
+    const OTHER_TEAM: Uuid = Uuid::from_u128(0x7EB);
+    const ITEM: Uuid = Uuid::from_u128(0x11);
+    const OTHER_ITEM: Uuid = Uuid::from_u128(0x12);
+    const PROJECT: Uuid = Uuid::from_u128(0x50);
+    const REVIEW: Uuid = Uuid::from_u128(0xB1);
+    const T0: u64 = 1000;
+
+    fn step(preset: &str) -> WorkflowStepContent {
+        WorkflowStepContent {
+            preset: preset.to_string(),
+            model: None,
+            effort: None,
+            auto_mode_presses: 0,
+        }
+    }
+
+    fn content() -> WorkflowContent {
+        WorkflowContent {
+            prompt: "Fix the flaky test.".to_string(),
+            author: step("Claude"),
+            reviews: vec![WorkflowReviewContent {
+                id: REVIEW,
+                name: "Second look".to_string(),
+                agent: step("Codex"),
+                prompt: "Review the diff.".to_string(),
+            }],
+            max_fix_rounds: 2,
+            schedule: WorkflowSchedule {
+                trigger: Trigger::EveryHours { hours: 2 },
+                days: DayMask::WEEKDAYS,
+            },
+            only_when_changed: false,
+            max_runs_per_day: 0,
+            step_timeout_minutes: 60,
+            keep_panes: false,
+        }
+    }
+
+    fn edited() -> WorkflowContent {
+        WorkflowContent {
+            prompt: "Do something else.".to_string(),
+            ..content()
+        }
+    }
+
+    fn lib_workflow(id: Uuid, name: &str, content: WorkflowContent) -> LibWorkflow {
+        LibWorkflow {
+            id,
+            name: name.to_string(),
+            content,
+        }
+    }
+
+    fn library(workflows: Vec<LibWorkflow>) -> ParsedLibrary {
+        ParsedLibrary {
+            workflows,
+            ..ParsedLibrary::default()
+        }
+    }
+
+    fn presets() -> Vec<AgentPreset> {
+        vec![AgentPreset::claude(), AgentPreset::codex()]
+    }
+
+    /// A hub showing a team library of one workflow, "Nightly".
+    fn hub() -> LibraryHub {
+        let mut hub = LibraryHub::default();
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", content())])),
+        );
+        hub
+    }
+
+    fn switch_on(hub: &mut LibraryHub) -> Uuid {
+        hub.switch_on_workflow(
+            TEAM,
+            ITEM,
+            &content(),
+            PROJECT,
+            vec![],
+            OnPass::Nothing,
+            false,
+        )
+        .expect("switched on")
+    }
+
+    fn status(hub: &LibraryHub) -> SharedWorkflowStatus {
+        let runtimes = hub.shared_workflow_runtimes(&presets());
+        assert_eq!(runtimes.len(), 1);
+        runtimes[0].2.clone()
+    }
+
+    // --- Lookups ---
+
+    #[test]
+    fn workflows_are_looked_up_by_their_item_id() {
+        let mut hub = hub();
+        assert_eq!(
+            hub.loaded_workflow(TEAM, ITEM),
+            Some(&lib_workflow(ITEM, "Nightly", content()))
+        );
+        assert_eq!(hub.loaded_workflow(TEAM, OTHER_ITEM), None);
+        assert_eq!(hub.loaded_workflow(OTHER_TEAM, ITEM), None);
+        assert_eq!(hub.shared_workflow(TEAM, ITEM), None);
+        switch_on(&mut hub);
+        assert_eq!(
+            hub.shared_workflow(TEAM, ITEM).map(|s| s.name.as_str()),
+            Some("Nightly")
+        );
+        assert_eq!(hub.shared_workflow(TEAM, OTHER_ITEM), None);
+        assert_eq!(hub.shared_workflow(OTHER_TEAM, ITEM), None);
+    }
+
+    // --- switch_on_workflow ---
+
+    #[test]
+    fn switching_on_creates_the_state_with_the_members_choices() {
+        let mut hub = hub();
+        let pins = vec![WorkflowPin {
+            review: Some(REVIEW),
+            preset_id: Uuid::from_u128(0xC2),
+        }];
+        let run_id = hub
+            .switch_on_workflow(
+                TEAM,
+                ITEM,
+                &content(),
+                PROJECT,
+                pins.clone(),
+                OnPass::DraftPr,
+                true,
+            )
+            .expect("switched on");
+        assert_ne!(run_id, Uuid::nil());
+        assert_eq!(
+            hub.shared_workflows,
+            vec![SharedWorkflowState {
+                library: TEAM,
+                item: ITEM,
+                name: "Nightly".to_string(),
+                run_id,
+                project_id: PROJECT,
+                enabled: true,
+                approved: content(),
+                pins,
+                on_pass: OnPass::DraftPr,
+                task_on_changes: true,
+            }]
+        );
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+    }
+
+    #[test]
+    fn two_workflows_get_two_run_ids() {
+        let mut hub = LibraryHub::default();
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![
+                lib_workflow(ITEM, "A", content()),
+                lib_workflow(OTHER_ITEM, "B", content()),
+            ])),
+        );
+        let a = hub
+            .switch_on_workflow(
+                TEAM,
+                ITEM,
+                &content(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false,
+            )
+            .unwrap();
+        let b = hub
+            .switch_on_workflow(
+                TEAM,
+                OTHER_ITEM,
+                &content(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false,
+            )
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(hub.shared_workflows.len(), 2);
+    }
+
+    #[test]
+    fn switching_on_what_is_not_loaded_is_gone() {
+        let mut hub = hub();
+        let on = |hub: &mut LibraryHub, library, item| {
+            hub.switch_on_workflow(
+                library,
+                item,
+                &content(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false,
+            )
+        };
+        assert_eq!(
+            on(&mut hub, TEAM, OTHER_ITEM),
+            Err(SwitchOnWorkflowError::Gone)
+        );
+        assert_eq!(
+            on(&mut hub, OTHER_TEAM, ITEM),
+            Err(SwitchOnWorkflowError::Gone)
+        );
+        hub.set_cloud_library(TEAM, "", None);
+        assert_eq!(on(&mut hub, TEAM, ITEM), Err(SwitchOnWorkflowError::Gone));
+        assert!(hub.shared_workflows.is_empty());
+    }
+
+    #[test]
+    fn switching_on_what_changed_since_it_was_shown_is_refused() {
+        let mut hub = hub();
+        // The dialog showed the old content; the team changed it meanwhile.
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", edited())])),
+        );
+        assert_eq!(
+            hub.switch_on_workflow(
+                TEAM,
+                ITEM,
+                &content(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false
+            ),
+            Err(SwitchOnWorkflowError::Changed)
+        );
+        assert!(hub.shared_workflows.is_empty(), "nothing was approved");
+        // What it now says can be approved, once shown.
+        assert!(
+            hub.switch_on_workflow(
+                TEAM,
+                ITEM,
+                &edited(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false
+            )
+            .is_ok()
+        );
+        assert_eq!(hub.shared_workflows[0].approved, edited());
+    }
+
+    #[test]
+    fn a_refused_switch_on_leaves_an_existing_state_as_it_is() {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        hub.switch_off_workflow(TEAM, ITEM);
+        let before = hub.shared_workflows.clone();
+        assert_eq!(
+            hub.switch_on_workflow(
+                TEAM,
+                ITEM,
+                &edited(),
+                Uuid::from_u128(1),
+                vec![],
+                OnPass::DraftPr,
+                true
+            ),
+            Err(SwitchOnWorkflowError::Changed)
+        );
+        assert_eq!(hub.shared_workflows, before);
+    }
+
+    #[test]
+    fn the_run_id_is_kept_across_off_and_on() {
+        let mut hub = hub();
+        let first = switch_on(&mut hub);
+        assert!(hub.switch_off_workflow(TEAM, ITEM));
+        assert_eq!(hub.shared_workflows.len(), 1);
+        assert_eq!(hub.shared_workflows[0].run_id, first);
+        let again = hub
+            .switch_on_workflow(
+                TEAM,
+                ITEM,
+                &content(),
+                Uuid::from_u128(0x51),
+                vec![],
+                OnPass::DraftPr,
+                true,
+            )
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(hub.shared_workflows.len(), 1);
+        let state = &hub.shared_workflows[0];
+        assert!(state.enabled);
+        // The member's new choices replaced the old ones.
+        assert_eq!(state.project_id, Uuid::from_u128(0x51));
+        assert_eq!(state.on_pass, OnPass::DraftPr);
+        assert!(state.task_on_changes);
+    }
+
+    #[test]
+    fn switching_on_after_a_team_change_approves_the_new_content_and_name() {
+        let mut hub = hub();
+        let run_id = switch_on(&mut hub);
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly v2", edited())])),
+        );
+        assert_eq!(fx.workflows_off.len(), 1);
+        assert!(!hub.shared_workflows[0].enabled);
+        assert_eq!(hub.shared_workflows[0].approved, content());
+        let again = hub
+            .switch_on_workflow(
+                TEAM,
+                ITEM,
+                &edited(),
+                PROJECT,
+                vec![],
+                OnPass::Nothing,
+                false,
+            )
+            .unwrap();
+        assert_eq!(again, run_id);
+        let state = &hub.shared_workflows[0];
+        assert!(state.enabled);
+        assert_eq!(state.approved, edited());
+        assert_eq!(state.name, "Nightly v2");
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+    }
+
+    // --- switch_off_workflow and remove_shared_workflow ---
+
+    #[test]
+    fn switching_off_keeps_the_state_and_says_whether_it_was_on() {
+        let mut hub = hub();
+        assert!(!hub.switch_off_workflow(TEAM, ITEM), "no state yet");
+        switch_on(&mut hub);
+        let before = hub.shared_workflows.clone();
+        assert!(hub.switch_off_workflow(TEAM, ITEM));
+        assert!(!hub.switch_off_workflow(TEAM, ITEM), "already off");
+        assert!(!hub.switch_off_workflow(OTHER_TEAM, ITEM));
+        assert_eq!(
+            hub.shared_workflows,
+            vec![SharedWorkflowState {
+                enabled: false,
+                ..before[0].clone()
+            }]
+        );
+        assert_eq!(status(&hub), SharedWorkflowStatus::Off);
+    }
+
+    #[test]
+    fn removing_the_state_returns_its_run_id() {
+        let mut hub = hub();
+        assert_eq!(hub.remove_shared_workflow(TEAM, ITEM), None);
+        let run_id = switch_on(&mut hub);
+        assert_eq!(hub.remove_shared_workflow(OTHER_TEAM, ITEM), None);
+        assert_eq!(hub.remove_shared_workflow(TEAM, OTHER_ITEM), None);
+        assert_eq!(hub.shared_workflows.len(), 1);
+        assert_eq!(hub.remove_shared_workflow(TEAM, ITEM), Some(run_id));
+        assert!(hub.shared_workflows.is_empty());
+        assert_eq!(hub.remove_shared_workflow(TEAM, ITEM), None);
+        // Switched on again, it is a new workflow here.
+        assert_ne!(switch_on(&mut hub), run_id);
+    }
+
+    // --- Reconciliation through set_cloud_library ---
+
+    #[test]
+    fn a_team_change_switches_off_reports_and_keeps_the_state() {
+        let mut hub = hub();
+        let run_id = switch_on(&mut hub);
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", edited())])),
+        );
+        assert!(fx.switched_off.is_empty());
+        assert_eq!(
+            fx.workflows_off,
+            vec![WorkflowSwitchedOff {
+                name: "Nightly".to_string(),
+                changes: vec![WorkflowChange::Prompt],
+            }]
+        );
+        assert_eq!(hub.shared_workflows.len(), 1);
+        assert_eq!(hub.shared_workflows[0].run_id, run_id);
+        assert!(!hub.shared_workflows[0].enabled);
+        assert_eq!(
+            status(&hub),
+            SharedWorkflowStatus::Changed(vec![WorkflowChange::Prompt])
+        );
+        // The same items again: nothing more to report.
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", edited())])),
+        );
+        assert!(fx.workflows_off.is_empty());
+        // Changed back to what was approved: off, not on again by itself.
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", content())])),
+        );
+        assert!(fx.workflows_off.is_empty());
+        assert!(!hub.shared_workflows[0].enabled);
+        assert_eq!(status(&hub), SharedWorkflowStatus::Off);
+    }
+
+    #[test]
+    fn a_rename_is_followed_and_keeps_the_workflow_on() {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(
+                ITEM,
+                "Nightly (renamed)",
+                content(),
+            )])),
+        );
+        assert!(fx.workflows_off.is_empty());
+        assert_eq!(hub.shared_workflows[0].name, "Nightly (renamed)");
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+    }
+
+    #[test]
+    fn an_item_that_is_no_longer_shared_is_gone_and_left_as_it_is() {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        let before = hub.shared_workflows.clone();
+        let fx = hub.set_cloud_library(TEAM, "Acme", Some(library(vec![])));
+        assert_eq!(fx, super::Effects::default());
+        assert_eq!(hub.shared_workflows, before);
+        assert_eq!(status(&hub), SharedWorkflowStatus::Gone);
+        // Shared again with the content approved: it runs again.
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", content())])),
+        );
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+        // Shared again, changed: switched off when it arrives.
+        hub.set_cloud_library(TEAM, "Acme", Some(library(vec![])));
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", edited())])),
+        );
+        assert_eq!(fx.workflows_off.len(), 1);
+        assert!(!hub.shared_workflows[0].enabled);
+    }
+
+    #[test]
+    fn hiding_the_library_keeps_the_state_and_it_cannot_run() {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        let before = hub.shared_workflows.clone();
+        hub.set_cloud_library(TEAM, "", None);
+        assert_eq!(hub.shared_workflows, before);
+        assert_eq!(status(&hub), SharedWorkflowStatus::Unavailable);
+        let (_, workflow, _) = hub.shared_workflow_runtimes(&presets()).remove(0);
+        assert!(!workflow.enabled);
+        // Showing it again with the approved content: on, as before.
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", content())])),
+        );
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+        // Showing it with changed content after hiding: switched off.
+        hub.set_cloud_library(TEAM, "", None);
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(ITEM, "Nightly", edited())])),
+        );
+        assert_eq!(fx.workflows_off.len(), 1);
+        assert!(!hub.shared_workflows[0].enabled);
+    }
+
+    // --- A git library never has workflows ---
+
+    fn outcome(id: Uuid, read: Result<ParsedLibrary, FileError>) -> JobOutcome {
+        JobOutcome {
+            id,
+            kind: JobKind::Update,
+            git: Ok(()),
+            read,
+        }
+    }
+
+    #[test]
+    fn a_git_library_read_leaves_workflow_states_as_they_are() {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        let git = hub.add("file:///R", "", "").expect("add");
+        // Not reachable through the app (a git library has no workflows to
+        // switch on); a state with its library id is simply left alone.
+        hub.shared_workflows.push(SharedWorkflowState {
+            library: git,
+            ..hub.shared_workflows[0].clone()
+        });
+        let before = hub.shared_workflows.clone();
+        hub.begin(git, JobKind::Update, T0).expect("begin");
+        let fx = hub.finish(outcome(git, Ok(library(vec![]))), T0);
+        assert_eq!(fx, super::Effects::default());
+        assert_eq!(hub.shared_workflows, before);
+        // Removing a git library drops its loops but no workflow state: only
+        // the member removing the workflow deletes it.
+        hub.remove(git).expect("removed");
+        assert_eq!(hub.shared_workflows, before);
+    }
+
+    #[test]
+    fn a_library_whose_file_is_in_error_is_unavailable() {
+        let mut hub = LibraryHub::default();
+        let git = hub.add("file:///R", "", "").expect("add");
+        hub.shared_workflows.push(SharedWorkflowState {
+            library: git,
+            item: ITEM,
+            name: "Nightly".to_string(),
+            run_id: Uuid::from_u128(0x77),
+            project_id: PROJECT,
+            enabled: true,
+            approved: content(),
+            pins: vec![],
+            on_pass: OnPass::Nothing,
+            task_on_changes: false,
+        });
+        // Never read: its items are not loaded.
+        assert_eq!(status(&hub), SharedWorkflowStatus::Unavailable);
+        hub.begin(git, JobKind::Update, T0).expect("begin");
+        hub.finish(outcome(git, Err(FileError::NotUtf8)), T0);
+        assert_eq!(status(&hub), SharedWorkflowStatus::Unavailable);
+        assert!(hub.shared_workflows[0].enabled, "not reconciled either");
+    }
+
+    // --- shared_workflow_runtimes ---
+
+    #[test]
+    fn runtimes_are_ordered_by_library_then_name_then_item() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let mut hub = LibraryHub::default();
+        let make = |library: Uuid, item: u128, name: &str| SharedWorkflowState {
+            library,
+            item: Uuid::from_u128(item),
+            name: name.to_string(),
+            run_id: Uuid::from_u128(0x100 + item),
+            project_id: PROJECT,
+            enabled: false,
+            approved: content(),
+            pins: vec![],
+            on_pass: OnPass::Nothing,
+            task_on_changes: false,
+        };
+        hub.shared_workflows = vec![
+            make(second, 1, "A"),
+            make(first, 9, "B"),
+            make(first, 8, "B"),
+            make(first, 7, "C"),
+            make(first, 6, "A"),
+        ];
+        let order: Vec<(u128, String, u128)> = hub
+            .shared_workflow_runtimes(&presets())
+            .into_iter()
+            .map(|(state, workflow, _)| {
+                assert_eq!(workflow.id, state.run_id);
+                (state.library.as_u128(), state.name, state.item.as_u128())
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (1, "A".to_string(), 6),
+                (1, "B".to_string(), 8),
+                (1, "B".to_string(), 9),
+                (1, "C".to_string(), 7),
+                (2, "A".to_string(), 1),
+            ]
+        );
+        // Every state is there, each with the status it is in.
+        assert!(
+            hub.shared_workflow_runtimes(&presets())
+                .iter()
+                .all(|(_, w, s)| *s == SharedWorkflowStatus::Unavailable && !w.enabled)
+        );
+        assert!(
+            LibraryHub::default()
+                .shared_workflow_runtimes(&presets())
+                .is_empty()
+        );
+    }
+
+    // --- Persistence ---
+
+    fn settings_with_workflows() -> (Settings, Vec<SharedWorkflowState>) {
+        let mut hub = hub();
+        switch_on(&mut hub);
+        hub.switch_on_workflow(
+            TEAM,
+            ITEM,
+            &content(),
+            PROJECT,
+            vec![WorkflowPin {
+                review: None,
+                preset_id: Uuid::from_u128(0xC1),
+            }],
+            OnPass::DraftPr,
+            true,
+        )
+        .unwrap();
+        let states = hub.shared_workflows.clone();
+        let mut settings = Settings::default();
+        hub.write_into(&mut settings);
+        (settings, states)
+    }
+
+    #[test]
+    fn take_from_then_write_into_roundtrips_shared_workflows() {
+        let (mut settings, states) = settings_with_workflows();
+        assert_eq!(settings.shared_workflows, states);
+        let hub = LibraryHub::take_from(&mut settings);
+        assert!(settings.shared_workflows.is_empty());
+        assert_eq!(hub.shared_workflows, states);
+        hub.write_into(&mut settings);
+        assert_eq!(settings.shared_workflows, states);
+    }
+
+    #[test]
+    fn shared_workflows_survive_a_save_and_a_load() {
+        let (settings, states) = settings_with_workflows();
+        let text = toml::to_string(&settings).expect("serialize");
+        let mut loaded: Settings = toml::from_str(&text).expect("reload");
+        let hub = LibraryHub::take_from(&mut loaded);
+        assert_eq!(hub.shared_workflows, states);
+        // A saved state that was switched off is still there after a restart,
+        // and cannot run until its library is read.
+        let mut hub = hub;
+        hub.shared_workflows[0].enabled = false;
+        assert_eq!(status(&hub), SharedWorkflowStatus::Unavailable);
+    }
+
+    #[test]
+    fn take_from_default_settings_and_write_into_empty_hub() {
+        let mut settings = Settings::default();
+        let hub = LibraryHub::take_from(&mut settings);
+        assert!(hub.shared_workflows.is_empty());
+        let (mut full, _) = settings_with_workflows();
+        LibraryHub::default().write_into(&mut full);
+        assert!(full.shared_workflows.is_empty());
     }
 }

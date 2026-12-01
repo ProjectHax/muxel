@@ -102,6 +102,7 @@ impl MuxelApp {
             SettingsSection::Runners => self.runners.len(),
             SettingsSection::Snippets => self.snippets.len(),
             SettingsSection::Loops => self.loops.len(),
+            SettingsSection::Workflows => self.workflows.len(),
             SettingsSection::Libraries => self.library_hub.configs.len(),
             SettingsSection::Skills => self.skills_count()?,
             SettingsSection::Remotes => self.remotes.len(),
@@ -146,6 +147,13 @@ impl MuxelApp {
                     .map(|l| unnamed_or(&l.name)),
                 t("Save loop"),
             ),
+            SettingsSection::Workflows => named(
+                self.workflows
+                    .iter()
+                    .find(|w| Some(w.id) == ui.selected_workflow)
+                    .map(|w| unnamed_or(&w.name)),
+                t("Save workflow"),
+            ),
             SettingsSection::Remotes => named(
                 self.remotes
                     .get(ui.selected_remote?)
@@ -175,6 +183,7 @@ impl MuxelApp {
             SettingsSection::Runners => self.save_runner(cx),
             SettingsSection::Snippets => self.save_snippet(cx),
             SettingsSection::Loops => self.save_loop(cx),
+            SettingsSection::Workflows => self.save_workflow(window, cx),
             SettingsSection::Remotes => self.save_remote(window, cx),
             SettingsSection::Identities => self.save_identity(window, cx),
             SettingsSection::Projects => self.save_project(cx),
@@ -204,6 +213,11 @@ impl MuxelApp {
             SettingsSection::Loops => {
                 if let Some(idx) = ui.selected_loop {
                     self.open_loop_editor(idx, window, cx);
+                }
+            }
+            SettingsSection::Workflows => {
+                if let Some(id) = ui.selected_workflow {
+                    self.open_workflow_editor(id, window, cx);
                 }
             }
             SettingsSection::Remotes => {
@@ -629,6 +643,7 @@ impl MuxelApp {
             ui.selected_project,
             ui.selected_library,
         );
+        let workflow = ui.selected_workflow;
         if let Some(idx) = preset {
             self.open_preset_editor(idx, window, cx);
         }
@@ -640,6 +655,9 @@ impl MuxelApp {
         }
         if let Some(idx) = lp {
             self.open_loop_editor(idx, window, cx);
+        }
+        if let Some(id) = workflow {
+            self.open_workflow_editor(id, window, cx);
         }
         if let Some(idx) = remote {
             self.open_remote_editor(idx, window, cx);
@@ -1155,6 +1173,7 @@ impl MuxelApp {
             SettingsSection::Runners => self.render_settings_runners(form, cx),
             SettingsSection::Snippets => self.render_settings_snippets(form, cx),
             SettingsSection::Loops => self.render_settings_loops(form, cx),
+            SettingsSection::Workflows => self.render_settings_workflows(form, cx),
             SettingsSection::Libraries => self.render_settings_libraries(form, cx),
             SettingsSection::Skills => self.render_settings_skills(form, cx),
             SettingsSection::Remotes => self.render_settings_remotes(form, cx),
@@ -1276,6 +1295,7 @@ impl MuxelApp {
             SettingsSection::Runners => self.runners.iter().map(|r| r.name.clone()).collect(),
             SettingsSection::Snippets => self.snippets.iter().map(|s| s.name.clone()).collect(),
             SettingsSection::Loops => self.loops.iter().map(|l| l.name.clone()).collect(),
+            SettingsSection::Workflows => self.workflows.iter().map(|w| w.name.clone()).collect(),
             SettingsSection::Remotes => self.remotes.iter().map(|h| h.name.clone()).collect(),
             SettingsSection::Identities => self.identities.iter().map(|i| i.name.clone()).collect(),
             SettingsSection::Projects => self
@@ -1307,6 +1327,11 @@ impl MuxelApp {
             SettingsSection::Runners => self.open_runner_editor(ix, window, cx),
             SettingsSection::Snippets => self.open_snippet_editor(ix, window, cx),
             SettingsSection::Loops => self.open_loop_editor(ix, window, cx),
+            SettingsSection::Workflows => {
+                if let Some(id) = self.workflows.get(ix).map(|w| w.id) {
+                    self.open_workflow_editor(id, window, cx);
+                }
+            }
             SettingsSection::Remotes => self.open_remote_editor(ix, window, cx),
             SettingsSection::Identities => self.open_identity_editor(ix, window, cx),
             SettingsSection::Projects => {

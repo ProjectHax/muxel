@@ -1,6 +1,7 @@
 //! Pure validation, launch selection and placement for outside pane creation.
 
 use super::{CliCommand, Command, Error, ErrorCode, creation_refusal};
+use crate::agent::{LaunchParam, OverrideError, launch_value_ok};
 use crate::pane::{PaneNode, add_tab, set_active_tab, split};
 use crate::{AgentPreset, Instance, PresetKind, Project, SplitDirection};
 use serde::{Deserialize, Serialize};
@@ -55,18 +56,14 @@ pub const MAX_PROMPT_CHARS: usize = 10_000;
 impl NewOptions {
     /// Also checked by the server: callers may send JSON without using the CLI.
     pub fn validate(&self) -> Result<(), String> {
-        for (name, value) in [("model", &self.model), ("effort", &self.effort)] {
+        for (param, value) in [
+            (LaunchParam::Model, &self.model),
+            (LaunchParam::Effort, &self.effort),
+        ] {
             if let Some(value) = value
-                && (value.is_empty()
-                    || value.len() > 64
-                    || value.starts_with('-')
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b)))
+                && !launch_value_ok(value)
             {
-                return Err(format!(
-                    "--{name} needs 1–64 characters from [A-Za-z0-9._:/@+-], without a leading '-'."
-                ));
+                return Err(bad_launch_value(param));
             }
         }
         // Both are drawn as plain text: the name on tabs, the sidebar and the
@@ -146,7 +143,7 @@ impl NewOptions {
             instance.literal_argv = true;
             instance
         } else {
-            let mut preset = match &self.preset {
+            let preset = match &self.preset {
                 Some(query) => {
                     let hits: Vec<_> = presets
                         .iter()
@@ -168,38 +165,27 @@ impl NewOptions {
                     .cloned()
                     .unwrap_or_else(AgentPreset::shell),
             };
-            for (name, value, flag, target) in [
-                ("Model", &self.model, &preset.model_flag, &mut preset.model),
-                (
-                    "Effort",
-                    &self.effort,
-                    &preset.effort_flag,
-                    &mut preset.effort,
-                ),
-            ] {
-                if let Some(value) = value {
-                    if preset.program.is_none() {
-                        return Err(Error::new(
-                            ErrorCode::ParameterUnsupported,
-                            format!(
-                                "preset '{}' has no program to receive a {name} override",
-                                preset.name
-                            ),
-                        ));
-                    }
-                    let flag = flag.as_deref().filter(|flag| !flag.trim().is_empty());
-                    if flag.is_none_or(|flag| parameter_in_args(&preset.args, flag)) {
-                        return Err(Error::new(
-                            ErrorCode::ParameterUnsupported,
-                            format!(
-                                "preset '{}' cannot override {name}; fill in its {name} flag in Settings > Agents and remove that flag from Extra args",
-                                preset.name
-                            ),
-                        ));
-                    }
-                    *target = Some(value.clone());
-                }
-            }
+            let preset = preset
+                .with_launch_overrides(self.model.as_deref(), self.effort.as_deref())
+                .map_err(|error| match error {
+                    OverrideError::BadValue(param) => Error::from(bad_launch_value(param)),
+                    OverrideError::NoProgram(param) => Error::new(
+                        ErrorCode::ParameterUnsupported,
+                        format!(
+                            "preset '{}' has no program to receive a {} override",
+                            preset.name,
+                            param.label()
+                        ),
+                    ),
+                    OverrideError::NoFlag(param) => Error::new(
+                        ErrorCode::ParameterUnsupported,
+                        format!(
+                            "preset '{}' cannot override {name}; fill in its {name} flag in Settings > Agents and remove that flag from Extra args",
+                            preset.name,
+                            name = param.label()
+                        ),
+                    ),
+                })?;
             if preset.kind != PresetKind::Terminal {
                 if self.prompt.is_some() {
                     return Err(creation_refusal(ErrorCode::PromptUnsupported));
@@ -241,6 +227,14 @@ impl NewOptions {
         );
         Ok(instance)
     }
+}
+
+/// The refusal for a `--model` / `--effort` value that fails [`launch_value_ok`].
+fn bad_launch_value(param: LaunchParam) -> String {
+    format!(
+        "--{} needs 1–64 characters from [A-Za-z0-9._:/@+-], without a leading '-'.",
+        param.label().to_ascii_lowercase()
+    )
 }
 
 pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
@@ -302,47 +296,6 @@ pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
         project: project.clone(),
         options,
     }))
-}
-
-fn parameter_in_args(args: &[String], flag: &str) -> bool {
-    fn config_value(arg: &str) -> Option<&str> {
-        arg.strip_prefix("--config=")
-            .or_else(|| arg.strip_prefix("--config "))
-            .or_else(|| arg.strip_prefix("-c"))
-            .map(str::trim_start)
-    }
-    if let Some(key) =
-        config_value(flag).and_then(|value| value.split_once('=').map(|(key, _)| key))
-    {
-        return args.iter().enumerate().any(|(index, arg)| {
-            let value = if arg == "-c" || arg == "--config" {
-                args.get(index + 1).map(String::as_str)
-            } else {
-                config_value(arg)
-            };
-            value
-                .and_then(|value| value.split_once('='))
-                .is_some_and(|(existing, _)| existing.trim() == key)
-        });
-    }
-    let matches = |arg: &str| {
-        if let Some((prefix, suffix)) = flag.split_once("{}") {
-            (arg.starts_with(prefix) && arg.ends_with(suffix))
-                || prefix.strip_suffix('=').is_some_and(|flag| arg == flag)
-        } else {
-            arg == flag
-                || arg
-                    .strip_prefix(flag)
-                    .is_some_and(|tail| tail.starts_with('='))
-        }
-    };
-    args.iter().enumerate().any(|(index, arg)| {
-        matches(arg)
-            || flag.contains(' ')
-                && args
-                    .get(index + 1)
-                    .is_some_and(|next| matches(&format!("{arg} {next}")))
-    })
 }
 
 /// The common placement mutation, with optional selection preservation. A missing

@@ -119,8 +119,8 @@ POST /account/keys/rotate-recovery {"auk_recovery", "recovery_salt"} → 200
 
 ### 3.2 Scopes and scope keys
 
-A **scope** is a key domain. Every user has one `personal` scope. Every team has three scopes:
-- `settings`: shared runners, loops, snippets and hosts;
+A **scope** is a key domain. Every user has one `personal` scope, which holds the user's own collections (§4.4, `workflows` among them). Every team has three scopes:
+- `settings`: shared runners, loops, workflows, snippets and hosts;
 - `tasks`;
 - `activity`.
 
@@ -148,6 +148,8 @@ GET  /grants/pending → [{"scope_id", "generation", "user_id", "enc_pub", "sign
 POST /grants   {"scope_id", "generation", "user_id", "wrapped_key", "signature"}
 POST /scopes/{id}/rotate {"generation": g+1, "grants": [{"user_id","wrapped_key","signature"}, …]}
 ```
+
+`collections` lists what the server takes in the scope. In the personal scope, a client doesn't send a write or a deletion for a collection that a non-empty list leaves out (a server that predates `workflows` doesn't list it). It keeps those items on the device and sends them once the server lists the collection; this is not an error. An empty or missing list says nothing, and the client sends what it has.
 
 **Creating a scope** is a single atomic `POST /scopes`.
 - The client picks the scope's `id`, because grant signatures bind it.
@@ -203,7 +205,7 @@ Binding the AAD to the item's location means the server cannot move a ciphertext
 **Readers check:**
 - the signature against the author's `sign_pub`;
 - that the author is the scope's owner (personal) or a team member allowed to write that collection;
-- for loops and runners, which execute, they reject the item if any check fails.
+- for loops, runners and workflows, which execute, they reject the item if any check fails.
 
 The **plaintext** is JSON in the form `{"hlc": "<HLC>", "kind": "<collection>", "data": {…}}`. Deleting an item writes `"data": null` and sets `deleted: true` in the request.
 
@@ -263,8 +265,8 @@ Nothing else is readable by the server.
 
 | Scope | Collections |
 |---|---|
-| personal | `runners`, `loops`, `snippets`, `hosts`, `identities`, `appearance`, `keybindings`, `tasks` |
-| team_settings | `runners`, `loops`, `snippets`, `hosts`, `identities` |
+| personal | `runners`, `loops`, `workflows`, `snippets`, `hosts`, `identities`, `appearance`, `keybindings`, `tasks` |
+| team_settings | `runners`, `loops`, `workflows`, `snippets`, `hosts`, `identities` |
 | team_tasks | `tasks` |
 
 **Item payloads** (`data`) are muxel's own types, encoded as JSON, with machine-local fields removed:
@@ -272,7 +274,15 @@ Nothing else is readable by the server.
   - carry `preset_name` instead of the per-install `preset_id`;
   - loops carry `project_key`, a normalized git remote URL plus subpath, or the project name, instead of `project_id`;
   - loops drop `last_run` and `enabled`. On every device a pulled loop starts switched off.
-- **`hosts`** and **`identities`** never contain passwords or key material. `identity_file` is a path hint only.
+- **`workflows`** (the personal scope, and a team's `settings` scope):
+  - carry `v`, the payload's format version (1 today). The workflow's own id is the item id;
+  - name each step's agent by `preset_name`, never a per-install `preset_id`. That covers the author step and every review step, and each step also carries `model`, `effort` and `auto_mode_presses`. A name the reader can't resolve stays on that step, so the reader's next write still sends it;
+  - carry `project_key`, as loops do, instead of `project_id`;
+  - carry each review step's own `id` and the workflow it runs after as `after.workflow_id` (with `when`). That id is kept even while the workflow isn't on the reader's device;
+  - never carry `enabled` or anything about runs. On every device a pulled workflow starts switched off, and an update leaves the device's own `enabled` alone, except that it switches the workflow off when the update could make it do more than before or its project isn't on that device.
+  - **a team's copy** leaves out what each member decides for themselves when they switch it on: `project_key`, `isolation`, `on_pass`, `task_on_changes` and `after`. A writer clears them (`project_key` and `after` are left out, the others sent as their defaults), and a reader ignores them even if a copy carries them. A team workflow runs nothing on a member's device until that member has switched it on, having been shown its content. A later change to the content switches it off there until they approve it again.
+- **A `workflows` item whose `v` is newer than the reader understands** is not converted. The reader leaves its own copy as it is, except that a workflow it had switched on is switched off until muxel is updated. It doesn't write its older copy over the item and doesn't delete the item, whatever its own copy looks like. It reads the item properly once it is updated.
+- **Workflows missing because an older muxel saved `config.toml`.** A client that finds its `config.toml` was last written by a build that doesn't know workflows doesn't treat the missing workflows as deleted: a muxel that doesn't know them drops them whenever it saves. Before its next cycle deletes anything, it forgets what it recorded for the workflows it lacks, writes nothing for them, and reads them again from the server, where they arrive as new, switched off.
 
 ## 5. Teams and roles
 

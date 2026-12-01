@@ -1402,6 +1402,8 @@ impl MuxelApp {
 
     pub(super) fn quit_after_closes(&mut self, cx: &mut Context<Self>) {
         self.interrupt_pending_input(cx);
+        // Every way of quitting passes here, and none can be taken back from here.
+        self.interrupt_workflows(None, cx);
         self.finalize_all_closes(cx);
         // Save failures are reported, but must not make an explicit Quit a no-op.
         self.try_persist();

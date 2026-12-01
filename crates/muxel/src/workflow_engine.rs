@@ -1,0 +1,4646 @@
+//! The engine that carries one workflow run from "someone asked for it" to its
+//! [`RunRecord`].
+//!
+//! The engine owns the bookkeeping: which runs are in flight, each run's
+//! [`RunState`], the step being watched, the step records and the run file. The
+//! reducer in `muxel-core` decides what happens next; the engine performs the
+//! actions it returns by calling the [`Host`], and feeds what comes back to the
+//! reducer as events. Everything the engine does to the world goes through the
+//! host, so this module knows nothing of the UI and a fake host can drive a
+//! whole run.
+//!
+//! [`Engine::tick`] is the scheduling half: about every 30 seconds it answers
+//! queued requests from other windows and `muxel ctl`, fires the workflows whose
+//! schedule or chain link has come due, and keeps the run files honest.
+//! [`Engine::recover`] settles what a crash left behind when a workspace opens.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use muxel_core::control::AgentState;
+use muxel_core::workflow::prompts::{self, ReviewContext};
+use muxel_core::workflow::reducer::{self, RunAction, RunEvent, RunPlan, RunState};
+use muxel_core::workflow::run::{
+    DeliveryFailure, FireDecision, Gates, InterruptReason, Phase, PublishStage, RunOutcome,
+    RunRecord, RunRequest, RunSnapshot, RunTrigger, RunWorktree, SkipReason, StepKind, StepRecord,
+    TurnEnd, WorkflowRunFile, requested_decision, scheduled_decision, unchanged_since_last_run,
+};
+use muxel_core::workflow::step::{
+    DeliveryFact, PaneFact, StepProgress, StepSample, StepWatch, step_progress,
+};
+use muxel_core::workflow::verdict::{Verdict, report_summary};
+use muxel_core::workflow::{
+    Isolation, LocalClock, StepAgent, Workflow, WorkflowProblem, step_preset,
+};
+use muxel_core::{AgentPreset, Uuid};
+use muxel_store::workflows::WorkflowStore;
+
+/// The longest stretch one [`Engine::observe`] adds to a step's elapsed time, in
+/// milliseconds. A computer that slept for an hour adds this much, not an hour.
+const MAX_OBSERVE_GAP_MS: i64 = 5_000;
+/// How many characters of a review report one summary line keeps.
+const SUMMARY_CHARS: usize = 200;
+/// How many characters of a review report a task's description keeps.
+const TASK_REPORT_CHARS: usize = 8_000;
+/// How old a queued request may get before [`Engine::tick`] drops it unhandled.
+/// How long a head check may go unanswered before the run starts without it.
+pub(crate) const HEAD_CHECK_MAX_AGE_SECS: u64 = 120;
+
+pub(crate) const REQUEST_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// Names one run of one workflow, so a result that arrives late can be told from
+/// one the run is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Ticket {
+    pub workflow: Uuid,
+    pub run: Uuid,
+}
+
+/// The time, as the host reads it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Now {
+    /// Unix seconds, with the local time of day and weekday.
+    pub clock: LocalClock,
+    /// Unix milliseconds.
+    pub ms: i64,
+}
+
+/// What the host knows about a workflow's project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectFacts {
+    /// The project's folder.
+    pub root: PathBuf,
+    /// False for an SSH-remote project.
+    pub local: bool,
+}
+
+/// Where a run's agents work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunWorkspace {
+    /// The folder the agents work in.
+    pub dir: PathBuf,
+    /// The commit the run started from.
+    pub base_sha: String,
+    /// The worktree made for the run. `None` for an in-place run.
+    pub worktree: Option<RunWorktree>,
+}
+
+/// What the author left behind, counted by git.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangeSummary {
+    /// Commits after the base.
+    pub commits: u32,
+    /// Staged, unstaged and untracked entries.
+    pub dirty: u32,
+    /// Files changed in all.
+    pub files: u32,
+}
+
+/// Make the place a run works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrepareJob {
+    pub project: Uuid,
+    /// The project's folder.
+    pub root: PathBuf,
+    pub isolation: Isolation,
+    pub run: Uuid,
+    /// The workflow's name, for the worktree's label.
+    pub name: String,
+}
+
+/// Start a step's pane and give it its prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepSpawn {
+    pub ticket: Ticket,
+    pub kind: StepKind,
+    pub project: Uuid,
+    /// The step's preset, with its model and effort override applied.
+    pub preset: AgentPreset,
+    pub pane_name: String,
+    pub prompt: String,
+    /// Shift+Tab presses to send once the agent has started.
+    pub auto_mode_presses: u8,
+    /// The folder the pane works in.
+    pub dir: PathBuf,
+    pub worktree: Option<RunWorktree>,
+    /// The pane to open this one next to.
+    pub beside: Option<Uuid>,
+}
+
+/// Read the report a review step wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerdictJob {
+    pub dir: PathBuf,
+    /// The report's path under `dir`.
+    pub rel_path: String,
+    /// The review's pane, for its reply when there is no report file.
+    pub pane: Uuid,
+}
+
+/// One stage of publishing a passed run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishJob {
+    pub dir: PathBuf,
+    pub branch: String,
+    /// The commit message.
+    pub message: String,
+    /// The pull request's title.
+    pub title: String,
+    /// The pull request's description.
+    pub body: String,
+}
+
+/// What the host sees of a step's pane at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaneSample {
+    pub pane: PaneFact,
+    pub delivery: DeliveryFact,
+    pub state: Option<AgentState>,
+    pub work_started_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    pub blocked_at: Option<i64>,
+}
+
+/// The result of asynchronous host work, handed to [`Engine::deliver`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Prepared(Result<RunWorkspace, String>),
+    Changes(Result<ChangeSummary, String>),
+    Verdict {
+        verdict: Verdict,
+        report: String,
+    },
+    /// `Ok` is the unix millisecond the fix instruction was submitted.
+    FixSent(Result<i64, DeliveryFailure>),
+    /// `Ok(Some(url))` from the pull-request stage, `Ok(None)` from the others.
+    Published(Result<Option<String>, String>),
+}
+
+/// Something the person should hear about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// A step is waiting on a permission or a choice.
+    Blocked {
+        workflow: Uuid,
+        name: String,
+        kind: StepKind,
+        pane: Uuid,
+    },
+    /// A run is over.
+    Finished {
+        workflow: Uuid,
+        name: String,
+        outcome: RunOutcome,
+        /// The last review's one-line summary, or empty when no review ran.
+        summary: String,
+        pr_url: Option<String>,
+        /// Publishing a passed run failed; the verdict stands.
+        publish_failed: bool,
+        /// A pane the run left open for the person to look at.
+        pane: Option<Uuid>,
+    },
+}
+
+/// Why [`Engine::start`] did not start a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartRefusal {
+    ProjectNotOpen,
+    RemoteProject,
+    CannotRun(Vec<WorkflowProblem>),
+    Skip(SkipReason),
+}
+
+/// Everything the engine does to the world.
+pub(crate) trait Host {
+    fn now(&self) -> Now;
+    /// The project, when it is in this window's workspace. Whether another
+    /// workflow's in-place run is in flight on it is the engine's own knowledge,
+    /// so the host is not asked.
+    fn project(&self, id: Uuid) -> Option<ProjectFacts>;
+    fn presets(&self) -> Vec<AgentPreset>;
+    /// Whether the workspace still has the worktree.
+    fn worktree_exists(&self, id: Uuid) -> bool;
+
+    // Asynchronous: the host does the work and later calls `Engine::deliver`, or
+    // `Engine::head_checked`.
+    /// Read the HEAD commit of the project folder `dir`, for `workflow`'s
+    /// "only when changed" check named by `token`.
+    fn check_head(&mut self, workflow: Uuid, token: Uuid, dir: PathBuf);
+    fn prepare(&mut self, ticket: Ticket, job: PrepareJob);
+    fn check_changes(&mut self, ticket: Ticket, dir: PathBuf, base_sha: String);
+    fn read_verdict(&mut self, ticket: Ticket, job: VerdictJob);
+    fn send_fix(&mut self, ticket: Ticket, pane: Uuid, text: String);
+    fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob);
+
+    // Immediate.
+    /// Start a step's pane. `Ok` is the new pane's id.
+    fn spawn_step(&mut self, spawn: StepSpawn) -> Result<Uuid, String>;
+    fn sample(&self, pane: Uuid) -> PaneSample;
+    fn close_pane(&mut self, pane: Uuid);
+    /// The run is done with the worktree; keep it for the person.
+    fn release_worktree(&mut self, worktree: &RunWorktree);
+    /// The worktree holds nothing; remove it and its panes.
+    fn discard_worktree(&mut self, worktree: &RunWorktree);
+    fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid>;
+    fn notify(&mut self, notice: Notice);
+}
+
+/// What the engine borrows to act on one run: the host, the store, and the
+/// workflow's run file.
+struct Io<'a> {
+    host: &'a mut dyn Host,
+    store: &'a WorkflowStore,
+    file: &'a mut WorkflowRunFile,
+}
+
+/// Save a run file. A failure is logged and the run goes on.
+fn save(store: &WorkflowStore, file: &WorkflowRunFile) {
+    if let Err(error) = store.save_runs(file) {
+        log::warn!(
+            "could not save the run file of workflow {}: {error:#}",
+            file.workflow_id
+        );
+    }
+}
+
+/// The step being watched, and what the engine has seen of it.
+struct Watching {
+    pane: Uuid,
+    kind: StepKind,
+    watch: StepWatch,
+    /// How long the step has run, counted by the engine from its observations.
+    elapsed_ms: i64,
+    /// When the step was last observed, in unix milliseconds.
+    last_observed_ms: Option<i64>,
+    /// The delivery fact to use instead of the host's. A fix step sets it: the
+    /// host's fact for the author's pane describes the first prompt.
+    delivery: Option<DeliveryFact>,
+    /// A blocked notice has been sent for this step.
+    notified: bool,
+}
+
+impl Watching {
+    fn new(pane: Uuid, kind: StepKind, timeout_secs: u64, delivery: Option<DeliveryFact>) -> Self {
+        Self {
+            pane,
+            kind,
+            watch: StepWatch::new(timeout_secs),
+            elapsed_ms: 0,
+            last_observed_ms: None,
+            delivery,
+            notified: false,
+        }
+    }
+
+    /// Count the time since the last observation, up to [`MAX_OBSERVE_GAP_MS`].
+    /// The first observation counts nothing.
+    fn tick(&mut self, now_ms: i64) {
+        if let Some(previous) = self.last_observed_ms {
+            self.elapsed_ms += now_ms.saturating_sub(previous).clamp(0, MAX_OBSERVE_GAP_MS);
+        }
+        self.last_observed_ms = Some(now_ms);
+    }
+}
+
+/// How a step is to be started.
+struct Launch {
+    kind: StepKind,
+    agent: StepAgent,
+    pane_name: String,
+    prompt: String,
+    beside: Option<Uuid>,
+}
+
+/// A run in flight.
+pub(crate) struct ActiveRun {
+    /// The workflow as it was when the run started: a run never sees later edits.
+    workflow: Workflow,
+    /// The project's folder.
+    root: PathBuf,
+    run: Uuid,
+    trigger: RunTrigger,
+    /// Unix seconds.
+    started_at: u64,
+    state: RunState,
+    workspace: Option<RunWorkspace>,
+    steps: Vec<StepRecord>,
+    watching: Option<Watching>,
+    blocked: bool,
+    changes: Option<ChangeSummary>,
+    /// One line from each review step's latest report, in the order they were
+    /// read: the step's index, and the line.
+    summaries: Vec<(usize, String)>,
+    detail: Option<String>,
+    pr_url: Option<String>,
+    publish_error: Option<String>,
+    task_id: Option<Uuid>,
+    worktree_gone: bool,
+    /// Panes the run closed.
+    closed: Vec<Uuid>,
+    /// The run's record has been written.
+    finished: bool,
+}
+
+impl ActiveRun {
+    fn new(
+        workflow: Workflow,
+        root: PathBuf,
+        run: Uuid,
+        trigger: RunTrigger,
+        started_at: u64,
+    ) -> Self {
+        let state = RunState::new(RunPlan::of(&workflow));
+        Self {
+            workflow,
+            root,
+            run,
+            trigger,
+            started_at,
+            state,
+            workspace: None,
+            steps: Vec::new(),
+            watching: None,
+            blocked: false,
+            changes: None,
+            summaries: Vec::new(),
+            detail: None,
+            pr_url: None,
+            publish_error: None,
+            task_id: None,
+            worktree_gone: false,
+            closed: Vec::new(),
+            finished: false,
+        }
+    }
+
+    // For tests: nothing else asks.
+    #[cfg(test)]
+    pub fn run_id(&self) -> Uuid {
+        self.run
+    }
+
+    // For tests: nothing else asks.
+    #[cfg(test)]
+    pub fn trigger(&self) -> RunTrigger {
+        self.trigger
+    }
+
+    /// When the run began, in unix seconds.
+    pub fn started_at(&self) -> u64 {
+        self.started_at
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.state.phase
+    }
+
+    /// The watched step is waiting on a person.
+    pub fn blocked(&self) -> bool {
+        self.blocked
+    }
+
+    /// The pane of the step being watched, if one is.
+    pub fn watched_pane(&self) -> Option<Uuid> {
+        self.watching.as_ref().map(|watching| watching.pane)
+    }
+
+    /// The steps so far.
+    // For tests: nothing else asks.
+    #[cfg(test)]
+    pub fn steps(&self) -> &[StepRecord] {
+        &self.steps
+    }
+
+    pub fn author_pane(&self) -> Option<Uuid> {
+        self.state.author_pane
+    }
+
+    /// The pane of the review that is running or was last read, while the run
+    /// still holds it.
+    pub fn review_pane(&self) -> Option<Uuid> {
+        self.state.review_pane
+    }
+
+    /// The workflow as it was when the run started.
+    // For tests: nothing else asks.
+    #[cfg(test)]
+    pub fn workflow(&self) -> &Workflow {
+        &self.workflow
+    }
+
+    pub fn worktree(&self) -> Option<&RunWorktree> {
+        self.workspace
+            .as_ref()
+            .and_then(|workspace| workspace.worktree.as_ref())
+    }
+
+    fn ticket(&self) -> Ticket {
+        Ticket {
+            workflow: self.workflow.id,
+            run: self.run,
+        }
+    }
+
+    /// Move the run on by one event, perform what the reducer asks for, and
+    /// save where the run is up to. Events that performing an action produces
+    /// are applied afterwards, in order.
+    fn apply(&mut self, io: &mut Io<'_>, event: RunEvent) {
+        let mut events = VecDeque::from([event]);
+        while let Some(event) = events.pop_front() {
+            let actions = reducer::step(&mut self.state, event);
+            let mut produced = Vec::new();
+            for action in actions {
+                produced.extend(self.perform(io, action));
+            }
+            self.checkpoint(io);
+            events.extend(produced);
+        }
+    }
+
+    /// Write the run's snapshot into its file. A finished run has already
+    /// cleared it.
+    fn checkpoint(&mut self, io: &mut Io<'_>) {
+        if self.finished {
+            return;
+        }
+        io.file.in_flight = Some(RunSnapshot {
+            run_id: self.run,
+            trigger: self.trigger,
+            started_at: self.started_at,
+            heartbeat_at: io.host.now().clock.now,
+            phase: self.state.phase,
+            base_sha: self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.base_sha.clone()),
+            worktree: self.worktree().cloned(),
+            panes: self
+                .state
+                .author_pane
+                .into_iter()
+                .chain(self.state.review_pane)
+                .collect(),
+            steps: self.steps.clone(),
+        });
+        save(io.store, io.file);
+    }
+
+    /// Do one thing the reducer asked for. `Some` is an event it produced.
+    fn perform(&mut self, io: &mut Io<'_>, action: RunAction) -> Option<RunEvent> {
+        match action {
+            RunAction::Prepare => {
+                let job = PrepareJob {
+                    project: self.workflow.project_id,
+                    root: self.root.clone(),
+                    isolation: self.workflow.isolation,
+                    run: self.run,
+                    name: self.workflow.name.clone(),
+                };
+                io.host.prepare(self.ticket(), job);
+                None
+            }
+            RunAction::SpawnAuthor => {
+                let launch = Launch {
+                    kind: StepKind::Author,
+                    agent: self.workflow.author.clone(),
+                    pane_name: self.workflow.name.clone(),
+                    prompt: prompts::author_prompt(&self.workflow),
+                    beside: None,
+                };
+                Some(self.spawn(io, launch))
+            }
+            RunAction::SpawnReviewer { step, attempt } => {
+                Some(self.spawn_reviewer(io, step, attempt))
+            }
+            RunAction::CheckChanges => {
+                let Some(workspace) = self.workspace.clone() else {
+                    return Some(self.lacks("workspace", RunEvent::ChangesChecked(None)));
+                };
+                io.host
+                    .check_changes(self.ticket(), workspace.dir, workspace.base_sha);
+                None
+            }
+            RunAction::ReadVerdict { step, attempt } => {
+                let (Some(workspace), Some(pane)) =
+                    (self.workspace.as_ref(), self.state.review_pane)
+                else {
+                    return Some(self.lacks(
+                        "workspace or review pane",
+                        RunEvent::VerdictRead(Verdict::Missing),
+                    ));
+                };
+                let job = VerdictJob {
+                    dir: workspace.dir.clone(),
+                    rel_path: prompts::report_rel_path(self.run, step, attempt),
+                    pane,
+                };
+                io.host.read_verdict(self.ticket(), job);
+                None
+            }
+            RunAction::SendFix {
+                step,
+                attempt,
+                round,
+            } => {
+                let Some(pane) = self.state.author_pane else {
+                    return Some(self.lacks("author pane", RunEvent::FixSent(false)));
+                };
+                let text = prompts::fix_prompt(
+                    &prompts::report_rel_path(self.run, step, attempt),
+                    round,
+                    self.state.plan.max_fix_rounds,
+                );
+                let started_at = io.host.now().clock.now;
+                self.steps.push(self.fix_record(round, started_at));
+                io.host.send_fix(self.ticket(), pane, text);
+                None
+            }
+            RunAction::Publish(stage) => {
+                let Some(workspace) = self.workspace.as_ref() else {
+                    return Some(self.lacks("workspace", RunEvent::Published(false)));
+                };
+                let Some(branch) = workspace
+                    .worktree
+                    .as_ref()
+                    .map(|worktree| worktree.branch.clone())
+                else {
+                    return Some(self.lacks("worktree", RunEvent::Published(false)));
+                };
+                // A report that is only its verdict line has no summary.
+                let summaries: Vec<String> = self
+                    .summaries
+                    .iter()
+                    .map(|(_, summary)| summary.clone())
+                    .filter(|summary| !summary.is_empty())
+                    .collect();
+                let job = PublishJob {
+                    dir: workspace.dir.clone(),
+                    branch,
+                    message: prompts::commit_message(&self.workflow.name),
+                    title: prompts::pr_title(&self.workflow.name),
+                    body: prompts::pr_body(&self.workflow.prompt, &summaries),
+                };
+                io.host.publish(self.ticket(), stage, job);
+                None
+            }
+            RunAction::CreateTask { step, attempt } => {
+                let report = io
+                    .store
+                    .load_report(self.run, step, attempt)
+                    .unwrap_or_default();
+                let body = prompts::task_body(
+                    self.worktree().map(|worktree| worktree.branch.as_str()),
+                    &report,
+                    TASK_REPORT_CHARS,
+                );
+                self.task_id = io.host.create_task(
+                    self.workflow.project_id,
+                    prompts::task_title(&self.workflow.name),
+                    body,
+                );
+                None
+            }
+            RunAction::ReleaseWorktree => {
+                if let Some(worktree) = self.worktree() {
+                    io.host.release_worktree(worktree);
+                }
+                None
+            }
+            RunAction::DiscardWorktree => {
+                if let Some(worktree) = self.worktree() {
+                    io.host.discard_worktree(worktree);
+                    self.worktree_gone = true;
+                }
+                None
+            }
+            RunAction::ClosePane(pane) => {
+                io.host.close_pane(pane);
+                self.closed.push(pane);
+                None
+            }
+            RunAction::Finish(outcome) => {
+                self.finish(io, outcome);
+                None
+            }
+        }
+    }
+
+    /// Something the run should hold at this point is missing, which the
+    /// reducer's ordering rules out. The run says so in its detail and goes on
+    /// with `failure`.
+    fn lacks(&mut self, what: &str, failure: RunEvent) -> RunEvent {
+        self.detail = Some(format!("the run has no {what}"));
+        failure
+    }
+
+    fn spawn_reviewer(&mut self, io: &mut Io<'_>, step: usize, attempt: u8) -> RunEvent {
+        let kind = StepKind::Review { step, attempt };
+        let Some(review) = self.workflow.reviews.get(step).cloned() else {
+            return self.lacks("such review step", RunEvent::SpawnFailed { kind });
+        };
+        let Some(base_sha) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.base_sha.clone())
+        else {
+            return self.lacks("workspace", RunEvent::SpawnFailed { kind });
+        };
+        let pane_name = if review.name.trim().is_empty() {
+            format!("{} review", self.workflow.name)
+        } else {
+            format!("{}: {}", self.workflow.name, review.name)
+        };
+        let prompt = prompts::review_prompt(
+            &review.prompt,
+            &ReviewContext {
+                task: &self.workflow.prompt,
+                base_sha: Some(&base_sha),
+                report_path: &prompts::report_rel_path(self.run, step, attempt),
+                attempt,
+            },
+        );
+        let launch = Launch {
+            kind,
+            agent: review.agent,
+            pane_name,
+            prompt,
+            beside: self.state.author_pane,
+        };
+        self.spawn(io, launch)
+    }
+
+    /// Start a step's pane. On success the step gets a record and a watch; the
+    /// returned event says how it went.
+    fn spawn(&mut self, io: &mut Io<'_>, launch: Launch) -> RunEvent {
+        let Launch {
+            kind,
+            agent,
+            pane_name,
+            prompt,
+            beside,
+        } = launch;
+        let failed = RunEvent::SpawnFailed { kind };
+        let Some(workspace) = self.workspace.clone() else {
+            return self.lacks("workspace", failed);
+        };
+        let preset = match launch_preset(kind, &agent, &io.host.presets()) {
+            Ok(preset) => preset,
+            Err(text) => {
+                self.detail = Some(text);
+                return failed;
+            }
+        };
+        let preset_name = preset.name.clone();
+        let spawn = StepSpawn {
+            ticket: self.ticket(),
+            kind,
+            project: self.workflow.project_id,
+            preset,
+            pane_name,
+            prompt,
+            auto_mode_presses: agent.auto_mode_presses,
+            dir: workspace.dir,
+            worktree: workspace.worktree,
+            beside,
+        };
+        match io.host.spawn_step(spawn) {
+            Ok(pane) => {
+                self.steps.push(StepRecord {
+                    kind,
+                    preset_name,
+                    model: agent.model,
+                    started_at: io.host.now().clock.now,
+                    finished_at: None,
+                    end: None,
+                    verdict: None,
+                });
+                self.watching = Some(Watching::new(pane, kind, self.timeout_secs(), None));
+                RunEvent::Spawned { kind, pane }
+            }
+            Err(text) => {
+                self.detail = Some(text);
+                failed
+            }
+        }
+    }
+
+    /// How long a step may run before the run stops waiting for it.
+    fn timeout_secs(&self) -> u64 {
+        u64::from(self.workflow.step_timeout_minutes) * 60
+    }
+
+    /// The record of a fix step: the author's, run again.
+    fn fix_record(&self, round: u8, started_at: u64) -> StepRecord {
+        let author = self
+            .steps
+            .iter()
+            .find(|record| record.kind == StepKind::Author);
+        StepRecord {
+            kind: StepKind::Fix { round },
+            preset_name: author
+                .map(|record| record.preset_name.clone())
+                .unwrap_or_default(),
+            model: author.and_then(|record| record.model.clone()),
+            started_at,
+            finished_at: None,
+            end: None,
+            verdict: None,
+        }
+    }
+
+    /// End the record of the step that is running as `kind`.
+    fn finish_step(&mut self, kind: StepKind, end: TurnEnd, at: u64) {
+        if let Some(record) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|record| record.kind == kind && record.end.is_none())
+        {
+            record.finished_at = Some(at);
+            record.end = Some(end);
+        }
+    }
+
+    /// The pane a person would look at first once the run is over: the
+    /// review's, else the author's, whichever the run left open.
+    fn open_pane(&self) -> Option<Uuid> {
+        [self.state.review_pane, self.state.author_pane]
+            .into_iter()
+            .flatten()
+            .find(|pane| !self.closed.contains(pane))
+    }
+
+    /// Write the run's record, clear its snapshot and tell the person. The
+    /// engine drops the run once the call returns, so by the time the host hears
+    /// of it the run is no longer in flight.
+    fn finish(&mut self, io: &mut Io<'_>, outcome: RunOutcome) {
+        let summary = self
+            .summaries
+            .last()
+            .map(|(_, summary)| summary.clone())
+            .unwrap_or_default();
+        io.file.push_record(RunRecord {
+            id: self.run,
+            trigger: self.trigger,
+            started_at: self.started_at,
+            finished_at: io.host.now().clock.now,
+            outcome,
+            base_sha: self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.base_sha.clone()),
+            worktree: self.worktree().cloned(),
+            worktree_gone: self.worktree_gone,
+            commits: self.changes.map(|changes| changes.commits),
+            files_changed: self.changes.map(|changes| changes.files),
+            fix_rounds: self.state.fix_rounds,
+            steps: self.steps.clone(),
+            summary: summary.clone(),
+            detail: self.detail.clone(),
+            pr_url: self.pr_url.clone(),
+            publish_error: self.publish_error.clone(),
+            task_id: self.task_id,
+        });
+        io.file.in_flight = None;
+        save(io.store, io.file);
+        self.finished = true;
+        if matches!(outcome, RunOutcome::NoChanges | RunOutcome::Interrupted(_)) {
+            return;
+        }
+        // A run that stopped before any review has no summary: say why it
+        // stopped instead.
+        let summary = match (&self.detail, outcome) {
+            (Some(detail), RunOutcome::Failed(_) | RunOutcome::NeedsAttention(_))
+                if summary.is_empty() =>
+            {
+                detail.clone()
+            }
+            _ => summary,
+        };
+        io.host.notify(Notice::Finished {
+            workflow: self.workflow.id,
+            name: self.workflow.name.clone(),
+            outcome,
+            summary,
+            pr_url: self.pr_url.clone(),
+            publish_failed: self.publish_error.is_some(),
+            pane: self.open_pane(),
+        });
+    }
+
+    /// Take in the result of asynchronous host work. A result the run is not
+    /// waiting for, such as one reported twice, changes nothing.
+    fn deliver(&mut self, io: &mut Io<'_>, delivery: Delivery) {
+        let event = match (self.state.phase, delivery) {
+            (Phase::Preparing, Delivery::Prepared(Ok(workspace))) => {
+                let worktree = workspace.worktree.is_some();
+                // What "only when changed" compares the project with next time.
+                io.file.last_base_sha = Some(workspace.base_sha.clone());
+                self.workspace = Some(workspace);
+                RunEvent::Prepared { worktree }
+            }
+            (Phase::Preparing, Delivery::Prepared(Err(text))) => {
+                self.detail = Some(text);
+                RunEvent::PrepareFailed
+            }
+            (Phase::CheckingChanges, Delivery::Changes(Ok(summary))) => {
+                self.changes = Some(summary);
+                RunEvent::ChangesChecked(Some(summary.commits > 0 || summary.dirty > 0))
+            }
+            (Phase::CheckingChanges, Delivery::Changes(Err(text))) => {
+                self.detail = Some(text);
+                RunEvent::ChangesChecked(None)
+            }
+            (Phase::ReadingVerdict { step, attempt }, Delivery::Verdict { verdict, report }) => {
+                self.verdict_read(io, step, attempt, verdict, &report);
+                RunEvent::VerdictRead(verdict)
+            }
+            (Phase::Fixing { round, .. }, Delivery::FixSent(result)) if !self.state.fix_sent => {
+                self.fix_sent(io, round, result)
+            }
+            (Phase::Publishing(_), Delivery::Published(Ok(url))) => {
+                if let Some(url) = url {
+                    self.pr_url = Some(url);
+                }
+                RunEvent::Published(true)
+            }
+            (Phase::Publishing(_), Delivery::Published(Err(text))) => {
+                self.publish_error = Some(text);
+                RunEvent::Published(false)
+            }
+            _ => return,
+        };
+        self.apply(io, event);
+    }
+
+    /// Keep a review's report and what it decided.
+    fn verdict_read(
+        &mut self,
+        io: &mut Io<'_>,
+        step: usize,
+        attempt: u8,
+        verdict: Verdict,
+        report: &str,
+    ) {
+        if let Err(error) = io.store.save_report(self.run, step, attempt, report) {
+            log::warn!(
+                "could not keep the review report of workflow run {}: {error:#}",
+                self.run
+            );
+        }
+        let kind = StepKind::Review { step, attempt };
+        if let Some(record) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|record| record.kind == kind)
+        {
+            record.verdict = Some(verdict);
+        }
+        self.summaries.retain(|(reviewed, _)| *reviewed != step);
+        self.summaries
+            .push((step, report_summary(report, SUMMARY_CHARS)));
+    }
+
+    /// The fix instruction reached the author, or did not. When it did, the
+    /// author's second turn is watched, and only evidence of work after the
+    /// instruction counts.
+    fn fix_sent(
+        &mut self,
+        io: &mut Io<'_>,
+        round: u8,
+        result: Result<i64, DeliveryFailure>,
+    ) -> RunEvent {
+        match result {
+            Ok(at_ms) => {
+                let Some(pane) = self.state.author_pane else {
+                    return self.lacks("author pane", RunEvent::FixSent(false));
+                };
+                self.watching = Some(Watching::new(
+                    pane,
+                    StepKind::Fix { round },
+                    self.timeout_secs(),
+                    Some(DeliveryFact::Submitted { at_ms }),
+                ));
+                RunEvent::FixSent(true)
+            }
+            Err(failure) => {
+                self.detail = Some(format!(
+                    "the fix instruction was not delivered ({failure:?})"
+                ));
+                let at = io.host.now().clock.now;
+                self.finish_step(StepKind::Fix { round }, TurnEnd::NotDelivered(failure), at);
+                RunEvent::FixSent(false)
+            }
+        }
+    }
+
+    /// Look at the watched step's pane once.
+    fn observe(&mut self, io: &mut Io<'_>) {
+        let Some(watching) = self.watching.as_mut() else {
+            return;
+        };
+        let now = io.host.now();
+        let fact = io.host.sample(watching.pane);
+        watching.tick(now.ms);
+        let sample = StepSample {
+            now_ms: now.ms,
+            elapsed_secs: u64::try_from(watching.elapsed_ms / 1_000).unwrap_or(0),
+            pane: fact.pane,
+            delivery: watching.delivery.unwrap_or(fact.delivery),
+            state: fact.state,
+            work_started_at: fact.work_started_at,
+            completed_at: fact.completed_at,
+            blocked_at: fact.blocked_at,
+        };
+        let (pane, kind) = (watching.pane, watching.kind);
+        match step_progress(&mut watching.watch, &sample) {
+            StepProgress::Waiting => self.blocked = false,
+            StepProgress::Blocked => {
+                self.blocked = true;
+                if !std::mem::replace(&mut watching.notified, true) {
+                    io.host.notify(Notice::Blocked {
+                        workflow: self.workflow.id,
+                        name: self.workflow.name.clone(),
+                        kind,
+                        pane,
+                    });
+                }
+            }
+            StepProgress::Ended(end) => {
+                self.blocked = false;
+                self.watching = None;
+                self.finish_step(kind, end, now.clock.now);
+                self.apply(io, RunEvent::TurnEnded { pane, end });
+            }
+        }
+    }
+}
+
+/// The preset a step launches with: the step's own, with its model and effort
+/// override applied. The text says why it cannot be had.
+fn launch_preset(
+    kind: StepKind,
+    agent: &StepAgent,
+    presets: &[AgentPreset],
+) -> Result<AgentPreset, String> {
+    let step = match kind {
+        StepKind::Author => "author".to_string(),
+        StepKind::Review { step, .. } => format!("review step {}", step + 1),
+        StepKind::Fix { round } => format!("fix round {round}"),
+    };
+    let preset = step_preset(agent, presets)
+        .map_err(|problem| format!("{step}: its agent preset cannot run ({problem:?})"))?;
+    preset
+        .with_launch_overrides(agent.model.as_deref(), agent.effort.as_deref())
+        .map_err(|error| format!("{step}: its model or effort override was refused ({error:?})"))
+}
+
+/// A due run that waits for the host to read the project's HEAD commit.
+struct PendingHead {
+    /// Names the check, so an answer to an older one is told from this one's.
+    token: Uuid,
+    /// What started the run, once the check lets it start.
+    trigger: RunTrigger,
+    /// When the host was asked, in unix seconds.
+    asked_at: u64,
+}
+
+/// Whether another workflow's in-place run is in flight on `workflow`'s project.
+fn project_busy(active: &BTreeMap<Uuid, ActiveRun>, workflow: &Workflow) -> bool {
+    active.values().any(|run| {
+        run.workflow.id != workflow.id
+            && run.workflow.project_id == workflow.project_id
+            && run.workflow.isolation == Isolation::InPlace
+    })
+}
+
+/// Runs workflows, one at a time per workflow.
+pub(crate) struct Engine {
+    store: WorkflowStore,
+    /// Run files loaded so far, by workflow.
+    files: HashMap<Uuid, WorkflowRunFile>,
+    /// The runs in flight, by workflow.
+    active: BTreeMap<Uuid, ActiveRun>,
+    /// The head checks awaited, by workflow.
+    heads: HashMap<Uuid, PendingHead>,
+    /// Whether all workflows were paused when the pause flag was last read.
+    paused: bool,
+}
+
+impl Engine {
+    pub fn new(store: WorkflowStore) -> Self {
+        Self {
+            store,
+            files: HashMap::new(),
+            active: BTreeMap::new(),
+            heads: HashMap::new(),
+            paused: false,
+        }
+    }
+
+    pub fn store(&self) -> &WorkflowStore {
+        &self.store
+    }
+
+    /// A workflow's run file, loaded from the store on first use.
+    pub fn run_file(&mut self, workflow: Uuid) -> &WorkflowRunFile {
+        let store = &self.store;
+        self.files
+            .entry(workflow)
+            .or_insert_with(|| store.load_runs(workflow))
+    }
+
+    /// Drop a workflow's cached run file so the next use reads it again, unless
+    /// a run is in flight for it.
+    pub fn forget_file(&mut self, workflow: Uuid) {
+        if !self.active.contains_key(&workflow) {
+            self.files.remove(&workflow);
+        }
+    }
+
+    pub fn active(&self, workflow: Uuid) -> Option<&ActiveRun> {
+        self.active.get(&workflow)
+    }
+
+    pub fn is_running(&self, workflow: Uuid) -> bool {
+        self.active.contains_key(&workflow)
+    }
+
+    pub fn running(&self) -> impl Iterator<Item = (Uuid, &ActiveRun)> {
+        self.active.iter().map(|(id, run)| (*id, run))
+    }
+
+    /// Whether `pane` is the author's or the review's pane of a run in flight.
+    pub fn owns_pane(&self, pane: Uuid) -> bool {
+        self.active
+            .values()
+            .any(|run| run.author_pane() == Some(pane) || run.review_pane() == Some(pane))
+    }
+
+    /// Whether all workflows are paused, as of the last [`Engine::tick`],
+    /// [`Engine::recover`] or [`Engine::set_paused`].
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pause or resume all workflows, for every window. A failure to write the
+    /// flag is logged.
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Err(error) = self.store.set_paused(paused) {
+            log::warn!("could not save whether workflows are paused: {error:#}");
+        }
+        self.paused = paused;
+    }
+
+    /// Whether a due run of the workflow waits for the project's HEAD commit.
+    pub fn awaiting_head(&self, workflow: Uuid) -> bool {
+        self.heads.contains_key(&workflow)
+    }
+
+    /// Start a run of `workflow`. `all` is the saved list, for validating its
+    /// chain link; `paused` is whether all workflows are paused. Returns the new
+    /// run's id.
+    pub fn start(
+        &mut self,
+        host: &mut dyn Host,
+        workflow: &Workflow,
+        all: &[Workflow],
+        trigger: RunTrigger,
+        paused: bool,
+    ) -> Result<Uuid, StartRefusal> {
+        let project = host
+            .project(workflow.project_id)
+            .ok_or(StartRefusal::ProjectNotOpen)?;
+        if !project.local {
+            return Err(StartRefusal::RemoteProject);
+        }
+        let problems = workflow.validate(&host.presets(), all);
+        if !problems.is_empty() {
+            return Err(StartRefusal::CannotRun(problems));
+        }
+        let Engine {
+            store,
+            files,
+            active,
+            heads,
+            ..
+        } = self;
+        let store: &WorkflowStore = store;
+        let file = files
+            .entry(workflow.id)
+            .or_insert_with(|| store.load_runs(workflow.id));
+        let gates = Gates {
+            paused,
+            // A run that is waiting for the head check is as good as started.
+            running: active.contains_key(&workflow.id) || heads.contains_key(&workflow.id),
+            project_busy: project_busy(active, workflow),
+        };
+        let now = host.now();
+        requested_decision(workflow, file, now.clock, gates, trigger)
+            .map_err(StartRefusal::Skip)?;
+
+        let run_id = Uuid::new_v4();
+        file.note_fire(now.clock, None);
+        file.note_run(now.clock, None);
+        let mut run = ActiveRun::new(
+            workflow.clone(),
+            project.root,
+            run_id,
+            trigger,
+            now.clock.now,
+        );
+        run.apply(&mut Io { host, store, file }, RunEvent::Start);
+        if !run.finished {
+            active.insert(workflow.id, run);
+        }
+        Ok(run_id)
+    }
+
+    /// Hand the engine the result of work it asked the host for. A result for a
+    /// workflow with no run in flight, or for another run, is ignored, except
+    /// that a worktree made for a run that has since ended (stopped while it was
+    /// being made) is removed: nothing ever ran in it.
+    pub fn deliver(&mut self, host: &mut dyn Host, ticket: Ticket, delivery: Delivery) {
+        if self
+            .active
+            .get(&ticket.workflow)
+            .is_none_or(|run| run.run != ticket.run)
+        {
+            if let Delivery::Prepared(Ok(RunWorkspace {
+                worktree: Some(worktree),
+                ..
+            })) = delivery
+            {
+                host.discard_worktree(&worktree);
+            }
+            return;
+        }
+        self.drive(host, ticket.workflow, |run, io| run.deliver(io, delivery));
+    }
+
+    /// Look at every run that is watching a pane. Called about once a second.
+    pub fn observe(&mut self, host: &mut dyn Host) {
+        let watching: Vec<Uuid> = self
+            .active
+            .iter()
+            .filter(|(_, run)| run.watching.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for workflow in watching {
+            self.drive(&mut *host, workflow, |run, io| run.observe(io));
+        }
+    }
+
+    /// Cut a workflow's run short. Returns whether there was one.
+    pub fn stop(&mut self, host: &mut dyn Host, workflow: Uuid, reason: InterruptReason) -> bool {
+        if !self.active.contains_key(&workflow) {
+            return false;
+        }
+        self.drive(host, workflow, |run, io| {
+            run.apply(io, RunEvent::Cancel(reason));
+        });
+        true
+    }
+
+    /// Record that a person has seen the workflow's last run.
+    pub fn dismiss(&mut self, workflow: Uuid) {
+        let Engine { store, files, .. } = self;
+        let store: &WorkflowStore = store;
+        let file = files
+            .entry(workflow)
+            .or_insert_with(|| store.load_runs(workflow));
+        if let Some(last) = file.last_run().map(|record| record.id) {
+            file.dismissed = Some(last);
+            save(store, file);
+        }
+    }
+
+    /// Settle what a crash left behind. Called once when a workspace opens. A
+    /// workflow of this workspace whose run file still shows a run in flight, one
+    /// this engine is not driving, gets a record saying the run was interrupted
+    /// by a crash, as of the snapshot's last heartbeat. No pane is touched:
+    /// whatever the app restored stays.
+    pub fn recover(&mut self, host: &mut dyn Host, workflows: &[Workflow]) {
+        // Files cached while another workspace was open may be out of date.
+        self.files
+            .retain(|id, _| self.active.contains_key(id) || self.heads.contains_key(id));
+        self.paused = self.store.paused();
+        for workflow in workflows {
+            if host.project(workflow.project_id).is_none() {
+                continue;
+            }
+            let driven = self.active.get(&workflow.id).map(|run| run.run);
+            self.with_file(workflow.id, |store, file| {
+                let Some(snapshot) = file
+                    .in_flight
+                    .take_if(|snapshot| Some(snapshot.run_id) != driven)
+                else {
+                    return;
+                };
+                file.push_record(RunRecord {
+                    id: snapshot.run_id,
+                    trigger: snapshot.trigger,
+                    started_at: snapshot.started_at,
+                    finished_at: snapshot.heartbeat_at,
+                    outcome: RunOutcome::Interrupted(InterruptReason::Crashed),
+                    base_sha: snapshot.base_sha,
+                    worktree: snapshot.worktree,
+                    worktree_gone: false,
+                    commits: None,
+                    files_changed: None,
+                    fix_rounds: 0,
+                    steps: snapshot.steps,
+                    summary: String::new(),
+                    detail: None,
+                    pr_url: None,
+                    publish_error: None,
+                    task_id: None,
+                });
+                save(store, file);
+            });
+        }
+    }
+
+    /// Stop every run in flight, and forget every head check that is awaited.
+    pub fn interrupt_all(&mut self, host: &mut dyn Host, reason: InterruptReason) {
+        self.heads.clear();
+        let running: Vec<Uuid> = self.active.keys().copied().collect();
+        for workflow in running {
+            self.stop(&mut *host, workflow, reason);
+        }
+    }
+
+    /// The scheduler's turn. Called about every 30 seconds with the saved
+    /// workflows. It reads files other windows may have written, keeps the
+    /// heartbeat of the runs in flight, answers queued requests, notes the
+    /// worktrees that are gone, and fires the workflows of this workspace that
+    /// have come due.
+    pub fn tick(&mut self, host: &mut dyn Host, workflows: &[Workflow]) {
+        let now = host.now();
+        // A file with no run behind it may have been written by another window.
+        self.files
+            .retain(|id, _| self.active.contains_key(id) || self.heads.contains_key(id));
+        self.paused = self.store.paused();
+        self.beat(now.clock.now);
+        self.expire_head_checks(host, workflows, now.clock.now);
+        self.answer_requests(host, workflows);
+        self.note_gone_worktrees(host, workflows);
+        for workflow in workflows {
+            if host.project(workflow.project_id).is_some() {
+                self.schedule(host, workflows, workflow, now);
+            }
+        }
+    }
+
+    /// The answer to a head check the host was asked for. An answer to a check
+    /// that is no longer awaited is ignored. A project that has not changed since
+    /// the last run skips the slot; anything else starts the run, a failed check
+    /// included, since a check that fails must not silently cancel a run.
+    pub fn head_checked(
+        &mut self,
+        host: &mut dyn Host,
+        workflows: &[Workflow],
+        workflow: Uuid,
+        token: Uuid,
+        head: Result<String, String>,
+    ) {
+        let Some(trigger) = self
+            .heads
+            .get(&workflow)
+            .filter(|pending| pending.token == token)
+            .map(|pending| pending.trigger)
+        else {
+            return;
+        };
+        self.heads.remove(&workflow);
+        let Some(workflow) = workflows.iter().find(|saved| saved.id == workflow) else {
+            return;
+        };
+        match &head {
+            Ok(head) => {
+                if unchanged_since_last_run(self.run_file(workflow.id), head) {
+                    let clock = host.now().clock;
+                    self.with_file(workflow.id, |store, file| {
+                        file.note_skip(clock, SkipReason::Unchanged, None);
+                        save(store, file);
+                    });
+                    return;
+                }
+            }
+            Err(error) => log::info!(
+                "could not read the head commit for workflow {}, so it runs anyway: {error}",
+                workflow.id
+            ),
+        }
+        self.start_due(host, workflows, workflow, trigger);
+    }
+
+    /// Start a run whose slot has already been used. A refusal that is a skip
+    /// (the project became busy, say) is recorded, so the card can say why the
+    /// slot produced no run.
+    fn start_due(
+        &mut self,
+        host: &mut dyn Host,
+        workflows: &[Workflow],
+        workflow: &Workflow,
+        trigger: RunTrigger,
+    ) {
+        let Err(refusal) = self.start(&mut *host, workflow, workflows, trigger, self.paused) else {
+            return;
+        };
+        log::info!("workflow {} did not start: {refusal:?}", workflow.id);
+        if let StartRefusal::Skip(reason) = refusal {
+            let clock = host.now().clock;
+            self.with_file(workflow.id, |store, file| {
+                file.note_skip(clock, reason, None);
+                save(store, file);
+            });
+        }
+    }
+
+    /// Give up waiting for head checks the host never answered. A check that
+    /// fails must not silently cancel a run, so each is treated as failed.
+    fn expire_head_checks(&mut self, host: &mut dyn Host, workflows: &[Workflow], now: u64) {
+        let expired: Vec<(Uuid, Uuid)> = self
+            .heads
+            .iter()
+            .filter(|(_, pending)| now.saturating_sub(pending.asked_at) >= HEAD_CHECK_MAX_AGE_SECS)
+            .map(|(workflow, pending)| (*workflow, pending.token))
+            .collect();
+        for (workflow, token) in expired {
+            let unanswered = Err("the head check was never answered".to_string());
+            self.head_checked(&mut *host, workflows, workflow, token, unanswered);
+        }
+    }
+
+    /// Run `work` on a workflow's cached run file, loading it if need be.
+    fn with_file<R>(
+        &mut self,
+        workflow: Uuid,
+        work: impl FnOnce(&WorkflowStore, &mut WorkflowRunFile) -> R,
+    ) -> R {
+        let Engine { store, files, .. } = self;
+        let store: &WorkflowStore = store;
+        let file = files
+            .entry(workflow)
+            .or_insert_with(|| store.load_runs(workflow));
+        work(store, file)
+    }
+
+    /// Tell every window that the runs in flight are still going.
+    fn beat(&mut self, now: u64) {
+        let Engine {
+            store,
+            files,
+            active,
+            ..
+        } = self;
+        for id in active.keys() {
+            let Some(file) = files.get_mut(id) else {
+                continue;
+            };
+            let Some(snapshot) = file.in_flight.as_mut() else {
+                continue;
+            };
+            snapshot.heartbeat_at = now;
+            save(store, file);
+        }
+    }
+
+    /// Handle the requests other windows and `muxel ctl` have queued, oldest
+    /// first. A request for a workflow that is not saved here, or whose project
+    /// is not open here, is left for the window that owns it. [`Self::tick`]
+    /// does this; the host may also call it when the store's stamp moves, so a
+    /// request is not left waiting for the next tick.
+    pub fn answer_requests(&mut self, host: &mut dyn Host, workflows: &[Workflow]) {
+        self.store.drop_stale_requests(REQUEST_MAX_AGE);
+        for (path, request) in self.store.pending_requests() {
+            let Some(workflow) = workflows
+                .iter()
+                .find(|saved| saved.id == request.workflow())
+            else {
+                continue;
+            };
+            if host.project(workflow.project_id).is_none() {
+                continue;
+            }
+            match request {
+                RunRequest::Run { trigger, .. } => {
+                    if let Err(refusal) =
+                        self.start(&mut *host, workflow, workflows, trigger, self.paused)
+                    {
+                        log::info!(
+                            "a request to run workflow {} was refused: {refusal:?}",
+                            workflow.id
+                        );
+                    }
+                }
+                RunRequest::Stop { .. } => {
+                    self.stop(&mut *host, workflow.id, InterruptReason::Stopped);
+                }
+            }
+            self.store.remove_request(&path);
+        }
+    }
+
+    /// Mark the runs whose worktree the workspace no longer has.
+    fn note_gone_worktrees(&mut self, host: &mut dyn Host, workflows: &[Workflow]) {
+        for workflow in workflows {
+            if host.project(workflow.project_id).is_none() {
+                continue;
+            }
+            self.with_file(workflow.id, |store, file| {
+                let mut changed = false;
+                for record in &mut file.history {
+                    let Some(worktree) = &record.worktree else {
+                        continue;
+                    };
+                    if !record.worktree_gone && !host.worktree_exists(worktree.id) {
+                        record.worktree_gone = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    save(store, file);
+                }
+            });
+        }
+    }
+
+    /// Arm or disarm one workflow of this workspace, and fire it if it is due.
+    fn schedule(
+        &mut self,
+        host: &mut dyn Host,
+        workflows: &[Workflow],
+        workflow: &Workflow,
+        now: Now,
+    ) {
+        let id = workflow.id;
+        let clock = now.clock;
+        // Switching on arms the schedule from this moment, and switching off
+        // forgets it, so slots missed while it was off never fire.
+        self.with_file(id, |store, file| {
+            if workflow.enabled && file.armed_at.is_none() {
+                file.arm(clock.now);
+                save(store, file);
+            } else if !workflow.enabled && file.armed_at.is_some() {
+                file.armed_at = None;
+                save(store, file);
+            }
+        });
+        let file = self.run_file(id).clone();
+        let upstream = workflow
+            .after
+            .as_ref()
+            .map(|after| self.run_file(after.workflow_id).clone());
+        let gates = Gates {
+            paused: self.paused,
+            running: self.active.contains_key(&id) || self.heads.contains_key(&id),
+            project_busy: project_busy(&self.active, workflow),
+        };
+        match scheduled_decision(workflow, &file, upstream.as_ref(), clock, gates) {
+            FireDecision::Idle => {}
+            FireDecision::Skip { reason, chain_run } => {
+                self.with_file(id, |store, file| {
+                    file.note_skip(clock, reason, chain_run);
+                    save(store, file);
+                });
+            }
+            FireDecision::Fire { trigger, chain_run } => {
+                // The slot is used whatever happens next.
+                self.with_file(id, |store, file| {
+                    file.note_fire(clock, chain_run);
+                    save(store, file);
+                });
+                self.fire(host, workflows, workflow, trigger);
+            }
+        }
+    }
+
+    /// Start a due run, or ask for the project's HEAD first when the workflow
+    /// only runs when the project has changed. A workflow that cannot run is left
+    /// for its card to explain.
+    fn fire(
+        &mut self,
+        host: &mut dyn Host,
+        workflows: &[Workflow],
+        workflow: &Workflow,
+        trigger: RunTrigger,
+    ) {
+        let Some(project) = host.project(workflow.project_id) else {
+            return;
+        };
+        if !project.local {
+            log::info!("workflow {} is due but its project is remote", workflow.id);
+            return;
+        }
+        let problems = workflow.validate(&host.presets(), workflows);
+        if !problems.is_empty() {
+            log::info!(
+                "workflow {} is due but cannot run: {problems:?}",
+                workflow.id
+            );
+            return;
+        }
+        if workflow.only_when_changed {
+            let token = Uuid::new_v4();
+            self.heads.insert(
+                workflow.id,
+                PendingHead {
+                    token,
+                    trigger,
+                    asked_at: host.now().clock.now,
+                },
+            );
+            host.check_head(workflow.id, token, project.root);
+        } else {
+            self.start_due(host, workflows, workflow, trigger);
+        }
+    }
+
+    /// Run `work` on a workflow's run. The run is out of the map while it works
+    /// and goes back only if it is still in flight afterwards.
+    fn drive(
+        &mut self,
+        host: &mut dyn Host,
+        workflow: Uuid,
+        work: impl FnOnce(&mut ActiveRun, &mut Io<'_>),
+    ) {
+        let Engine {
+            store,
+            files,
+            active,
+            ..
+        } = self;
+        let store: &WorkflowStore = store;
+        let Some(mut run) = active.remove(&workflow) else {
+            return;
+        };
+        let file = files
+            .entry(workflow)
+            .or_insert_with(|| store.load_runs(workflow));
+        work(&mut run, &mut Io { host, store, file });
+        if !run.finished {
+            active.insert(workflow, run);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+    use std::path::PathBuf;
+
+    use muxel_core::workflow::run::{Attention, FailReason, MAX_KEPT_WORKTREES, SkipRecord};
+    use muxel_core::workflow::{
+        ChainTrigger, ChainWhen, DayMask, OnPass, PresetProblem, ReviewStep, StepRef, TimeOfDay,
+        Trigger, WorkflowSchedule,
+    };
+
+    use super::*;
+
+    /// The fake clock starts here, in unix seconds and in milliseconds.
+    const T0: u64 = 1_700_000_000;
+    const T0_MS: i64 = 1_700_000_000_000;
+    /// A day, counted from the Unix epoch, that is a Monday.
+    const MONDAY: u64 = 19_996;
+    const PROJECT: Uuid = Uuid::from_u128(0xA);
+    const TASK: Uuid = Uuid::from_u128(0x7A5C);
+    const PROMPT: &str = "Fix the flaky test in tests/net.rs.";
+    const REVIEW_PROMPT: &str = "Review the changes for bugs.";
+    const BASE: &str = "0123abc";
+    const BRANCH: &str = "workflow/nightly";
+    const PASS: &str = "VERDICT: PASS\nNo problems found.\n";
+    const CHANGES: &str = "VERDICT: CHANGES\nsrc/net.rs:10 leaks the socket.\n";
+
+    fn root() -> PathBuf {
+        PathBuf::from("/projects/app")
+    }
+
+    /// The pane the `n`th successful spawn gets, counting from 1.
+    fn pane(n: u128) -> Uuid {
+        Uuid::from_u128(0x1000 + n)
+    }
+
+    fn now_at(ms: i64) -> Now {
+        let secs = (ms / 1_000) as u64;
+        Now {
+            clock: LocalClock {
+                now: secs,
+                tod: (secs % 86_400) as u32,
+                weekday: ((secs / 86_400 + 3) % 7) as u8,
+            },
+            ms,
+        }
+    }
+
+    fn worktree() -> RunWorktree {
+        RunWorktree {
+            id: Uuid::from_u128(0x77),
+            path: PathBuf::from("/worktrees/nightly"),
+            branch: BRANCH.to_string(),
+        }
+    }
+
+    fn workspace(with_worktree: bool) -> RunWorkspace {
+        RunWorkspace {
+            dir: if with_worktree {
+                worktree().path
+            } else {
+                root()
+            },
+            base_sha: BASE.to_string(),
+            worktree: with_worktree.then(worktree),
+        }
+    }
+
+    // --- samples of a pane ---
+
+    fn present(pane: Uuid) -> PaneFact {
+        PaneFact::Present {
+            launch: pane,
+            binding: 1,
+        }
+    }
+
+    /// The agent is working on the prompt submitted at `at_ms`.
+    fn working(pane: Uuid, at_ms: i64) -> PaneSample {
+        PaneSample {
+            pane: present(pane),
+            delivery: DeliveryFact::Submitted { at_ms },
+            state: Some(AgentState::Working),
+            work_started_at: Some(at_ms),
+            completed_at: None,
+            blocked_at: None,
+        }
+    }
+
+    /// The agent asked a question after the prompt submitted at `at_ms`.
+    fn asking(pane: Uuid, at_ms: i64) -> PaneSample {
+        PaneSample {
+            state: Some(AgentState::Blocked),
+            blocked_at: Some(at_ms + 10),
+            ..working(pane, at_ms)
+        }
+    }
+
+    /// The agent is idle, with its last sign of work at `evidence_ms`.
+    fn quiet(pane: Uuid, at_ms: i64, evidence_ms: i64) -> PaneSample {
+        PaneSample {
+            state: Some(AgentState::Idle),
+            work_started_at: Some(evidence_ms),
+            completed_at: Some(evidence_ms),
+            ..working(pane, at_ms)
+        }
+    }
+
+    // --- the fake host ---
+
+    /// Every call the engine makes that does something, in order.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Call {
+        Prepare(Ticket, PrepareJob),
+        CheckChanges(Ticket, PathBuf, String),
+        ReadVerdict(Ticket, VerdictJob),
+        SendFix(Ticket, Uuid, String),
+        Publish(Ticket, PublishStage, PublishJob),
+        Spawn(Box<StepSpawn>),
+        ClosePane(Uuid),
+        ReleaseWorktree(RunWorktree),
+        DiscardWorktree(RunWorktree),
+        CreateTask(Uuid, String, String),
+        CheckHead(Uuid, Uuid, PathBuf),
+        Notify(Notice),
+    }
+
+    struct FakeHost {
+        now_ms: i64,
+        projects: HashMap<Uuid, ProjectFacts>,
+        presets: Vec<AgentPreset>,
+        /// Results for the next spawns. With none left a spawn succeeds, with the
+        /// next pane in `pane(1)`, `pane(2)`, ….
+        spawns: VecDeque<Result<Uuid, String>>,
+        spawned: u128,
+        samples: HashMap<Uuid, PaneSample>,
+        task: Option<Uuid>,
+        /// The worktrees the workspace still has.
+        worktrees: HashSet<Uuid>,
+        calls: Vec<Call>,
+        /// The panes sampled, in order. Looking at a pane changes nothing, so
+        /// these are not in `calls`.
+        sampled: RefCell<Vec<Uuid>>,
+    }
+
+    impl FakeHost {
+        fn new() -> Self {
+            Self {
+                now_ms: T0_MS,
+                projects: HashMap::new(),
+                presets: Vec::new(),
+                spawns: VecDeque::new(),
+                spawned: 0,
+                samples: HashMap::new(),
+                task: Some(TASK),
+                worktrees: HashSet::new(),
+                calls: Vec::new(),
+                sampled: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn advance(&mut self, ms: i64) {
+            self.now_ms += ms;
+        }
+
+        /// Set the clock to `hour:minute`, `day` days after a Monday. The fake
+        /// local time is UTC.
+        fn set_time(&mut self, day: u64, hour: u32, minute: u32) {
+            let secs = (MONDAY + day) * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60;
+            self.now_ms = secs as i64 * 1_000;
+        }
+
+        fn notices(&self) -> Vec<Notice> {
+            self.calls
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Notify(notice) => Some(notice.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn spawns_made(&self) -> Vec<&StepSpawn> {
+            self.calls
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Spawn(spawn) => Some(&**spawn),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn closed(&self) -> bool {
+            self.calls
+                .iter()
+                .any(|call| matches!(call, Call::ClosePane(_)))
+        }
+    }
+
+    impl Host for FakeHost {
+        fn now(&self) -> Now {
+            now_at(self.now_ms)
+        }
+
+        fn project(&self, id: Uuid) -> Option<ProjectFacts> {
+            self.projects.get(&id).cloned()
+        }
+
+        fn presets(&self) -> Vec<AgentPreset> {
+            self.presets.clone()
+        }
+
+        fn worktree_exists(&self, id: Uuid) -> bool {
+            self.worktrees.contains(&id)
+        }
+
+        fn check_head(&mut self, workflow: Uuid, token: Uuid, dir: PathBuf) {
+            self.calls.push(Call::CheckHead(workflow, token, dir));
+        }
+
+        fn prepare(&mut self, ticket: Ticket, job: PrepareJob) {
+            self.calls.push(Call::Prepare(ticket, job));
+        }
+
+        fn check_changes(&mut self, ticket: Ticket, dir: PathBuf, base_sha: String) {
+            self.calls.push(Call::CheckChanges(ticket, dir, base_sha));
+        }
+
+        fn read_verdict(&mut self, ticket: Ticket, job: VerdictJob) {
+            self.calls.push(Call::ReadVerdict(ticket, job));
+        }
+
+        fn send_fix(&mut self, ticket: Ticket, pane: Uuid, text: String) {
+            self.calls.push(Call::SendFix(ticket, pane, text));
+        }
+
+        fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob) {
+            self.calls.push(Call::Publish(ticket, stage, job));
+        }
+
+        fn spawn_step(&mut self, spawn: StepSpawn) -> Result<Uuid, String> {
+            self.calls.push(Call::Spawn(Box::new(spawn)));
+            match self.spawns.pop_front() {
+                Some(result) => result,
+                None => {
+                    self.spawned += 1;
+                    Ok(pane(self.spawned))
+                }
+            }
+        }
+
+        fn sample(&self, pane: Uuid) -> PaneSample {
+            self.sampled.borrow_mut().push(pane);
+            self.samples.get(&pane).copied().unwrap_or(PaneSample {
+                pane: PaneFact::Gone,
+                delivery: DeliveryFact::Pending,
+                state: None,
+                work_started_at: None,
+                completed_at: None,
+                blocked_at: None,
+            })
+        }
+
+        fn close_pane(&mut self, pane: Uuid) {
+            self.calls.push(Call::ClosePane(pane));
+        }
+
+        fn release_worktree(&mut self, worktree: &RunWorktree) {
+            self.calls.push(Call::ReleaseWorktree(worktree.clone()));
+        }
+
+        fn discard_worktree(&mut self, worktree: &RunWorktree) {
+            self.calls.push(Call::DiscardWorktree(worktree.clone()));
+        }
+
+        fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid> {
+            self.calls.push(Call::CreateTask(project, title, body));
+            self.task
+        }
+
+        fn notify(&mut self, notice: Notice) {
+            self.calls.push(Call::Notify(notice));
+        }
+    }
+
+    // --- the rig ---
+
+    /// A folder under the system's temp dir, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("muxel-workflow-engine-{}", Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ticket_of(engine: &Engine, workflow: Uuid) -> Ticket {
+        Ticket {
+            workflow,
+            run: engine
+                .active(workflow)
+                .expect("a run is in flight")
+                .run_id(),
+        }
+    }
+
+    /// Sample the pane once a second, as an idle agent that has worked on its
+    /// prompt, until the run stops watching it.
+    fn settle(engine: &mut Engine, host: &mut FakeHost, workflow: Uuid, pane: Uuid) {
+        let at_ms = host.now_ms;
+        host.samples.insert(pane, quiet(pane, at_ms, at_ms + 1));
+        for _ in 0..10 {
+            host.advance(1_000);
+            engine.observe(&mut *host);
+            if engine
+                .active(workflow)
+                .is_none_or(|run| run.watched_pane() != Some(pane))
+            {
+                return;
+            }
+        }
+        panic!("the pane never settled");
+    }
+
+    /// One workflow on one project, an engine over a fresh store, and a fake host.
+    /// `others` are the other saved workflows.
+    struct Rig {
+        dir: TempDir,
+        engine: Engine,
+        host: FakeHost,
+        workflow: Workflow,
+        others: Vec<Workflow>,
+        claude: AgentPreset,
+        codex: AgentPreset,
+    }
+
+    impl Rig {
+        /// A workflow "Nightly" whose author is Claude and whose `reviews` review
+        /// steps are Codex.
+        fn new(reviews: usize) -> Self {
+            let dir = TempDir::new();
+            let claude = AgentPreset::claude();
+            let codex = AgentPreset::codex();
+            let mut workflow = Workflow::new("Nightly", PROJECT);
+            workflow.prompt = PROMPT.to_string();
+            workflow.author = StepAgent {
+                preset_id: Some(claude.id),
+                auto_mode_presses: 2,
+                ..StepAgent::default()
+            };
+            workflow.reviews = (0..reviews)
+                .map(|index| ReviewStep {
+                    id: Uuid::from_u128(0x500 + index as u128),
+                    name: if index == 0 {
+                        "Security".to_string()
+                    } else {
+                        format!("Review {}", index + 1)
+                    },
+                    agent: StepAgent {
+                        preset_id: Some(codex.id),
+                        ..StepAgent::default()
+                    },
+                    prompt: REVIEW_PROMPT.to_string(),
+                })
+                .collect();
+            let mut host = FakeHost::new();
+            host.presets = vec![claude.clone(), codex.clone()];
+            host.projects.insert(
+                PROJECT,
+                ProjectFacts {
+                    root: root(),
+                    local: true,
+                },
+            );
+            Self {
+                engine: Engine::new(WorkflowStore::at(dir.0.clone())),
+                dir,
+                host,
+                workflow,
+                others: Vec::new(),
+                claude,
+                codex,
+            }
+        }
+
+        /// Every saved workflow: the main one, then the others.
+        fn all(&self) -> Vec<Workflow> {
+            std::iter::once(self.workflow.clone())
+                .chain(self.others.iter().cloned())
+                .collect()
+        }
+
+        /// Save another workflow: a copy of the main one with a name of its own.
+        /// Change it through [`Rig::other`].
+        fn add_workflow(&mut self, name: &str) -> Uuid {
+            let mut workflow = self.workflow.clone();
+            workflow.id = Uuid::from_u128(0xB00 + self.others.len() as u128);
+            workflow.name = name.to_string();
+            let id = workflow.id;
+            self.others.push(workflow);
+            id
+        }
+
+        fn other(&mut self, id: Uuid) -> &mut Workflow {
+            self.others
+                .iter_mut()
+                .find(|workflow| workflow.id == id)
+                .expect("a saved workflow")
+        }
+
+        fn tick(&mut self) {
+            let all = self.all();
+            self.engine.tick(&mut self.host, &all);
+        }
+
+        fn recover(&mut self) {
+            let all = self.all();
+            self.engine.recover(&mut self.host, &all);
+        }
+
+        /// Another window's handle on the same files.
+        fn second_store(&self) -> WorkflowStore {
+            WorkflowStore::at(self.dir.0.clone())
+        }
+
+        /// Change a workflow's run file as another window would.
+        fn edit_file(&self, id: Uuid, edit: impl FnOnce(&mut WorkflowRunFile)) {
+            let store = self.second_store();
+            let mut file = store.load_runs(id);
+            edit(&mut file);
+            store.save_runs(&file).expect("saved");
+        }
+
+        /// The unix second on the fake clock.
+        fn now_secs(&self) -> u64 {
+            self.host.now().clock.now
+        }
+
+        /// How many runs of `workflow` were asked to prepare.
+        fn prepares(&self, workflow: Uuid) -> usize {
+            self.host
+                .calls
+                .iter()
+                .filter(
+                    |call| matches!(call, Call::Prepare(ticket, _) if ticket.workflow == workflow),
+                )
+                .count()
+        }
+
+        /// The token of the first head check the host was asked for.
+        fn head_token(&self) -> Uuid {
+            self.host
+                .calls
+                .iter()
+                .find_map(|call| match call {
+                    Call::CheckHead(_, token, _) => Some(*token),
+                    _ => None,
+                })
+                .expect("a head check")
+        }
+
+        /// Answer the head check of `workflow`.
+        fn head_checked(&mut self, workflow: Uuid, token: Uuid, head: Result<&str, &str>) {
+            let all = self.all();
+            self.engine.head_checked(
+                &mut self.host,
+                &all,
+                workflow,
+                token,
+                head.map(str::to_string).map_err(str::to_string),
+            );
+        }
+
+        fn id(&self) -> Uuid {
+            self.workflow.id
+        }
+
+        fn try_start(&mut self, trigger: RunTrigger, paused: bool) -> Result<Uuid, StartRefusal> {
+            let all = self.all();
+            self.engine
+                .start(&mut self.host, &self.workflow, &all, trigger, paused)
+        }
+
+        fn start(&mut self) -> Uuid {
+            self.try_start(RunTrigger::Manual, false)
+                .expect("the run starts")
+        }
+
+        fn ticket(&self) -> Ticket {
+            ticket_of(&self.engine, self.id())
+        }
+
+        fn run(&self) -> &ActiveRun {
+            self.engine.active(self.id()).expect("a run is in flight")
+        }
+
+        fn deliver(&mut self, delivery: Delivery) {
+            let ticket = self.ticket();
+            self.engine.deliver(&mut self.host, ticket, delivery);
+        }
+
+        fn prepared(&mut self) {
+            let with_worktree = self.workflow.isolation == Isolation::Worktree;
+            self.deliver(Delivery::Prepared(Ok(workspace(with_worktree))));
+        }
+
+        fn changes_found(&mut self) {
+            self.deliver(Delivery::Changes(Ok(ChangeSummary {
+                commits: 1,
+                dirty: 2,
+                files: 3,
+            })));
+        }
+
+        fn verdict(&mut self, verdict: Verdict, report: &str) {
+            self.deliver(Delivery::Verdict {
+                verdict,
+                report: report.to_string(),
+            });
+        }
+
+        fn observe(&mut self) {
+            self.engine.observe(&mut self.host);
+        }
+
+        /// Sample the pane once a second until the run stops watching it.
+        fn settle(&mut self, pane: Uuid) {
+            let id = self.id();
+            settle(&mut self.engine, &mut self.host, id, pane);
+        }
+
+        fn stop(&mut self) -> bool {
+            let id = self.id();
+            self.engine
+                .stop(&mut self.host, id, InterruptReason::Stopped)
+        }
+
+        /// Start, prepare in a worktree, settle the author (`pane(1)`) and find
+        /// changes: the first reviewer (`pane(2)`) is running.
+        fn reach_review(&mut self) -> Uuid {
+            let run = self.start();
+            self.prepared();
+            self.settle(pane(1));
+            self.changes_found();
+            run
+        }
+
+        /// The workflow's run file as another process would read it.
+        fn stored(&self) -> WorkflowRunFile {
+            self.stored_of(self.id())
+        }
+
+        fn stored_of(&self, id: Uuid) -> WorkflowRunFile {
+            self.second_store().load_runs(id)
+        }
+
+        /// The newest finished run in the stored file.
+        fn record(&self) -> RunRecord {
+            self.stored()
+                .history
+                .last()
+                .cloned()
+                .expect("a finished run")
+        }
+
+        fn finished(&self, outcome: RunOutcome, summary: &str, pane: Option<Uuid>) -> Call {
+            Call::Notify(Notice::Finished {
+                workflow: self.id(),
+                name: "Nightly".to_string(),
+                outcome,
+                summary: summary.to_string(),
+                pr_url: None,
+                publish_failed: false,
+                pane,
+            })
+        }
+    }
+
+    /// A run record with every field at its default.
+    fn blank_record(id: Uuid) -> RunRecord {
+        let mut record: RunRecord = serde_json::from_str("{}").expect("an empty record");
+        record.id = id;
+        record
+    }
+
+    /// Nothing happened: no host call, no run, nothing saved.
+    fn assert_untouched(rig: &mut Rig) {
+        let id = rig.id();
+        assert!(rig.host.calls.is_empty(), "{:?}", rig.host.calls);
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.engine.run_file(id).last_fired, None);
+        assert_eq!(rig.stored(), WorkflowRunFile::new(id));
+    }
+
+    // --- start refusals ---
+
+    #[test]
+    fn a_project_that_is_not_open_is_refused() {
+        let mut rig = Rig::new(1);
+        rig.host.projects.clear();
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::ProjectNotOpen)
+        );
+        assert_untouched(&mut rig);
+    }
+
+    #[test]
+    fn a_remote_project_is_refused() {
+        let mut rig = Rig::new(1);
+        rig.host.projects.insert(
+            PROJECT,
+            ProjectFacts {
+                root: root(),
+                local: false,
+            },
+        );
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::RemoteProject)
+        );
+        assert_untouched(&mut rig);
+    }
+
+    #[test]
+    fn every_validation_problem_comes_back() {
+        let mut rig = Rig::new(1);
+        rig.workflow.prompt = "  ".to_string();
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::CannotRun(vec![WorkflowProblem::NoPrompt]))
+        );
+        assert_untouched(&mut rig);
+
+        // The review's preset is not on this computer.
+        let codex = rig.codex.id;
+        rig.host.presets.retain(|preset| preset.id != codex);
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::CannotRun(vec![
+                WorkflowProblem::NoPrompt,
+                WorkflowProblem::Preset {
+                    step: StepRef::Review(0),
+                    problem: PresetProblem::Missing,
+                },
+            ]))
+        );
+        rig.workflow.prompt = PROMPT.to_string();
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::CannotRun(vec![WorkflowProblem::Preset {
+                step: StepRef::Review(0),
+                problem: PresetProblem::Missing,
+            }]))
+        );
+        assert_untouched(&mut rig);
+    }
+
+    #[test]
+    fn a_workflow_already_running_is_refused() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        let calls = rig.host.calls.len();
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::Skip(SkipReason::Running))
+        );
+        assert_eq!(rig.host.calls.len(), calls);
+        let id = rig.id();
+        assert_eq!(
+            rig.engine.run_file(id).day.as_ref().map(|d| d.runs),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn an_in_place_run_waits_for_a_busy_project() {
+        let mut rig = Rig::new(1);
+        rig.workflow.isolation = Isolation::InPlace;
+        rig.start();
+        let mut other = rig.workflow.clone();
+        other.id = Uuid::from_u128(0xB0);
+        other.name = "Docs".to_string();
+        let all = [rig.workflow.clone(), other.clone()];
+
+        assert_eq!(
+            rig.engine
+                .start(&mut rig.host, &other, &all, RunTrigger::Manual, false),
+            Err(StartRefusal::Skip(SkipReason::Busy))
+        );
+        assert!(!rig.engine.is_running(other.id));
+
+        // A run in a worktree of its own, or on another project, is not held up.
+        let mut worktree_run = other.clone();
+        worktree_run.isolation = Isolation::Worktree;
+        assert!(
+            rig.engine
+                .start(
+                    &mut rig.host,
+                    &worktree_run,
+                    &all,
+                    RunTrigger::Manual,
+                    false
+                )
+                .is_ok()
+        );
+        let mut elsewhere = other;
+        elsewhere.id = Uuid::from_u128(0xB1);
+        elsewhere.project_id = Uuid::from_u128(0xC);
+        rig.host.projects.insert(
+            elsewhere.project_id,
+            ProjectFacts {
+                root: PathBuf::from("/projects/other"),
+                local: true,
+            },
+        );
+        assert!(
+            rig.engine
+                .start(&mut rig.host, &elsewhere, &all, RunTrigger::Manual, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_full_backlog_is_refused() {
+        let mut rig = Rig::new(1);
+        let mut file = WorkflowRunFile::new(rig.id());
+        for n in 0..MAX_KEPT_WORKTREES {
+            let mut record = blank_record(Uuid::from_u128(n as u128 + 1));
+            record.worktree = Some(worktree());
+            file.push_record(record);
+        }
+        rig.engine.store().save_runs(&file).expect("saved");
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::Skip(SkipReason::Backlog))
+        );
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.is_running(rig.id()));
+    }
+
+    #[test]
+    fn a_manual_start_ignores_the_pause_and_a_control_start_does_not() {
+        let mut rig = Rig::new(1);
+        assert_eq!(
+            rig.try_start(RunTrigger::Control, true),
+            Err(StartRefusal::Skip(SkipReason::Paused))
+        );
+        assert_untouched(&mut rig);
+        assert!(rig.try_start(RunTrigger::Manual, true).is_ok());
+
+        // The scheduler's own checks come first; the engine passes these on.
+        for trigger in [RunTrigger::Schedule, RunTrigger::Chain] {
+            assert!(Rig::new(1).try_start(trigger, true).is_ok(), "{trigger:?}");
+        }
+    }
+
+    #[test]
+    fn a_manual_start_ignores_the_daily_limit_and_a_control_start_does_not() {
+        let at_the_limit = || {
+            let mut rig = Rig::new(1);
+            rig.workflow.max_runs_per_day = 1;
+            let mut file = WorkflowRunFile::new(rig.id());
+            file.note_run(rig.host.now().clock, None);
+            rig.engine.store().save_runs(&file).expect("saved");
+            rig
+        };
+        let mut rig = at_the_limit();
+        assert_eq!(
+            rig.try_start(RunTrigger::Control, false),
+            Err(StartRefusal::Skip(SkipReason::DailyLimit))
+        );
+        assert!(rig.host.calls.is_empty());
+
+        let mut rig = at_the_limit();
+        assert!(rig.try_start(RunTrigger::Manual, false).is_ok());
+        let clock = rig.host.now().clock;
+        let id = rig.id();
+        assert_eq!(rig.engine.run_file(id).runs_today(clock), 2);
+    }
+
+    #[test]
+    fn starting_records_the_fire_and_the_run() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        let file = rig.stored();
+        assert_eq!(file.last_fired, Some(T0));
+        assert_eq!(file.runs_today(rig.host.now().clock), 1);
+        assert_eq!(file.last_skip, None);
+        assert_eq!(file.in_flight.map(|snapshot| snapshot.run_id), Some(run));
+        assert!(rig.engine.is_running(rig.id()));
+        assert_eq!(rig.run().run_id(), run);
+        assert_eq!(rig.run().trigger(), RunTrigger::Manual);
+        assert_eq!(rig.run().started_at(), T0);
+        assert_eq!(rig.run().phase(), Phase::Preparing);
+    }
+
+    // --- whole runs ---
+
+    #[test]
+    fn a_full_pass_with_one_review_step() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        let ticket = Ticket {
+            workflow: rig.id(),
+            run,
+        };
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+
+        let wt = worktree();
+        let review_prompt = prompts::review_prompt(
+            REVIEW_PROMPT,
+            &ReviewContext {
+                task: PROMPT,
+                base_sha: Some(BASE),
+                report_path: &prompts::report_rel_path(run, 0, 1),
+                attempt: 1,
+            },
+        );
+        assert_eq!(
+            rig.host.calls,
+            vec![
+                Call::Prepare(
+                    ticket,
+                    PrepareJob {
+                        project: PROJECT,
+                        root: root(),
+                        isolation: Isolation::Worktree,
+                        run,
+                        name: "Nightly".to_string(),
+                    }
+                ),
+                Call::Spawn(Box::new(StepSpawn {
+                    ticket,
+                    kind: StepKind::Author,
+                    project: PROJECT,
+                    preset: rig.claude.clone(),
+                    pane_name: "Nightly".to_string(),
+                    prompt: PROMPT.to_string(),
+                    auto_mode_presses: 2,
+                    dir: wt.path.clone(),
+                    worktree: Some(wt.clone()),
+                    beside: None,
+                })),
+                Call::CheckChanges(ticket, wt.path.clone(), BASE.to_string()),
+                Call::Spawn(Box::new(StepSpawn {
+                    ticket,
+                    kind: StepKind::Review {
+                        step: 0,
+                        attempt: 1
+                    },
+                    project: PROJECT,
+                    preset: rig.codex.clone(),
+                    pane_name: "Nightly: Security".to_string(),
+                    prompt: review_prompt,
+                    auto_mode_presses: 0,
+                    dir: wt.path.clone(),
+                    worktree: Some(wt.clone()),
+                    beside: Some(pane(1)),
+                })),
+                Call::ReadVerdict(
+                    ticket,
+                    VerdictJob {
+                        dir: wt.path.clone(),
+                        rel_path: prompts::report_rel_path(run, 0, 1),
+                        pane: pane(2),
+                    }
+                ),
+                Call::ClosePane(pane(2)),
+                Call::ReleaseWorktree(wt.clone()),
+                Call::ClosePane(pane(1)),
+                rig.finished(RunOutcome::Passed, "No problems found.", None),
+            ]
+        );
+
+        // The prompts, as the agents see them.
+        let spawns = rig.host.spawns_made();
+        assert_eq!(spawns[0].prompt, PROMPT);
+        assert!(spawns[1].prompt.starts_with(REVIEW_PROMPT));
+        assert!(
+            spawns[1]
+                .prompt
+                .contains(&prompts::report_rel_path(run, 0, 1))
+        );
+        assert!(spawns[1].prompt.contains(BASE));
+        assert!(spawns[1].prompt.contains(PROMPT));
+
+        assert!(!rig.engine.is_running(rig.id()));
+        assert_eq!(
+            rig.record(),
+            RunRecord {
+                id: run,
+                trigger: RunTrigger::Manual,
+                started_at: T0,
+                finished_at: T0 + 12,
+                outcome: RunOutcome::Passed,
+                base_sha: Some(BASE.to_string()),
+                worktree: Some(wt),
+                worktree_gone: false,
+                commits: Some(1),
+                files_changed: Some(3),
+                fix_rounds: 0,
+                steps: vec![
+                    StepRecord {
+                        kind: StepKind::Author,
+                        preset_name: "Claude".to_string(),
+                        model: None,
+                        started_at: T0,
+                        finished_at: Some(T0 + 6),
+                        end: Some(TurnEnd::Settled),
+                        verdict: None,
+                    },
+                    StepRecord {
+                        kind: StepKind::Review {
+                            step: 0,
+                            attempt: 1
+                        },
+                        preset_name: "Codex".to_string(),
+                        model: None,
+                        started_at: T0 + 6,
+                        finished_at: Some(T0 + 12),
+                        end: Some(TurnEnd::Settled),
+                        verdict: Some(Verdict::Pass),
+                    },
+                ],
+                summary: "No problems found.".to_string(),
+                detail: None,
+                pr_url: None,
+                publish_error: None,
+                task_id: None,
+            }
+        );
+        let stored = rig.stored();
+        assert_eq!(stored.in_flight, None);
+        assert_eq!(stored.history.len(), 1);
+        assert_eq!(
+            rig.engine.store().load_report(run, 0, 1).as_deref(),
+            Some(PASS)
+        );
+    }
+
+    #[test]
+    fn the_model_override_reaches_the_spawn() {
+        let mut rig = Rig::new(1);
+        rig.workflow.author.model = Some("opus".to_string());
+        rig.workflow.author.effort = Some("high".to_string());
+        rig.workflow.reviews[0].agent.model = Some("gpt-5".to_string());
+        rig.reach_review();
+
+        let spawns = rig.host.spawns_made();
+        assert_eq!(
+            spawns[0].preset,
+            rig.claude
+                .with_launch_overrides(Some("opus"), Some("high"))
+                .unwrap()
+        );
+        assert_eq!(spawns[0].preset.model.as_deref(), Some("opus"));
+        assert_eq!(spawns[0].preset.effort.as_deref(), Some("high"));
+        assert_eq!(
+            spawns[1].preset,
+            rig.codex
+                .with_launch_overrides(Some("gpt-5"), None)
+                .unwrap()
+        );
+        let steps = rig.run().steps();
+        assert_eq!(steps[0].model.as_deref(), Some("opus"));
+        assert_eq!(steps[1].model.as_deref(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn a_preset_deleted_before_the_reviewer_spawns_fails_the_spawn() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        let codex = rig.codex.id;
+        rig.host.presets.retain(|preset| preset.id != codex);
+        rig.changes_found();
+
+        // No pane was started, and the run says why: in its record and, having
+        // no review to summarise, in its notice.
+        assert_eq!(rig.host.spawns_made().len(), 1);
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        let detail = record.detail.expect("a detail");
+        assert!(detail.contains("review step 1"), "{detail}");
+        assert_eq!(
+            rig.host.notices(),
+            vec![Notice::Finished {
+                workflow: rig.id(),
+                name: "Nightly".to_string(),
+                outcome: RunOutcome::Failed(FailReason::Spawn(StepKind::Review {
+                    step: 0,
+                    attempt: 1
+                })),
+                summary: detail,
+                pr_url: None,
+                publish_failed: false,
+                pane: Some(pane(1)),
+            }]
+        );
+        assert!(!rig.host.closed());
+    }
+
+    #[test]
+    fn no_changes_discards_the_worktree() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+            commits: 0,
+            dirty: 0,
+            files: 0,
+        })));
+
+        assert_eq!(
+            rig.host.calls[3..].to_vec(),
+            vec![Call::DiscardWorktree(worktree())]
+        );
+        assert!(rig.host.notices().is_empty());
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(record.outcome, RunOutcome::NoChanges);
+        assert!(record.worktree_gone);
+        assert_eq!(record.worktree, Some(worktree()));
+        assert_eq!(record.commits, Some(0));
+        assert_eq!(record.files_changed, Some(0));
+        assert_eq!(record.steps.len(), 1);
+        assert!(!rig.engine.is_running(rig.id()));
+    }
+
+    #[test]
+    fn changes_with_no_review_steps_are_unreviewed() {
+        let mut rig = Rig::new(0);
+        rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.changes_found();
+
+        assert_eq!(
+            rig.host.calls[3..].to_vec(),
+            vec![
+                Call::ReleaseWorktree(worktree()),
+                Call::ClosePane(pane(1)),
+                rig.finished(RunOutcome::Unreviewed, "", None),
+            ]
+        );
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Unreviewed);
+        assert_eq!(record.summary, "");
+        assert_eq!(record.steps.len(), 1);
+        assert!(!record.worktree_gone);
+    }
+
+    #[test]
+    fn changes_requested_then_a_fix_then_a_pass() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 2;
+        let run = rig.reach_review();
+        let ticket = Ticket {
+            workflow: rig.id(),
+            run,
+        };
+        let author = pane(1);
+        rig.settle(pane(2));
+
+        // The author is told to read the first review's report.
+        let before = rig.host.calls.len();
+        rig.verdict(Verdict::Changes, CHANGES);
+        let fix = prompts::fix_prompt(&prompts::report_rel_path(run, 0, 1), 1, 2);
+        assert!(fix.contains("review-1-1.md"));
+        assert_eq!(
+            rig.host.calls[before..].to_vec(),
+            vec![Call::SendFix(ticket, author, fix)]
+        );
+        assert_eq!(rig.run().phase(), Phase::Fixing { step: 0, round: 1 });
+        assert_eq!(rig.run().watched_pane(), None);
+
+        // Once it is sent the review's pane goes and the author's turn is watched.
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        assert_eq!(rig.host.calls.last(), Some(&Call::ClosePane(pane(2))));
+        assert_eq!(rig.run().watched_pane(), Some(author));
+
+        // The host still says the first prompt was submitted at T0, and the
+        // agent worked on it. That is not the fix.
+        rig.host
+            .samples
+            .insert(author, quiet(author, T0_MS, fix_at - 1));
+        for _ in 0..20 {
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        assert_eq!(rig.run().watched_pane(), Some(author));
+        assert_eq!(rig.run().phase(), Phase::Fixing { step: 0, round: 1 });
+
+        // Work after the instruction settles it, and the review runs again.
+        rig.settle(author);
+        assert_eq!(
+            rig.run().phase(),
+            Phase::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        let spawns = rig.host.spawns_made();
+        let second = spawns.last().expect("a second review");
+        assert_eq!(
+            second.kind,
+            StepKind::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        assert_eq!(second.beside, Some(author));
+        assert!(second.prompt.contains("review round 2"));
+        assert!(second.prompt.contains(&prompts::report_rel_path(run, 0, 2)));
+
+        rig.settle(pane(3));
+        rig.verdict(Verdict::Pass, "VERDICT: PASS\nFixed.\n");
+        assert_eq!(
+            rig.host.calls[rig.host.calls.len() - 4..].to_vec(),
+            vec![
+                Call::ClosePane(pane(3)),
+                Call::ReleaseWorktree(worktree()),
+                Call::ClosePane(author),
+                rig.finished(RunOutcome::Passed, "Fixed.", None),
+            ]
+        );
+
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Passed);
+        assert_eq!(record.fix_rounds, 1);
+        let kinds: Vec<StepKind> = record.steps.iter().map(|step| step.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                StepKind::Author,
+                StepKind::Review {
+                    step: 0,
+                    attempt: 1
+                },
+                StepKind::Fix { round: 1 },
+                StepKind::Review {
+                    step: 0,
+                    attempt: 2
+                },
+            ]
+        );
+        assert!(
+            record
+                .steps
+                .iter()
+                .all(|step| step.end == Some(TurnEnd::Settled))
+        );
+        assert_eq!(record.steps[1].verdict, Some(Verdict::Changes));
+        assert_eq!(record.steps[3].verdict, Some(Verdict::Pass));
+        assert_eq!(record.steps[2].preset_name, "Claude");
+        assert_eq!(record.steps[2].started_at, T0 + 12);
+        assert_eq!(record.steps[2].finished_at, Some(T0 + 12 + 20 + 6));
+        assert_eq!(record.summary, "Fixed.");
+        assert_eq!(
+            rig.engine.store().load_report(run, 0, 1).as_deref(),
+            Some(CHANGES)
+        );
+    }
+
+    #[test]
+    fn a_result_reported_twice_is_used_once() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.start();
+        rig.prepared();
+        // The workspace again, with another base: the run keeps the first.
+        rig.deliver(Delivery::Prepared(Ok(RunWorkspace {
+            base_sha: "ffff".to_string(),
+            ..workspace(true)
+        })));
+        assert_eq!(rig.host.spawns_made().len(), 1);
+        rig.settle(pane(1));
+        assert_eq!(
+            rig.host.calls.last(),
+            Some(&Call::CheckChanges(
+                rig.ticket(),
+                worktree().path,
+                BASE.to_string()
+            ))
+        );
+        rig.changes_found();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+
+        // The fix is reported as sent twice, ten seconds apart.
+        let first = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(first)));
+        let calls = rig.host.calls.len();
+        rig.host.advance(10_000);
+        let second = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(second)));
+        assert_eq!(rig.host.calls.len(), calls);
+
+        // Work between the two still counts: the second report was ignored.
+        rig.host
+            .samples
+            .insert(pane(1), quiet(pane(1), T0_MS, first + 1));
+        for _ in 0..6 {
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        assert_eq!(
+            rig.run().phase(),
+            Phase::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_that_keeps_its_panes_points_at_the_author() {
+        let mut rig = Rig::new(1);
+        rig.workflow.keep_panes = true;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+
+        assert!(!rig.host.closed());
+        assert_eq!(
+            rig.host.calls.last(),
+            Some(&rig.finished(RunOutcome::Passed, "No problems found.", Some(pane(1))))
+        );
+    }
+
+    #[test]
+    fn the_spent_fix_budget_files_a_task() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.workflow.task_on_changes = true;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        rig.settle(pane(1));
+        rig.settle(pane(3));
+        let second = "VERDICT: CHANGES\nsrc/net.rs:12 still leaks it.\n";
+        rig.verdict(Verdict::Changes, second);
+
+        let body = prompts::task_body(Some(BRANCH), second, 8_000);
+        assert!(body.contains("still leaks it"));
+        assert!(body.contains(BRANCH));
+        assert!(!body.contains("src/net.rs:10"));
+        assert_eq!(
+            rig.host.calls[rig.host.calls.len() - 5..].to_vec(),
+            vec![
+                Call::ReleaseWorktree(worktree()),
+                Call::ClosePane(pane(1)),
+                Call::ClosePane(pane(3)),
+                Call::CreateTask(
+                    PROJECT,
+                    "Nightly: review requested changes".to_string(),
+                    body
+                ),
+                rig.finished(
+                    RunOutcome::ChangesRequested,
+                    "src/net.rs:12 still leaks it.",
+                    None
+                ),
+            ]
+        );
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::ChangesRequested);
+        assert_eq!(record.task_id, Some(TASK));
+        assert_eq!(record.fix_rounds, 1);
+    }
+
+    #[test]
+    fn a_missing_verdict_needs_attention_and_closes_nothing() {
+        let mut rig = Rig::new(1);
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Missing, "I could not decide.");
+
+        assert!(!rig.host.closed());
+        assert_eq!(
+            rig.host.notices(),
+            vec![Notice::Finished {
+                workflow: rig.id(),
+                name: "Nightly".to_string(),
+                outcome: RunOutcome::NeedsAttention(Attention::VerdictMissing { step: 0 }),
+                summary: "I could not decide.".to_string(),
+                pr_url: None,
+                publish_failed: false,
+                pane: Some(pane(2)),
+            }]
+        );
+        let record = rig.record();
+        assert_eq!(
+            record.outcome,
+            RunOutcome::NeedsAttention(Attention::VerdictMissing { step: 0 })
+        );
+        assert_eq!(record.steps[1].verdict, Some(Verdict::Missing));
+    }
+
+    #[test]
+    fn a_fix_that_cannot_be_sent_needs_attention() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        rig.deliver(Delivery::FixSent(Err(DeliveryFailure::Busy)));
+
+        assert!(!rig.host.closed());
+        assert_eq!(
+            rig.host.notices(),
+            vec![Notice::Finished {
+                workflow: rig.id(),
+                name: "Nightly".to_string(),
+                outcome: RunOutcome::NeedsAttention(Attention::FixNotSent),
+                summary: "src/net.rs:10 leaks the socket.".to_string(),
+                pr_url: None,
+                publish_failed: false,
+                pane: Some(pane(2)),
+            }]
+        );
+        let record = rig.record();
+        assert_eq!(
+            record.outcome,
+            RunOutcome::NeedsAttention(Attention::FixNotSent)
+        );
+        assert!(record.detail.expect("a detail").contains("Busy"));
+        let fix = &record.steps[2];
+        assert_eq!(fix.kind, StepKind::Fix { round: 1 });
+        assert_eq!(fix.end, Some(TurnEnd::NotDelivered(DeliveryFailure::Busy)));
+        assert!(fix.finished_at.is_some());
+        assert_eq!(record.fix_rounds, 1);
+    }
+
+    #[test]
+    fn a_passed_run_is_committed_pushed_and_opened_as_a_draft() {
+        let mut rig = Rig::new(1);
+        rig.workflow.on_pass = OnPass::DraftPr;
+        let run = rig.reach_review();
+        let ticket = Ticket {
+            workflow: rig.id(),
+            run,
+        };
+        rig.settle(pane(2));
+        let before = rig.host.calls.len();
+        rig.verdict(Verdict::Pass, PASS);
+
+        let job = PublishJob {
+            dir: worktree().path,
+            branch: BRANCH.to_string(),
+            message: "Nightly: workflow run".to_string(),
+            title: "Nightly".to_string(),
+            body: prompts::pr_body(PROMPT, &["No problems found.".to_string()]),
+        };
+        assert_eq!(
+            rig.host.calls[before..].to_vec(),
+            vec![
+                Call::ClosePane(pane(2)),
+                Call::Publish(ticket, PublishStage::Commit, job.clone()),
+            ]
+        );
+        assert_eq!(rig.run().phase(), Phase::Publishing(PublishStage::Commit));
+
+        let before = rig.host.calls.len();
+        rig.deliver(Delivery::Published(Ok(None)));
+        assert_eq!(
+            rig.host.calls[before..].to_vec(),
+            vec![Call::Publish(ticket, PublishStage::Push, job.clone())]
+        );
+        rig.deliver(Delivery::Published(Ok(None)));
+        assert_eq!(
+            rig.host.calls.last(),
+            Some(&Call::Publish(
+                ticket,
+                PublishStage::PullRequest,
+                job.clone()
+            ))
+        );
+        let url = "https://example.com/pull/7".to_string();
+        rig.deliver(Delivery::Published(Ok(Some(url.clone()))));
+
+        assert_eq!(
+            rig.host.calls[rig.host.calls.len() - 3..].to_vec(),
+            vec![
+                Call::ReleaseWorktree(worktree()),
+                Call::ClosePane(pane(1)),
+                Call::Notify(Notice::Finished {
+                    workflow: rig.id(),
+                    name: "Nightly".to_string(),
+                    outcome: RunOutcome::Passed,
+                    summary: "No problems found.".to_string(),
+                    pr_url: Some(url.clone()),
+                    publish_failed: false,
+                    pane: None,
+                }),
+            ]
+        );
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Passed);
+        assert_eq!(record.pr_url, Some(url));
+        assert_eq!(record.publish_error, None);
+    }
+
+    #[test]
+    fn a_failed_push_still_passes_and_says_so() {
+        let mut rig = Rig::new(1);
+        rig.workflow.on_pass = OnPass::DraftPr;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        rig.deliver(Delivery::Published(Ok(None)));
+        assert_eq!(rig.run().phase(), Phase::Publishing(PublishStage::Push));
+        rig.deliver(Delivery::Published(
+            Err("the remote refused it".to_string()),
+        ));
+
+        assert_eq!(
+            rig.host.notices(),
+            vec![Notice::Finished {
+                workflow: rig.id(),
+                name: "Nightly".to_string(),
+                outcome: RunOutcome::Passed,
+                summary: "No problems found.".to_string(),
+                pr_url: None,
+                publish_failed: true,
+                pane: None,
+            }]
+        );
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Passed);
+        assert_eq!(
+            record.publish_error.as_deref(),
+            Some("the remote refused it")
+        );
+        assert_eq!(record.pr_url, None);
+    }
+
+    #[test]
+    fn a_failed_prepare_fails_the_run() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        rig.deliver(Delivery::Prepared(Err("no space left".to_string())));
+
+        assert_eq!(rig.host.calls.len(), 2);
+        assert_eq!(
+            rig.host.calls[1],
+            // With no review to summarise, the notice says why the run stopped.
+            rig.finished(
+                RunOutcome::Failed(FailReason::Prepare),
+                "no space left",
+                None
+            )
+        );
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Prepare));
+        assert_eq!(record.detail.as_deref(), Some("no space left"));
+        assert_eq!(record.base_sha, None);
+        assert_eq!(record.worktree, None);
+        assert_eq!(record.commits, None);
+        assert!(record.steps.is_empty());
+    }
+
+    #[test]
+    fn a_failed_author_spawn_discards_the_worktree() {
+        let mut rig = Rig::new(1);
+        rig.host
+            .spawns
+            .push_back(Err("claude is not installed".to_string()));
+        rig.start();
+        rig.prepared();
+
+        assert_eq!(rig.host.calls.len(), 4);
+        assert_eq!(rig.host.calls[2], Call::DiscardWorktree(worktree()));
+        assert_eq!(
+            rig.host.calls[3],
+            rig.finished(
+                RunOutcome::Failed(FailReason::Spawn(StepKind::Author)),
+                "claude is not installed",
+                None
+            )
+        );
+        let record = rig.record();
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Failed(FailReason::Spawn(StepKind::Author))
+        );
+        assert_eq!(record.detail.as_deref(), Some("claude is not installed"));
+        assert!(record.worktree_gone);
+        assert!(record.steps.is_empty());
+    }
+
+    #[test]
+    fn a_failed_change_check_needs_attention() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.deliver(Delivery::Changes(Err("bad object".to_string())));
+
+        assert!(!rig.host.closed());
+        assert_eq!(
+            rig.host.calls.last(),
+            Some(&rig.finished(
+                RunOutcome::NeedsAttention(Attention::ChangeCheckFailed),
+                "bad object",
+                Some(pane(1))
+            ))
+        );
+        let record = rig.record();
+        assert_eq!(record.detail.as_deref(), Some("bad object"));
+        assert_eq!(record.commits, None);
+        assert_eq!(record.files_changed, None);
+    }
+
+    // --- watching a step ---
+
+    #[test]
+    fn a_blocked_step_is_announced_once() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        let author = pane(1);
+        let at_ms = rig.host.now_ms;
+        let id = rig.id();
+        let blocked = |kind, pane| Notice::Blocked {
+            workflow: id,
+            name: "Nightly".to_string(),
+            kind,
+            pane,
+        };
+
+        rig.host.samples.insert(author, asking(author, at_ms));
+        for _ in 0..5 {
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        assert!(rig.run().blocked());
+        assert_eq!(rig.host.notices(), vec![blocked(StepKind::Author, author)]);
+
+        // Answered, then asking again in the same step.
+        rig.host.samples.insert(author, working(author, at_ms));
+        rig.host.advance(1_000);
+        rig.observe();
+        assert!(!rig.run().blocked());
+        rig.host.samples.insert(author, asking(author, at_ms));
+        rig.host.advance(1_000);
+        rig.observe();
+        assert!(rig.run().blocked());
+        assert_eq!(rig.host.notices().len(), 1);
+
+        // A later step is announced again.
+        rig.settle(author);
+        assert!(!rig.run().blocked());
+        rig.changes_found();
+        let reviewer = pane(2);
+        let at_ms = rig.host.now_ms;
+        rig.host.samples.insert(reviewer, asking(reviewer, at_ms));
+        rig.host.advance(1_000);
+        rig.observe();
+        rig.host.advance(1_000);
+        rig.observe();
+        assert_eq!(
+            rig.host.notices(),
+            vec![
+                blocked(StepKind::Author, author),
+                blocked(
+                    StepKind::Review {
+                        step: 0,
+                        attempt: 1
+                    },
+                    reviewer
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_times_out_on_the_time_it_was_watched() {
+        let mut rig = Rig::new(1);
+        rig.workflow.step_timeout_minutes = 1;
+        rig.start();
+        rig.prepared();
+        let author = pane(1);
+        let at_ms = rig.host.now_ms;
+        rig.host.samples.insert(author, working(author, at_ms));
+
+        // The first sample counts nothing, the next 59 a second each.
+        rig.observe();
+        for second in 1..60 {
+            rig.host.advance(1_000);
+            rig.observe();
+            assert_eq!(rig.run().watched_pane(), Some(author), "second {second}");
+        }
+        rig.host.advance(1_000);
+        rig.observe();
+        assert!(!rig.engine.is_running(rig.id()));
+        let record = rig.record();
+        assert_eq!(
+            record.outcome,
+            RunOutcome::NeedsAttention(Attention::Step {
+                kind: StepKind::Author,
+                end: TurnEnd::TimedOut
+            })
+        );
+        assert_eq!(record.steps[0].end, Some(TurnEnd::TimedOut));
+        assert_eq!(record.steps[0].finished_at, Some(T0 + 60));
+        assert!(!rig.host.closed());
+    }
+
+    #[test]
+    fn a_long_gap_between_samples_adds_only_five_seconds() {
+        let mut rig = Rig::new(1);
+        rig.workflow.step_timeout_minutes = 1;
+        rig.start();
+        rig.prepared();
+        let author = pane(1);
+        let at_ms = rig.host.now_ms;
+        rig.host.samples.insert(author, working(author, at_ms));
+
+        rig.observe();
+        // The computer slept for an hour.
+        rig.host.advance(3_600_000);
+        rig.observe();
+        assert_eq!(rig.run().watched_pane(), Some(author));
+        // Five seconds are counted, so 54 more seconds leave it one short.
+        for second in 1..55 {
+            rig.host.advance(1_000);
+            rig.observe();
+            assert_eq!(rig.run().watched_pane(), Some(author), "second {second}");
+        }
+        rig.host.advance(1_000);
+        rig.observe();
+        assert!(!rig.engine.is_running(rig.id()));
+        assert_eq!(
+            rig.record().outcome,
+            RunOutcome::NeedsAttention(Attention::Step {
+                kind: StepKind::Author,
+                end: TurnEnd::TimedOut
+            })
+        );
+    }
+
+    #[test]
+    fn a_run_waiting_on_a_job_is_not_sampled() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        for _ in 0..3 {
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        assert!(rig.host.sampled.borrow().is_empty());
+        assert_eq!(rig.host.calls.len(), 1);
+
+        // Nor while its verdict is being read.
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.settle(pane(2));
+        assert_eq!(
+            rig.run().phase(),
+            Phase::ReadingVerdict {
+                step: 0,
+                attempt: 1
+            }
+        );
+        rig.host.sampled.borrow_mut().clear();
+        let calls = rig.host.calls.len();
+        for _ in 0..3 {
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        assert!(rig.host.sampled.borrow().is_empty());
+        assert_eq!(rig.host.calls.len(), calls);
+    }
+
+    // --- stopping and late results ---
+
+    #[test]
+    fn stopping_records_an_interrupted_run_and_touches_nothing() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        rig.prepared();
+        let calls = rig.host.calls.len();
+
+        assert!(rig.stop());
+        assert_eq!(rig.host.calls.len(), calls);
+        assert!(!rig.engine.is_running(rig.id()));
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Interrupted(InterruptReason::Stopped)
+        );
+        assert_eq!(record.steps.len(), 1);
+        assert_eq!(record.steps[0].end, None);
+        assert_eq!(rig.stored().in_flight, None);
+        assert!(!rig.stop());
+    }
+
+    #[test]
+    fn a_result_for_another_run_changes_nothing() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        let id = rig.id();
+        let calls = rig.host.calls.len();
+        let stored = rig.stored();
+        // In place: there is no worktree for a late result to leave behind.
+        let workspace = Delivery::Prepared(Ok(workspace(false)));
+
+        // An old run of this workflow, and a workflow with no run.
+        for ticket in [
+            Ticket {
+                workflow: id,
+                run: Uuid::from_u128(0xDEAD),
+            },
+            Ticket {
+                workflow: Uuid::from_u128(0xBEEF),
+                run,
+            },
+        ] {
+            rig.engine.deliver(&mut rig.host, ticket, workspace.clone());
+            assert_eq!(rig.run().phase(), Phase::Preparing);
+            assert_eq!(rig.host.calls.len(), calls);
+            assert_eq!(rig.stored(), stored);
+        }
+
+        // A result for something the run is not waiting on is no use either.
+        rig.changes_found();
+        rig.deliver(Delivery::FixSent(Ok(T0_MS)));
+        assert_eq!(rig.run().phase(), Phase::Preparing);
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.stored(), stored);
+
+        // And a result that arrives once the run is over.
+        let ticket = rig.ticket();
+        assert!(rig.stop());
+        let calls = rig.host.calls.len();
+        let stored = rig.stored();
+        rig.engine.deliver(&mut rig.host, ticket, workspace);
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.stored(), stored);
+        assert!(!rig.engine.is_running(id));
+    }
+
+    #[test]
+    fn a_worktree_made_for_a_stopped_run_is_removed() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        let ticket = rig.ticket();
+        // Stopped while the host was still making its worktree.
+        assert!(rig.stop());
+        let calls = rig.host.calls.len();
+        rig.engine.deliver(
+            &mut rig.host,
+            ticket,
+            Delivery::Prepared(Ok(workspace(true))),
+        );
+        // Nothing ran in it, so it goes; the run stays over.
+        assert_eq!(rig.host.calls[calls..], [Call::DiscardWorktree(worktree())]);
+        assert!(!rig.engine.is_running(rig.id()));
+        // A failed prepare for a run that is over leaves nothing to remove.
+        let calls = rig.host.calls.len();
+        rig.engine.deliver(
+            &mut rig.host,
+            ticket,
+            Delivery::Prepared(Err("no git".to_string())),
+        );
+        assert_eq!(rig.host.calls.len(), calls);
+    }
+
+    #[test]
+    fn preparing_records_the_commit_the_run_started_from() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        assert_eq!(rig.stored().last_base_sha, None);
+        rig.prepared();
+        assert_eq!(rig.stored().last_base_sha.as_deref(), Some(BASE));
+    }
+
+    #[test]
+    fn a_review_with_no_summary_adds_no_line_to_the_pull_request() {
+        let mut rig = Rig::new(1);
+        rig.workflow.on_pass = OnPass::DraftPr;
+        rig.reach_review();
+        rig.settle(pane(2));
+        // Only the verdict line: there is nothing to summarise.
+        rig.verdict(Verdict::Pass, "VERDICT: PASS\n");
+        let body = rig
+            .host
+            .calls
+            .iter()
+            .find_map(|call| match call {
+                Call::Publish(_, PublishStage::Commit, job) => Some(job.body.clone()),
+                _ => None,
+            })
+            .expect("the commit stage was asked for");
+        assert_eq!(body, prompts::pr_body(PROMPT, &[]));
+    }
+
+    // --- what is saved ---
+
+    #[test]
+    fn the_snapshot_follows_the_run() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(snapshot.run_id, run);
+        assert_eq!(snapshot.trigger, RunTrigger::Manual);
+        assert_eq!(snapshot.started_at, T0);
+        assert_eq!(snapshot.heartbeat_at, T0);
+        assert_eq!(snapshot.phase, Phase::Preparing);
+        assert_eq!(snapshot.base_sha, None);
+        assert_eq!(snapshot.worktree, None);
+        assert!(snapshot.panes.is_empty());
+        assert!(snapshot.steps.is_empty());
+
+        rig.prepared();
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(snapshot.phase, Phase::Author);
+        assert_eq!(snapshot.base_sha.as_deref(), Some(BASE));
+        assert_eq!(snapshot.worktree, Some(worktree()));
+        assert_eq!(snapshot.panes, vec![pane(1)]);
+        assert_eq!(snapshot.steps.len(), 1);
+        assert_eq!(snapshot.steps[0].end, None);
+
+        rig.settle(pane(1));
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(snapshot.phase, Phase::CheckingChanges);
+        assert_eq!(snapshot.heartbeat_at, T0 + 6);
+        assert_eq!(snapshot.panes, vec![pane(1)]);
+        assert_eq!(snapshot.steps[0].end, Some(TurnEnd::Settled));
+
+        rig.changes_found();
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(
+            snapshot.phase,
+            Phase::Review {
+                step: 0,
+                attempt: 1
+            }
+        );
+        assert_eq!(snapshot.panes, vec![pane(1), pane(2)]);
+        assert_eq!(snapshot.steps.len(), 2);
+
+        rig.settle(pane(2));
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(
+            snapshot.phase,
+            Phase::ReadingVerdict {
+                step: 0,
+                attempt: 1
+            }
+        );
+        assert_eq!(snapshot.steps[1].end, Some(TurnEnd::Settled));
+
+        rig.verdict(Verdict::Pass, PASS);
+        let stored = rig.stored();
+        assert_eq!(stored.in_flight, None);
+        assert_eq!(stored.history.len(), 1);
+    }
+
+    #[test]
+    fn the_snapshot_drops_a_review_pane_once_the_fix_is_sent() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(snapshot.phase, Phase::Fixing { step: 0, round: 1 });
+        assert_eq!(snapshot.panes, vec![pane(1), pane(2)]);
+        assert_eq!(snapshot.steps[2].kind, StepKind::Fix { round: 1 });
+
+        let now = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(now)));
+        let snapshot = rig.stored().in_flight.expect("in flight");
+        assert_eq!(snapshot.panes, vec![pane(1)]);
+    }
+
+    #[test]
+    fn dismissing_records_the_last_run_and_a_file_is_kept_while_it_runs() {
+        let mut rig = Rig::new(0);
+        let id = rig.id();
+        let run = rig.start();
+        let dir = rig.dir.0.clone();
+        let behind_its_back = move |armed_at| {
+            let store = WorkflowStore::at(dir.clone());
+            let mut file = store.load_runs(id);
+            file.armed_at = Some(armed_at);
+            store.save_runs(&file).expect("saved");
+        };
+
+        // Another process changes the file; the engine keeps its own copy while
+        // a run is in flight.
+        behind_its_back(42);
+        rig.engine.forget_file(id);
+        assert_eq!(rig.engine.run_file(id).armed_at, None);
+
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.changes_found();
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.record().id, run);
+
+        // Now it can be dropped and read again.
+        behind_its_back(43);
+        rig.engine.forget_file(id);
+        assert_eq!(rig.engine.run_file(id).armed_at, Some(43));
+
+        assert_eq!(rig.stored().dismissed, None);
+        rig.engine.dismiss(id);
+        assert_eq!(rig.stored().dismissed, Some(run));
+        assert_eq!(rig.engine.run_file(id).dismissed, Some(run));
+
+        // A workflow that never ran has nothing to dismiss and nothing is saved.
+        let never = Uuid::from_u128(0x99);
+        rig.engine.dismiss(never);
+        assert_eq!(
+            rig.engine.store().load_runs(never),
+            WorkflowRunFile::new(never)
+        );
+        assert!(!rig.engine.store().run_file_path(never).exists());
+    }
+
+    // --- two runs at once ---
+
+    #[test]
+    fn two_workflows_do_not_see_each_others_events() {
+        let mut rig = Rig::new(1);
+        let a = rig.id();
+        let mut other = rig.workflow.clone();
+        other.id = Uuid::from_u128(0xB);
+        other.name = "Docs".to_string();
+        other.reviews.clear();
+        let b = other.id;
+        let all = [rig.workflow.clone(), other.clone()];
+
+        let run_a = rig.start();
+        let run_b = rig
+            .engine
+            .start(&mut rig.host, &other, &all, RunTrigger::Manual, false)
+            .expect("the second run starts");
+        let running: BTreeSet<Uuid> = rig.engine.running().map(|(id, _)| id).collect();
+        assert_eq!(running, BTreeSet::from([a, b]));
+
+        // Only A's job is done.
+        rig.prepared();
+        assert_eq!(rig.run().phase(), Phase::Author);
+        assert_eq!(rig.engine.active(b).unwrap().phase(), Phase::Preparing);
+        assert_eq!(rig.run().author_pane(), Some(pane(1)));
+
+        // A's ticket with B's run is no ticket at all.
+        let calls = rig.host.calls.len();
+        let crossed = Ticket {
+            workflow: a,
+            run: run_b,
+        };
+        rig.engine.deliver(
+            &mut rig.host,
+            crossed,
+            Delivery::Prepared(Ok(workspace(false))),
+        );
+        assert_eq!(rig.host.calls.len(), calls);
+
+        let ticket_b = ticket_of(&rig.engine, b);
+        assert_eq!(ticket_b.run, run_b);
+        rig.engine.deliver(
+            &mut rig.host,
+            ticket_b,
+            Delivery::Prepared(Ok(workspace(true))),
+        );
+        let author_b = rig.engine.active(b).unwrap().author_pane().expect("a pane");
+        assert_eq!(author_b, pane(2));
+
+        // B runs to its end while A is still at work.
+        let at_ms = rig.host.now_ms;
+        rig.host.samples.insert(pane(1), working(pane(1), at_ms));
+        settle(&mut rig.engine, &mut rig.host, b, author_b);
+        rig.engine.deliver(
+            &mut rig.host,
+            ticket_b,
+            Delivery::Changes(Ok(ChangeSummary {
+                commits: 1,
+                dirty: 0,
+                files: 1,
+            })),
+        );
+        assert!(!rig.engine.is_running(b));
+        assert!(rig.engine.is_running(a));
+        assert_eq!(rig.run().phase(), Phase::Author);
+        let store = rig.engine.store();
+        assert_eq!(store.load_runs(b).history.len(), 1);
+        assert_eq!(store.load_runs(b).in_flight, None);
+        assert_eq!(store.load_runs(a).history.len(), 0);
+        assert_eq!(
+            store.load_runs(a).in_flight.map(|snapshot| snapshot.run_id),
+            Some(run_a)
+        );
+
+        // Then A finishes, with its own review.
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.settle(pane(3));
+        rig.verdict(Verdict::Pass, PASS);
+        assert!(!rig.engine.is_running(a));
+        let store = rig.engine.store();
+        assert_eq!(store.load_runs(a).history.len(), 1);
+        assert_eq!(store.load_runs(a).history[0].outcome, RunOutcome::Passed);
+        assert_eq!(store.load_runs(b).history.len(), 1);
+        assert_eq!(
+            store.load_runs(b).history[0].outcome,
+            RunOutcome::Unreviewed
+        );
+        let finished: Vec<Uuid> = rig
+            .host
+            .notices()
+            .into_iter()
+            .filter_map(|notice| match notice {
+                Notice::Finished { workflow, .. } => Some(workflow),
+                Notice::Blocked { .. } => None,
+            })
+            .collect();
+        assert_eq!(finished, vec![b, a]);
+    }
+
+    // --- scheduling ---
+
+    fn ten_minutes() -> WorkflowSchedule {
+        WorkflowSchedule {
+            trigger: Trigger::EveryMinutes { minutes: 10 },
+            days: DayMask::EVERY_DAY,
+        }
+    }
+
+    /// The main workflow, switched on to run every ten minutes, with the clock at
+    /// 09:00 and its file saying it was armed twenty minutes earlier: it is due.
+    fn due_rig() -> Rig {
+        let mut rig = Rig::new(1);
+        rig.workflow.enabled = true;
+        rig.workflow.schedule = ten_minutes();
+        rig.host.set_time(0, 9, 0);
+        let id = rig.id();
+        let armed = rig.now_secs() - 1_200;
+        rig.edit_file(id, |file| file.arm(armed));
+        rig
+    }
+
+    /// Like [`due_rig`], and the workflow only runs when the project has changed.
+    /// Its last run started from `last_head`.
+    fn changed_rig(last_head: Option<&str>) -> Rig {
+        let mut rig = due_rig();
+        rig.workflow.only_when_changed = true;
+        let id = rig.id();
+        let last_head = last_head.map(str::to_string);
+        rig.edit_file(id, |file| file.last_base_sha = last_head);
+        rig
+    }
+
+    /// Take the workflow's run, which has no review step, from its start to its end.
+    fn finish_unreviewed(rig: &mut Rig, workflow: Uuid) {
+        let ticket = ticket_of(&rig.engine, workflow);
+        let prepared = Delivery::Prepared(Ok(workspace(true)));
+        rig.engine.deliver(&mut rig.host, ticket, prepared);
+        let author = rig
+            .engine
+            .active(workflow)
+            .and_then(ActiveRun::author_pane)
+            .expect("an author");
+        settle(&mut rig.engine, &mut rig.host, workflow, author);
+        let changes = Delivery::Changes(Ok(ChangeSummary {
+            commits: 1,
+            dirty: 0,
+            files: 1,
+        }));
+        rig.engine.deliver(&mut rig.host, ticket, changes);
+    }
+
+    #[test]
+    fn an_enabled_workflow_is_armed_on_its_first_tick_and_fires_one_interval_later() {
+        let mut rig = Rig::new(1);
+        rig.workflow.enabled = true;
+        rig.workflow.schedule = ten_minutes();
+        let id = rig.id();
+        rig.host.set_time(0, 9, 0);
+        let armed = rig.now_secs();
+        rig.tick();
+        assert_eq!(rig.stored().armed_at, Some(armed));
+        assert!(rig.host.calls.is_empty());
+
+        rig.host.set_time(0, 9, 9);
+        rig.tick();
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.is_running(id));
+
+        rig.host.set_time(0, 9, 10);
+        rig.tick();
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.run().trigger(), RunTrigger::Schedule);
+        assert_eq!(rig.stored().last_fired, Some(armed + 600));
+        assert_eq!(rig.stored().last_skip, None);
+    }
+
+    #[test]
+    fn a_disabled_workflow_is_not_armed_and_loses_an_earlier_arming() {
+        let mut rig = Rig::new(1);
+        rig.workflow.schedule = ten_minutes();
+        let id = rig.id();
+        rig.edit_file(id, |file| file.arm(5));
+        rig.host.set_time(0, 9, 0);
+        rig.tick();
+        assert_eq!(rig.stored().armed_at, None);
+
+        // Switched back on, it is armed at that tick, and stays armed.
+        rig.workflow.enabled = true;
+        rig.host.set_time(0, 9, 1);
+        let armed = rig.now_secs();
+        rig.tick();
+        assert_eq!(rig.stored().armed_at, Some(armed));
+        rig.host.set_time(0, 9, 2);
+        rig.tick();
+        assert_eq!(rig.stored().armed_at, Some(armed));
+
+        // Switched off again, the arming goes.
+        rig.workflow.enabled = false;
+        rig.tick();
+        assert_eq!(rig.stored().armed_at, None);
+        assert!(rig.host.calls.is_empty());
+    }
+
+    #[test]
+    fn a_time_of_day_schedule_fires_for_a_slot_after_the_arming_only() {
+        let mut rig = Rig::new(1);
+        rig.workflow.enabled = true;
+        rig.workflow.schedule = WorkflowSchedule {
+            trigger: Trigger::At {
+                times: vec![
+                    TimeOfDay { hour: 9, minute: 0 },
+                    TimeOfDay {
+                        hour: 13,
+                        minute: 0,
+                    },
+                ],
+            },
+            days: DayMask::EVERY_DAY,
+        };
+        let id = rig.id();
+        // Armed at 10:00: the 09:00 slot is behind it.
+        rig.host.set_time(0, 10, 0);
+        rig.tick();
+        for (hour, minute) in [(10, 5), (12, 59)] {
+            rig.host.set_time(0, hour, minute);
+            rig.tick();
+            assert!(!rig.engine.is_running(id), "{hour}:{minute}");
+        }
+        rig.host.set_time(0, 13, 0);
+        rig.tick();
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.run().trigger(), RunTrigger::Schedule);
+    }
+
+    #[test]
+    fn a_workflow_whose_project_is_not_open_here_is_left_alone() {
+        let mut rig = due_rig();
+        let idle = rig.add_workflow("Idle");
+        rig.other(idle).enabled = false;
+        rig.edit_file(idle, |file| file.arm(5));
+        rig.host.projects.clear();
+        // A decision would show up as a skip.
+        rig.engine.set_paused(true);
+        let (before, idle_before) = (rig.stored(), rig.stored_of(idle));
+
+        rig.tick();
+        rig.tick();
+        assert_eq!(rig.stored(), before);
+        assert_eq!(rig.stored_of(idle), idle_before);
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.is_running(rig.id()));
+    }
+
+    // --- pause, limits and skips ---
+
+    #[test]
+    fn a_due_slot_while_paused_is_skipped_and_used() {
+        let mut rig = due_rig();
+        let id = rig.id();
+        let now = rig.now_secs();
+        rig.engine.set_paused(true);
+        rig.tick();
+        let file = rig.stored();
+        assert_eq!(
+            file.last_skip,
+            Some(SkipRecord {
+                at: now,
+                reason: SkipReason::Paused
+            })
+        );
+        assert_eq!(file.last_fired, Some(now));
+        assert!(rig.host.calls.is_empty());
+
+        // Resumed before the next slot: the one that was used does not start.
+        rig.engine.set_paused(false);
+        rig.host.set_time(0, 9, 5);
+        rig.tick();
+        assert!(!rig.engine.is_running(id));
+        assert!(rig.host.calls.is_empty());
+
+        // The next slot is decided as usual.
+        rig.host.set_time(0, 9, 10);
+        rig.tick();
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.stored().last_skip, None);
+    }
+
+    #[test]
+    fn the_pause_is_written_through_the_store() {
+        let mut rig = Rig::new(1);
+        let other = rig.second_store();
+        assert!(!rig.engine.paused());
+        rig.engine.set_paused(true);
+        assert!(rig.engine.paused());
+        assert!(other.paused());
+        rig.engine.set_paused(false);
+        assert!(!rig.engine.paused());
+        assert!(!other.paused());
+    }
+
+    #[test]
+    fn a_pause_set_by_another_window_is_seen_on_the_next_tick() {
+        let mut rig = Rig::new(1);
+        let other = rig.second_store();
+        other.set_paused(true).expect("paused");
+        assert!(!rig.engine.paused());
+        rig.tick();
+        assert!(rig.engine.paused());
+        other.set_paused(false).expect("resumed");
+        rig.tick();
+        assert!(!rig.engine.paused());
+    }
+
+    #[test]
+    fn a_pause_set_before_the_workspace_opens_is_read_by_recover() {
+        let mut rig = Rig::new(1);
+        rig.second_store().set_paused(true).expect("paused");
+        rig.recover();
+        assert!(rig.engine.paused());
+    }
+
+    #[test]
+    fn the_daily_limit_skips_the_slot() {
+        let mut rig = due_rig();
+        rig.workflow.max_runs_per_day = 1;
+        let id = rig.id();
+        let now = rig.now_secs();
+        let clock = rig.host.now().clock;
+        rig.edit_file(id, |file| file.note_run(clock, None));
+        rig.tick();
+        let file = rig.stored();
+        assert_eq!(
+            file.last_skip,
+            Some(SkipRecord {
+                at: now,
+                reason: SkipReason::DailyLimit
+            })
+        );
+        assert_eq!(file.last_fired, Some(now));
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.is_running(id));
+    }
+
+    #[test]
+    fn a_full_backlog_skips_the_slot() {
+        let mut rig = due_rig();
+        let id = rig.id();
+        let now = rig.now_secs();
+        rig.host.worktrees.insert(worktree().id);
+        rig.edit_file(id, |file| {
+            for n in 0..MAX_KEPT_WORKTREES {
+                let mut record = blank_record(Uuid::from_u128(n as u128 + 1));
+                record.worktree = Some(worktree());
+                file.push_record(record);
+            }
+        });
+        rig.tick();
+        let file = rig.stored();
+        assert_eq!(
+            file.last_skip,
+            Some(SkipRecord {
+                at: now,
+                reason: SkipReason::Backlog
+            })
+        );
+        assert_eq!(file.last_fired, Some(now));
+        assert!(rig.host.calls.is_empty());
+    }
+
+    #[test]
+    fn an_in_place_workflow_stays_due_while_its_project_is_busy() {
+        let mut rig = Rig::new(1);
+        rig.workflow.isolation = Isolation::InPlace;
+        let docs = rig.add_workflow("Docs");
+        {
+            let workflow = rig.other(docs);
+            workflow.enabled = true;
+            workflow.schedule = ten_minutes();
+        }
+        rig.host.set_time(0, 9, 0);
+        let armed = rig.now_secs() - 1_200;
+        rig.edit_file(docs, |file| file.arm(armed));
+        // Nightly is running in place on the same project.
+        rig.start();
+        let before = rig.stored_of(docs);
+
+        rig.tick();
+        assert!(!rig.engine.is_running(docs));
+        assert_eq!(rig.stored_of(docs), before);
+
+        // The first tick after it ends starts Docs, which was never skipped.
+        assert!(rig.stop());
+        rig.tick();
+        assert!(rig.engine.is_running(docs));
+        assert_eq!(
+            rig.engine.active(docs).map(ActiveRun::trigger),
+            Some(RunTrigger::Schedule)
+        );
+    }
+
+    #[test]
+    fn a_due_run_refused_after_its_head_check_records_why() {
+        // Docs runs in place and only when the project changed.
+        let mut rig = Rig::new(1);
+        rig.workflow.isolation = Isolation::InPlace;
+        let docs = rig.add_workflow("Docs");
+        {
+            let workflow = rig.other(docs);
+            workflow.enabled = true;
+            workflow.schedule = ten_minutes();
+            workflow.isolation = Isolation::InPlace;
+            workflow.only_when_changed = true;
+        }
+        rig.host.set_time(0, 9, 0);
+        let armed = rig.now_secs() - 1_200;
+        rig.edit_file(docs, |file| file.arm(armed));
+        rig.tick();
+        assert!(rig.engine.awaiting_head(docs));
+        let token = rig.head_token();
+
+        // While the head is being read, Nightly starts in place on the project.
+        rig.start();
+        let now = rig.now_secs();
+        rig.head_checked(docs, token, Ok("bbb"));
+        assert!(!rig.engine.is_running(docs));
+        assert!(!rig.engine.awaiting_head(docs));
+        assert_eq!(
+            rig.stored_of(docs).last_skip,
+            Some(SkipRecord {
+                at: now,
+                reason: SkipReason::Busy
+            })
+        );
+    }
+
+    #[test]
+    fn a_due_workflow_that_cannot_run_uses_its_slot() {
+        // It only runs on change, so a head check would be the first thing asked.
+        let mut rig = changed_rig(None);
+        let id = rig.id();
+        let now = rig.now_secs();
+        let codex = rig.codex.id;
+        rig.host.presets.retain(|preset| preset.id != codex);
+        rig.tick();
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.awaiting_head(id));
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.stored().last_fired, Some(now));
+
+        // With the preset back, the next slot is decided as usual.
+        rig.host.presets.push(rig.codex.clone());
+        rig.host.set_time(0, 9, 5);
+        rig.tick();
+        assert!(rig.host.calls.is_empty());
+        rig.host.set_time(0, 9, 10);
+        rig.tick();
+        assert!(rig.engine.awaiting_head(id));
+    }
+
+    #[test]
+    fn a_due_workflow_on_a_remote_project_uses_its_slot() {
+        let mut rig = due_rig();
+        let now = rig.now_secs();
+        rig.host.projects.insert(
+            PROJECT,
+            ProjectFacts {
+                root: root(),
+                local: false,
+            },
+        );
+        rig.tick();
+        assert!(rig.host.calls.is_empty());
+        assert!(!rig.engine.is_running(rig.id()));
+        assert_eq!(rig.stored().last_fired, Some(now));
+    }
+
+    // --- chains ---
+
+    /// Nightly (the main workflow) and Docs, which runs after it per `when` and
+    /// has no review step. Both are saved, and a first tick at 09:00 arms Docs.
+    fn chained(when: ChainWhen) -> (Rig, Uuid) {
+        let mut rig = Rig::new(1);
+        let nightly = rig.id();
+        let docs = rig.add_workflow("Docs");
+        {
+            let workflow = rig.other(docs);
+            workflow.enabled = true;
+            workflow.reviews.clear();
+            workflow.after = Some(ChainTrigger {
+                workflow_id: nightly,
+                when,
+            });
+        }
+        rig.host.set_time(0, 9, 0);
+        rig.tick();
+        assert_eq!(rig.stored_of(docs).armed_at, Some(rig.now_secs()));
+        (rig, docs)
+    }
+
+    #[test]
+    fn a_chained_workflow_starts_once_when_its_upstream_passes() {
+        let (mut rig, docs) = chained(ChainWhen::Finished);
+        rig.host.set_time(0, 9, 5);
+        let nightly = rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        assert_eq!(rig.record().outcome, RunOutcome::Passed);
+
+        rig.host.advance(1_000);
+        rig.tick();
+        assert!(rig.engine.is_running(docs));
+        assert_eq!(
+            rig.engine.active(docs).map(ActiveRun::trigger),
+            Some(RunTrigger::Chain)
+        );
+        assert_eq!(rig.stored_of(docs).last_chain_run, Some(nightly));
+
+        // Not again while it runs, nor once it is over.
+        rig.tick();
+        assert_eq!(rig.prepares(docs), 1);
+        finish_unreviewed(&mut rig, docs);
+        assert!(!rig.engine.is_running(docs));
+        rig.host.advance(60_000);
+        rig.tick();
+        assert_eq!(rig.prepares(docs), 1);
+        assert!(!rig.engine.is_running(docs));
+    }
+
+    #[test]
+    fn a_workflow_chained_on_a_pass_does_not_follow_a_request_for_changes() {
+        let (mut rig, docs) = chained(ChainWhen::Passed);
+        rig.host.set_time(0, 9, 5);
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        assert_eq!(rig.record().outcome, RunOutcome::ChangesRequested);
+
+        rig.host.advance(1_000);
+        rig.tick();
+        rig.tick();
+        assert!(!rig.engine.is_running(docs));
+        assert_eq!(rig.prepares(docs), 0);
+        assert_eq!(rig.stored_of(docs).last_skip, None);
+        assert_eq!(rig.stored_of(docs).last_chain_run, None);
+    }
+
+    #[test]
+    fn a_run_that_ended_before_the_chained_workflow_was_armed_does_not_start_it() {
+        let mut rig = Rig::new(1);
+        let nightly = rig.id();
+        let docs = rig.add_workflow("Docs");
+        {
+            let workflow = rig.other(docs);
+            workflow.enabled = true;
+            workflow.reviews.clear();
+            workflow.after = Some(ChainTrigger {
+                workflow_id: nightly,
+                when: ChainWhen::Finished,
+            });
+        }
+        rig.host.set_time(0, 9, 0);
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+
+        // Docs is armed a minute later.
+        rig.host.advance(60_000);
+        rig.tick();
+        rig.tick();
+        assert!(rig.stored_of(docs).armed_at.is_some());
+        assert!(!rig.engine.is_running(docs));
+        assert_eq!(rig.prepares(docs), 0);
+    }
+
+    #[test]
+    fn an_upstream_file_written_by_another_window_is_seen_on_the_next_tick() {
+        let mut rig = Rig::new(1);
+        let nightly = rig.id();
+        let docs = rig.add_workflow("Docs");
+        {
+            let workflow = rig.other(docs);
+            workflow.enabled = true;
+            workflow.reviews.clear();
+            workflow.after = Some(ChainTrigger {
+                workflow_id: nightly,
+                when: ChainWhen::Finished,
+            });
+        }
+        // Nightly's project is open in another window, not here.
+        rig.workflow.project_id = Uuid::from_u128(0xD);
+        rig.host.set_time(0, 9, 0);
+        rig.tick();
+        assert!(rig.stored_of(docs).armed_at.is_some());
+        assert!(!rig.engine.is_running(docs));
+
+        // The other window runs Nightly to its end.
+        let mut record = blank_record(Uuid::from_u128(0xA1));
+        record.outcome = RunOutcome::Passed;
+        record.finished_at = rig.now_secs() + 60;
+        rig.edit_file(nightly, |file| file.push_record(record));
+        rig.host.set_time(0, 9, 2);
+        rig.tick();
+        assert!(rig.engine.is_running(docs));
+        assert_eq!(
+            rig.stored_of(docs).last_chain_run,
+            Some(Uuid::from_u128(0xA1))
+        );
+    }
+
+    // --- only when changed ---
+
+    #[test]
+    fn a_workflow_that_only_runs_on_change_asks_for_the_head_first() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        let now = rig.now_secs();
+        rig.tick();
+        let token = rig.head_token();
+        assert_eq!(rig.host.calls, vec![Call::CheckHead(id, token, root())]);
+        assert!(rig.engine.awaiting_head(id));
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.stored().last_fired, Some(now));
+
+        // Later ticks ask nothing more while it waits.
+        rig.tick();
+        rig.host.advance(60_000);
+        rig.tick();
+        assert_eq!(rig.host.calls.len(), 1);
+        assert!(rig.engine.awaiting_head(id));
+    }
+
+    #[test]
+    fn a_head_check_that_is_never_answered_starts_the_run() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        rig.tick();
+        let token = rig.head_token();
+        rig.host
+            .advance(HEAD_CHECK_MAX_AGE_SECS as i64 * 1_000 - 1_000);
+        rig.tick();
+        assert!(rig.engine.awaiting_head(id));
+        assert_eq!(rig.prepares(id), 0);
+
+        rig.host.advance(1_000);
+        rig.tick();
+        assert!(!rig.engine.awaiting_head(id));
+        assert_eq!(rig.prepares(id), 1);
+        assert_eq!(rig.run().trigger(), RunTrigger::Schedule);
+        // The answer, when it does come, is for a check nobody waits on.
+        let calls = rig.host.calls.len();
+        rig.head_checked(id, token, Ok("aaa"));
+        assert_eq!(rig.host.calls.len(), calls);
+        assert!(rig.engine.is_running(id));
+    }
+
+    #[test]
+    fn panes_of_a_run_in_flight_are_the_engines() {
+        let mut rig = Rig::new(1);
+        rig.reach_review();
+        assert!(rig.engine.owns_pane(pane(1)));
+        assert!(rig.engine.owns_pane(pane(2)));
+        assert_eq!(rig.run().review_pane(), Some(pane(2)));
+        assert_eq!(rig.run().workflow().name, "Nightly");
+        assert!(!rig.engine.owns_pane(pane(3)));
+        assert!(rig.stop());
+        assert!(!rig.engine.owns_pane(pane(1)));
+    }
+
+    #[test]
+    fn a_head_that_has_not_moved_skips_the_run() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        let now = rig.now_secs();
+        rig.tick();
+        let token = rig.head_token();
+        rig.head_checked(id, token, Ok("aaa"));
+
+        assert!(!rig.engine.awaiting_head(id));
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.host.calls.len(), 1);
+        assert_eq!(
+            rig.stored().last_skip,
+            Some(SkipRecord {
+                at: now,
+                reason: SkipReason::Unchanged
+            })
+        );
+        // The slot stays used.
+        rig.host.set_time(0, 9, 5);
+        rig.tick();
+        assert_eq!(rig.host.calls.len(), 1);
+    }
+
+    #[test]
+    fn a_head_that_moved_starts_the_run() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        rig.tick();
+        let token = rig.head_token();
+        rig.head_checked(id, token, Ok("bbb"));
+
+        assert!(!rig.engine.awaiting_head(id));
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.run().trigger(), RunTrigger::Schedule);
+        assert_eq!(rig.prepares(id), 1);
+        assert_eq!(rig.stored().last_skip, None);
+    }
+
+    #[test]
+    fn a_failed_head_check_starts_the_run() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        rig.tick();
+        let token = rig.head_token();
+        rig.head_checked(id, token, Err("git could not run"));
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.run().trigger(), RunTrigger::Schedule);
+    }
+
+    #[test]
+    fn a_first_run_has_no_head_to_compare_with() {
+        let mut rig = changed_rig(None);
+        let id = rig.id();
+        rig.tick();
+        let token = rig.head_token();
+        rig.head_checked(id, token, Ok("aaa"));
+        assert!(rig.engine.is_running(id));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_awaited_is_ignored() {
+        let mut rig = changed_rig(Some("aaa"));
+        let id = rig.id();
+        rig.tick();
+        let token = rig.head_token();
+
+        rig.head_checked(id, Uuid::new_v4(), Ok("bbb"));
+        rig.head_checked(Uuid::from_u128(0x99), token, Ok("bbb"));
+        assert!(rig.engine.awaiting_head(id));
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(rig.host.calls.len(), 1);
+
+        // The right answer still counts, once.
+        rig.head_checked(id, token, Ok("bbb"));
+        assert!(rig.engine.is_running(id));
+        rig.head_checked(id, token, Ok("ccc"));
+        assert_eq!(rig.prepares(id), 1);
+    }
+
+    #[test]
+    fn a_manual_start_during_the_head_check_is_refused() {
+        let mut rig = changed_rig(Some("aaa"));
+        rig.tick();
+        assert_eq!(
+            rig.try_start(RunTrigger::Manual, false),
+            Err(StartRefusal::Skip(SkipReason::Running))
+        );
+        assert_eq!(rig.host.calls.len(), 1);
+    }
+
+    // --- requests ---
+
+    fn run_request(workflow: Uuid, trigger: RunTrigger) -> RunRequest {
+        RunRequest::Run { workflow, trigger }
+    }
+
+    #[test]
+    fn a_queued_run_request_starts_the_workflow_and_is_removed() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let store = rig.engine.store();
+        store
+            .enqueue_request(&run_request(id, RunTrigger::Control))
+            .expect("queued");
+        rig.tick();
+        assert!(rig.engine.is_running(id));
+        assert_eq!(rig.run().trigger(), RunTrigger::Control);
+        assert!(rig.engine.store().pending_requests().is_empty());
+    }
+
+    #[test]
+    fn a_refused_request_is_removed_too() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let run = rig.start();
+        rig.engine
+            .store()
+            .enqueue_request(&run_request(id, RunTrigger::Manual))
+            .expect("queued");
+        rig.tick();
+        assert!(rig.engine.store().pending_requests().is_empty());
+        assert_eq!(rig.prepares(id), 1);
+        assert_eq!(rig.run().run_id(), run);
+    }
+
+    #[test]
+    fn a_stop_request_stops_the_run() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let run = rig.start();
+        rig.engine
+            .store()
+            .enqueue_request(&RunRequest::Stop { workflow: id })
+            .expect("queued");
+        rig.tick();
+        assert!(!rig.engine.is_running(id));
+        assert!(rig.engine.store().pending_requests().is_empty());
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Interrupted(InterruptReason::Stopped)
+        );
+    }
+
+    #[test]
+    fn requests_are_answered_oldest_first() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let store = rig.engine.store();
+        store
+            .enqueue_request(&run_request(id, RunTrigger::Control))
+            .expect("queued");
+        std::thread::sleep(Duration::from_millis(2));
+        store
+            .enqueue_request(&RunRequest::Stop { workflow: id })
+            .expect("queued");
+        rig.tick();
+        // It started, then it was stopped.
+        assert_eq!(rig.prepares(id), 1);
+        assert!(!rig.engine.is_running(id));
+        assert_eq!(
+            rig.record().outcome,
+            RunOutcome::Interrupted(InterruptReason::Stopped)
+        );
+    }
+
+    #[test]
+    fn requests_for_other_windows_are_left_in_place() {
+        let mut rig = Rig::new(1);
+        let away = rig.add_workflow("Away");
+        rig.other(away).project_id = Uuid::from_u128(0xD);
+        let unknown = Uuid::from_u128(0xFFFF);
+        for workflow in [away, unknown] {
+            rig.engine
+                .store()
+                .enqueue_request(&run_request(workflow, RunTrigger::Control))
+                .expect("queued");
+        }
+        rig.tick();
+        let left: BTreeSet<Uuid> = rig
+            .engine
+            .store()
+            .pending_requests()
+            .iter()
+            .map(|(_, request)| request.workflow())
+            .collect();
+        assert_eq!(left, BTreeSet::from([away, unknown]));
+        assert!(rig.host.calls.is_empty());
+    }
+
+    #[test]
+    fn a_stale_request_is_dropped_unhandled() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let dir = rig.engine.store().root().join("requests");
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let old = dir.join(format!("{:032}-{}.json", 1u128, Uuid::new_v4().simple()));
+        let body = serde_json::to_vec(&run_request(id, RunTrigger::Control)).expect("json");
+        std::fs::write(&old, body).expect("a request");
+
+        rig.tick();
+        assert!(!old.exists());
+        assert!(!rig.engine.is_running(id));
+        assert!(rig.host.calls.is_empty());
+
+        // A fresh one is not dropped.
+        rig.engine
+            .store()
+            .enqueue_request(&run_request(id, RunTrigger::Control))
+            .expect("queued");
+        rig.tick();
+        assert!(rig.engine.is_running(id));
+    }
+
+    // --- upkeep ---
+
+    #[test]
+    fn a_tick_moves_the_heartbeat_of_a_run_in_flight() {
+        let mut rig = Rig::new(1);
+        rig.host.set_time(0, 9, 0);
+        let started = rig.now_secs();
+        rig.start();
+        let heartbeat = |rig: &Rig| rig.stored().in_flight.expect("in flight").heartbeat_at;
+        assert_eq!(heartbeat(&rig), started);
+        rig.host.advance(30_000);
+        rig.tick();
+        assert_eq!(heartbeat(&rig), started + 30);
+        rig.host.advance(30_000);
+        rig.tick();
+        assert_eq!(heartbeat(&rig), started + 60);
+    }
+
+    #[test]
+    fn a_worktree_that_is_gone_is_marked_and_saved_once() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let worktree_of = |n: u128| RunWorktree {
+            id: Uuid::from_u128(0x70 + n),
+            path: PathBuf::from(format!("/worktrees/{n}")),
+            branch: format!("workflow/{n}"),
+        };
+        rig.host.worktrees.insert(worktree_of(1).id);
+        rig.edit_file(id, |file| {
+            // Kept, lost, never had one, and lost long ago.
+            for (n, worktree, gone) in [
+                (1, Some(worktree_of(1)), false),
+                (2, Some(worktree_of(2)), false),
+                (3, None, false),
+                (4, Some(worktree_of(4)), true),
+            ] {
+                let mut record = blank_record(Uuid::from_u128(n));
+                record.worktree = worktree;
+                record.worktree_gone = gone;
+                file.push_record(record);
+            }
+        });
+        let stamp = rig.second_store().stamp();
+        rig.tick();
+        let gone: Vec<bool> = rig
+            .stored()
+            .history
+            .iter()
+            .map(|record| record.worktree_gone)
+            .collect();
+        assert_eq!(gone, vec![false, true, false, true]);
+        let saved = rig.second_store().stamp();
+        assert_ne!(saved, stamp);
+
+        // Nothing left to mark, so nothing is saved.
+        rig.tick();
+        assert_eq!(rig.second_store().stamp(), saved);
+    }
+
+    #[test]
+    fn a_tick_rereads_a_file_with_no_run_and_keeps_one_that_has_a_run() {
+        let mut rig = Rig::new(1);
+        let running = rig.id();
+        let idle = Uuid::from_u128(0x1D1E);
+        rig.start();
+        assert_eq!(rig.engine.run_file(idle).armed_at, None);
+        rig.edit_file(running, |file| file.arm(77));
+        rig.edit_file(idle, |file| file.arm(78));
+        assert_eq!(rig.engine.run_file(idle).armed_at, None);
+
+        rig.tick();
+        assert_eq!(rig.engine.run_file(idle).armed_at, Some(78));
+        assert_eq!(rig.engine.run_file(running).armed_at, None);
+    }
+
+    // --- recovery and quitting ---
+
+    fn crashed_snapshot() -> RunSnapshot {
+        RunSnapshot {
+            run_id: Uuid::from_u128(0x51),
+            trigger: RunTrigger::Schedule,
+            started_at: 1_000,
+            heartbeat_at: 1_090,
+            phase: Phase::Author,
+            base_sha: Some(BASE.to_string()),
+            worktree: Some(worktree()),
+            panes: vec![pane(1)],
+            steps: vec![StepRecord {
+                kind: StepKind::Author,
+                preset_name: "Claude".to_string(),
+                model: Some("opus".to_string()),
+                started_at: 1_000,
+                finished_at: None,
+                end: None,
+                verdict: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn recovering_reads_the_run_file_fresh() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        // Cached while nothing was in flight.
+        assert_eq!(rig.engine.run_file(id).in_flight, None);
+        // Another process leaves a run behind, as a crash would.
+        rig.edit_file(id, |file| file.in_flight = Some(crashed_snapshot()));
+        rig.recover();
+        let stored = rig.stored();
+        assert_eq!(stored.in_flight, None);
+        assert_eq!(
+            stored.history.last().map(|record| record.outcome),
+            Some(RunOutcome::Interrupted(InterruptReason::Crashed))
+        );
+    }
+
+    #[test]
+    fn recovering_records_a_crashed_run_and_touches_no_pane() {
+        let mut rig = Rig::new(1);
+        let id = rig.id();
+        let away = rig.add_workflow("Away");
+        rig.other(away).project_id = Uuid::from_u128(0xD);
+        rig.edit_file(id, |file| file.in_flight = Some(crashed_snapshot()));
+        rig.edit_file(away, |file| file.in_flight = Some(crashed_snapshot()));
+
+        rig.recover();
+        let snapshot = crashed_snapshot();
+        let file = rig.stored();
+        assert_eq!(file.in_flight, None);
+        assert_eq!(
+            file.history,
+            vec![RunRecord {
+                id: snapshot.run_id,
+                trigger: RunTrigger::Schedule,
+                started_at: 1_000,
+                finished_at: 1_090,
+                outcome: RunOutcome::Interrupted(InterruptReason::Crashed),
+                base_sha: Some(BASE.to_string()),
+                worktree: Some(worktree()),
+                worktree_gone: false,
+                commits: None,
+                files_changed: None,
+                fix_rounds: 0,
+                steps: snapshot.steps.clone(),
+                summary: String::new(),
+                detail: None,
+                pr_url: None,
+                publish_error: None,
+                task_id: None,
+            }]
+        );
+        assert!(rig.host.calls.is_empty());
+
+        // Once is enough.
+        rig.recover();
+        assert_eq!(rig.stored().history.len(), 1);
+
+        // A workflow of another window's workspace is not ours to settle.
+        assert_eq!(rig.stored_of(away).in_flight, Some(snapshot));
+        assert!(rig.stored_of(away).history.is_empty());
+    }
+
+    #[test]
+    fn recovering_leaves_a_run_this_engine_is_driving() {
+        let mut rig = Rig::new(1);
+        let run = rig.start();
+        rig.recover();
+        assert!(rig.engine.is_running(rig.id()));
+        assert!(rig.stored().history.is_empty());
+        assert_eq!(
+            rig.stored().in_flight.map(|snapshot| snapshot.run_id),
+            Some(run)
+        );
+    }
+
+    #[test]
+    fn interrupting_everything_records_each_run_and_forgets_the_head_checks() {
+        let mut rig = Rig::new(1);
+        let nightly = rig.id();
+        let docs = rig.add_workflow("Docs");
+        let sync = rig.add_workflow("Sync");
+        {
+            let workflow = rig.other(sync);
+            workflow.enabled = true;
+            workflow.schedule = ten_minutes();
+            workflow.only_when_changed = true;
+        }
+        rig.host.set_time(0, 9, 0);
+        let armed = rig.now_secs() - 1_200;
+        rig.edit_file(sync, |file| file.arm(armed));
+
+        let nightly_run = rig.start();
+        rig.prepared();
+        let workflow = rig.other(docs).clone();
+        let all = rig.all();
+        let docs_run = rig
+            .engine
+            .start(&mut rig.host, &workflow, &all, RunTrigger::Manual, false)
+            .expect("the second run starts");
+        rig.tick();
+        let token = rig.head_token();
+        assert!(rig.engine.awaiting_head(sync));
+
+        let calls = rig.host.calls.len();
+        rig.engine
+            .interrupt_all(&mut rig.host, InterruptReason::Quit);
+        // No pane is closed, no worktree touched, no one told.
+        assert_eq!(rig.host.calls.len(), calls);
+        for (workflow, run) in [(nightly, nightly_run), (docs, docs_run)] {
+            assert!(!rig.engine.is_running(workflow));
+            let file = rig.stored_of(workflow);
+            assert_eq!(file.in_flight, None);
+            assert_eq!(file.history.len(), 1);
+            assert_eq!(file.history[0].id, run);
+            assert_eq!(
+                file.history[0].outcome,
+                RunOutcome::Interrupted(InterruptReason::Quit)
+            );
+        }
+
+        // The head check is forgotten, so its answer starts nothing.
+        assert!(!rig.engine.awaiting_head(sync));
+        rig.head_checked(sync, token, Ok("new"));
+        assert!(!rig.engine.is_running(sync));
+        assert_eq!(rig.host.calls.len(), calls);
+    }
+}

@@ -10,6 +10,7 @@
 //! on and deciding when a turn is over all live here, deterministic and tested.
 
 use crate::pane::PaneNode;
+use crate::workflow::run::HISTORY_CAP;
 use crate::{AgentActivity, SplitDirection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -229,6 +230,24 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
     },
+    /// Every saved workflow, with its state.
+    WorkflowList,
+    /// One workflow with its steps, its run in flight and its last `runs` runs
+    /// (5 when absent). `workflow` is an id or id prefix, a name, or
+    /// `project/name`.
+    WorkflowStatus {
+        workflow: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<usize>,
+    },
+    /// Queue a run of a workflow now.
+    WorkflowRun { workflow: String },
+    /// Stop a workflow's run in flight.
+    WorkflowStop { workflow: String },
+    /// Switch a workflow's schedule on or off.
+    WorkflowEnable { workflow: String, enabled: bool },
+    /// Pause or resume every workflow.
+    WorkflowPause { paused: bool },
 }
 
 impl Command {
@@ -241,6 +260,20 @@ impl Command {
                 | Command::TaskShow { .. }
                 | Command::TaskTake { .. }
                 | Command::TaskProgress { .. }
+        )
+    }
+
+    /// Workflow commands. Unlike [`Self::is_task`] commands they need outside
+    /// control on.
+    pub fn is_workflow(&self) -> bool {
+        matches!(
+            self,
+            Command::WorkflowList
+                | Command::WorkflowStatus { .. }
+                | Command::WorkflowRun { .. }
+                | Command::WorkflowStop { .. }
+                | Command::WorkflowEnable { .. }
+                | Command::WorkflowPause { .. }
         )
     }
 }
@@ -683,11 +716,11 @@ fn normalize(name: &str) -> String {
 }
 
 /// Whether `query` can be an id: a full UUID, or at least four hex digits.
-fn id_like(query: &str) -> bool {
+pub(crate) fn id_like(query: &str) -> bool {
     query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-fn id_matches(id: Uuid, query: &str) -> bool {
+pub(crate) fn id_matches(id: Uuid, query: &str) -> bool {
     let query = query.replace('-', "").to_ascii_lowercase();
     id.simple().to_string().starts_with(&query)
 }
@@ -1465,10 +1498,20 @@ usage: muxel ctl <command> [args]
   task take TASK                 assign a task to yourself and start it
   task progress TASK TEXT [--percent N] [--status in_progress|blocked|done]
                                  note progress on a task
+  workflow list                  saved workflows and their state
+  workflow status WORKFLOW [--runs N]
+                                 one workflow, its run in flight and recent runs
+  workflow run WORKFLOW          queue a run now (needs outside creation Allow)
+  workflow stop WORKFLOW         stop the run in flight
+  workflow enable WORKFLOW       switch its schedule on (needs outside creation Allow)
+  workflow disable WORKFLOW      switch its schedule off
+  workflow pause                 pause every workflow
+  workflow resume                resume every workflow (needs outside creation Allow)
   skill                          instructions for an orchestrating agent
   help [COMMAND]                 show general or command-specific help
 
 AGENT is an id from `panes` (also pane<ID>), a name, project/name, or `focused`.
+WORKFLOW is an id from \"workflow list\", a name, or project/name.
 Never re-send text after an uncertain receipt. Follow the read-only `next` command to inspect the current pane; a pending_in_composer receipt does not authorize a later Enter.
 send, answer and keys refuse the caller's own pane unless --force is explicit.
 A `departing` refusal means muxel is quitting or restarting and nothing was typed.
@@ -1549,6 +1592,9 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         "task" => {
             "usage: muxel ctl task list | show TASK | take TASK | progress TASK TEXT [--percent N] [--status in_progress|blocked|done]\nWork with the Tasks panel. TASK is a task id or the start of one. With outside control off, a local task pane may use these on its own task if its environment reaches the agent's tools. The CLI reads the pane ID and per-launch proof from that environment. Relaunch older task panes to get a proof. progress adds a note; agents should report every meaningful step, and --status done when the task is finished."
         }
+        "workflow" => {
+            "usage: muxel ctl workflow list | status WORKFLOW [--runs N] | run WORKFLOW | stop WORKFLOW | enable WORKFLOW | disable WORKFLOW | pause | resume\nWork with workflows: an author agent, then reviewers, run on a schedule. WORKFLOW is an id from `workflow list` (any unique prefix of four or more hex digits), a name, or project/name; a name may be several words. list shows each workflow's state and next run. status adds its steps, the run in flight and its last N runs (default 5, at most 50); show is the same. run queues a run and replies at once: follow it with status. run, enable and resume need Settings > Outside control > Outside terminal creation set to Allow. run works only in the muxel window that has the workflow's project open, and respects pause and the daily limit. stop ends the run in flight. enable and disable switch the schedule on and off. pause and resume apply to every workflow."
+        }
         "skill" => "usage: muxel ctl skill\nPrint instructions for an orchestrating agent.",
         "help" => {
             "usage: muxel ctl help [COMMAND]\nShow general or command-specific help. Use `--` before literal prompt text that starts with -."
@@ -1574,6 +1620,7 @@ fn unknown_command_error(command: &str) -> String {
             "answer",
             "keys",
             "task",
+            "workflow",
             "skill",
             "help",
         ];
@@ -1636,6 +1683,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     }
     if cmd == "task" {
         return parse_task(rest);
+    }
+    if cmd == "workflow" {
+        return parse_workflow(rest);
     }
     if cmd == "new-status" {
         return match rest {
@@ -1842,6 +1892,71 @@ fn parse_task(args: &[String]) -> Result<CliCommand, String> {
             }
         }
         _ => return Err(USAGE_TASK.into()),
+    };
+    Ok(CliCommand::Request(command))
+}
+
+/// `muxel ctl workflow …`.
+fn parse_workflow(args: &[String]) -> Result<CliCommand, String> {
+    const USAGE_WORKFLOW: &str = "usage: muxel ctl workflow list | status WORKFLOW [--runs N] | run WORKFLOW | stop WORKFLOW | enable WORKFLOW | disable WORKFLOW | pause | resume";
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(USAGE_WORKFLOW.into());
+    };
+    let mut words: Vec<String> = Vec::new();
+    let mut runs: Option<usize> = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--" => {
+                words.extend(it.by_ref().cloned());
+                break;
+            }
+            "--runs" => {
+                let n: usize = number(it.next(), "--runs")?;
+                if !(1..=HISTORY_CAP).contains(&n) {
+                    return Err(format!("--runs is 1 to {HISTORY_CAP}"));
+                }
+                runs = Some(n);
+            }
+            flag if flag.starts_with("--") && flag.len() > 2 => {
+                return Err(format!("unknown option {flag}"));
+            }
+            _ => words.push(arg.clone()),
+        }
+    }
+    if runs.is_some() && !matches!(sub.as_str(), "status" | "show") {
+        return Err("--runs is only valid with `workflow status`".into());
+    }
+    // A name may be several words: they are rejoined with single spaces.
+    let workflow = |words: &[String]| -> Result<String, String> {
+        let name = words.join(" ");
+        if name.trim().is_empty() {
+            Err(format!(
+                "`workflow {sub}` needs a WORKFLOW (see `muxel ctl workflow list`)"
+            ))
+        } else {
+            Ok(name)
+        }
+    };
+    let command = match sub.as_str() {
+        "list" if words.is_empty() => Command::WorkflowList,
+        "status" | "show" => Command::WorkflowStatus {
+            workflow: workflow(&words)?,
+            runs,
+        },
+        "run" => Command::WorkflowRun {
+            workflow: workflow(&words)?,
+        },
+        "stop" => Command::WorkflowStop {
+            workflow: workflow(&words)?,
+        },
+        "enable" | "disable" => Command::WorkflowEnable {
+            workflow: workflow(&words)?,
+            enabled: sub == "enable",
+        },
+        "pause" if words.is_empty() => Command::WorkflowPause { paused: true },
+        "resume" if words.is_empty() => Command::WorkflowPause { paused: false },
+        _ => return Err(USAGE_WORKFLOW.into()),
     };
     Ok(CliCommand::Request(command))
 }
@@ -2223,6 +2338,44 @@ same conversation), so check `show` before relying on what you saw. It stays the
 same when the agent switches conversation by itself, as with Claude's `/resume`,
 and is left out while the agent is starting and once it has exited.
 
+## Workflows
+
+A workflow runs coding agents on a project, on a schedule or on request: an
+author agent works on a saved prompt, then reviewer agents check what it
+changed, and the author may be sent back to fix what they find. The user
+defines them in muxel's settings; these commands inspect and drive them.
+WORKFLOW is an `id` from `workflow list` (any unique prefix of four or more
+hex digits), a name (it may be several words), or `project/name`.
+
+- `muxel ctl workflow list` - every saved workflow: `id`, `name`, `project`,
+  whether it is `enabled`, its `state` (`running`, `starting`, `paused`, `off`,
+  `cannot_run` or `idle`), its `next_run` (unix ms) and its `last` run's
+  `outcome`. The reply's `paused` says whether the user paused all workflows.
+- `muxel ctl workflow status WORKFLOW [--runs N]` (also `show`) - the same, plus
+  the steps, the run in flight (`run`, with its `phase` and `panes`) and the
+  last N runs, newest first (default 5, at most 50). `status` is how to follow
+  a run.
+- `muxel ctl workflow run WORKFLOW` - queue a run now. The reply says
+  `queued: true` at once, before anything has started; the run begins within
+  about a second, so follow it with `status`. It works only in the muxel window
+  that has the workflow's project open, and it respects pause and the daily
+  limit.
+- `muxel ctl workflow stop WORKFLOW` - stop the run in flight. Also queued.
+- `muxel ctl workflow enable WORKFLOW` and `disable WORKFLOW` - switch its
+  schedule on or off.
+- `muxel ctl workflow pause` and `resume` - pause or resume every workflow.
+
+`run`, `enable` and `resume` need Settings > Outside control > Outside
+terminal creation set to Allow. Under Off they fail with `creation_disabled`;
+under Ask they fail with `reason: needs_allow`, because no click card exists
+for them. `stop`, `disable` and `pause` never need it. Ask the user to change
+the setting; do not change it yourself. A refused `run` or `stop` has a
+`reason`: `needs_allow`, `project_not_open`, `remote_project`, `cannot_run`
+(the workflow has problems, named in the error), `already_running`, `paused`,
+`daily_limit`, `backlog` (too many worktrees from earlier runs are still
+kept), `project_busy`, `unchanged`, or `not_running` (`stop` found no run
+here).
+
 ## Errors
 
 Creation permission/approval refusals, typing refusals from `send`, `answer` or
@@ -2382,6 +2535,212 @@ mod tests {
         ] {
             assert!(parse_cli(&words(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn workflow_commands_parse() {
+        let req = |a: &[&str]| match parse_cli(&words(a)) {
+            Ok(CliCommand::Request(c)) => c,
+            other => panic!("{a:?}: {other:?}"),
+        };
+        let status = |workflow: &str, runs: Option<usize>| Command::WorkflowStatus {
+            workflow: workflow.into(),
+            runs,
+        };
+        assert_eq!(req(&["workflow", "list"]), Command::WorkflowList);
+        assert_eq!(req(&["workflow", "status", "ab12"]), status("ab12", None));
+        // `show` is another spelling of `status`; --runs may come either side.
+        assert_eq!(
+            req(&["workflow", "show", "ab12", "--runs", "7"]),
+            status("ab12", Some(7))
+        );
+        assert_eq!(
+            req(&["workflow", "status", "--runs", "3", "ab12"]),
+            status("ab12", Some(3))
+        );
+        assert_eq!(
+            req(&["workflow", "run", "ab12"]),
+            Command::WorkflowRun {
+                workflow: "ab12".into()
+            }
+        );
+        assert_eq!(
+            req(&["workflow", "stop", "ab12"]),
+            Command::WorkflowStop {
+                workflow: "ab12".into()
+            }
+        );
+        for (word, enabled) in [("enable", true), ("disable", false)] {
+            assert_eq!(
+                req(&["workflow", word, "ab12"]),
+                Command::WorkflowEnable {
+                    workflow: "ab12".into(),
+                    enabled
+                }
+            );
+        }
+        assert_eq!(
+            req(&["workflow", "pause"]),
+            Command::WorkflowPause { paused: true }
+        );
+        assert_eq!(
+            req(&["workflow", "resume"]),
+            Command::WorkflowPause { paused: false }
+        );
+        // A name may be several words, joined with single spaces; `project/name`
+        // is one word; `--` makes what follows literal.
+        assert_eq!(
+            req(&["workflow", "run", "Nightly", "test", "fixer"]),
+            Command::WorkflowRun {
+                workflow: "Nightly test fixer".into()
+            }
+        );
+        assert_eq!(
+            req(&["workflow", "status", "muxel/Nightly", "--runs", "1"]),
+            status("muxel/Nightly", Some(1))
+        );
+        assert_eq!(
+            req(&["workflow", "run", "--", "--odd", "name"]),
+            Command::WorkflowRun {
+                workflow: "--odd name".into()
+            }
+        );
+        // --runs takes 1 to 50.
+        assert_eq!(
+            req(&["workflow", "status", "a", "--runs", "50"]),
+            status("a", Some(50))
+        );
+        for bad in [
+            &["workflow", "status", "a", "--runs", "0"][..],
+            &["workflow", "status", "a", "--runs", "51"],
+            &["workflow", "status", "a", "--runs", "-1"],
+            &["workflow", "status", "a", "--runs", "many"],
+            &["workflow", "status", "a", "--runs"],
+        ] {
+            assert!(parse_cli(&words(bad)).is_err(), "{bad:?}");
+        }
+        // Usage errors: no subcommand, a missing or blank WORKFLOW, extra words,
+        // an unknown subcommand or option, and --runs on anything but status.
+        for bad in [
+            &["workflow"][..],
+            &["workflow", "frobnicate"],
+            &["workflow", "status"],
+            &["workflow", "run"],
+            &["workflow", "stop"],
+            &["workflow", "enable"],
+            &["workflow", "disable"],
+            &["workflow", "run", ""],
+            &["workflow", "run", "  "],
+            &["workflow", "list", "extra"],
+            &["workflow", "pause", "now"],
+            &["workflow", "resume", "now"],
+            &["workflow", "run", "a", "--nope"],
+            &["workflow", "run", "a", "--runs", "3"],
+            &["workflow", "list", "--runs", "3"],
+            &["workflow", "enable", "a", "--runs", "3"],
+            &["workflow", "pause", "--runs", "3"],
+        ] {
+            assert!(parse_cli(&words(bad)).is_err(), "{bad:?}");
+        }
+        assert!(
+            parse_cli(&words(&["workflow", "status"]))
+                .unwrap_err()
+                .contains("needs a WORKFLOW")
+        );
+        assert!(
+            parse_cli(&words(&["workflow"]))
+                .unwrap_err()
+                .starts_with("usage: muxel ctl workflow list")
+        );
+
+        // The wire form round-trips, and `runs` is left out when absent.
+        let every = [
+            Command::WorkflowList,
+            status("ab12", None),
+            status("ab12", Some(7)),
+            Command::WorkflowRun {
+                workflow: "Nightly test fixer".into(),
+            },
+            Command::WorkflowStop {
+                workflow: "ab12".into(),
+            },
+            Command::WorkflowEnable {
+                workflow: "ab12".into(),
+                enabled: true,
+            },
+            Command::WorkflowEnable {
+                workflow: "ab12".into(),
+                enabled: false,
+            },
+            Command::WorkflowPause { paused: true },
+            Command::WorkflowPause { paused: false },
+        ];
+        for command in &every {
+            let wire = serde_json::to_string(command).unwrap();
+            assert!(wire.contains("\"cmd\":\"workflow_"), "{wire}");
+            assert_eq!(&serde_json::from_str::<Command>(&wire).unwrap(), command);
+            assert!(command.is_workflow(), "{wire}");
+            assert!(!command.is_task(), "{wire}");
+            // A host that knows these commands takes them at the base version;
+            // one that doesn't can't deserialize them at all.
+            assert_eq!(super::request_version(command), super::PROTOCOL_VERSION);
+        }
+        assert_eq!(super::request_version(&every[0]), 1);
+        assert_eq!(
+            serde_json::to_string(&every[1]).unwrap(),
+            r#"{"cmd":"workflow_status","workflow":"ab12"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&every[2]).unwrap(),
+            r#"{"cmd":"workflow_status","workflow":"ab12","runs":7}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&every[7]).unwrap(),
+            r#"{"cmd":"workflow_pause","paused":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"cmd":"workflow_status","workflow":"x"}"#).unwrap(),
+            status("x", None)
+        );
+        // A flag with no value is not guessed at.
+        for wire in [
+            r#"{"cmd":"workflow_enable","workflow":"x"}"#,
+            r#"{"cmd":"workflow_pause"}"#,
+            r#"{"cmd":"workflow_run"}"#,
+        ] {
+            assert!(serde_json::from_str::<Command>(wire).is_err(), "{wire}");
+        }
+        for other in [
+            Command::Projects,
+            Command::TaskList,
+            Command::Status { agent: None },
+        ] {
+            assert!(!other.is_workflow(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn workflow_help_is_listed() {
+        assert!(super::command_help("workflow").is_some());
+        assert_eq!(
+            parse_cli(&words(&["help", "workflow"])),
+            Ok(CliCommand::Help(Some("workflow".into())))
+        );
+        let refused = parse_cli(&words(&["workflow", "run", "--help"])).unwrap_err();
+        assert!(refused.contains("workflow was not run"), "{refused}");
+        let suggested = parse_cli(&words(&["workflo"])).unwrap_err();
+        assert!(
+            suggested.contains("did you mean `workflow`?"),
+            "{suggested}"
+        );
+        assert!(super::USAGE.contains("workflow list"));
+        assert!(
+            super::USAGE
+                .contains("WORKFLOW is an id from \"workflow list\", a name, or project/name.")
+        );
+        let text = skill("/usr/bin/muxel");
+        assert!(text.contains("`muxel ctl workflow status WORKFLOW [--runs N]`"));
+        assert!(text.contains("`run`, `enable` and `resume` need"));
     }
 
     fn id(n: u128) -> Uuid {

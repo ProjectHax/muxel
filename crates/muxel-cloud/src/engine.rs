@@ -12,10 +12,13 @@ use muxel_core::Settings;
 use muxel_core::cloud::CloudSettings;
 use muxel_core::cloud::activity::Presence;
 use muxel_core::cloud::hlc::Hlc;
-use muxel_core::cloud::items::{self, Carry, Collection, LocalItem, Resolver};
+use muxel_core::cloud::items::{
+    self, Carry, Collection, LocalItem, Resolver, WORKFLOW_ITEM_VERSION,
+};
 use muxel_core::cloud::roles::{Grants, Permission};
 use muxel_core::cloud::state::{
-    ItemState, RemoteDecision, ScopeState, SyncState, content_hash, decide_remote, plan_push,
+    ItemState, RemoteDecision, ScopeState, SyncState, content_hash, decide_remote, item_key,
+    plan_push,
 };
 use muxel_core::cloud::tasks::{self, Task};
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,18 @@ pub struct EngineState {
     /// earlier items were skipped for lack of it, so the next pull starts over.
     #[serde(default)]
     pub held_keys: Vec<(Uuid, u32)>,
+    /// The sorted names of the collections this device pulled personal
+    /// settings for last cycle. One that is new this cycle (a category switched
+    /// on, or this field not existing yet) means items that passed the cursor
+    /// meanwhile were never applied here, so the next pull starts over.
+    #[serde(default)]
+    pub pulled: Vec<String>,
+    /// The newest workflow item version the build that last ran a cycle on this
+    /// state could read (0 = saved before this was recorded). A build that
+    /// reads a newer one than that clears the marks of items skipped as too new
+    /// and reads everything again.
+    #[serde(default)]
+    pub workflow_item_version: u32,
     /// Teams this device's last cycle published activity to. One that drops
     /// out (sharing turned off, workspace made private) gets an empty
     /// presence, so teammates stop seeing the old one.
@@ -156,6 +171,13 @@ pub struct Input<'a> {
     pub presence: &'a [(Uuid, Presence)],
     /// Tasks deleted here, waiting to reach the server as tombstones.
     pub task_deletions: &'a [TaskDeletion],
+    /// Look before deleting workflows: `config.toml` was last written by a muxel
+    /// that does not know them and drops them, so one this device has a record
+    /// of but `settings` lacks may only have been lost, not deleted here. Its
+    /// record is forgotten, nothing is pushed for it, and the pull that follows
+    /// reads it from the server again, switched off. Workflows that are here
+    /// are left to sync as usual.
+    pub recheck_workflows: bool,
     pub now_ms: u64,
 }
 
@@ -269,6 +291,14 @@ pub struct Output {
     pub notes: Vec<String>,
     /// Per-item problems that didn't stop the cycle.
     pub errors: Vec<String>,
+    /// The check `Input::recheck_workflows` asks for ran, against the personal
+    /// scope, whether or not it had a record to forget. False when it was not
+    /// asked for, or there was no personal scope to run it against.
+    pub workflows_rechecked: bool,
+    /// Personal collections that had something to send (an item or a deletion)
+    /// that was held back because the server doesn't list them for the
+    /// personal scope. Not an error: sorted, no duplicates.
+    pub unsupported: Vec<Collection>,
 }
 
 /// One remote settings change, with the content hash the item had locally
@@ -359,6 +389,8 @@ struct ScopeInfo {
     id: Uuid,
     role: Role,
     generation: u32,
+    /// The collections the server says the scope takes. Empty: it didn't say.
+    collections: Vec<String>,
 }
 
 struct Ctx {
@@ -492,6 +524,49 @@ impl<T: Transport> Engine<'_, T> {
             state.sync.cursor = 0;
         }
         state.held_keys = held;
+        // A collection this device didn't pull last cycle: whatever passed the
+        // cursor meanwhile (while its category was off, or before this build
+        // could read it) was never applied here. Same reasoning as above.
+        let mut pulling: Vec<String> = Collection::SETTINGS
+            .into_iter()
+            .filter(|c| input.cloud.categories.mode(*c).pulls())
+            .map(|c| c.as_str().to_string())
+            .collect();
+        if input.cloud.categories.tasks.pulls() {
+            pulling.push(Collection::Tasks.as_str().to_string());
+        }
+        pulling.sort();
+        if pulling.iter().any(|c| !state.pulled.contains(c)) {
+            state.sync.cursor = 0;
+        }
+        state.pulled = pulling;
+        // A build that reads newer workflow items than the one before it can
+        // read what that one skipped: forget the marks, and look again.
+        if state.workflow_item_version < WORKFLOW_ITEM_VERSION {
+            let prefix = format!("{}:", Collection::Workflows.as_str());
+            for scope in state.sync.scopes.values_mut() {
+                scope.too_new.retain(|key| !key.starts_with(&prefix));
+            }
+            state.sync.cursor = 0;
+        }
+        state.workflow_item_version = WORKFLOW_ITEM_VERSION;
+        // Workflows missing here may have been dropped by a muxel that does not
+        // know them, not deleted here, and a missing item with a record is what
+        // a deletion looks like to the push. Forget the record of each, so none
+        // is pushed, and have the pull read what the server holds as new.
+        if input.recheck_workflows
+            && let Some(personal) = ctx.scope(Role::Personal)
+        {
+            let here: HashSet<Uuid> = input.settings.workflows.iter().map(|w| w.id).collect();
+            let forgotten = state
+                .sync
+                .scope(personal.id)
+                .forget_missing(Collection::Workflows, &here);
+            if forgotten > 0 {
+                state.sync.cursor = 0;
+            }
+            out.workflows_rechecked = true;
+        }
 
         // --- pull ---
         let mut settings = input.settings.clone();
@@ -706,6 +781,7 @@ impl<T: Transport> Engine<'_, T> {
             .map(|s| ScopeInfo {
                 id: s.id,
                 generation: s.generation.max(1),
+                collections: s.collections,
                 role: match (s.kind, s.team_id) {
                     (ScopeKind::Personal, _) => Role::Personal,
                     (ScopeKind::TeamSettings, Some(t)) => Role::Settings(t),
@@ -908,6 +984,7 @@ impl<T: Transport> Engine<'_, T> {
             id,
             role: Role::Personal,
             generation: 1,
+            collections: Vec::new(),
         });
         ctx.keys.insert((id, 1), key);
         Ok(())
@@ -946,6 +1023,7 @@ impl<T: Transport> Engine<'_, T> {
                         id,
                         role,
                         generation: 1,
+                        collections: Vec::new(),
                     });
                     ctx.keys.insert((id, 1), key);
                     Ok(())
@@ -1297,7 +1375,7 @@ impl<T: Transport> Engine<'_, T> {
                 if !input.cloud.categories.tasks.pulls() {
                     return Ok(());
                 }
-                merge_task_item(
+                if !merge_task_item(
                     personal_tasks,
                     item.item_id,
                     pending_delete(item.item_id),
@@ -1305,7 +1383,11 @@ impl<T: Transport> Engine<'_, T> {
                     prior.as_ref(),
                     plain.hlc,
                     personal_tasks_changed,
-                )?;
+                )? {
+                    // Stale (a re-read): record nothing, so a local edit not
+                    // yet pushed isn't taken for synced.
+                    return Ok(());
+                }
                 let hash = local_task_hash(personal_tasks, item.item_id);
                 record(state.sync.scope(item.scope_id), hash);
             }
@@ -1324,17 +1406,25 @@ impl<T: Transport> Engine<'_, T> {
                     .into_iter()
                     .find(|l| l.id == item.item_id)
                     .map(|l| content_hash(Some(&l.data)));
+                let key = item_key(c, item.item_id);
                 match decide_remote(prior.as_ref(), local, plain.hlc) {
                     RemoteDecision::Stale => return Ok(()),
                     RemoteDecision::LocalWins => {
-                        // Keep ours; remember the server version so the push
-                        // that follows doesn't conflict.
-                        if let Some(mut p) = prior {
-                            p.version = item.version;
-                            p.hlc = plain.hlc;
-                            state.sync.scope(item.scope_id).set(c, item.item_id, p);
+                        // Ours is kept and pushed next, unless the remote item
+                        // is one this build can't read: pushing over that would
+                        // destroy it. For that one, carry on below.
+                        if !is_too_new(settings, &resolver, c, item.item_id, plain.data.as_ref()) {
+                            // Keep ours; remember the server version so the
+                            // push that follows doesn't conflict. What is
+                            // there can be read now, so no mark holds it back.
+                            state.sync.scope(item.scope_id).too_new.remove(&key);
+                            if let Some(mut p) = prior {
+                                p.version = item.version;
+                                p.hlc = plain.hlc;
+                                state.sync.scope(item.scope_id).set(c, item.item_id, p);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                     RemoteDecision::Apply => {}
                 }
@@ -1357,7 +1447,33 @@ impl<T: Transport> Engine<'_, T> {
                         before: local,
                     });
                 }
+                let name = plain
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str);
+                if applied.too_new {
+                    // Skipped, not converted. Nothing is recorded for it, and
+                    // the mark keeps this device from writing its older copy
+                    // back over it or deleting it. One note while it is new.
+                    let first = state.sync.scope(item.scope_id).too_new.insert(key);
+                    if (first || applied.workflow_switched_off)
+                        && let Some(name) = name
+                    {
+                        out.notes.push(if applied.workflow_switched_off {
+                            format!(
+                                "Synced workflow \u{201c}{name}\u{201d} was changed by a newer muxel and switched off here. Update muxel to use it."
+                            )
+                        } else {
+                            format!(
+                                "Synced workflow \u{201c}{name}\u{201d} was changed by a newer muxel. Update muxel to use it."
+                            )
+                        });
+                    }
+                    return Ok(());
+                }
                 let s = state.sync.scope(item.scope_id);
+                s.too_new.remove(&key);
                 match applied.carry {
                     Some(c) => {
                         s.carry.insert(item.item_id, c);
@@ -1375,6 +1491,20 @@ impl<T: Transport> Engine<'_, T> {
                 {
                     out.notes.push(format!(
                         "Synced loop \u{201c}{name}\u{201d} arrived switched off"
+                    ));
+                }
+                if applied.new_workflow_off
+                    && let Some(name) = name
+                {
+                    out.notes.push(format!(
+                        "Synced workflow \u{201c}{name}\u{201d} arrived switched off"
+                    ));
+                }
+                if applied.workflow_switched_off
+                    && let Some(name) = name
+                {
+                    out.notes.push(format!(
+                        "Synced workflow \u{201c}{name}\u{201d} was switched off because its update changes where or how it runs here. It can be switched back on after a look."
                     ));
                 }
                 // Hash what this device now has, so it isn't pushed back.
@@ -1412,7 +1542,7 @@ impl<T: Transport> Engine<'_, T> {
             (Role::Tasks(team), Collection::Tasks) => {
                 let list = team_tasks.entry(team).or_default();
                 let mut changed = false;
-                merge_task_item(
+                if !merge_task_item(
                     list,
                     item.item_id,
                     pending_delete(item.item_id),
@@ -1420,7 +1550,9 @@ impl<T: Transport> Engine<'_, T> {
                     prior.as_ref(),
                     plain.hlc,
                     &mut changed,
-                )?;
+                )? {
+                    return Ok(()); // stale: as for a personal task
+                }
                 if changed && !team_tasks_changed.contains(&team) {
                     team_tasks_changed.push(team);
                 }
@@ -1507,8 +1639,14 @@ impl<T: Transport> Engine<'_, T> {
         state: &mut EngineState,
         out: &mut Output,
     ) {
-        let Some(scope) = ctx.scope(Role::Personal).map(|s| s.id) else {
+        let Some(personal) = ctx.scope(Role::Personal) else {
             return;
+        };
+        let scope = personal.id;
+        // What the server takes for this scope; it not saying means it takes
+        // whatever is sent, as before.
+        let accepted = |c: Collection| {
+            personal.collections.is_empty() || personal.collections.iter().any(|n| n == c.as_str())
         };
         let pushing: Vec<Collection> = Collection::SETTINGS
             .into_iter()
@@ -1524,6 +1662,11 @@ impl<T: Transport> Engine<'_, T> {
         let plan = plan_push(state.sync.scope(scope), &local, &pushing);
         for p in plan {
             let collection = p.collection;
+            if !accepted(collection) {
+                // Held back, and still to be sent once the server lists it.
+                out.unsupported.push(collection);
+                continue;
+            }
             if let Err(e) = self.put(
                 Role::Personal,
                 ctx,
@@ -1542,6 +1685,8 @@ impl<T: Transport> Engine<'_, T> {
                 out.errors.push(format!("{}: {e}", collection.as_str()));
             }
         }
+        out.unsupported.sort();
+        out.unsupported.dedup();
     }
 
     fn push_tasks(
@@ -1804,7 +1949,16 @@ impl<T: Transport> Engine<'_, T> {
             .scope(scope)
             .get(w.collection, w.id)
             .map_or(0, |s| s.version);
-        let hash = content_hash(w.data.as_ref());
+        // Whatever the caller queued, a team copy leaves out what each member
+        // decides for themselves (`team_share_data`). What is sealed, hashed
+        // and cached is that one cleared copy: the hash is what pulls and
+        // `reseal_team_items` compare the cached item against, and a pull
+        // hashes what the server holds, which is the cleared copy.
+        let data = w
+            .data
+            .clone()
+            .map(|d| items::team_share_data(w.collection, d));
+        let hash = content_hash(data.as_ref());
         self.put(
             role,
             ctx,
@@ -1813,7 +1967,7 @@ impl<T: Transport> Engine<'_, T> {
                 collection: w.collection,
                 id: w.id,
                 base_version: base,
-                data: w.data.clone(),
+                data: data.clone(),
                 hash,
                 assignee: None,
                 now_ms,
@@ -1821,7 +1975,7 @@ impl<T: Transport> Engine<'_, T> {
         )?;
         let cache = state.team_items.entry(w.team).or_default();
         let key = format!("{}:{}", w.collection.as_str(), w.id);
-        match &w.data {
+        match &data {
             Some(d) => {
                 cache.insert(key, d.clone());
             }
@@ -2002,6 +2156,21 @@ fn announce_approvals(
     }
 }
 
+/// Whether applying `data` as item `id` of `collection` would skip it as
+/// written by a newer muxel. Asked of a scratch copy, so `settings` is left as
+/// it is.
+fn is_too_new(
+    settings: &Settings,
+    resolver: &Resolver,
+    collection: Collection,
+    id: Uuid,
+    data: Option<&Value>,
+) -> bool {
+    let mut scratch = settings.clone();
+    items::apply(&mut scratch, resolver, collection, id, data, &|_| true)
+        .is_ok_and(|applied| applied.too_new)
+}
+
 fn local_task_hash(list: &[Task], id: Uuid) -> u64 {
     match list.iter().find(|t| t.id == id) {
         Some(t) => content_hash(Some(&serde_json::to_value(t).unwrap_or(Value::Null))),
@@ -2011,6 +2180,7 @@ fn local_task_hash(list: &[Task], id: Uuid) -> u64 {
 
 /// Merge a remote task into `list`: unions notes; scalar fields follow the
 /// newer side (a local copy edited since the last sync counts as newer).
+/// `Ok(false)`: the remote stamp was stale, so nothing was looked at.
 #[allow(clippy::too_many_arguments)]
 fn merge_task_item(
     list: &mut Vec<Task>,
@@ -2020,9 +2190,9 @@ fn merge_task_item(
     prior: Option<&ItemState>,
     remote_hlc: Hlc,
     changed: &mut bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if prior.is_some_and(|p| remote_hlc <= p.hlc) {
-        return Ok(());
+        return Ok(false);
     }
     // A tombstone: deleted for good (it wins over local edits).
     let Some(data) = data else {
@@ -2030,11 +2200,11 @@ fn merge_task_item(
             list.remove(i);
             *changed = true;
         }
-        return Ok(());
+        return Ok(true);
     };
     // Deleted here and not yet sent: don't bring it back.
     if pending_delete {
-        return Ok(());
+        return Ok(true);
     }
     let remote: Task = serde_json::from_value(data.clone()).map_err(|e| e.to_string())?;
     match list.iter_mut().find(|t| t.id == remote.id) {
@@ -2053,5 +2223,5 @@ fn merge_task_item(
             *changed = true;
         }
     }
-    Ok(())
+    Ok(true)
 }

@@ -5,6 +5,35 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- **Workflows: scheduled agent runs that another agent reviews** — a new
+  **Workflows** button in the hotbar. A workflow runs a prompt on an author
+  agent in a project: by hand, every so many minutes or hours, or at set times
+  on the days you pick. Each run gets a new git worktree, or works in the
+  project folder. Up to five review steps, each with its own agent, model,
+  effort and prompt, then read what the author changed and give a verdict; when
+  a review wants changes, the author is sent back to fix them, up to a limit
+  you set. A run whose reviews all pass can open a draft pull request, and one
+  that still needs changes can file a muxel Cloud task. A workflow can skip a
+  run when the project hasn't changed, stop at a daily limit, and start after
+  another workflow finishes. Each workflow is a panel showing its schedule, its
+  steps, the run in progress and the runs before it, with Run now, Stop, View
+  changes and Pause all. Four starter templates give you something to edit,
+  and `muxel ctl workflow` lists, runs, stops and switches them. Steps run on
+  Claude, Codex, Grok or Antigravity. Workflows run only while muxel is open.
+  With muxel Cloud they sync between your computers, arriving switched off, and
+  each computer keeps its own switch and run history. A team can share one too:
+  a teammate's workflow runs nothing on your computer until you've been shown
+  all of it, picked a project and switched it on, and a change by the team
+  switches it off again until you approve it.
+
+### Fixed
+- **A task edit could be lost when muxel Cloud read everything again** — after
+  a full re-read (a new team key, for instance), a task you had edited on this
+  computer and that hadn't been sent yet was marked as sent. The edit never
+  reached your other computers, and a later change from one of them could
+  replace it. The edit is now sent.
+
 ## [0.4.2] — 2026-11-28
 
 ### Added

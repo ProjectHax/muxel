@@ -387,7 +387,12 @@ impl MuxelApp {
     /// The active project's portable key, from the sync's cache (no git call
     /// on the UI thread); `name:` keys otherwise.
     fn active_project_key(&self) -> Option<String> {
-        let p = self.workspace.active()?;
+        self.project_key_for(self.workspace.active()?.id)
+    }
+
+    /// Project `pid`'s portable key, as [`Self::active_project_key`] makes it.
+    pub(super) fn project_key_for(&self, pid: Uuid) -> Option<String> {
+        let p = self.workspace.project(pid)?;
         Some(
             self.cloud
                 .project_key_cached(p.id)

@@ -7,6 +7,7 @@
 //! shared stamp, so pulled changes are never reverted by a stale window.
 
 use super::settings_kit::{Block, Form, Group, Row, Seg};
+use super::workflows_labels::workflow_changes_label;
 use super::*;
 use muxel_cloud::account::{self, AUK_SECRET, AccountFile, Setup, TOKEN_SECRET};
 use muxel_cloud::api::{ApiError, Client, DevicePoll, DeviceStart, Http, Me};
@@ -76,6 +77,9 @@ pub(super) struct CloudRuntime {
     sync_requested: bool,
     pub(super) last_ok: Option<chrono::DateTime<chrono::Local>>,
     pub(super) last_error: Option<String>,
+    /// The personal collections the last cycle held back because the server
+    /// doesn't take them yet. Not an error.
+    pub(super) unsupported: Vec<Collection>,
     pub(super) me: Option<Me>,
     pub(super) teams: Vec<TeamView>,
     pub(super) tasks: TaskStore,
@@ -128,6 +132,7 @@ impl CloudRuntime {
             sync_requested: false,
             last_ok: None,
             last_error: None,
+            unsupported: Vec::new(),
             me,
             teams,
             tasks,
@@ -210,6 +215,7 @@ impl CloudRuntime {
         self.new_recovery = None;
         self.last_ok = None;
         self.last_error = None;
+        self.unsupported.clear();
     }
 
     fn bump(&mut self) {
@@ -477,6 +483,15 @@ impl MuxelApp {
             if changed {
                 self.cloud_adopt_fields(&live);
             }
+            // The file's workflows are what this window now holds, bar a change
+            // of its own that is not saved. A file from a muxel that does not
+            // know workflows has none to read, and does not say they are gone.
+            // Only the workflows: the merge takes the synced fields, and the team
+            // workflows are not among them, so they are not recorded as read and
+            // the next tick of `observe_workflows` reads and adopts them.
+            if disk.workflows_saved {
+                self.workflow_sync.read_workflows(&disk.workflows);
+            }
             if appearance {
                 self.cloud_apply_appearance(cx);
             }
@@ -485,10 +500,11 @@ impl MuxelApp {
     }
 
     /// Take the synced fields of `s` into this window's live state.
-    fn cloud_adopt_fields(&mut self, s: &muxel_core::Settings) {
+    pub(super) fn cloud_adopt_fields(&mut self, s: &muxel_core::Settings) {
         self.runners = s.runners.clone();
         self.snippets = s.snippets.clone();
         self.loops = s.loops.clone();
+        self.adopt_workflows(s.workflows.clone());
         self.remotes = s.remotes.clone();
         self.identities = s.identities.clone();
         self.theme = s.theme.clone();
@@ -945,6 +961,7 @@ impl MuxelApp {
             return;
         };
         let state = self.cloud.state.take().unwrap_or_else(|| dir.load_state());
+        let recheck_workflows = dir.workflow_recheck_requested();
         let first_pull = state.sync.cursor == 0;
         let presence = dir.collect_presence(crate::control::local_hostname(), now_ms());
         let queued = dir.peek();
@@ -1003,6 +1020,7 @@ impl MuxelApp {
                         shares,
                         decisions,
                         presence,
+                        recheck_workflows,
                     };
                     let out = run_cycle(&job, &tasks, &projects, &mut state, cancel.clone());
                     CycleDone {
@@ -1122,8 +1140,13 @@ impl MuxelApp {
         }
         if let Some(dir) = dir {
             let _ = dir.save_teams(&out.teams);
-            if let Err(e) = dir.save_state(&state) {
-                log::warn!("cloud: couldn't save sync state: {e}");
+            match dir.save_state(&state) {
+                // What the check forgot is on disk now: the request is met. Not
+                // before, and not by a cycle that failed or was dropped, which
+                // return above.
+                Ok(()) if out.workflows_rechecked => dir.clear_workflow_recheck(),
+                Ok(()) => {}
+                Err(e) => log::warn!("cloud: couldn't save sync state: {e}"),
             }
         }
         self.cloud.teams = out.teams;
@@ -1141,10 +1164,25 @@ impl MuxelApp {
         if !first_pull {
             self.alert_new_tasks(&tasks_before);
         }
+        self.cloud.unsupported = out.unsupported;
         self.cloud.last_error = out.errors.first().cloned();
         self.cloud.last_ok = Some(chrono::Local::now());
         self.cloud.bump();
         cx.notify();
+    }
+
+    /// The end of a cycle that produced `out`, as its thread hands it back.
+    #[cfg(test)]
+    pub(super) fn finish_cycle_with(&mut self, out: Output, cx: &mut Context<Self>) {
+        let done = CycleDone {
+            out: Ok(out),
+            state: EngineState::default(),
+            projects: Vec::new(),
+            tasks: TaskStore::default(),
+            first_pull: true,
+            cancelled: false,
+        };
+        self.cloud_finish_cycle(done, cx);
     }
 
     /// Chime and notify for tasks the last cycle brought in. Only the
@@ -1252,7 +1290,7 @@ impl MuxelApp {
 
     pub(super) fn render_settings_cloud(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
         let mut blocks = vec![Block::Note(t(
-            "Sync your runners, loops, snippets, hosts and appearance between your computers, and share them and tasks with your team. Item contents are encrypted on this computer before they are sent, so muxel Cloud can't read them.",
+            "Sync your runners, loops, workflows, snippets, hosts and appearance between your computers, and share them and tasks with your team. Item contents are encrypted on this computer before they are sent, so muxel Cloud can't read them.",
         ))];
         blocks.push(Block::Custom(self.render_cloud_account(form, cx)));
         if self.cloud.ready() {
@@ -1305,8 +1343,13 @@ impl MuxelApp {
                 t("What to sync"),
                 self.cloud_category_rows(form, cx),
             )));
+            blocks.extend(
+                cloud_held_back_notes(&self.cloud.unsupported)
+                    .into_iter()
+                    .map(Block::Note),
+            );
             blocks.push(Block::Note(t(
-                "Host passwords and SSH keys never leave this computer. Loops that arrive from another computer start switched off here.",
+                "Host passwords and SSH keys never leave this computer. Loops and workflows that arrive from another computer start switched off here.",
             )));
             if !self.cloud.teams.is_empty() {
                 blocks.push(Block::Group(Group::new(
@@ -1465,8 +1508,14 @@ impl MuxelApp {
     /// Show the bound team's shared runners, snippets and loops as a drop-down
     /// section (a muxel Cloud library in `library_hub`), or hide them. They
     /// get a library's safety: loops arrive off, and running a runner or
-    /// turning on a loop asks first, again whenever the team changes it.
-    fn sync_team_library(&mut self, cx: &mut Context<Self>) {
+    /// turning on a loop asks first, again whenever the team changes it. A
+    /// shared workflow the member switched on is switched off when the team
+    /// changes it, and says what changed.
+    pub(super) fn sync_team_library(&mut self, cx: &mut Context<Self>) {
+        // Another window may have saved since this one last looked: change its
+        // list of team workflows, and save only what the team's changes did.
+        self.reload_workflows_from_config();
+        let workflows_before = self.library_hub.shared_workflows.clone();
         let want = self
             .bound_team()
             .filter(|t| t.grants().has(Permission::SettingsRead))
@@ -1491,11 +1540,29 @@ impl MuxelApp {
                     name.clone(),
                 );
             }
+            for off in &effects.workflows_off {
+                self.add_event(
+                    NotifKind::Error,
+                    tf(
+                        "Team workflow “{name}” was switched off because its {changes} changed. Look it over and switch it on again.",
+                        &[
+                            ("name", off.name.as_str()),
+                            ("changes", &workflow_changes_label(&off.changes)),
+                        ],
+                    ),
+                    name.clone(),
+                );
+            }
             if !effects.switched_off.is_empty() {
                 self.persist_library_state();
             }
+            // A rename changes a state with nothing in `workflows_off`.
+            if self.library_hub.shared_workflows != workflows_before {
+                self.persist_workflows();
+            }
             self.cloud.team_library = Some(id);
         }
+        self.refresh_workflows_view(cx);
         cx.notify();
     }
 
@@ -1508,8 +1575,38 @@ impl MuxelApp {
             .filter(|t| t.grants().has(Permission::SettingsWrite))
     }
 
-    /// Buttons for a personal runner, snippet or loop's editor: share it with
-    /// the workspace's team, update the shared copy, or stop sharing it.
+    /// Whether a saved item may be shared with the team: any kind may, but a
+    /// workflow only while what the team would get has nothing to fix
+    /// (`Workflow::validate`). Its project, its chain and its pull request
+    /// choice are not part of a team's copy, so a problem with one of those
+    /// does not stand in the way. Judged on the saved workflow, which is also
+    /// what sharing sends.
+    fn may_share(&self, collection: Collection, item: Uuid) -> bool {
+        use muxel_core::workflow::WorkflowProblem as Problem;
+        collection != Collection::Workflows
+            || self
+                .workflows
+                .iter()
+                .find(|w| w.id == item)
+                .is_some_and(|w| {
+                    w.validate(&self.presets, &self.workflows).iter().all(|p| {
+                        matches!(
+                            p,
+                            Problem::NoProject
+                                | Problem::ChainSelf
+                                | Problem::ChainMissing
+                                | Problem::ChainCycle
+                                | Problem::DraftPrNeedsWorktree
+                                | Problem::DraftPrNeedsReview
+                        )
+                    })
+                })
+    }
+
+    /// Buttons for a personal runner, snippet, loop or workflow's editor: share
+    /// it with the workspace's team, update the shared copy, or stop sharing
+    /// it. An item that may not be shared now (see `may_share`) is only offered
+    /// "Stop sharing", and only if the team has it.
     pub(super) fn share_actions(
         &self,
         collection: Collection,
@@ -1523,18 +1620,25 @@ impl MuxelApp {
             .items
             .get(collection.as_str())
             .is_some_and(|v| v.iter().any(|(id, _)| *id == item));
+        let may_share = self.may_share(collection, item);
+        if !may_share && !shared {
+            return Vec::new();
+        }
         let label = if shared {
             t("Update team copy")
         } else {
             tf("Share with {team}", &[("team", &team.name)]).into()
         };
-        let mut out = vec![
-            super::settings_kit::title_button("share-with-team", label)
-                .on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.share_with_team(collection, item, true, cx)
-                }))
-                .into_any_element(),
-        ];
+        let mut out = Vec::new();
+        if may_share {
+            out.push(
+                super::settings_kit::title_button("share-with-team", label)
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.share_with_team(collection, item, true, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
         if shared {
             out.push(
                 super::settings_kit::title_button("stop-sharing", t("Stop sharing"))
@@ -1547,10 +1651,28 @@ impl MuxelApp {
         out
     }
 
+    /// What sharing the saved item `item` of `collection` sends: the item as it
+    /// goes on the wire, without what a team copy never carries
+    /// (`team_share_data`). Always the saved item, never an editor's draft.
+    /// `None` when nothing is saved under that id.
+    fn team_share_item(&self, collection: Collection, item: Uuid) -> Option<serde_json::Value> {
+        let settings = self.settings_base();
+        let carry = HashMap::new();
+        let resolver = muxel_core::cloud::items::Resolver {
+            presets: &self.presets,
+            projects: &[],
+            carry: &carry,
+        };
+        muxel_core::cloud::items::extract(&settings, &resolver, &[collection])
+            .into_iter()
+            .find(|l| l.id == item)
+            .map(|local| muxel_core::cloud::items::team_share_data(collection, local.data))
+    }
+
     /// Queue a share (or, with `share` false, its removal) for the window
     /// that syncs. The team's copy is a snapshot: later local edits stay local
     /// until shared again.
-    fn share_with_team(
+    pub(super) fn share_with_team(
         &mut self,
         collection: Collection,
         item: Uuid,
@@ -1560,19 +1682,16 @@ impl MuxelApp {
         let Some(team) = self.share_team().map(|t| (t.id, t.name.clone())) else {
             return;
         };
+        if collection == Collection::Workflows {
+            // Another window may have saved since this one last looked: share its list.
+            self.reload_workflows_from_config();
+        }
+        if share && !self.may_share(collection, item) {
+            return;
+        }
         let data = if share {
-            let settings = self.settings_base();
-            let carry = HashMap::new();
-            let resolver = muxel_core::cloud::items::Resolver {
-                presets: &self.presets,
-                projects: &[],
-                carry: &carry,
-            };
-            match muxel_core::cloud::items::extract(&settings, &resolver, &[collection])
-                .into_iter()
-                .find(|l| l.id == item)
-            {
-                Some(local) => Some(local.data),
+            match self.team_share_item(collection, item) {
+                Some(data) => Some(data),
                 None => return,
             }
         } else {
@@ -2223,11 +2342,12 @@ impl MuxelApp {
         )
     }
 
-    fn cloud_category_rows(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Row> {
+    pub(super) fn cloud_category_rows(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Row> {
         type Field = fn(&mut muxel_core::cloud::SyncCategories) -> &mut SyncMode;
-        let cats: [(&'static str, SharedString, Field); 7] = [
+        let cats: [(&'static str, SharedString, Field); 8] = [
             ("cloud-runners", t("Runners"), |c| &mut c.runners),
             ("cloud-loops", t("Loops"), |c| &mut c.loops),
+            ("cloud-workflows", t("Workflows"), |c| &mut c.workflows),
             ("cloud-snippets", t("Snippets"), |c| &mut c.snippets),
             ("cloud-hosts", t("Hosts and identities"), |c| &mut c.hosts),
             ("cloud-appearance", t("Appearance"), |c| &mut c.appearance),
@@ -2269,6 +2389,54 @@ impl MuxelApp {
     }
 }
 
+/// What Settings → muxel Cloud says under "What to sync" about collections the
+/// last cycle held back because the server doesn't take them yet: a line each,
+/// none when nothing was held back.
+pub(super) fn cloud_held_back_notes(unsupported: &[Collection]) -> Vec<SharedString> {
+    unsupported
+        .iter()
+        .filter_map(|collection| match collection {
+            Collection::Workflows => Some(t(
+                "This muxel Cloud server doesn't sync workflows yet. They stay on this computer until it does.",
+            )),
+            // Nothing else is held back today; a collection with no line of its
+            // own says nothing rather than something vague.
+            _ => None,
+        })
+        .collect()
+}
+
+/// Run once on the settings read at startup, before anything can save them:
+/// the first save that can is the preset seeding in `MuxelApp::new`.
+///
+/// A file last written by a muxel that does not know workflows reads
+/// `workflows_saved = false`, with the workflows it had gone. The sync must then
+/// look at the server before it takes them for deleted, so that is asked for in
+/// the Cloud folder (`dir`), whether or not there is an account, and only once
+/// it is on disk does this window claim the mark, which every save after
+/// writes. With no Cloud folder there is no sync to ask, and it is claimed. If
+/// the request cannot be written, the mark stays false for this session, so no
+/// save of this window can hide the lost workflows; the next start asks again.
+///
+/// Returns whether the file lacked the mark, which the window keeps as unsure of
+/// its list (see `WorkflowSync`), whether or not the claim went through.
+pub(super) fn claim_workflows_mark(
+    settings: &mut muxel_core::Settings,
+    dir: Option<&CloudDir>,
+) -> bool {
+    if settings.workflows_saved {
+        return false;
+    }
+    if let Some(dir) = dir
+        && let Err(e) = dir.request_workflow_recheck()
+    {
+        log::warn!("cloud: couldn't ask for workflows to be looked for before any is deleted: {e}");
+        return true;
+    }
+    settings.workflows_saved = true;
+    true
+}
+
 /// What a cycle sends, gathered on the UI thread.
 struct CycleJob {
     url: String,
@@ -2277,6 +2445,8 @@ struct CycleJob {
     shares: Vec<TeamSettingWrite>,
     decisions: Vec<MemberDecision>,
     presence: Vec<(Uuid, Presence)>,
+    /// `CloudDir::workflow_recheck_requested` when the cycle was set up.
+    recheck_workflows: bool,
 }
 
 /// One cycle, off the UI thread.
@@ -2294,6 +2464,7 @@ fn run_cycle(
         shares,
         decisions,
         presence,
+        recheck_workflows,
     } = job;
     let (client, session) = open_session(url, account, Some(cancel))?;
     let engine = Engine {
@@ -2310,6 +2481,7 @@ fn run_cycle(
         member_decisions: decisions,
         presence,
         task_deletions: &tasks.deleted,
+        recheck_workflows: *recheck_workflows,
         now_ms: now_ms(),
     };
     Ok(engine.cycle(&input, state)?)

@@ -10,7 +10,7 @@
 //! made on top of what they saw). It is pushed with a stamp newer than anything
 //! seen, so every device converges on it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,6 +47,13 @@ pub struct ScopeState {
     pub items: HashMap<String, ItemState>,
     #[serde(default)]
     pub carry: HashMap<Uuid, Carry>,
+    /// Items (as [`item_key`] makes them) whose newest copy on the server was
+    /// written by a newer muxel than this one and so was never read. Nothing is
+    /// written or deleted for them from here, whatever the local copy does: the
+    /// newer copy would be lost on every device. Cleared when the item next
+    /// arrives in a form this build reads.
+    #[serde(default)]
+    pub too_new: BTreeSet<String>,
 }
 
 pub fn item_key(c: Collection, id: Uuid) -> String {
@@ -66,6 +73,28 @@ impl ScopeState {
     pub fn knows(&self, id: Uuid) -> bool {
         let suffix = format!(":{id}");
         self.items.keys().any(|k| k.ends_with(&suffix))
+    }
+
+    /// Forget what was recorded for the items of `collection` that are not in
+    /// `local`, as if they had never been synced here, and return how many. A
+    /// record of a deletion, another collection's records, the records of items
+    /// that are in `local`, and the [`ScopeState::too_new`] marks are left as
+    /// they are.
+    ///
+    /// Without a record, an item missing here is not read as deleted here (see
+    /// [`plan_push`]), and the next pull applies the server's copy as a new one.
+    pub fn forget_missing(&mut self, collection: Collection, local: &HashSet<Uuid>) -> usize {
+        let before = self.items.len();
+        self.items.retain(|key, state| {
+            let Some((c, id)) = key
+                .split_once(':')
+                .and_then(|(c, id)| Some((Collection::parse(c)?, Uuid::parse_str(id).ok()?)))
+            else {
+                return true;
+            };
+            state.deleted || c != collection || local.contains(&id)
+        });
+        before - self.items.len()
     }
 }
 
@@ -163,10 +192,14 @@ pub struct Push {
 }
 
 /// The writes needed to bring the server up to date with `local`, limited to
-/// `collections` (those whose mode pushes). Singletons are never deleted.
+/// `collections` (those whose mode pushes). Singletons are never deleted. An
+/// item in [`ScopeState::too_new`] gets neither a write nor a tombstone.
 pub fn plan_push(scope: &ScopeState, local: &[LocalItem], collections: &[Collection]) -> Vec<Push> {
     let mut out = Vec::new();
     for item in local.iter().filter(|i| collections.contains(&i.collection)) {
+        if scope.too_new.contains(&item_key(item.collection, item.id)) {
+            continue;
+        }
         let hash = content_hash(Some(&item.data));
         match scope.get(item.collection, item.id) {
             Some(st) if !st.deleted && st.hash == hash => {}
@@ -180,7 +213,7 @@ pub fn plan_push(scope: &ScopeState, local: &[LocalItem], collections: &[Collect
         }
     }
     for (key, st) in &scope.items {
-        if st.deleted {
+        if st.deleted || scope.too_new.contains(key) {
             continue;
         }
         let Some((c, id)) = key
@@ -215,11 +248,12 @@ pub fn plan_push(scope: &ScopeState, local: &[LocalItem], collections: &[Collect
 mod tests {
     use super::{
         ItemState, Push, RemoteDecision, ScopeState, SyncState, content_hash, decide_remote,
-        plan_push,
+        item_key, plan_push,
     };
     use crate::cloud::hlc::Hlc;
     use crate::cloud::items::{Collection, LocalItem};
     use serde_json::json;
+    use std::collections::HashSet;
     use uuid::Uuid;
 
     fn hlc(ms: u64) -> Hlc {
@@ -319,6 +353,216 @@ mod tests {
             .collect();
         assert_eq!(summary, vec![(2, 4, true), (3, 7, false), (4, 0, true)]);
         assert!(plan_push(&scope, &local, &[Collection::Loops]).is_empty());
+    }
+
+    /// What a plan does, as `(item id, base version, is a write)`.
+    fn summary(plan: &[Push]) -> Vec<(u128, u64, bool)> {
+        plan.iter()
+            .map(|p| (p.id.as_u128(), p.base_version, p.data.is_some()))
+            .collect()
+    }
+
+    fn recorded(version: u64, hash: u64) -> ItemState {
+        ItemState {
+            version,
+            hlc: hlc(1),
+            hash,
+            deleted: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_or_deleted_for_an_item_that_is_too_new() {
+        let wf = |id: u128, v: serde_json::Value| LocalItem {
+            collection: Collection::Workflows,
+            id: Uuid::from_u128(id),
+            data: v,
+        };
+        let mut scope = ScopeState::default();
+        // 1: unchanged. 2: edited here. 3: gone from here. 4: gone from here.
+        // 5: edited here. 6: new here (never synced).
+        let same = json!({"name": "same"});
+        scope.set(
+            Collection::Workflows,
+            Uuid::from_u128(1),
+            recorded(2, content_hash(Some(&same))),
+        );
+        for id in [2, 3, 4, 5] {
+            scope.set(
+                Collection::Workflows,
+                Uuid::from_u128(id),
+                recorded(id as u64, 0),
+            );
+        }
+        let local = vec![
+            wf(1, same),
+            wf(2, json!({"name": "edited"})),
+            wf(5, json!({"name": "edited too"})),
+            wf(6, json!({"name": "new"})),
+        ];
+        let all = [Collection::Workflows];
+        let before = plan_push(&scope, &local, &all);
+        assert_eq!(
+            summary(&before),
+            vec![
+                (2, 2, true),
+                (3, 3, false),
+                (4, 4, false),
+                (5, 5, true),
+                (6, 0, true)
+            ],
+            "all of these would be sent without the mark"
+        );
+
+        // 2 (edited), 3 (gone) and 6 (new) are too new; 4 and 5 are not.
+        for id in [2, 3, 6] {
+            scope
+                .too_new
+                .insert(item_key(Collection::Workflows, Uuid::from_u128(id)));
+        }
+        let after = plan_push(&scope, &local, &all);
+        assert_eq!(
+            summary(&after),
+            vec![(4, 4, false), (5, 5, true)],
+            "no write for the edited one, no tombstone for the missing one, and the rest unaffected"
+        );
+        // The mark is only about the plan: the recorded state is left as it was.
+        assert_eq!(
+            scope
+                .get(Collection::Workflows, Uuid::from_u128(3))
+                .unwrap()
+                .version,
+            3
+        );
+    }
+
+    #[test]
+    fn the_too_new_mark_is_for_one_item_in_one_collection() {
+        let mut scope = ScopeState::default();
+        let id = Uuid::from_u128(7);
+        scope.too_new.insert(item_key(Collection::Workflows, id));
+        // The same id in another collection, and another id in this one.
+        for c in [Collection::Loops, Collection::Snippets] {
+            scope.set(c, id, recorded(3, 0));
+        }
+        scope.set(Collection::Workflows, Uuid::from_u128(8), recorded(4, 0));
+        let local = vec![LocalItem {
+            collection: Collection::Loops,
+            id,
+            data: json!({"name": "edited"}),
+        }];
+        let plan = plan_push(
+            &scope,
+            &local,
+            &[
+                Collection::Loops,
+                Collection::Snippets,
+                Collection::Workflows,
+            ],
+        );
+        let got: Vec<_> = plan
+            .iter()
+            .map(|p| (p.collection, p.id.as_u128(), p.data.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Collection::Loops, 7, true),
+                (Collection::Snippets, 7, false),
+                (Collection::Workflows, 8, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_state_saved_before_too_new_existed_loads_with_it_empty() {
+        // A scope as an earlier muxel wrote it, and a whole state around one.
+        let old_scope = r#"{"items":{},"carry":{}}"#;
+        let scope: ScopeState = serde_json::from_str(old_scope).unwrap();
+        assert!(scope.too_new.is_empty());
+        let scope: ScopeState = serde_json::from_str("{}").unwrap();
+        assert!(scope.too_new.is_empty());
+        let id = Uuid::from_u128(5);
+        let old_state =
+            format!(r#"{{"cursor":4,"scopes":{{"{id}":{{"items":{{}},"carry":{{}}}}}}}}"#);
+        let state: SyncState = serde_json::from_str(&old_state).unwrap();
+        assert_eq!(state.cursor, 4);
+        assert!(state.scopes[&id].too_new.is_empty());
+
+        // And the field survives a round trip when it is set.
+        let mut scope = ScopeState::default();
+        scope
+            .too_new
+            .insert(item_key(Collection::Workflows, Uuid::from_u128(9)));
+        let text = serde_json::to_string(&scope).unwrap();
+        assert_eq!(serde_json::from_str::<ScopeState>(&text).unwrap(), scope);
+    }
+
+    fn local_ids(ids: &[u128]) -> HashSet<Uuid> {
+        ids.iter().map(|id| Uuid::from_u128(*id)).collect()
+    }
+
+    #[test]
+    fn forgetting_missing_items_leaves_everything_else_recorded() {
+        let mut scope = ScopeState::default();
+        let w = Collection::Workflows;
+        // Workflows 1 and 2 are here, 3 and 4 are not; 5 is a recorded deletion.
+        for id in [1, 2, 3, 4] {
+            scope.set(w, Uuid::from_u128(id), recorded(id as u64, 9));
+        }
+        scope.set(
+            w,
+            Uuid::from_u128(5),
+            ItemState {
+                deleted: true,
+                ..recorded(5, 9)
+            },
+        );
+        // The same ids in another collection, and a mark on a missing workflow.
+        for c in [Collection::Loops, Collection::Snippets] {
+            scope.set(c, Uuid::from_u128(3), recorded(3, 9));
+        }
+        scope.too_new.insert(item_key(w, Uuid::from_u128(4)));
+        scope.carry.insert(Uuid::from_u128(3), Default::default());
+        let before = scope.clone();
+
+        assert_eq!(scope.forget_missing(w, &local_ids(&[1, 2, 6])), 2);
+        assert!(scope.get(w, Uuid::from_u128(3)).is_none());
+        assert!(scope.get(w, Uuid::from_u128(4)).is_none());
+        for id in [1, 2, 5] {
+            let id = Uuid::from_u128(id);
+            assert_eq!(scope.get(w, id), before.get(w, id), "{id}");
+        }
+        for c in [Collection::Loops, Collection::Snippets] {
+            let id = Uuid::from_u128(3);
+            assert_eq!(scope.get(c, id), before.get(c, id));
+        }
+        assert_eq!(scope.too_new, before.too_new);
+        assert_eq!(scope.carry, before.carry);
+
+        // Nothing left to forget: nothing is counted or changed.
+        let after = scope.clone();
+        assert_eq!(scope.forget_missing(w, &local_ids(&[1, 2, 6])), 0);
+        assert_eq!(scope, after);
+        // A record this build cannot read is not its to forget.
+        scope.items.insert("not a key".into(), recorded(1, 1));
+        scope
+            .items
+            .insert("workflows:not-a-uuid".into(), recorded(1, 1));
+        assert_eq!(scope.forget_missing(w, &local_ids(&[])), 2);
+        assert_eq!(scope.items.len(), 5);
+    }
+
+    #[test]
+    fn an_item_whose_record_was_forgotten_is_not_deleted_by_the_push_plan() {
+        let mut scope = ScopeState::default();
+        let w = Collection::Workflows;
+        scope.set(w, Uuid::from_u128(1), recorded(3, 0));
+        let all = [w];
+        assert_eq!(summary(&plan_push(&scope, &[], &all)), vec![(1, 3, false)]);
+        assert_eq!(scope.forget_missing(w, &local_ids(&[])), 1);
+        assert!(plan_push(&scope, &[], &all).is_empty());
     }
 
     #[test]

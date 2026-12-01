@@ -13,8 +13,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Hotbar** — a bar along the bottom of the main window opens full views in place
   of the panes: **Dashboard** (every agent's status), **Changes** (the active
   project's git changes, with commit), **Memory** (its shared memory), **Files** (its
-  file tree), **Accomplishments** (every project's log), and **Reminders** (every
-  project's reminders, with a due count on the button while any are ringing). A view fills everything
+  file tree), **Accomplishments** (every project's log), **Reminders** (every
+  project's reminders, with a due count on the button while any are ringing), and
+  **Workflows** (every workflow, with a count on the button while any need you). A view fills everything
   right of the project sidebar (docked panels and the git-diff panel step aside);
   switching projects in the sidebar retargets Changes, Memory, and Files. The active
   button is drawn filled with an accent bar above it, the bar names what's showing,
@@ -946,6 +947,83 @@ feature is added or changed, update the matching entry here in the same change**
 - **Shared loops** — loops from a team library appear in their own section of the
   Loops dropdown, switched off until you turn them on (see *Team libraries*).
 
+## Workflows
+
+- **Author, then reviewers** — define a workflow in the Workflows view or in
+  Settings → Workflows: a prompt an author agent runs on a project, followed by up
+  to five review steps. Each review has its own agent, model, effort and prompt,
+  and checks the author's changes. A step can use a Claude, Codex, Grok or
+  Antigravity agent.
+- **Fix rounds** — a run may send the author back to fix what a review found, up
+  to a number you set (0 to 5) per workflow.
+- **Schedule** — run by hand, every N minutes or hours, or at one or more times of
+  day, on the days you pick (single days, every day, or weekdays).
+- **Only when changed, and a daily limit** — skip a run when the project's latest
+  commit hasn't changed since the last one, and cap how many runs a day may start.
+- **Chain after another workflow** — also run after another workflow finishes or
+  passes review. A choice that would make workflows run after each other in a
+  circle is not offered.
+- **Worktree or in place** — each run gets a new git worktree, or works in the
+  project folder itself.
+- **Draft pull request on pass** — when every review passes, open a draft pull
+  request for the run's changes (a worktree run with at least one review).
+- **Task on changes** — when a review still wants changes at the end of a run,
+  file a task for it (a muxel Cloud feature).
+- **Keep the run's panes open** — leave a run's panes where they are once it ends.
+- **One editor** — a workflow is created and edited in the Workflows view itself:
+  **Edit** on a panel, **New workflow** or a starter template opens its editor in
+  place of the panels, with a way back at the top and **Save workflow** and
+  **Cancel** pinned below. Going back with changes you haven't saved asks first;
+  leaving for another view and coming back finds the editor as you left it. Edit one
+  step at a time; a save with a problem stays open and says what to fix first.
+  Duplicate copies a workflow, switched off. Delete asks first, and is refused while
+  the workflow has a run in progress. A new workflow starts on the toolbar's agent,
+  or on the first agent that can run a workflow when the toolbar's can't. Settings →
+  Workflows has the same editor, beside a list of your workflows with their project,
+  schedule, and an "off" mark when one isn't enabled, and saves from its footer.
+- **Workflows view** — the hotbar's **Workflows** button shows a panel per
+  workflow, each the same fixed size, laid out from the left and wrapping onto the
+  next row (narrower only in a window too narrow for one): its project, its
+  schedule and when it runs next, its steps as a row of agents (with the model a
+  step overrides), the run in progress with its phase and how long it has run (or
+  "Waiting on you" when its agent needs input), the last result with when it ended
+  and what it changed, and the runs before it, each opening to its steps.
+  Workflows that need you come first, and the button counts them. **Run now**,
+  **Stop** (asks first), **Open pane**, **View changes**, **Open PR**, **Dismiss**
+  and **Edit** (which opens the editor in this view) sit on the panel, a switch
+  turns its schedule on or off, and **Pause all** holds back every schedule. A
+  workflow whose project is open in another workspace is shown dimmed and
+  read-only, below the rest.
+- **Starter templates** — four ready-made workflows to start from: Nightly test
+  fixer, Dependency update, Docs drift check and Security sweep. Pick one from
+  **From template** in the Workflows view's header, or from the list on the view's
+  empty page, and its editor opens in the view; or from Settings → Workflows when no
+  workflow is selected, and it opens there. It is added to the active project
+  switched off, with the toolbar's agent as its author and its reviewer (the first
+  agent that can run a workflow, for both, when the toolbar's can't), to read or
+  change before you turn it on.
+- **Command palette** — `Ctrl+P` offers *Show workflows (all projects)*, *New
+  workflow…* (which opens its editor in the Workflows view), *Pause all workflows*
+  (*Resume workflows* while paused) and *Run workflow: …* for each workflow of
+  this workspace that has no run going or waiting.
+- **From the command line** — `muxel ctl workflow` lists, runs, stops, enables and
+  pauses workflows. They run only while muxel is running, in the window that has
+  the project open.
+- **Team workflows** — with permission to edit team settings, a workflow's editor
+  offers **Share with team**. The team's copy has the prompt, the agents, the
+  review steps, the schedule and the limits, and leaves out the project, pull
+  requests, tasks and chaining. Nothing a teammate wrote runs until you switch it
+  on, from the team's section of Settings → Workflows (below your own list) or from
+  its card, after seeing all of it (every prompt in full, each step's agent, model
+  and effort, the schedule and limits) and picking a project, an agent for any step
+  whose agent you don't have, and whether to open draft pull requests and file
+  tasks. It always runs in a new worktree. When the team changes it, it is switched
+  off with a notification saying what changed, and stays off until you review and
+  switch it on again; a run already going finishes with what you approved. Its
+  card names the team and says why it is off, with **Review…** in place of Edit and
+  **Remove…** in place of delete (it asks first, and is refused during a run);
+  its history and kept worktrees stay until you remove it.
+
 ## Team libraries
 
 - **Shared libraries from a git repo** — Settings → Libraries adds a git repository
@@ -990,14 +1068,18 @@ feature is added or changed, update the matching entry here in the same change**
   unlock key live in the OS keychain. A locked keychain is reported and never
   treated as being signed out. Each `--user-data-dir` profile has its own
   keychain entries.
-- **End-to-end encrypted settings sync** — runners, loops, snippets, hosts and
-  identities (never passwords or SSH keys), appearance, keybindings and tasks
-  sync between your computers. Each category can be Off, Upload, Download or
-  Both. Items are encrypted and signed on the computer before they're sent, so
-  the server can't read their contents (it does see metadata such as sizes,
-  timestamps and team names). Presets travel by name and loops by
-  project (git remote). A loop that arrives from another computer starts
-  switched off.
+- **End-to-end encrypted settings sync** — runners, loops, workflows, snippets,
+  hosts and identities (never passwords or SSH keys), appearance, keybindings
+  and tasks sync between your computers. Each category can be Off, Upload,
+  Download or Both. Items are encrypted and signed on the computer before
+  they're sent, so the server can't read their contents (it does see metadata
+  such as sizes, timestamps and team names). Presets travel by name and loops
+  and workflows by project (git remote). A loop or workflow that arrives from
+  another computer starts switched off. A workflow's on/off switch and its run
+  history stay on each computer, and an update that changes where or how a
+  workflow runs (it could now do more, or its project isn't on this computer)
+  switches it off there until you look. If the muxel Cloud server doesn't take
+  workflows yet, they stay on this computer and the Cloud page says so.
 - **Multi-window safe** — one window per profile runs the sync (Sync now; the
   check interval is adjustable). Every window saves settings through a
   per-item three-way merge with `config.toml`, and reloads when another window
@@ -1005,7 +1087,9 @@ feature is added or changed, update the matching entry here in the same change**
   window pauses it everywhere, stopping a sync already under way before its
   next request. Replacing the Recovery Key and Export my data still work
   while paused, since you ask for each one; signing in or unlocking switches
-  sync back on.
+  sync back on. Workflows are picked up between windows with or without an
+  account: one saved or pulled in a window appears in the others within a
+  second, and a window never writes an older list over it.
 - **Teams** — the Cloud page lists your teams and your role in each. It says
   when you're waiting for a team admin to approve you and share the team's
   keys. When a member loses a role's access, the next admin sync rotates that
@@ -1027,13 +1111,15 @@ feature is added or changed, update the matching entry here in the same change**
   for one of your teams or stays private. Only a team's workspaces show its
   shared runners, snippets and loops, its tasks (with a switch to hide them),
   and its activity. Your own settings sync in every workspace.
-- **Shared runners, snippets and loops** — a team's shared items appear as a
+- **Shared runners, snippets, loops and workflows** — a team's shared items appear as a
   section of the Run task, Snippets and Loops drop-downs, just like a team
   library. A shared loop arrives switched off. Running a shared runner or
   turning on a shared loop asks first, and asks again whenever the team
   changes it. "Make a local copy" works too. With permission to edit team
-  settings, a personal runner, snippet or loop's editor offers "Share with
-  team", "Update team copy" and "Stop sharing".
+  settings, a personal runner, snippet, loop or workflow's editor offers "Share with
+  team", "Update team copy" and "Stop sharing". A team's workflows arrive
+  switched off, and are switched on only after you have seen all of them (see
+  Workflows).
 - **Team activity** — "Share what I'm working on" (off by default) lets
   teammates see each agent's project, status and branch. They also see the
   task it was started on, if that's a team task. Prompts and terminal output
@@ -1152,6 +1238,10 @@ feature is added or changed, update the matching entry here in the same change**
   many notifications it holds, so incoming notifications stop pushing PROJECTS
   down; the choice is remembered per workspace.
 - **Controls** — an enable/disable toggle and a "send test notification" button.
+- **Workflow alerts** (Settings → Notifications → Workflows) — two switches, both on
+  by default: a **chime** when a workflow run stops for you (a review wants changes,
+  an agent asks a question, or a step could not go on), and a **desktop
+  notification** when a run finishes or needs you. The chime uses the volume above.
 - **Reminder alerts** (Settings → Notifications → Reminders) — choose whether a due
   reminder opens a **popup** (and brings muxel forward) or sends a **desktop
   notification**, whether a sound **repeats until stopped**, and which sound plays
@@ -1402,6 +1492,13 @@ feature is added or changed, update the matching entry here in the same change**
   steady polling avoids repeatedly enumerating every process on the machine.
   Scheduled loops stay tracked across popout and redock.
   Restart docks a popped-out terminal before replacing its process.
+- **Workflows from the command line** — `muxel ctl workflow list` and
+  `status WORKFLOW [--runs N]` report each of your workflows, its schedule, the
+  run in progress and its last runs; `run`, `stop`, `enable`, `disable`, `pause`
+  and `resume` act on them. `run`, `enable` and `resume` need outside creation
+  set to Allow, and `run` respects Pause all and the daily limit. A refusal
+  names its reason (`already_running`, `paused`, `daily_limit`,
+  `project_not_open`, …). Workflows a team shared are not listed.
 - **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in

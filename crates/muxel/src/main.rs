@@ -44,6 +44,8 @@ mod tts;
 mod ui_profile;
 mod update;
 mod user_data_dir;
+mod workflow_engine;
+mod workflow_git;
 
 use app::MuxelApp;
 use gpui::*;

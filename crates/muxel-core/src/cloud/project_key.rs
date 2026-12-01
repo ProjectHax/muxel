@@ -53,6 +53,35 @@ pub fn project_key(remote_url: Option<&str>, subdir: &str, name: &str) -> String
     }
 }
 
+/// A readable project name for a key no local project matches, so a synced item
+/// can say which project it wants. `name:<name>` gives the name; `git:<remote>`
+/// gives the last path segment of the remote without `.git`, followed by
+/// `#<subdir>` when the key carries one. Anything else is returned as it is.
+pub fn name_from_key(key: &str) -> String {
+    let key = key.trim();
+    if let Some(name) = key.strip_prefix("name:") {
+        return name.trim().to_string();
+    }
+    let Some(rest) = key.strip_prefix("git:") else {
+        return key.to_string();
+    };
+    let (remote, subdir) = match rest.split_once('#') {
+        Some((remote, subdir)) => (remote, subdir.trim_matches('/')),
+        None => (rest, ""),
+    };
+    let last = remote
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let last = last.strip_suffix(".git").unwrap_or(last);
+    if subdir.is_empty() {
+        last.to_string()
+    } else {
+        format!("{last}#{subdir}")
+    }
+}
+
 /// Resolve a key against local projects `(key, id)`. A git key also matches a
 /// project by name as a last resort only when the key carries none.
 pub fn resolve<'a, I>(key: &str, local: I) -> Option<uuid::Uuid>
@@ -64,7 +93,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_remote, project_key};
+    use super::{name_from_key, normalize_remote, project_key};
 
     #[test]
     fn spellings_of_one_repo_agree() {
@@ -97,5 +126,52 @@ mod tests {
             "git:github.com/o/r#crates/app"
         );
         assert_eq!(project_key(None, "", " My App "), "name:my app");
+    }
+
+    #[test]
+    fn a_name_key_names_itself() {
+        assert_eq!(name_from_key("name:foo"), "foo");
+        assert_eq!(name_from_key("name:my app"), "my app");
+        assert_eq!(name_from_key("name: padded "), "padded");
+        assert_eq!(name_from_key("name:"), "");
+    }
+
+    #[test]
+    fn a_git_key_is_named_by_its_repository() {
+        assert_eq!(name_from_key("git:github.com/o/r"), "r");
+        assert_eq!(name_from_key("git:github.com/org/my-repo"), "my-repo");
+        // Not just normalized keys: a stray `.git` or trailing slash goes too.
+        assert_eq!(name_from_key("git:github.com/o/r.git"), "r");
+        assert_eq!(name_from_key("git:github.com/o/r/"), "r");
+        assert_eq!(name_from_key("git:github.com/o/r.git/"), "r");
+        // A host with no path is its own name.
+        assert_eq!(name_from_key("git:example.com"), "example.com");
+    }
+
+    #[test]
+    fn a_git_key_with_a_subdirectory_keeps_it() {
+        assert_eq!(
+            name_from_key("git:github.com/o/r#crates/app"),
+            "r#crates/app"
+        );
+        assert_eq!(name_from_key("git:github.com/o/r.git#web"), "r#web");
+        assert_eq!(name_from_key("git:github.com/o/r#/web/"), "r#web");
+        // An empty subdirectory is none.
+        assert_eq!(name_from_key("git:github.com/o/r#"), "r");
+    }
+
+    #[test]
+    fn names_derived_from_the_keys_this_module_makes() {
+        let key = project_key(Some("git@github.com:Org/Repo.git"), "pkg/a", "Repo");
+        assert_eq!(name_from_key(&key), "repo#pkg/a");
+        let key = project_key(None, "", " My App ");
+        assert_eq!(name_from_key(&key), "my app");
+    }
+
+    #[test]
+    fn a_key_of_no_known_kind_is_returned_as_it_is() {
+        assert_eq!(name_from_key("something-else"), "something-else");
+        assert_eq!(name_from_key("  spaced  "), "spaced");
+        assert_eq!(name_from_key(""), "");
     }
 }

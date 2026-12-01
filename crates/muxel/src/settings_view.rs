@@ -7,6 +7,7 @@
 use crate::i18n::t;
 use gpui::*;
 use gpui_component::input::InputState;
+use muxel_core::workflow::Workflow;
 use muxel_core::{EnvVar, InjectionMode, PresetKind, SshAuth};
 use uuid::Uuid;
 
@@ -130,6 +131,8 @@ pub enum SettingsSection {
     Runners,
     Snippets,
     Loops,
+    /// Agent runs on a schedule, checked by a second agent.
+    Workflows,
     /// Team libraries: shared snippets, runners and loops from git.
     Libraries,
     Remotes,
@@ -192,6 +195,25 @@ pub struct SettingsUi {
     pub l_interval: Entity<InputState>,
     pub l_hour: Entity<InputState>,
     pub l_minute: Entity<InputState>,
+
+    // Workflow editor. The workflow being edited is `wf_draft`, as a whole; the
+    // steps of its pipeline are edited one at a time through the step inputs.
+    pub selected_workflow: Option<Uuid>,
+    pub wf_draft: Option<Workflow>,
+    /// Which step the step inputs show: 0 is the author, n is review n-1.
+    pub wf_step: usize,
+    /// What the last refused save, add or delete said.
+    pub wf_error: Option<String>,
+    pub wf_name: Entity<InputState>,
+    /// The shown step's prompt.
+    pub wf_prompt: Entity<InputState>,
+    /// The shown review step's name.
+    pub wf_step_name: Entity<InputState>,
+    pub wf_model: Entity<InputState>,
+    pub wf_effort: Entity<InputState>,
+    pub wf_interval: Entity<InputState>,
+    /// A time of day to add to the schedule, as HH:MM.
+    pub wf_time: Entity<InputState>,
 
     // Team libraries; the list itself lives in `MuxelApp::library_hub`.
     /// The library whose details are shown; `None` = the add form.
@@ -346,6 +368,7 @@ impl SettingsSection {
                     Runners,
                     Snippets,
                     Loops,
+                    Workflows,
                     Libraries,
                     OutsideControl,
                 ],
@@ -378,6 +401,7 @@ impl SettingsSection {
             Self::Runners => t("Runners"),
             Self::Snippets => t("Snippets"),
             Self::Loops => t("Loops"),
+            Self::Workflows => t("Workflows"),
             Self::Libraries => t("Libraries"),
             Self::Remotes => t("Hosts"),
             Self::Identities => t("Identities"),
@@ -406,6 +430,7 @@ impl SettingsSection {
             }
             Self::Snippets => t("Text you send to the focused pane with one click."),
             Self::Loops => t("Prompts an agent runs on a schedule."),
+            Self::Workflows => t("Agent runs on a schedule, checked by a second agent."),
             Self::Libraries => t("Snippets, runners and loops your team shares from git."),
             Self::Remotes => t("SSH hosts for remote projects."),
             Self::Identities => t("Logins that several hosts can share."),
@@ -432,6 +457,7 @@ impl SettingsSection {
             Self::Runners => SectionIcon::Named(IconName::Play),
             Self::Snippets => SectionIcon::Named(IconName::SquareTerminal),
             Self::Loops => SectionIcon::Path("icons/refresh.svg"),
+            Self::Workflows => SectionIcon::Path("icons/workflow.svg"),
             Self::Libraries => SectionIcon::Named(IconName::BookOpen),
             Self::Remotes => SectionIcon::Named(IconName::Network),
             Self::Identities => SectionIcon::Named(IconName::CircleUser),
@@ -514,6 +540,22 @@ impl SettingsUi {
             l_interval: cx.new(|cx| InputState::new(window, cx).placeholder("1")),
             l_hour: cx.new(|cx| InputState::new(window, cx).placeholder("9")),
             l_minute: cx.new(|cx| InputState::new(window, cx).placeholder("00")),
+            selected_workflow: None,
+            wf_draft: None,
+            wf_step: 0,
+            wf_error: None,
+            wf_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
+            wf_prompt: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .placeholder(t("What the agent should do each run"))
+            }),
+            wf_step_name: cx
+                .new(|cx| InputState::new(window, cx).placeholder(t("Name (optional)"))),
+            wf_model: cx.new(|cx| InputState::new(window, cx).placeholder(t("Model (optional)"))),
+            wf_effort: cx.new(|cx| InputState::new(window, cx).placeholder(t("Effort (optional)"))),
+            wf_interval: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
+            wf_time: cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM")),
             selected_library: None,
             lib_url: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("https://github.com/acme/team-lib.git")
@@ -646,6 +688,7 @@ impl SettingsUi {
         self.selected_runner = old.selected_runner;
         self.selected_snippet = old.selected_snippet;
         self.selected_loop = old.selected_loop;
+        self.selected_workflow = old.selected_workflow;
         self.selected_library = old.selected_library;
         self.selected_remote = old.selected_remote;
         self.selected_identity = old.selected_identity;

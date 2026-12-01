@@ -11,7 +11,7 @@ use muxel_core::cloud::items::Collection;
 
 impl MuxelApp {
     /// A list entry that opens its editor when clicked.
-    fn list_item(
+    pub(super) fn list_item(
         &self,
         id: String,
         icon: AnyElement,
@@ -46,7 +46,7 @@ impl MuxelApp {
     }
 
     /// The Delete button of an editor: asks first.
-    fn delete_action(
+    pub(super) fn delete_action(
         &self,
         id: &'static str,
         title: SharedString,
@@ -62,7 +62,7 @@ impl MuxelApp {
     }
 
     /// One agent preset as a choice of a picker.
-    fn preset_seg(
+    pub(super) fn preset_seg(
         &self,
         preset: &AgentPreset,
         selected: bool,
@@ -492,7 +492,7 @@ impl MuxelApp {
     }
 
     /// The "Shift+Tab presses at startup" stepper runners and loops share.
-    fn presses_row(
+    pub(super) fn presses_row(
         &self,
         form: &Form,
         id: &'static str,
