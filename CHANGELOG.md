@@ -25,7 +25,15 @@ All notable changes to muxel are documented here. This project adheres to
   each computer keeps its own switch and run history. A team can share one too:
   a teammate's workflow runs nothing on your computer until you've been shown
   all of it, picked a project and switched it on, and a change by the team
-  switches it off again until you approve it.
+  switches it off again until you approve it. A workflow can also run shell
+  commands (install dependencies before the author starts, run the tests before
+  a review, publish at the end): each runs without a terminal in the run's
+  folder and hands what it prints to the next step, a failing one can end the
+  run, and a team's commands are shown in full before you can switch the
+  workflow on. A workflow's panel now says at a glance how it stands: its
+  outline is heavier and takes the colours the panes use for their agents while
+  a run works or waits on you, and when the last run failed, still wants
+  changes or passed, with the step concerned marked the same way.
 
 ### Fixed
 - **A task edit could be lost when muxel Cloud read everything again** — after

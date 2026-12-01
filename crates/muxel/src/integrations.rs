@@ -5593,7 +5593,7 @@ impl GitEnv {
 
 /// Kill `child` and everything it started (git spawns helpers such as
 /// `git-remote-https` and `ssh`).
-fn kill_process_tree(child: &mut Child) {
+pub(crate) fn kill_process_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let _ = command("taskkill")

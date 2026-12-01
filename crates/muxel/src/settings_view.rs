@@ -200,14 +200,15 @@ pub struct SettingsUi {
     // steps of its pipeline are edited one at a time through the step inputs.
     pub selected_workflow: Option<Uuid>,
     pub wf_draft: Option<Workflow>,
-    /// Which step the step inputs show: 0 is the author, n is review n-1.
+    /// Which row of the editor's step list the step inputs show: an index into
+    /// the workflow's pipeline, commands included.
     pub wf_step: usize,
     /// What the last refused save, add or delete said.
     pub wf_error: Option<String>,
     pub wf_name: Entity<InputState>,
-    /// The shown step's prompt.
+    /// The shown step's prompt, or the shown command's line.
     pub wf_prompt: Entity<InputState>,
-    /// The shown review step's name.
+    /// The shown review step's name, or the shown command's.
     pub wf_step_name: Entity<InputState>,
     pub wf_model: Entity<InputState>,
     pub wf_effort: Entity<InputState>,

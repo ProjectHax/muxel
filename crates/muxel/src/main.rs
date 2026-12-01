@@ -44,6 +44,7 @@ mod tts;
 mod ui_profile;
 mod update;
 mod user_data_dir;
+mod workflow_command;
 mod workflow_engine;
 mod workflow_git;
 

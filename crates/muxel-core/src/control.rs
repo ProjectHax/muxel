@@ -2352,9 +2352,12 @@ hex digits), a name (it may be several words), or `project/name`.
   `cannot_run` or `idle`), its `next_run` (unix ms) and its `last` run's
   `outcome`. The reply's `paused` says whether the user paused all workflows.
 - `muxel ctl workflow status WORKFLOW [--runs N]` (also `show`) - the same, plus
-  the steps, the run in flight (`run`, with its `phase` and `panes`) and the
-  last N runs, newest first (default 5, at most 50). `status` is how to follow
-  a run.
+  the steps, the `commands` (shell commands that run between the steps, with
+  where they run, their time limit and the command line), the run in flight
+  (`run`, with its `phase` and `panes`) and the last N runs, newest first
+  (default 5, at most 50). A step of a run that was a command shows its
+  `command_name`, how it ended (`command_end`) and the end of its output
+  (`command_output`). `status` is how to follow a run.
 - `muxel ctl workflow run WORKFLOW` - queue a run now. The reply says
   `queued: true` at once, before anything has started; the run begins within
   about a second, so follow it with `status`. It works only in the muxel window

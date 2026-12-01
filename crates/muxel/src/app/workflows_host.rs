@@ -19,6 +19,7 @@
 use super::control_api::{ControlTurn, SUBMIT_DELAY_MS};
 use super::*;
 use crate::editor::{DiskStamp, disk_stamp};
+use crate::workflow_command::{self, CommandJob, CommandResult};
 use crate::workflow_engine::{
     ChangeSummary, Delivery, Engine, Host, Notice, Now, PaneSample, PrepareJob, ProjectFacts,
     PublishJob, RunWorkspace, StepSpawn, Ticket, VerdictJob,
@@ -34,6 +35,7 @@ use muxel_core::workflow::run::{
 use muxel_core::workflow::step::{DeliveryFact, PaneFact};
 use muxel_core::workflow::verdict::{Verdict, verdict_from_reply, verdict_from_report};
 use muxel_core::workflow::{Isolation, LocalClock, Workflow};
+use std::sync::atomic::AtomicBool;
 
 /// How long making a run's worktree may take, in seconds.
 const WORKTREE_SECS: u64 = 120;
@@ -856,6 +858,40 @@ impl Host for AppHost<'_, '_> {
             ticket,
             delivery: Delivery::Published(publish_stage(stage, &job)),
         });
+    }
+
+    /// Run the command on a thread of its own, not one of the background
+    /// executor's, which a suite that runs for an hour would take from everything
+    /// else (as `skills_spawn` does for its jobs): the thread sends its result to
+    /// a channel, and a task awaits that and queues it. `cancel` and the
+    /// command's time limit bound the thread.
+    fn run_command(
+        &mut self,
+        ticket: Ticket,
+        command: usize,
+        job: CommandJob,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let result = workflow_command::spawn_command(job, cancel);
+        self.cx
+            .spawn(async move |this, cx| {
+                let CommandResult { end, output } = result
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| CommandResult::lost());
+                let _ = this.update(cx, |app, cx| {
+                    app.workflow_inbox.push(WorkflowResult::Delivery {
+                        ticket,
+                        delivery: Delivery::Command {
+                            command,
+                            end,
+                            output,
+                        },
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 
     /// Open a step's pane in the background: in the run's worktree (which must

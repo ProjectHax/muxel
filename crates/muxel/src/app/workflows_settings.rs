@@ -8,14 +8,16 @@
 //! reads and writes the draft directly. Typed text lives in a fixed set of
 //! inputs: the pipeline's steps are edited one at a time through the step
 //! inputs, which `flush_workflow_step` writes into the draft before the step
-//! changes, a step is added, removed or moved, and the draft is saved.
+//! changes, a step is added, removed or moved, and the draft is saved. The step
+//! list shows the pipeline in the order a run does it (agent steps and command
+//! steps), and `SettingsUi::wf_step` is the index of the row shown in it.
 
 use super::settings_kit::{Click, Form, Group, Row, Seg, add_button, title_button};
 use super::settings_shell::unnamed_or;
 use super::workflows_host::SharedRuntime;
 use super::workflows_labels::{
-    first_problem_label, schedule_summary, shared_status_label, step_label, template_label,
-    weekday_short,
+    command_label, command_slot_label, first_problem_label, schedule_summary, shared_status_label,
+    step_label, template_label, weekday_short, workflow_problem_label,
 };
 use super::workflows_ui::EditorPlace;
 use super::*;
@@ -24,9 +26,10 @@ use muxel_core::cloud::roles::Permission;
 use muxel_core::library::SharedWorkflowStatus;
 use muxel_core::workflow::templates::WorkflowTemplate;
 use muxel_core::workflow::{
-    ChainTrigger, ChainWhen, DayMask, Isolation, MAX_AUTO_MODE_PRESSES, MAX_FIX_ROUNDS,
-    MAX_REVIEW_STEPS, OnPass, PresetProblem, ReviewStep, StepAgent, StepRef, TimeOfDay, Trigger,
-    Workflow, chain_cycle, step_preset,
+    ChainTrigger, ChainWhen, CommandSlot, CommandStep, DEFAULT_COMMAND_TIMEOUT_MINUTES, DayMask,
+    Isolation, MAX_AUTO_MODE_PRESSES, MAX_COMMAND_TIMEOUT_MINUTES, MAX_COMMANDS, MAX_FIX_ROUNDS,
+    MAX_REVIEW_STEPS, OnPass, PipelineItem, PresetProblem, ReviewStep, StepAgent, StepRef,
+    TimeOfDay, Trigger, Workflow, WorkflowProblem, chain_cycle, step_preset,
 };
 
 /// The seven weekday bits of a [`DayMask`].
@@ -203,14 +206,204 @@ fn step_agent_mut(draft: &mut Workflow, step: usize) -> Option<&mut StepAgent> {
     }
 }
 
-/// A step time limit one stride up or down, kept in range.
-fn step_limit_after(current: u32, up: bool) -> u32 {
+/// A time limit one stride up or down, kept between the least and `max` minutes.
+fn limit_after(current: u32, up: bool, max: u32) -> u32 {
     let next = if up {
         current.saturating_add(STEP_LIMIT_BY)
     } else {
         current.saturating_sub(STEP_LIMIT_BY)
     };
-    next.clamp(STEP_LIMIT_MIN, STEP_LIMIT_MAX)
+    next.clamp(STEP_LIMIT_MIN, max)
+}
+
+/// A step time limit one stride up or down, kept in range.
+fn step_limit_after(current: u32, up: bool) -> u32 {
+    limit_after(current, up, STEP_LIMIT_MAX)
+}
+
+/// A command's time limit one stride up or down, kept in range.
+fn command_limit_after(current: u32, up: bool) -> u32 {
+    limit_after(current, up, MAX_COMMAND_TIMEOUT_MINUTES)
+}
+
+// --- Command steps in the step list --------------------------------------------
+
+/// The rows of the step list, in the order a run does them: the pipeline, then,
+/// so that they can still be seen, moved and removed, any command that runs
+/// before a review step that is gone (which the pipeline leaves out).
+fn editor_rows(draft: &Workflow) -> Vec<PipelineItem> {
+    let mut rows = draft.pipeline();
+    let left_out: Vec<PipelineItem> = (0..draft.commands.len())
+        .map(PipelineItem::Command)
+        .filter(|item| !rows.contains(item))
+        .collect();
+    rows.extend(left_out);
+    rows
+}
+
+/// A row of the step list by what it is, not where it is: it stays the same row
+/// when steps come and go around it. A command step's place in the list changes
+/// with where it runs, and a review step's with the commands before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKey {
+    Author,
+    Review(Uuid),
+    Command(Uuid),
+}
+
+fn row_key(draft: &Workflow, item: PipelineItem) -> Option<RowKey> {
+    match item {
+        PipelineItem::Author => Some(RowKey::Author),
+        PipelineItem::Review(index) => draft
+            .reviews
+            .get(index)
+            .map(|review| RowKey::Review(review.id)),
+        PipelineItem::Command(index) => draft
+            .commands
+            .get(index)
+            .map(|command| RowKey::Command(command.id)),
+    }
+}
+
+/// The row `key` is on now.
+fn row_of(draft: &Workflow, key: RowKey) -> Option<usize> {
+    editor_rows(draft)
+        .into_iter()
+        .position(|item| row_key(draft, item) == Some(key))
+}
+
+/// The row above row `row` of the step list, by what it is.
+fn row_above(draft: &Workflow, row: usize) -> Option<RowKey> {
+    row_key(draft, item_at(draft, row.checked_sub(1)?)?)
+}
+
+/// What row `row` of the step list is, `None` past its last row.
+fn item_at(draft: &Workflow, row: usize) -> Option<PipelineItem> {
+    editor_rows(draft).get(row).copied()
+}
+
+/// `row`, or the last row of the list when there is none that far down.
+fn clamped_row(draft: &Workflow, row: usize) -> usize {
+    row.min(editor_rows(draft).len().saturating_sub(1))
+}
+
+/// The index of the agent step `item` is, as [`step_agent`] counts them: 0 is the
+/// author, n is review n-1. A command step has no agent.
+fn agent_step_of(item: PipelineItem) -> Option<usize> {
+    match item {
+        PipelineItem::Author => Some(0),
+        PipelineItem::Review(index) => Some(index + 1),
+        PipelineItem::Command(_) => None,
+    }
+}
+
+/// Whether a command that runs at `slot` runs at a place this workflow has.
+fn slot_exists(draft: &Workflow, slot: CommandSlot) -> bool {
+    match slot {
+        CommandSlot::Author | CommandSlot::End => true,
+        CommandSlot::Review { id } => draft.reviews.iter().any(|review| review.id == id),
+    }
+}
+
+/// Put a new command, with nothing written in it yet and the default time limit,
+/// in `draft`. It runs before the agent step `at`, last among the commands before
+/// it, or, when `at` is a command, where that one runs and right after it. The new
+/// command's id, or `None` when the workflow has all the commands it can have.
+fn add_command(draft: &mut Workflow, at: PipelineItem) -> Option<Uuid> {
+    if draft.commands.len() >= MAX_COMMANDS {
+        return None;
+    }
+    let end = draft.commands.len();
+    let (before, index) = match at {
+        PipelineItem::Author => (CommandSlot::Author, end),
+        PipelineItem::Review(review) => match draft.reviews.get(review) {
+            Some(review) => (CommandSlot::Review { id: review.id }, end),
+            None => (CommandSlot::End, end),
+        },
+        PipelineItem::Command(command) => match draft.commands.get(command) {
+            Some(shown) if slot_exists(draft, shown.before) => (shown.before, command + 1),
+            _ => (CommandSlot::End, end),
+        },
+    };
+    let command = CommandStep {
+        id: Uuid::new_v4(),
+        name: String::new(),
+        command: String::new(),
+        before,
+        timeout_minutes: DEFAULT_COMMAND_TIMEOUT_MINUTES,
+        stop_on_failure: false,
+    };
+    let id = command.id;
+    draft.commands.insert(index, command);
+    Some(id)
+}
+
+/// The command `index` would swap places with: the next one (or, for `down`
+/// false, the one before) that runs at the same place.
+fn command_neighbor(commands: &[CommandStep], index: usize, down: bool) -> Option<usize> {
+    let slot = commands.get(index)?.before;
+    let same = |other: &usize| commands[*other].before == slot;
+    if down {
+        (index + 1..commands.len()).find(same)
+    } else {
+        (0..index).rev().find(same)
+    }
+}
+
+/// Swap command `index` with the one above or below it among those that run at
+/// the same place. The command's new index, or `None` when there is nowhere to
+/// move it.
+fn move_command(commands: &mut [CommandStep], index: usize, down: bool) -> Option<usize> {
+    let to = command_neighbor(commands, index, down)?;
+    commands.swap(index, to);
+    Some(to)
+}
+
+/// Change command `id` of `draft`, when it is still there.
+fn edit_command(draft: &mut Workflow, id: Uuid, change: impl FnOnce(&mut CommandStep)) {
+    if let Some(command) = draft.commands.iter_mut().find(|command| command.id == id) {
+        change(command);
+    }
+}
+
+/// Make command `id` run at `slot`, last among the commands there.
+fn set_command_slot(draft: &mut Workflow, id: Uuid, slot: CommandSlot) {
+    if let Some(index) = draft.commands.iter().position(|command| command.id == id) {
+        let mut command = draft.commands.remove(index);
+        command.before = slot;
+        draft.commands.push(command);
+    }
+}
+
+/// Remove review `index`. The commands that ran before it run before the next
+/// review step instead, or at the end of the run when it was the last, ahead of
+/// the commands already there, as they ran ahead of everything after the review.
+fn remove_review(draft: &mut Workflow, index: usize) {
+    let removed = draft.reviews.remove(index);
+    // Another review with the same id still holds its commands.
+    if draft.reviews.iter().any(|review| review.id == removed.id) {
+        return;
+    }
+    let next = match draft.reviews.get(index) {
+        Some(review) => CommandSlot::Review { id: review.id },
+        None => CommandSlot::End,
+    };
+    let (moved, mut kept): (Vec<CommandStep>, Vec<CommandStep>) =
+        std::mem::take(&mut draft.commands)
+            .into_iter()
+            .partition(|command| command.before == CommandSlot::Review { id: removed.id });
+    let at = kept
+        .iter()
+        .position(|command| command.before == next)
+        .unwrap_or(kept.len());
+    kept.splice(
+        at..at,
+        moved.into_iter().map(|command| CommandStep {
+            before: next,
+            ..command
+        }),
+    );
+    draft.commands = kept;
 }
 
 /// Whether a workflow step can run on this preset.
@@ -272,10 +465,11 @@ impl MuxelApp {
         if self.workflows_ui.editing != Some(id) {
             self.workflows_ui.editing = None;
         }
+        let author_row = row_of(&workflow, RowKey::Author).unwrap_or(0);
         let ui = &mut self.settings_ui;
         ui.selected_workflow = Some(id);
         ui.wf_draft = Some(workflow);
-        ui.wf_step = 0;
+        ui.wf_step = author_row;
         ui.wf_error = None;
         ui.wf_name
             .update(cx, |input, cx| input.set_value(name, window, cx));
@@ -317,15 +511,27 @@ impl MuxelApp {
         let Some(draft) = self.settings_ui.wf_draft.as_ref() else {
             return;
         };
-        let step = self.settings_ui.wf_step.min(draft.reviews.len());
-        let (prompt, name) = match step
-            .checked_sub(1)
-            .and_then(|index| draft.reviews.get(index))
-        {
-            Some(review) => (review.prompt.clone(), review.name.clone()),
-            None => (draft.prompt.clone(), String::new()),
+        let step = clamped_row(draft, self.settings_ui.wf_step);
+        let item = item_at(draft, step);
+        // A command's line goes in the prompt input, as a step's prompt does.
+        let (prompt, name) = match item {
+            Some(PipelineItem::Command(index)) => draft
+                .commands
+                .get(index)
+                .map(|command| (command.command.clone(), command.name.clone()))
+                .unwrap_or_default(),
+            Some(PipelineItem::Review(index)) => draft
+                .reviews
+                .get(index)
+                .map(|review| (review.prompt.clone(), review.name.clone()))
+                .unwrap_or_default(),
+            Some(PipelineItem::Author) | None => (draft.prompt.clone(), String::new()),
         };
-        let agent = step_agent(draft, step).cloned().unwrap_or_default();
+        let agent = item
+            .and_then(agent_step_of)
+            .and_then(|agent| step_agent(draft, agent))
+            .cloned()
+            .unwrap_or_default();
         self.settings_ui.wf_step = step;
         let ui = &self.settings_ui;
         ui.wf_prompt
@@ -343,14 +549,17 @@ impl MuxelApp {
     }
 
     /// Show the selected step's preset's own model and effort as what an empty
-    /// field means, and say what the prompt is for.
+    /// field means, and say what the prompt is for (what a command's line is, for
+    /// a command, and what its name falls back to).
     fn refresh_workflow_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &self.settings_ui;
         let Some(draft) = ui.wf_draft.as_ref() else {
             return;
         };
-        let step = ui.wf_step;
-        let preset = step_agent(draft, step)
+        let item = item_at(draft, ui.wf_step);
+        let preset = item
+            .and_then(agent_step_of)
+            .and_then(|agent| step_agent(draft, agent))
             .and_then(|agent| agent.preset_id)
             .and_then(|id| self.presets.iter().find(|preset| preset.id == id));
         let own = |value: Option<&String>, none: SharedString| -> SharedString {
@@ -367,11 +576,20 @@ impl MuxelApp {
             preset.and_then(|preset| preset.effort.as_ref()),
             t("Effort (optional)"),
         );
-        let prompt = if step == 0 {
-            t("What the agent should do each run")
-        } else {
-            t("What the reviewer should check")
+        let (prompt, name) = match item {
+            Some(PipelineItem::Command(_)) => (
+                t("What to run, for example: cargo test"),
+                t("First line of the command"),
+            ),
+            Some(PipelineItem::Review(_)) => {
+                (t("What the reviewer should check"), t("Name (optional)"))
+            }
+            Some(PipelineItem::Author) | None => {
+                (t("What the agent should do each run"), t("Name (optional)"))
+            }
         };
+        ui.wf_step_name
+            .update(cx, |input, cx| input.set_placeholder(name, window, cx));
         ui.wf_model
             .update(cx, |input, cx| input.set_placeholder(model, window, cx));
         ui.wf_effort
@@ -396,22 +614,33 @@ impl MuxelApp {
         let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
             return;
         };
-        match step.checked_sub(1) {
-            None => draft.prompt = prompt,
-            Some(index) => {
+        let item = item_at(draft, step);
+        match item {
+            Some(PipelineItem::Author) => draft.prompt = prompt,
+            Some(PipelineItem::Review(index)) => {
                 if let Some(review) = draft.reviews.get_mut(index) {
                     review.prompt = prompt;
                     review.name = name;
                 }
             }
+            Some(PipelineItem::Command(index)) => {
+                if let Some(command) = draft.commands.get_mut(index) {
+                    command.command = prompt;
+                    command.name = name;
+                }
+            }
+            None => {}
         }
-        if let Some(agent) = step_agent_mut(draft, step) {
+        if let Some(agent) = item
+            .and_then(agent_step_of)
+            .and_then(|agent| step_agent_mut(draft, agent))
+        {
             agent.model = model;
             agent.effort = effort;
         }
     }
 
-    /// Show step `step`: 0 is the author, n is review n-1.
+    /// Show row `step` of the step list: the pipeline in the order a run does it.
     pub(super) fn select_workflow_step(
         &mut self,
         step: usize,
@@ -431,8 +660,9 @@ impl MuxelApp {
         if draft.reviews.len() >= MAX_REVIEW_STEPS {
             return;
         }
+        let id = Uuid::new_v4();
         draft.reviews.push(ReviewStep {
-            id: Uuid::new_v4(),
+            id,
             name: String::new(),
             agent: StepAgent {
                 preset_id: default_review_preset(&self.presets, draft.author.preset_id),
@@ -440,7 +670,8 @@ impl MuxelApp {
             },
             prompt: String::new(),
         });
-        self.settings_ui.wf_step = draft.reviews.len();
+        // The new review is shown, wherever the commands before it put it.
+        self.settings_ui.wf_step = row_of(draft, RowKey::Review(id)).unwrap_or(0);
         self.load_workflow_step(window, cx);
     }
 
@@ -450,15 +681,13 @@ impl MuxelApp {
         let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
             return;
         };
-        let Some(index) = step
-            .checked_sub(1)
-            .filter(|index| *index < draft.reviews.len())
-        else {
+        let Some(PipelineItem::Review(index)) = item_at(draft, step) else {
             return;
         };
-        draft.reviews.remove(index);
-        // The step above it is shown.
-        self.settings_ui.wf_step = step - 1;
+        let above = row_above(draft, step);
+        remove_review(draft, index);
+        // The step above it is shown, and what ran before it runs before the next.
+        self.settings_ui.wf_step = above.and_then(|key| row_of(draft, key)).unwrap_or(0);
         self.load_workflow_step(window, cx);
     }
 
@@ -468,13 +697,82 @@ impl MuxelApp {
         let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
             return;
         };
-        let Some(index) = step.checked_sub(1) else {
+        let Some(PipelineItem::Review(index)) = item_at(draft, step) else {
             return;
         };
-        if let Some(moved) = move_review(&mut draft.reviews, index, down) {
+        let key = row_key(draft, PipelineItem::Review(index));
+        if move_review(&mut draft.reviews, index, down).is_some() {
             // The same review stays shown, in its new place.
-            self.settings_ui.wf_step = moved + 1;
+            self.settings_ui.wf_step = key.and_then(|key| row_of(draft, key)).unwrap_or(step);
         }
+        cx.notify();
+    }
+
+    /// Add a command that runs before the agent step shown, or where the command
+    /// shown runs, and show it.
+    pub(super) fn add_command_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_workflow_step(cx);
+        let step = self.settings_ui.wf_step;
+        let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
+            return;
+        };
+        let at = item_at(draft, step).unwrap_or(PipelineItem::Author);
+        let Some(id) = add_command(draft, at) else {
+            return;
+        };
+        self.settings_ui.wf_step = row_of(draft, RowKey::Command(id)).unwrap_or(0);
+        self.load_workflow_step(window, cx);
+    }
+
+    /// Remove the command shown, and show the step above it.
+    pub(super) fn remove_command_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_workflow_step(cx);
+        let step = self.settings_ui.wf_step;
+        let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
+            return;
+        };
+        let Some(PipelineItem::Command(index)) = item_at(draft, step) else {
+            return;
+        };
+        let above = row_above(draft, step);
+        draft.commands.remove(index);
+        self.settings_ui.wf_step = above.and_then(|key| row_of(draft, key)).unwrap_or(0);
+        self.load_workflow_step(window, cx);
+    }
+
+    /// Move the command shown above or below its neighbour among the commands
+    /// that run at the same place, and keep showing it.
+    pub(super) fn move_command_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.flush_workflow_step(cx);
+        let step = self.settings_ui.wf_step;
+        let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
+            return;
+        };
+        let Some(PipelineItem::Command(index)) = item_at(draft, step) else {
+            return;
+        };
+        let key = row_key(draft, PipelineItem::Command(index));
+        if move_command(&mut draft.commands, index, down).is_some() {
+            self.settings_ui.wf_step = key.and_then(|key| row_of(draft, key)).unwrap_or(step);
+        }
+        cx.notify();
+    }
+
+    /// Make command `id` run at `slot`, and keep showing the row shown, which is
+    /// the command's when it is the one that moved.
+    pub(super) fn set_command_slot_of(
+        &mut self,
+        id: Uuid,
+        slot: CommandSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let step = self.settings_ui.wf_step;
+        let Some(draft) = self.settings_ui.wf_draft.as_mut() else {
+            return;
+        };
+        let key = item_at(draft, step).and_then(|item| row_key(draft, item));
+        set_command_slot(draft, id, slot);
+        self.settings_ui.wf_step = key.and_then(|key| row_of(draft, key)).unwrap_or(step);
         cx.notify();
     }
 
@@ -486,7 +784,8 @@ impl MuxelApp {
     ) {
         let step = self.settings_ui.wf_step;
         self.edit_workflow(cx, |draft| {
-            if let Some(agent) = step_agent_mut(draft, step) {
+            let agent = item_at(draft, step).and_then(agent_step_of);
+            if let Some(agent) = agent.and_then(|agent| step_agent_mut(draft, agent)) {
                 agent.preset_id = Some(preset);
                 agent.preset_name = None;
             }
@@ -497,7 +796,8 @@ impl MuxelApp {
     fn adjust_workflow_presses(&mut self, delta: i8, cx: &mut Context<Self>) {
         let step = self.settings_ui.wf_step;
         self.edit_workflow(cx, |draft| {
-            if let Some(agent) = step_agent_mut(draft, step) {
+            let agent = item_at(draft, step).and_then(agent_step_of);
+            if let Some(agent) = agent.and_then(|agent| step_agent_mut(draft, agent)) {
                 let presses = i16::from(agent.auto_mode_presses) + i16::from(delta);
                 agent.auto_mode_presses = presses.clamp(0, i16::from(MAX_AUTO_MODE_PRESSES)) as u8;
             }
@@ -804,8 +1104,18 @@ impl MuxelApp {
         copy.id = Uuid::new_v4();
         copy.name = tf("{name} (copy)", &[("name", &copy.name)]);
         copy.enabled = false;
-        for review in &mut copy.reviews {
-            review.id = Uuid::new_v4();
+        // The copy's reviews are new steps, and its commands run before them.
+        let renamed: Vec<(Uuid, Uuid)> = copy
+            .reviews
+            .iter_mut()
+            .map(|review| (std::mem::replace(&mut review.id, Uuid::new_v4()), review.id))
+            .collect();
+        for command in &mut copy.commands {
+            if let CommandSlot::Review { id } = &mut command.before
+                && let Some((_, new)) = renamed.iter().find(|(old, _)| old == id)
+            {
+                *id = *new;
+            }
         }
         let copy_id = copy.id;
         self.workflows.insert(index + 1, copy);
@@ -1236,20 +1546,90 @@ impl MuxelApp {
     fn workflow_steps(&self, draft: &Workflow, form: &Form, cx: &mut Context<Self>) -> Div {
         let ui = &self.settings_ui;
         let pal = form.pal;
-        let shown = ui.wf_step.min(draft.reviews.len());
+        let rows = editor_rows(draft);
+        let shown = clamped_row(draft, ui.wf_step);
+        let shown_item = rows[shown];
         let row_w = form.w - px(2.0);
 
         let mut list = form.card().overflow_hidden();
-        for (ix, (step, agent)) in draft.steps().enumerate() {
+        for (ix, item) in rows.iter().enumerate() {
             let selected = ix == shown;
             let fg = form.item_fg(selected, false);
-            let review_name = match step {
-                StepRef::Author => String::new(),
-                StepRef::Review(index) => draft
-                    .reviews
-                    .get(index)
-                    .map(|review| review.name.trim().to_string())
-                    .unwrap_or_default(),
+            let (lead, lines) = match *item {
+                PipelineItem::Command(index) => {
+                    let Some(command) = draft.commands.get(index) else {
+                        continue;
+                    };
+                    let name = command.display_name();
+                    let name = if name.is_empty() {
+                        t("New command").to_string()
+                    } else {
+                        name
+                    };
+                    let reviews = draft
+                        .reviews
+                        .iter()
+                        .map(|review| (review.id, review.name.as_str()));
+                    (
+                        div().w(form.rem * 5.0).flex_none().child(
+                            Icon::new(IconName::SquareTerminal)
+                                .small()
+                                .text_color(if selected { fg } else { pal.dim }),
+                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(div().text_sm().truncate().child(name))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if selected { fg } else { pal.dim })
+                                    .child(command_slot_label(command.before, reviews)),
+                            ),
+                    )
+                }
+                PipelineItem::Author | PipelineItem::Review(_) => {
+                    let (step, agent) = match *item {
+                        PipelineItem::Review(index) => match draft.reviews.get(index) {
+                            Some(review) => (StepRef::Review(index), &review.agent),
+                            None => continue,
+                        },
+                        _ => (StepRef::Author, &draft.author),
+                    };
+                    let review_name = match step {
+                        StepRef::Author => String::new(),
+                        StepRef::Review(index) => draft
+                            .reviews
+                            .get(index)
+                            .map(|review| review.name.trim().to_string())
+                            .unwrap_or_default(),
+                    };
+                    (
+                        div()
+                            .w(form.rem * 5.0)
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(step_label(step)),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .children(
+                                (!review_name.is_empty())
+                                    .then(|| div().text_sm().truncate().child(review_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if selected { fg } else { pal.dim })
+                                    .child(self.step_agent_line(agent)),
+                            ),
+                    )
+                }
             };
             let mut row = div()
                 .id(SharedString::from(format!("workflow-step-{ix}")))
@@ -1264,31 +1644,8 @@ impl MuxelApp {
                 .on_click(cx.listener(move |this, _e, window, cx| {
                     this.select_workflow_step(ix, window, cx)
                 }))
-                .child(
-                    div()
-                        .w(form.rem * 5.0)
-                        .flex_none()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(step_label(step)),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .children(
-                            (!review_name.is_empty())
-                                .then(|| div().text_sm().truncate().child(review_name)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .text_color(if selected { fg } else { pal.dim })
-                                .child(self.step_agent_line(agent)),
-                        ),
-                );
+                .child(lead)
+                .child(lines);
             row = if selected {
                 row.bg(pal.nav_selected)
             } else {
@@ -1311,32 +1668,58 @@ impl MuxelApp {
             .gap_2()
             .border_t_1()
             .border_color(pal.divider);
-        if let Some(review) = shown.checked_sub(1) {
+        // Move and remove act on the review or the command shown.
+        let command = matches!(shown_item, PipelineItem::Command(_));
+        let moves = match shown_item {
+            PipelineItem::Author => None,
+            PipelineItem::Review(review) => Some((review > 0, review + 1 < draft.reviews.len())),
+            PipelineItem::Command(index) => Some((
+                command_neighbor(&draft.commands, index, false).is_some(),
+                command_neighbor(&draft.commands, index, true).is_some(),
+            )),
+        };
+        if let Some((can_up, can_down)) = moves {
             buttons = buttons
                 .child(
                     Button::new("workflow-step-up")
                         .outline()
                         .small()
                         .label(t("Move up"))
-                        .disabled(review == 0)
-                        .on_click(cx.listener(|this, _e, _w, cx| this.move_review_step(false, cx))),
+                        .disabled(!can_up)
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            if command {
+                                this.move_command_step(false, cx)
+                            } else {
+                                this.move_review_step(false, cx)
+                            }
+                        })),
                 )
                 .child(
                     Button::new("workflow-step-down")
                         .outline()
                         .small()
                         .label(t("Move down"))
-                        .disabled(review + 1 >= draft.reviews.len())
-                        .on_click(cx.listener(|this, _e, _w, cx| this.move_review_step(true, cx))),
+                        .disabled(!can_down)
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            if command {
+                                this.move_command_step(true, cx)
+                            } else {
+                                this.move_review_step(true, cx)
+                            }
+                        })),
                 )
                 .child(
                     Button::new("workflow-step-remove")
                         .outline()
                         .small()
                         .label(t("Remove"))
-                        .on_click(
-                            cx.listener(|this, _e, window, cx| this.remove_review_step(window, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            if command {
+                                this.remove_command_step(window, cx)
+                            } else {
+                                this.remove_review_step(window, cx)
+                            }
+                        })),
                 );
         }
         buttons = buttons.child(
@@ -1348,14 +1731,60 @@ impl MuxelApp {
                 .disabled(draft.reviews.len() >= MAX_REVIEW_STEPS)
                 .on_click(cx.listener(|this, _e, window, cx| this.add_review_step(window, cx))),
         );
+        // At the most commands, the button says why it is off.
+        let add_command = Button::new("workflow-command-add")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(t("Add command"));
+        buttons = buttons.child(if draft.commands.len() >= MAX_COMMANDS {
+            add_command
+                .disabled(true)
+                .tooltip(workflow_problem_label(&WorkflowProblem::TooManyCommands))
+        } else {
+            add_command
+                .on_click(cx.listener(|this, _e, window, cx| this.add_command_step(window, cx)))
+        });
         let list = list.child(buttons);
 
         // The fields of the step shown.
-        let step = match shown.checked_sub(1) {
-            None => StepRef::Author,
-            Some(index) => StepRef::Review(index),
+        let fields = match shown_item {
+            PipelineItem::Command(index) => self.workflow_command_fields(draft, index, form, cx),
+            PipelineItem::Author | PipelineItem::Review(_) => {
+                self.workflow_agent_fields(draft, shown_item, form, cx)
+            }
         };
-        let agent = step_agent(draft, shown).cloned().unwrap_or_default();
+        v_flex()
+            .w(form.w)
+            .gap(form.rem)
+            .child(
+                v_flex()
+                    .w(form.w)
+                    .gap_2()
+                    .child(form.heading(t("Steps")))
+                    .child(list),
+            )
+            .child(fields)
+    }
+
+    /// The fields of the author or review step shown: its name (a review's), its
+    /// agent and how it is launched, and its prompt.
+    fn workflow_agent_fields(
+        &self,
+        draft: &Workflow,
+        item: PipelineItem,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = &self.settings_ui;
+        let step = match item {
+            PipelineItem::Review(index) => StepRef::Review(index),
+            PipelineItem::Author | PipelineItem::Command(_) => StepRef::Author,
+        };
+        let agent = agent_step_of(item)
+            .and_then(|agent| step_agent(draft, agent))
+            .cloned()
+            .unwrap_or_default();
         let mut agents = Vec::new();
         if let Err(problem) = step_preset(&agent, &self.presets) {
             agents.push(
@@ -1407,18 +1836,97 @@ impl MuxelApp {
         v_flex()
             .w(form.w)
             .gap(form.rem)
-            .child(
-                v_flex()
-                    .w(form.w)
-                    .gap_2()
-                    .child(form.heading(t("Steps")))
-                    .child(list),
-            )
             .child(form.group(Group::new(step_label(step), who), &[]))
             .child(form.note(t(
                 "A workflow step can use a Claude, Codex, Grok or Antigravity agent.",
             )))
             .child(form.group(Group::new("", how), &[]))
+    }
+
+    /// The fields of the command step `index` shown: its name and command line (the
+    /// step inputs), where it runs, its time limit and whether a failure ends the
+    /// run.
+    fn workflow_command_fields(
+        &self,
+        draft: &Workflow,
+        index: usize,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = &self.settings_ui;
+        let Some(command) = draft.commands.get(index) else {
+            return div();
+        };
+        let id = command.id;
+        let reviews = || {
+            draft
+                .reviews
+                .iter()
+                .map(|review| (review.id, review.name.as_str()))
+        };
+        let mut runs = Vec::new();
+        // A command whose review is gone shows that, until a place is picked for it.
+        if !slot_exists(draft, command.before) {
+            let gone = command_slot_label(command.before, reviews());
+            runs.push(Seg::new(gone, true, |_, _, _| {}).disabled(true));
+        }
+        let slots = std::iter::once(CommandSlot::Author)
+            .chain(
+                draft
+                    .reviews
+                    .iter()
+                    .map(|review| CommandSlot::Review { id: review.id }),
+            )
+            .chain(std::iter::once(CommandSlot::End));
+        for slot in slots {
+            runs.push(Seg::new(
+                command_slot_label(slot, reviews()),
+                command.before == slot,
+                cx.listener(move |this, _e, _w, cx| this.set_command_slot_of(id, slot, cx)),
+            ));
+        }
+        let limit = command.timeout_minutes;
+        let edit_limit = |up: bool| {
+            draft_click(cx, move |draft| {
+                edit_command(draft, id, |command| {
+                    command.timeout_minutes = command_limit_after(command.timeout_minutes, up)
+                })
+            })
+        };
+        let rows = vec![
+            Row::new(t("Name"), form.input(&ui.wf_step_name)),
+            Row::stacked(t("Command"), form.text_area(&ui.wf_prompt, 4.0)).desc(t(
+                "Runs without a terminal in the run's folder, in your login shell on macOS and Linux and in cmd.exe on Windows (first line only). What it prints goes to the next step: to the next command's input, or into the next agent's prompt.",
+            )),
+            form.choice_row(t("Runs"), "workflow-command-slot", runs),
+            Row::new(
+                t("Time limit (minutes)"),
+                form.stepper(
+                    "workflow-command-limit",
+                    limit.to_string(),
+                    (limit > STEP_LIMIT_MIN).then(|| edit_limit(false)),
+                    (limit < MAX_COMMAND_TIMEOUT_MINUTES).then(|| edit_limit(true)),
+                ),
+            ),
+            Row::narrow(
+                t("Stop the run if it fails"),
+                form.switch(
+                    "workflow-command-stop",
+                    command.stop_on_failure,
+                    true,
+                    cx.listener(move |this, on: &bool, _w, cx| {
+                        let on = *on;
+                        this.edit_workflow(cx, move |draft| {
+                            edit_command(draft, id, |command| command.stop_on_failure = on)
+                        })
+                    }),
+                ),
+            )
+            .desc(t(
+                "Off: the run goes on and the next step is told how the command ended.",
+            )),
+        ];
+        form.group(Group::new(command_label(index), rows), &[])
     }
 
     fn workflow_review(&self, draft: &Workflow, form: &Form, cx: &mut Context<Self>) -> Div {
@@ -1772,12 +2280,17 @@ impl MuxelApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        Repeat, chain_offered, default_review_preset, is_weekdays, move_review, parse_time_of_day,
-        preset_usable, step_agent, step_agent_mut, step_limit_after, toggle_day, with_time,
+        Repeat, RowKey, add_command, agent_step_of, chain_offered, clamped_row,
+        command_limit_after, command_neighbor, default_review_preset, edit_command, editor_rows,
+        is_weekdays, item_at, move_command, move_review, parse_time_of_day, preset_usable,
+        remove_review, row_above, row_key, row_of, set_command_slot, step_agent, step_agent_mut,
+        step_limit_after, toggle_day, with_time,
     };
     use muxel_core::AgentPreset;
     use muxel_core::workflow::{
-        ChainTrigger, ChainWhen, DayMask, ReviewStep, StepAgent, TimeOfDay, Trigger, Workflow,
+        ChainTrigger, ChainWhen, CommandSlot, CommandStep, DEFAULT_COMMAND_TIMEOUT_MINUTES,
+        DayMask, MAX_COMMAND_TIMEOUT_MINUTES, MAX_COMMANDS, PipelineItem, ReviewStep, StepAgent,
+        TimeOfDay, Trigger, Workflow,
     };
     use uuid::Uuid;
 
@@ -2035,5 +2548,429 @@ mod tests {
             Repeat::At.starting_trigger(),
             Trigger::At { times } if times == [time(9, 0)]
         ));
+    }
+
+    // --- Command steps in the step list ---
+
+    /// A workflow with reviews `Look` (id 0xA1) and `Check` (id 0xA2), and a command
+    /// at each place: `end`, `author`, `look`, and `gone`, which runs before a
+    /// review the workflow does not have.
+    fn with_commands() -> Workflow {
+        let mut workflow = workflow("W");
+        workflow.reviews = vec![review("Look"), review("Check")];
+        workflow.reviews[0].id = Uuid::from_u128(0xA1);
+        workflow.reviews[1].id = Uuid::from_u128(0xA2);
+        let command = |name: &str, before| CommandStep {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            command: format!("run {name}"),
+            before,
+            timeout_minutes: DEFAULT_COMMAND_TIMEOUT_MINUTES,
+            stop_on_failure: false,
+        };
+        workflow.commands = vec![
+            command("end", CommandSlot::End),
+            command("author", CommandSlot::Author),
+            command(
+                "look",
+                CommandSlot::Review {
+                    id: Uuid::from_u128(0xA1),
+                },
+            ),
+            command(
+                "gone",
+                CommandSlot::Review {
+                    id: Uuid::from_u128(0x99),
+                },
+            ),
+        ];
+        workflow
+    }
+
+    /// Where command `id` runs.
+    fn slot_of(workflow: &Workflow, id: Uuid) -> CommandSlot {
+        workflow
+            .commands
+            .iter()
+            .find(|command| command.id == id)
+            .unwrap()
+            .before
+    }
+
+    /// The names of the commands, in the order of the rows that show them.
+    fn command_rows(workflow: &Workflow) -> Vec<String> {
+        editor_rows(workflow)
+            .into_iter()
+            .filter_map(|item| match item {
+                PipelineItem::Command(index) => Some(workflow.commands[index].name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_rows_are_the_pipeline_and_then_the_commands_it_leaves_out() {
+        let workflow = with_commands();
+        assert_eq!(
+            editor_rows(&workflow),
+            [
+                PipelineItem::Command(1),
+                PipelineItem::Author,
+                PipelineItem::Command(2),
+                PipelineItem::Review(0),
+                PipelineItem::Review(1),
+                PipelineItem::Command(0),
+                // A command whose review is gone is still a row.
+                PipelineItem::Command(3),
+            ]
+        );
+        // With no command it is the author and the reviews, as it always was.
+        let plain = {
+            let mut plain = workflow.clone();
+            plain.commands.clear();
+            plain
+        };
+        assert_eq!(
+            editor_rows(&plain),
+            [
+                PipelineItem::Author,
+                PipelineItem::Review(0),
+                PipelineItem::Review(1)
+            ]
+        );
+        assert_eq!(item_at(&plain, 2), Some(PipelineItem::Review(1)));
+        assert_eq!(item_at(&plain, 3), None);
+        // A row past the end is the last one, for what shows the row.
+        assert_eq!(clamped_row(&plain, 9), 2);
+        assert_eq!(clamped_row(&plain, 1), 1);
+    }
+
+    #[test]
+    fn the_agent_a_row_has_is_counted_from_the_author() {
+        assert_eq!(agent_step_of(PipelineItem::Author), Some(0));
+        assert_eq!(agent_step_of(PipelineItem::Review(0)), Some(1));
+        assert_eq!(agent_step_of(PipelineItem::Review(3)), Some(4));
+        assert_eq!(agent_step_of(PipelineItem::Command(0)), None);
+    }
+
+    #[test]
+    fn a_row_is_found_again_by_what_it_is_after_the_rows_move() {
+        let mut workflow = with_commands();
+        let look = workflow.commands[2].id;
+        let key = RowKey::Command(look);
+        assert_eq!(row_of(&workflow, key), Some(2));
+        assert_eq!(
+            row_key(&workflow, PipelineItem::Command(2)),
+            Some(RowKey::Command(look))
+        );
+        // The author, and the reviews with the commands before them, move.
+        set_command_slot(&mut workflow, look, CommandSlot::Author);
+        assert_eq!(row_of(&workflow, key), Some(1));
+        assert_eq!(row_of(&workflow, RowKey::Author), Some(2));
+        assert_eq!(
+            row_of(&workflow, RowKey::Review(Uuid::from_u128(0xA2))),
+            Some(4)
+        );
+        assert_eq!(row_of(&workflow, RowKey::Command(Uuid::new_v4())), None);
+        assert_eq!(row_key(&workflow, PipelineItem::Command(9)), None);
+        assert_eq!(row_key(&workflow, PipelineItem::Review(9)), None);
+        // The row above is named by what it is.
+        assert_eq!(row_above(&workflow, 0), None);
+        assert_eq!(row_above(&workflow, 2), Some(key));
+        assert_eq!(row_above(&workflow, 99), None);
+    }
+
+    #[test]
+    fn a_new_command_runs_before_the_agent_step_shown() {
+        let mut workflow = with_commands();
+        let (author, look) = (workflow.commands[1].id, workflow.commands[2].id);
+
+        // Before the author: last of the commands there, so right before it.
+        let first = add_command(&mut workflow, PipelineItem::Author).unwrap();
+        let added = workflow.commands.last().unwrap();
+        assert_eq!(added.id, first);
+        assert_eq!(added.before, CommandSlot::Author);
+        assert_eq!(added.timeout_minutes, DEFAULT_COMMAND_TIMEOUT_MINUTES);
+        assert!(added.name.is_empty() && added.command.is_empty() && !added.stop_on_failure);
+        assert_eq!(
+            command_rows(&workflow),
+            ["author", "", "look", "end", "gone"]
+        );
+
+        // Before the second review.
+        let second = add_command(&mut workflow, PipelineItem::Review(1)).unwrap();
+        assert_eq!(
+            workflow.commands.last().unwrap().before,
+            CommandSlot::Review {
+                id: Uuid::from_u128(0xA2)
+            }
+        );
+        assert_ne!(first, second);
+
+        // Where the command shown runs, and right after it.
+        let third = add_command(&mut workflow, PipelineItem::Command(1)).unwrap();
+        let rows = editor_rows(&workflow);
+        let place = |id| {
+            rows.iter()
+                .position(|item| row_key(&workflow, *item) == Some(RowKey::Command(id)))
+                .unwrap()
+        };
+        assert_eq!(place(third), place(author) + 1);
+        assert_eq!(
+            place(third) + 1,
+            place(first),
+            "ahead of the one that was last"
+        );
+        assert_eq!(slot_of(&workflow, third), CommandSlot::Author);
+        // After a command of a review, in that review's place.
+        let at_look = workflow.commands.iter().position(|c| c.id == look).unwrap();
+        let fourth = add_command(&mut workflow, PipelineItem::Command(at_look)).unwrap();
+        assert_eq!(slot_of(&workflow, fourth), slot_of(&workflow, look));
+
+        // After one whose review is gone it goes to the end, where it can be seen.
+        let gone = workflow
+            .commands
+            .iter()
+            .position(|c| c.name == "gone")
+            .unwrap();
+        let fifth = add_command(&mut workflow, PipelineItem::Command(gone)).unwrap();
+        assert_eq!(slot_of(&workflow, fifth), CommandSlot::End);
+        // And with a review that is not there, or a command that is not.
+        let sixth = add_command(&mut workflow, PipelineItem::Review(9)).unwrap();
+        assert_eq!(slot_of(&workflow, sixth), CommandSlot::End);
+    }
+
+    #[test]
+    fn a_workflow_has_no_more_commands_than_the_limit() {
+        let mut workflow = workflow("W");
+        for _ in 0..MAX_COMMANDS {
+            assert!(add_command(&mut workflow, PipelineItem::Author).is_some());
+        }
+        let before = workflow.commands.clone();
+        assert_eq!(add_command(&mut workflow, PipelineItem::Author), None);
+        assert_eq!(add_command(&mut workflow, PipelineItem::Command(0)), None);
+        assert_eq!(workflow.commands, before);
+    }
+
+    #[test]
+    fn a_command_moves_among_those_that_run_at_the_same_place() {
+        let mut workflow = workflow("W");
+        for (name, before) in [
+            ("a1", CommandSlot::Author),
+            ("e1", CommandSlot::End),
+            ("a2", CommandSlot::Author),
+            ("e2", CommandSlot::End),
+            ("a3", CommandSlot::Author),
+        ] {
+            let id = add_command(&mut workflow, PipelineItem::Author).unwrap();
+            let command = workflow.commands.iter_mut().find(|c| c.id == id).unwrap();
+            command.name = name.into();
+            command.before = before;
+        }
+        assert_eq!(command_rows(&workflow), ["a1", "a2", "a3", "e1", "e2"]);
+
+        // a2 is the second at the author: it swaps with a3 below and a1 above,
+        // past the end commands between them in the list.
+        assert_eq!(command_neighbor(&workflow.commands, 2, true), Some(4));
+        assert_eq!(command_neighbor(&workflow.commands, 2, false), Some(0));
+        assert_eq!(move_command(&mut workflow.commands, 2, true), Some(4));
+        assert_eq!(command_rows(&workflow), ["a1", "a3", "a2", "e1", "e2"]);
+        assert_eq!(move_command(&mut workflow.commands, 4, false), Some(2));
+        assert_eq!(command_rows(&workflow), ["a1", "a2", "a3", "e1", "e2"]);
+
+        // Nowhere to go at either end of a place, or past the list.
+        assert_eq!(move_command(&mut workflow.commands, 0, false), None);
+        assert_eq!(move_command(&mut workflow.commands, 4, true), None);
+        assert_eq!(move_command(&mut workflow.commands, 7, true), None);
+        // The one command of a place never moves.
+        let mut lone = Workflow::new("Lone", Uuid::new_v4());
+        lone.reviews = vec![review("R")];
+        let id = add_command(&mut lone, PipelineItem::Review(0)).unwrap();
+        let index = lone.commands.iter().position(|c| c.id == id).unwrap();
+        assert_eq!(move_command(&mut lone.commands, index, true), None);
+        assert_eq!(move_command(&mut lone.commands, index, false), None);
+    }
+
+    #[test]
+    fn a_command_moved_to_another_place_is_last_there() {
+        let mut workflow = with_commands();
+        let author = workflow.commands[1].id;
+        let end = workflow.commands[0].id;
+        set_command_slot(&mut workflow, author, CommandSlot::End);
+        assert_eq!(command_rows(&workflow), ["look", "end", "author", "gone"]);
+        set_command_slot(&mut workflow, end, CommandSlot::Author);
+        assert_eq!(command_rows(&workflow), ["end", "look", "author", "gone"]);
+        // A command that is not there changes nothing.
+        let before = workflow.commands.clone();
+        set_command_slot(&mut workflow, Uuid::new_v4(), CommandSlot::End);
+        assert_eq!(workflow.commands, before);
+    }
+
+    #[test]
+    fn removing_a_review_moves_its_commands_to_the_next_review_or_the_end() {
+        let at = |id: u128| CommandSlot::Review {
+            id: Uuid::from_u128(id),
+        };
+        let build = || {
+            let mut workflow = workflow("W");
+            workflow.reviews = vec![review("one"), review("two"), review("three")];
+            for (n, review) in workflow.reviews.iter_mut().enumerate() {
+                review.id = Uuid::from_u128(0xA1 + n as u128);
+            }
+            let slots = [
+                ("end", CommandSlot::End),
+                ("two-b", at(0xA2)),
+                ("one-a", at(0xA1)),
+                ("three", at(0xA3)),
+                ("one-b", at(0xA1)),
+            ];
+            for (name, before) in slots {
+                let id = add_command(&mut workflow, PipelineItem::Author).unwrap();
+                let command = workflow.commands.iter_mut().find(|c| c.id == id).unwrap();
+                command.name = name.into();
+                command.before = before;
+            }
+            workflow
+        };
+        let slot_of = |workflow: &Workflow, name: &str| {
+            workflow
+                .commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap()
+                .before
+        };
+
+        // The first review: its commands go to the second, ahead of that one's own
+        // as they ran ahead of everything after the first review.
+        let mut workflow = build();
+        remove_review(&mut workflow, 0);
+        assert_eq!(workflow.reviews.len(), 2);
+        assert_eq!(slot_of(&workflow, "one-a"), at(0xA2));
+        assert_eq!(slot_of(&workflow, "one-b"), at(0xA2));
+        assert_eq!(slot_of(&workflow, "two-b"), at(0xA2));
+        assert_eq!(
+            command_rows(&workflow),
+            ["one-a", "one-b", "two-b", "three", "end"]
+        );
+        // The author, the two reviews left and the five commands.
+        assert_eq!(editor_rows(&workflow).len(), 1 + 2 + 5);
+
+        // The middle one.
+        let mut workflow = build();
+        remove_review(&mut workflow, 1);
+        assert_eq!(slot_of(&workflow, "two-b"), at(0xA3));
+        assert_eq!(slot_of(&workflow, "one-a"), at(0xA1));
+        assert_eq!(
+            command_rows(&workflow),
+            ["one-a", "one-b", "two-b", "three", "end"]
+        );
+
+        // The last one: its commands go to the end of the run, ahead of what is there.
+        let mut workflow = build();
+        remove_review(&mut workflow, 2);
+        assert_eq!(slot_of(&workflow, "three"), CommandSlot::End);
+        assert_eq!(
+            command_rows(&workflow),
+            ["one-a", "one-b", "two-b", "three", "end"]
+        );
+        // And the only review.
+        let mut one = workflow_with_one_review();
+        remove_review(&mut one, 0);
+        assert!(one.commands.iter().all(|c| c.before == CommandSlot::End));
+        assert!(one.reviews.is_empty());
+
+        // Every command still has a place that exists, whichever review went.
+        for index in 0..3 {
+            let mut workflow = build();
+            remove_review(&mut workflow, index);
+            assert_eq!(workflow.commands.len(), 5);
+            assert!(
+                workflow
+                    .commands
+                    .iter()
+                    .all(|command| match command.before {
+                        CommandSlot::Review { id } => workflow.reviews.iter().any(|r| r.id == id),
+                        _ => true,
+                    }),
+                "review {index}"
+            );
+            assert_eq!(
+                editor_rows(&workflow).len(),
+                1 + workflow.reviews.len() + 5,
+                "every command is still in the pipeline"
+            );
+        }
+    }
+
+    /// One review, with a command before it and one at the end.
+    fn workflow_with_one_review() -> Workflow {
+        let mut workflow = workflow("W");
+        workflow.reviews = vec![review("only")];
+        for before in [
+            CommandSlot::Review {
+                id: workflow.reviews[0].id,
+            },
+            CommandSlot::End,
+        ] {
+            let id = add_command(&mut workflow, PipelineItem::Author).unwrap();
+            workflow
+                .commands
+                .iter_mut()
+                .find(|c| c.id == id)
+                .unwrap()
+                .before = before;
+        }
+        workflow
+    }
+
+    #[test]
+    fn removing_one_of_two_reviews_with_one_id_leaves_the_commands_with_the_other() {
+        let mut workflow = workflow_with_one_review();
+        let mut twin = workflow.reviews[0].clone();
+        twin.name = "twin".into();
+        workflow.reviews.push(twin);
+        let before = workflow.commands.clone();
+        remove_review(&mut workflow, 1);
+        assert_eq!(workflow.commands, before);
+    }
+
+    #[test]
+    fn a_command_time_limit_moves_by_a_stride_from_one_to_the_most() {
+        assert_eq!(command_limit_after(10, true), 15);
+        assert_eq!(command_limit_after(10, false), 5);
+        assert_eq!(command_limit_after(5, false), 1);
+        assert_eq!(command_limit_after(1, false), 1);
+        assert_eq!(command_limit_after(1, true), 6);
+        assert_eq!(command_limit_after(118, true), MAX_COMMAND_TIMEOUT_MINUTES);
+        assert_eq!(
+            command_limit_after(MAX_COMMAND_TIMEOUT_MINUTES, true),
+            MAX_COMMAND_TIMEOUT_MINUTES
+        );
+        // A value from outside the range is brought into it.
+        assert_eq!(
+            command_limit_after(5000, false),
+            MAX_COMMAND_TIMEOUT_MINUTES
+        );
+        assert_eq!(command_limit_after(0, true), 5);
+        // The step limit's own range is untouched by it.
+        assert_eq!(step_limit_after(718, true), 720);
+    }
+
+    #[test]
+    fn a_command_is_edited_by_its_id_and_only_when_it_is_there() {
+        let mut workflow = with_commands();
+        let id = workflow.commands[1].id;
+        edit_command(&mut workflow, id, |command| {
+            command.timeout_minutes = command_limit_after(command.timeout_minutes, true);
+            command.stop_on_failure = true;
+        });
+        assert_eq!(workflow.commands[1].timeout_minutes, 15);
+        assert!(workflow.commands[1].stop_on_failure);
+        let before = workflow.commands.clone();
+        edit_command(&mut workflow, Uuid::new_v4(), |command| {
+            command.stop_on_failure = true
+        });
+        assert_eq!(workflow.commands, before);
     }
 }

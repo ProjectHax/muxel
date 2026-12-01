@@ -6,7 +6,8 @@
 
 use super::settings_kit::{Form, Group, ListItem, Row, add_button, delete_button, title_button};
 use super::workflows_labels::{
-    schedule_summary, shared_status_label, step_label, workflow_changes_label,
+    command_label, command_slot_label, schedule_summary, shared_status_label, step_label,
+    workflow_changes_label,
 };
 use super::workflows_settings::preset_usable;
 use super::*;
@@ -2142,6 +2143,66 @@ impl MuxelApp {
                     format!("wf-switch-on-review-prompt-{}", review.id.simple()),
                     review.prompt.clone(),
                 ));
+        }
+        // Every command the workflow runs on this computer, in full: what the member
+        // switches on is what these lines say.
+        if !shown.commands.is_empty() {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .debug_selector(|| "workflow switch-on commands heading".to_string())
+                    .child(t("Commands this workflow runs on your computer")),
+            );
+            body = body.child(div().text_xs().text_color(muted).child(t(
+                "Each runs without a terminal in the folder of the run, in your login shell on macOS and Linux and in cmd.exe on Windows.",
+            )));
+        }
+        for (index, command) in shown.commands.iter().enumerate() {
+            let mut title = command_label(index);
+            if !command.name.trim().is_empty() {
+                title = format!("{title} · {}", command.name.trim());
+            }
+            let reviews = shown
+                .reviews
+                .iter()
+                .map(|review| (review.id, review.name.as_str()));
+            body = body.child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(border)
+                    .rounded(radius)
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(field(
+                        t("Runs:"),
+                        command_slot_label(command.before, reviews),
+                    ))
+                    .child(field(
+                        t("Time limit (minutes):"),
+                        command.timeout_minutes.to_string(),
+                    ))
+                    .child(field(
+                        t("Stops the run if it fails:"),
+                        yes_no(command.stop_on_failure),
+                    ))
+                    // No height limit and no scrolling of its own: the whole text
+                    // is on the page, and the dialog scrolls as a whole.
+                    .child(
+                        div()
+                            .p_2()
+                            .border_1()
+                            .border_color(border)
+                            .rounded(radius)
+                            .text_sm()
+                            .font_family(mono.clone())
+                            .child(command.command.clone())
+                            .debug_selector(|| {
+                                format!("wf-switch-on-command-{}", command.id.simple())
+                            }),
+                    ),
+            );
         }
         body = body
             .child(field(t("Schedule:"), schedule_summary(&shown.schedule)))

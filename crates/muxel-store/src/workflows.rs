@@ -394,6 +394,9 @@ mod tests {
             finished_at: end.map(|_| 160),
             end,
             verdict: None,
+            command_name: String::new(),
+            command_end: None,
+            command_output: String::new(),
         }
     }
 

@@ -12,6 +12,7 @@ use crate::i18n::{t, tf, tn};
 use crate::workflow_engine::StartRefusal;
 use gpui::SharedString;
 use muxel_core::library::{SharedWorkflowStatus, WorkflowChange};
+use muxel_core::workflow::command::CommandEnd;
 use muxel_core::workflow::run::{
     Attention, DeliveryFailure, FailReason, InterruptReason, LostReason, Phase, PublishStage,
     RunOutcome, RunTrigger, SkipReason, StepKind, TurnEnd,
@@ -19,10 +20,12 @@ use muxel_core::workflow::run::{
 use muxel_core::workflow::templates::WorkflowTemplate;
 use muxel_core::workflow::verdict::Verdict;
 use muxel_core::workflow::{
-    DayMask, MAX_AUTO_MODE_PRESSES, MAX_FIX_ROUNDS, MAX_REVIEW_STEPS, MIN_INTERVAL_MINUTES,
-    PresetProblem, ReviewStep, StepRef, Trigger, WorkflowProblem, WorkflowSchedule,
+    CommandSlot, DayMask, MAX_AUTO_MODE_PRESSES, MAX_COMMAND_CHARS, MAX_COMMAND_TIMEOUT_MINUTES,
+    MAX_COMMANDS, MAX_FIX_ROUNDS, MAX_REVIEW_STEPS, MIN_INTERVAL_MINUTES, PresetProblem,
+    ReviewStep, StepRef, Trigger, WorkflowProblem, WorkflowSchedule,
 };
 use muxel_core::{LaunchParam, OverrideError};
+use uuid::Uuid;
 
 /// The first problem's sentence, or `None` when there is none.
 pub(super) fn first_problem_label(problems: &[WorkflowProblem]) -> Option<String> {
@@ -42,6 +45,43 @@ fn step_subject(step: StepRef) -> String {
     match step {
         StepRef::Author => t("The author").to_string(),
         StepRef::Review(index) => tf("Review step {n}", &[("n", &(index + 1).to_string())]),
+    }
+}
+
+/// What a command is called where it is told from the other commands: `Command 1`,
+/// `Command 2`, … The number is the one the problems of a workflow say.
+pub(super) fn command_label(index: usize) -> String {
+    tf("Command {n}", &[("n", &(index + 1).to_string())])
+}
+
+/// Where a command runs, in a few words: `reviews` are the ids and names of the
+/// workflow's review steps, in order. A review is named as its name says, or,
+/// with none, `Review 1`.
+pub(super) fn command_slot_label<'a>(
+    slot: CommandSlot,
+    reviews: impl IntoIterator<Item = (Uuid, &'a str)>,
+) -> String {
+    match slot {
+        CommandSlot::Author => t("Before the author").to_string(),
+        CommandSlot::End => t("At the end of the run").to_string(),
+        CommandSlot::Review { id } => {
+            let found = reviews
+                .into_iter()
+                .enumerate()
+                .find(|(_, (review, _))| *review == id);
+            match found {
+                Some((index, (_, name))) => {
+                    let name = name.trim();
+                    let step = if name.is_empty() {
+                        step_label(StepRef::Review(index))
+                    } else {
+                        name.to_string()
+                    };
+                    tf("Before {step}", &[("step", &step)])
+                }
+                None => t("Before a review that is gone").to_string(),
+            }
+        }
     }
 }
 
@@ -119,6 +159,32 @@ pub(super) fn workflow_problem_label(problem: &WorkflowProblem) -> String {
             "A draft pull request opens when every review passes. Add a review step, or leave the changes.",
         )
         .to_string(),
+        WorkflowProblem::TooManyCommands => tf(
+            "A workflow can have at most {max} commands. Remove some.",
+            &[("max", &MAX_COMMANDS.to_string())],
+        ),
+        WorkflowProblem::CommandBlank(index) => tf(
+            "Command {n} has nothing to run. Write the command, or remove it.",
+            &[("n", &(index + 1).to_string())],
+        ),
+        WorkflowProblem::CommandTooLong(index) => tf(
+            "Command {n} is too long. Keep it to {max} characters, or put the script in a file in the project and run that.",
+            &[
+                ("n", &(index + 1).to_string()),
+                ("max", &MAX_COMMAND_CHARS.to_string()),
+            ],
+        ),
+        WorkflowProblem::CommandTimeout(index) => tf(
+            "Command {n} has a time limit that is not allowed. Use 1 to {max} minutes.",
+            &[
+                ("n", &(index + 1).to_string()),
+                ("max", &MAX_COMMAND_TIMEOUT_MINUTES.to_string()),
+            ],
+        ),
+        WorkflowProblem::CommandNoReview(index) => tf(
+            "Command {n} runs before a review step that is gone. Pick another place for it, or remove it.",
+            &[("n", &(index + 1).to_string())],
+        ),
     }
 }
 
@@ -230,6 +296,7 @@ pub(super) fn outcome_label(outcome: RunOutcome) -> String {
         RunOutcome::Unreviewed => t("Finished, not reviewed").to_string(),
         RunOutcome::NoChanges => t("No changes").to_string(),
         RunOutcome::NeedsAttention(_) => t("Needs you").to_string(),
+        RunOutcome::Failed(FailReason::Command(_)) => t("Command failed").to_string(),
         RunOutcome::Failed(_) => t("Could not start").to_string(),
         RunOutcome::Interrupted(InterruptReason::Stopped) => t("Stopped").to_string(),
         RunOutcome::Interrupted(InterruptReason::Quit | InterruptReason::Crashed) => {
@@ -291,6 +358,10 @@ fn failure_sentence(reason: FailReason) -> String {
         .to_string(),
         FailReason::Spawn(_) => t(
             "The agent's pane could not be opened. Check the agent's settings, then run the workflow again.",
+        )
+        .to_string(),
+        FailReason::Command(_) => t(
+            "A command that stops the workflow when it fails did fail. Read its output in the run's steps and look over the run's folder, then run the workflow again.",
         )
         .to_string(),
     }
@@ -385,6 +456,26 @@ pub(super) fn turn_end_label(end: TurnEnd) -> String {
     }
 }
 
+/// How a command step ended, in a few words. An exit with code 0 is plain
+/// `exit 0`; everything else says in words what went wrong.
+pub(super) fn command_end_label(end: CommandEnd) -> String {
+    match end {
+        CommandEnd::Exited(0) => t("exit 0").to_string(),
+        CommandEnd::Exited(code) => tf(
+            "Failed with exit code {code}",
+            &[("code", &code.to_string())],
+        ),
+        CommandEnd::TimedOut => t("Timed out").to_string(),
+        CommandEnd::NotStarted => t("Could not start").to_string(),
+        CommandEnd::Killed => t("Stopped").to_string(),
+    }
+}
+
+/// Which command a run that a command ended is said to have been ended by.
+pub(super) fn failed_command_label(name: &str) -> String {
+    tf("Stopped by command “{name}”", &[("name", name)])
+}
+
 /// What a review decided.
 pub(super) fn verdict_label(verdict: Verdict) -> String {
     match verdict {
@@ -400,6 +491,7 @@ pub(super) fn step_kind_label(kind: StepKind) -> String {
         StepKind::Author => t("Author").to_string(),
         StepKind::Review { step, .. } => tf("Review {n}", &[("n", &(step + 1).to_string())]),
         StepKind::Fix { round } => tf("Fix round {n}", &[("n", &round.to_string())]),
+        StepKind::Command => t("Command").to_string(),
     }
 }
 
@@ -408,12 +500,15 @@ pub(super) fn phase_label(phase: Phase) -> String {
     match phase {
         Phase::Preparing => t("Preparing").to_string(),
         Phase::Author => t("Author working").to_string(),
-        Phase::CheckingChanges => t("Checking changes").to_string(),
+        Phase::CheckingChanges | Phase::CheckingFailedCommand(_) => {
+            t("Checking changes").to_string()
+        }
         Phase::Review { step, .. } => tf("Review {n}", &[("n", &(step + 1).to_string())]),
         Phase::ReadingVerdict { step, .. } => {
             tf("Reading review {n}", &[("n", &(step + 1).to_string())])
         }
         Phase::Fixing { round, .. } => tf("Fixing (round {n})", &[("n", &round.to_string())]),
+        Phase::Command(_) => t("Running a command").to_string(),
         Phase::Publishing(PublishStage::Commit) => t("Committing").to_string(),
         Phase::Publishing(PublishStage::Push) => t("Pushing").to_string(),
         Phase::Publishing(PublishStage::PullRequest) => t("Opening pull request").to_string(),
@@ -515,6 +610,7 @@ pub(super) fn workflow_change_label(change: WorkflowChange) -> String {
         WorkflowChange::Prompt => t("prompt").to_string(),
         WorkflowChange::Author => t("author agent").to_string(),
         WorkflowChange::Reviews => t("review steps").to_string(),
+        WorkflowChange::Commands => t("commands").to_string(),
         WorkflowChange::FixRounds => t("fix rounds").to_string(),
         WorkflowChange::Schedule => t("schedule").to_string(),
         WorkflowChange::OnlyWhenChanged => t("“only when the project changed” setting").to_string(),
@@ -659,6 +755,11 @@ mod tests {
             WorkflowProblem::ChainCycle,
             WorkflowProblem::DraftPrNeedsWorktree,
             WorkflowProblem::DraftPrNeedsReview,
+            WorkflowProblem::TooManyCommands,
+            WorkflowProblem::CommandBlank(1),
+            WorkflowProblem::CommandTooLong(1),
+            WorkflowProblem::CommandTimeout(1),
+            WorkflowProblem::CommandNoReview(1),
         ];
         for step in steps {
             all.push(WorkflowProblem::TooManyPresses(step));
@@ -699,7 +800,12 @@ mod tests {
                 | WorkflowProblem::ChainMissing
                 | WorkflowProblem::ChainCycle
                 | WorkflowProblem::DraftPrNeedsWorktree
-                | WorkflowProblem::DraftPrNeedsReview => {}
+                | WorkflowProblem::DraftPrNeedsReview
+                | WorkflowProblem::TooManyCommands
+                | WorkflowProblem::CommandBlank(_)
+                | WorkflowProblem::CommandTooLong(_)
+                | WorkflowProblem::CommandTimeout(_)
+                | WorkflowProblem::CommandNoReview(_) => {}
             }
         }
         all
@@ -842,11 +948,14 @@ mod tests {
 #[cfg(test)]
 mod run_tests {
     use super::{
-        OutcomeTone, attention_detail, elapsed_label, files_changed_label, history_label,
-        outcome_label, outcome_tone, phase_label, skip_label, start_refusal_label, step_kind_label,
-        time_since, time_until, trigger_label, turn_end_label, verdict_label,
+        OutcomeTone, attention_detail, command_end_label, command_label, command_slot_label,
+        elapsed_label, failed_command_label, files_changed_label, history_label, outcome_label,
+        outcome_tone, phase_label, skip_label, start_refusal_label, step_kind_label, time_since,
+        time_until, trigger_label, turn_end_label, verdict_label,
     };
     use crate::workflow_engine::StartRefusal;
+    use muxel_core::workflow::CommandSlot;
+    use muxel_core::workflow::command::CommandEnd;
     use muxel_core::workflow::run::{
         Attention, DeliveryFailure, FailReason, InterruptReason, LostReason, Phase, PublishStage,
         RunOutcome, RunTrigger, SkipReason, StepKind, TurnEnd,
@@ -854,6 +963,7 @@ mod run_tests {
     use muxel_core::workflow::verdict::Verdict;
     use muxel_core::workflow::{PresetProblem, StepRef, WorkflowProblem};
     use std::collections::HashSet;
+    use uuid::Uuid;
 
     const DELIVERY: [DeliveryFailure; 9] = [
         DeliveryFailure::NotReady,
@@ -943,6 +1053,79 @@ mod run_tests {
     fn assert_text(text: &str, what: &str) {
         assert!(!text.trim().is_empty(), "{what} is empty");
         assert!(!text.contains('{'), "{what} left a placeholder: {text}");
+    }
+
+    #[test]
+    fn command_steps_have_words_for_their_step_phase_and_failure() {
+        assert_text(&step_kind_label(StepKind::Command), "a command step");
+        let outcome = RunOutcome::Failed(FailReason::Command(1));
+        assert_text(&outcome_label(outcome), "a failed command's outcome");
+        assert_text(
+            &attention_detail(outcome).expect("a sentence"),
+            "a failed command's sentence",
+        );
+        // A person is told what is going on while a command runs, and while git
+        // is asked what a failed one left behind: the same words as the author's
+        // own check.
+        assert_text(&phase_label(Phase::Command(0)), "a command running");
+        assert_eq!(
+            phase_label(Phase::CheckingFailedCommand(0)),
+            phase_label(Phase::CheckingChanges)
+        );
+        assert_ne!(phase_label(Phase::Command(0)), phase_label(Phase::Author));
+    }
+
+    #[test]
+    fn each_way_a_command_ends_is_said_in_words_and_exit_0_plainly() {
+        assert_eq!(command_end_label(CommandEnd::Exited(0)), "exit 0");
+        let said: Vec<String> = [
+            CommandEnd::Exited(0),
+            CommandEnd::Exited(1),
+            CommandEnd::Exited(101),
+            CommandEnd::Exited(-1),
+            CommandEnd::TimedOut,
+            CommandEnd::NotStarted,
+            CommandEnd::Killed,
+        ]
+        .into_iter()
+        .map(command_end_label)
+        .collect();
+        for (index, text) in said.iter().enumerate() {
+            assert_text(text, "a command's end");
+            assert!(!said[..index].contains(text), "{text} is said twice");
+        }
+        // The code is in the words for any other.
+        assert!(said[1].contains('1') && said[2].contains("101") && said[3].contains("-1"));
+        assert!(said[1..4].iter().all(|text| !text.contains("exit 0")));
+        // And what is the matter, otherwise.
+        assert!(said[4].to_lowercase().contains("timed out"), "{}", said[4]);
+        assert!(said[5].to_lowercase().contains("start"), "{}", said[5]);
+        assert!(said[6].to_lowercase().contains("stop"), "{}", said[6]);
+    }
+
+    #[test]
+    fn a_command_is_named_by_its_number_and_where_it_runs_by_a_phrase() {
+        assert_eq!(command_label(0), "Command 1");
+        assert_eq!(command_label(3), "Command 4");
+        let look = Uuid::from_u128(0xA1);
+        let check = Uuid::from_u128(0xA2);
+        let reviews = [(look, "  Look "), (check, "")];
+        let says = |slot| command_slot_label(slot, reviews);
+        assert_eq!(says(CommandSlot::Author), "Before the author");
+        assert_eq!(says(CommandSlot::End), "At the end of the run");
+        // A review is named by its name, else by its number.
+        assert_eq!(says(CommandSlot::Review { id: look }), "Before Look");
+        assert_eq!(says(CommandSlot::Review { id: check }), "Before Review 2");
+        // One that is not there is said not to be.
+        let gone = says(CommandSlot::Review {
+            id: Uuid::from_u128(9),
+        });
+        assert_text(&gone, "a review that is gone");
+        assert!(gone.contains("gone"), "{gone}");
+        assert_eq!(
+            failed_command_label("cargo test"),
+            "Stopped by command “cargo test”"
+        );
     }
 
     #[test]
@@ -1207,6 +1390,7 @@ mod shared_tests {
             WorkflowChange::Prompt,
             WorkflowChange::Author,
             WorkflowChange::Reviews,
+            WorkflowChange::Commands,
             WorkflowChange::FixRounds,
             WorkflowChange::Schedule,
             WorkflowChange::OnlyWhenChanged,
@@ -1219,6 +1403,7 @@ mod shared_tests {
                 WorkflowChange::Prompt
                 | WorkflowChange::Author
                 | WorkflowChange::Reviews
+                | WorkflowChange::Commands
                 | WorkflowChange::FixRounds
                 | WorkflowChange::Schedule
                 | WorkflowChange::OnlyWhenChanged

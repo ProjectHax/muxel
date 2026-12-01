@@ -17,10 +17,11 @@ use uuid::Uuid;
 
 use self::sanitize::sanitize;
 use crate::cloud::items::{
-    WORKFLOW_ITEM_VERSION, WorkflowItem, WorkflowReviewItem, WorkflowStepItem,
+    WORKFLOW_ITEM_VERSION, WorkflowCommandItem, WorkflowItem, WorkflowReviewItem, WorkflowStepItem,
 };
 use crate::workflow::{
-    DEFAULT_STEP_TIMEOUT_MINUTES, MAX_REVIEW_STEPS, OnPass, WorkflowProblem, WorkflowSchedule,
+    CommandSlot, CommandStep, DEFAULT_STEP_TIMEOUT_MINUTES, MAX_COMMANDS, MAX_REVIEW_STEPS, OnPass,
+    WorkflowProblem, WorkflowSchedule,
 };
 use crate::{LoopSchedule, PostRunAction, launch_value_ok};
 
@@ -160,6 +161,11 @@ pub struct WorkflowContent {
     pub author: WorkflowStepContent,
     #[serde(default)]
     pub reviews: Vec<WorkflowReviewContent>,
+    /// The command steps, as sanitized when read: the text shown to the member
+    /// and run on their computer are this same text. Left out of the saved copy
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandStep>,
     #[serde(default)]
     pub max_fix_rounds: u8,
     #[serde(default)]
@@ -184,6 +190,7 @@ impl Default for WorkflowContent {
             prompt: String::new(),
             author: WorkflowStepContent::default(),
             reviews: Vec::new(),
+            commands: Vec::new(),
             max_fix_rounds: 0,
             schedule: WorkflowSchedule::default(),
             only_when_changed: false,
@@ -245,12 +252,43 @@ impl WorkflowReviewContent {
     }
 }
 
+/// A team's command step as the member will see and approve it, or `None` when it
+/// has nothing to run once sanitized. The name is sanitized and trimmed. The
+/// command is sanitized and nothing more, so the text that is shown is the text
+/// that runs. Its length, its time limit and where it runs are kept as sent:
+/// [`crate::workflow::Workflow::validate`] refuses a value out of range, as it
+/// does for a personal workflow.
+fn command_from_item(item: WorkflowCommandItem) -> Option<CommandStep> {
+    let WorkflowCommandItem {
+        id,
+        name,
+        command,
+        before,
+        timeout_minutes,
+        stop_on_failure,
+    } = item;
+    let command = sanitize(&command);
+    if command.trim().is_empty() {
+        return None;
+    }
+    Some(CommandStep {
+        id,
+        name: sanitize(&name).trim().to_string(),
+        command,
+        before,
+        timeout_minutes,
+        stop_on_failure,
+    })
+}
+
 impl WorkflowContent {
     /// A team's shared workflow as the member will see and approve it: the
     /// sanitized name and the watched content. `None` discards the item:
     /// written by a newer muxel, no name, a step with no preset name, a model
-    /// or effort that fails [`launch_value_ok`], or more than
-    /// [`MAX_REVIEW_STEPS`] reviews.
+    /// or effort that fails [`launch_value_ok`], more than [`MAX_REVIEW_STEPS`]
+    /// reviews, or a problem with the command steps: more than [`MAX_COMMANDS`],
+    /// one with nothing to run once sanitized, two with the same id or one with no
+    /// id, or one that runs before a review step the item does not have.
     ///
     /// Every other numeric limit (`max_fix_rounds`, `auto_mode_presses`, the
     /// interval minimums, a time of day) is kept as sent, as `apply_workflow`
@@ -272,6 +310,7 @@ impl WorkflowContent {
             prompt,
             author,
             reviews,
+            commands,
             max_fix_rounds,
             // Dropped: a shared workflow always runs in its own worktree, never
             // in the project folder; a copy that asks otherwise is not trusted to.
@@ -293,7 +332,10 @@ impl WorkflowContent {
             // copy that does is not trusted to.
             after: _,
         } = item;
-        if v > WORKFLOW_ITEM_VERSION || reviews.len() > MAX_REVIEW_STEPS {
+        if v > WORKFLOW_ITEM_VERSION
+            || reviews.len() > MAX_REVIEW_STEPS
+            || commands.len() > MAX_COMMANDS
+        {
             return None;
         }
         let name = sanitize(&name).trim().to_string();
@@ -311,12 +353,31 @@ impl WorkflowContent {
         if reviews.iter().any(|r| r.id.is_nil() || !ids.insert(r.id)) {
             return None;
         }
+        let commands = commands
+            .into_iter()
+            .map(command_from_item)
+            .collect::<Option<Vec<_>>>()?;
+        // A command is told from another, as the workflow changes, by its id, so
+        // each needs one of its own. One that runs before a review needs that
+        // review to be there.
+        let mut command_ids = std::collections::HashSet::new();
+        let runs_before_a_missing_review = |command: &CommandStep| match command.before {
+            CommandSlot::Review { id } => !ids.contains(&id),
+            CommandSlot::Author | CommandSlot::End => false,
+        };
+        if commands
+            .iter()
+            .any(|c| c.id.is_nil() || !command_ids.insert(c.id) || runs_before_a_missing_review(c))
+        {
+            return None;
+        }
         Some((
             name,
             WorkflowContent {
                 prompt: sanitize(&prompt),
                 author,
                 reviews,
+                commands,
                 max_fix_rounds,
                 schedule,
                 only_when_changed,
@@ -337,6 +398,9 @@ pub enum WorkflowChange {
     Author,
     /// The review steps: their agents, prompts, names, order or count.
     Reviews,
+    /// The command steps: what they run, their names, where they run, their
+    /// time limits, whether a failure ends the run, their order or count.
+    Commands,
     FixRounds,
     Schedule,
     OnlyWhenChanged,
@@ -356,6 +420,7 @@ pub fn content_changes(approved: &WorkflowContent, now: &WorkflowContent) -> Vec
         prompt: old_prompt,
         author: old_author,
         reviews: old_reviews,
+        commands: old_commands,
         max_fix_rounds: old_fix_rounds,
         schedule: old_schedule,
         only_when_changed: old_only_when_changed,
@@ -367,6 +432,7 @@ pub fn content_changes(approved: &WorkflowContent, now: &WorkflowContent) -> Vec
         prompt: new_prompt,
         author: new_author,
         reviews: new_reviews,
+        commands: new_commands,
         max_fix_rounds: new_fix_rounds,
         schedule: new_schedule,
         only_when_changed: new_only_when_changed,
@@ -378,6 +444,7 @@ pub fn content_changes(approved: &WorkflowContent, now: &WorkflowContent) -> Vec
         (old_prompt != new_prompt, WorkflowChange::Prompt),
         (old_author != new_author, WorkflowChange::Author),
         (old_reviews != new_reviews, WorkflowChange::Reviews),
+        (old_commands != new_commands, WorkflowChange::Commands),
         (old_fix_rounds != new_fix_rounds, WorkflowChange::FixRounds),
         (old_schedule != new_schedule, WorkflowChange::Schedule),
         (
@@ -784,11 +851,12 @@ mod workflow_tests {
     };
     use crate::Settings;
     use crate::cloud::items::{
-        WORKFLOW_ITEM_VERSION, WorkflowChainItem, WorkflowItem, WorkflowReviewItem,
-        WorkflowStepItem,
+        WORKFLOW_ITEM_VERSION, WorkflowChainItem, WorkflowCommandItem, WorkflowItem,
+        WorkflowReviewItem, WorkflowStepItem,
     };
     use crate::workflow::{
-        ChainWhen, DEFAULT_STEP_TIMEOUT_MINUTES, DayMask, Isolation, MAX_REVIEW_STEPS, OnPass,
+        ChainWhen, CommandSlot, CommandStep, DEFAULT_COMMAND_TIMEOUT_MINUTES,
+        DEFAULT_STEP_TIMEOUT_MINUTES, DayMask, Isolation, MAX_COMMANDS, MAX_REVIEW_STEPS, OnPass,
         TimeOfDay, Trigger, WorkflowSchedule,
     };
     use uuid::Uuid;
@@ -813,8 +881,8 @@ mod workflow_tests {
         }
     }
 
-    /// A team item with every field set to something other than its default,
-    /// the five a team copy does not carry included.
+    /// A team item with every field but `commands` set to something other than
+    /// its default, the five a team copy does not carry included.
     fn item() -> WorkflowItem {
         WorkflowItem {
             v: WORKFLOW_ITEM_VERSION,
@@ -823,6 +891,7 @@ mod workflow_tests {
             prompt: "Fix the flaky test.".to_string(),
             author: step_item("Claude"),
             reviews: vec![review_item(REVIEW_ID, "Codex")],
+            commands: Vec::new(),
             max_fix_rounds: 2,
             isolation: Isolation::InPlace,
             schedule: WorkflowSchedule {
@@ -862,6 +931,7 @@ mod workflow_tests {
                 agent: step_content("Codex"),
                 prompt: "Review the diff.".to_string(),
             }],
+            commands: Vec::new(),
             max_fix_rounds: 2,
             schedule: WorkflowSchedule {
                 trigger: Trigger::EveryHours { hours: 2 },
@@ -1110,7 +1180,8 @@ mod workflow_tests {
 
     type Edit = (WorkflowChange, fn(&mut WorkflowContent));
 
-    /// One edit per variant, in the order of the enum.
+    /// One edit per variant but `Commands` (see `a_change_to_the_commands_is_reported_alone`),
+    /// in the order of the enum.
     const EDITS: [Edit; 9] = [
         (WorkflowChange::Prompt, |c| c.prompt.push('!')),
         (WorkflowChange::Author, |c| {
@@ -1205,6 +1276,292 @@ mod workflow_tests {
         assert_eq!(
             content_changes(&two, &swapped),
             vec![WorkflowChange::Reviews]
+        );
+    }
+
+    // --- command steps ---
+
+    fn command_item(n: u128, text: &str, before: CommandSlot) -> WorkflowCommandItem {
+        WorkflowCommandItem {
+            id: Uuid::from_u128(n),
+            name: format!("Step {n}"),
+            command: text.to_string(),
+            before,
+            timeout_minutes: 25,
+            stop_on_failure: n % 2 == 1,
+        }
+    }
+
+    /// `item()` with a command in each slot.
+    fn item_with_commands() -> WorkflowItem {
+        WorkflowItem {
+            commands: vec![
+                command_item(0xC1, "npm ci", CommandSlot::Author),
+                command_item(
+                    0xC2,
+                    "cargo test\ncargo clippy",
+                    CommandSlot::Review { id: REVIEW_ID },
+                ),
+                command_item(0xC3, "./notify.sh", CommandSlot::End),
+            ],
+            ..item()
+        }
+    }
+
+    /// What `item_with_commands()` reads as.
+    fn content_with_commands() -> WorkflowContent {
+        let step = |n: u128, text: &str, before| CommandStep {
+            id: Uuid::from_u128(n),
+            name: format!("Step {n}"),
+            command: text.to_string(),
+            before,
+            timeout_minutes: 25,
+            stop_on_failure: n % 2 == 1,
+        };
+        WorkflowContent {
+            commands: vec![
+                step(0xC1, "npm ci", CommandSlot::Author),
+                step(
+                    0xC2,
+                    "cargo test\ncargo clippy",
+                    CommandSlot::Review { id: REVIEW_ID },
+                ),
+                step(0xC3, "./notify.sh", CommandSlot::End),
+            ],
+            ..content()
+        }
+    }
+
+    #[test]
+    fn from_item_reads_the_commands_a_member_will_approve() {
+        let (_, read) = WorkflowContent::from_item(item_with_commands()).expect("kept");
+        assert_eq!(read, content_with_commands());
+        // Without commands it is the content it was.
+        let (_, plain) = WorkflowContent::from_item(item()).expect("kept");
+        assert_eq!(plain, content());
+        assert!(plain.commands.is_empty());
+    }
+
+    #[test]
+    fn from_item_sanitizes_a_command_and_trims_only_its_name() {
+        let mut dirty = item_with_commands();
+        dirty.commands[0].name = " \u{1b}Install\u{202E} \t".to_string();
+        dirty.commands[0].command =
+            "  make \u{7}test\u{200B} \r\n\tmake\u{202E} docs \n".to_string();
+        let (_, read) = WorkflowContent::from_item(dirty).expect("kept");
+        assert_eq!(read.commands[0].name, "Install");
+        // The text that is shown is the text that runs: sanitized, never trimmed.
+        assert_eq!(read.commands[0].command, "  make test \n\tmake docs \n");
+        assert_eq!(read.commands[1], content_with_commands().commands[1]);
+    }
+
+    #[test]
+    fn from_item_discards_a_command_with_nothing_to_run_once_sanitized() {
+        for text in [
+            "",
+            " ",
+            "\n\t \r\n",
+            "\u{202E}",
+            "\u{7}\u{200B} \u{1b}",
+            "\u{85}",
+        ] {
+            let mut blank = item_with_commands();
+            blank.commands[1].command = text.to_string();
+            assert_eq!(WorkflowContent::from_item(blank), None, "{text:?}");
+        }
+        // What is left after sanitizing is what counts, so this is kept.
+        let mut kept = item_with_commands();
+        kept.commands[1].command = "\u{7}ls\u{200B}".to_string();
+        let (_, read) = WorkflowContent::from_item(kept).expect("kept");
+        assert_eq!(read.commands[1].command, "ls");
+    }
+
+    #[test]
+    fn from_item_discards_more_than_the_most_commands() {
+        let mut full = item();
+        full.commands = (1..=MAX_COMMANDS as u128)
+            .map(|n| command_item(n, "make", CommandSlot::End))
+            .collect();
+        let (_, read) = WorkflowContent::from_item(full.clone()).expect("the most is kept");
+        assert_eq!(read.commands.len(), MAX_COMMANDS);
+        full.commands
+            .push(command_item(0xFF, "make", CommandSlot::End));
+        assert_eq!(WorkflowContent::from_item(full), None);
+    }
+
+    #[test]
+    fn from_item_discards_a_command_that_runs_before_a_review_the_item_does_not_have() {
+        for missing in [Uuid::from_u128(0xB9), Uuid::nil()] {
+            let mut gone = item_with_commands();
+            gone.commands[1].before = CommandSlot::Review { id: missing };
+            assert_eq!(WorkflowContent::from_item(gone), None, "{missing}");
+        }
+        // The item's own reviews are there to run before, each of them.
+        let mut two = item_with_commands();
+        two.reviews
+            .push(review_item(Uuid::from_u128(0xB2), "Claude"));
+        two.commands[0].before = CommandSlot::Review {
+            id: Uuid::from_u128(0xB2),
+        };
+        assert!(WorkflowContent::from_item(two).is_some());
+        // With no reviews there is none to run before.
+        let mut none = item_with_commands();
+        none.reviews.clear();
+        assert_eq!(WorkflowContent::from_item(none.clone()), None);
+        none.commands[1].before = CommandSlot::End;
+        assert!(WorkflowContent::from_item(none).is_some());
+    }
+
+    #[test]
+    fn from_item_discards_commands_that_do_not_each_have_an_id_of_their_own() {
+        let mut twice = item_with_commands();
+        twice.commands[2].id = twice.commands[0].id;
+        assert_eq!(WorkflowContent::from_item(twice), None);
+        let mut none = item_with_commands();
+        none.commands[1].id = Uuid::nil();
+        assert_eq!(WorkflowContent::from_item(none), None);
+        // A command may share an id with a review step: they are not compared.
+        let mut shared = item_with_commands();
+        shared.commands[1].id = REVIEW_ID;
+        assert!(WorkflowContent::from_item(shared).is_some());
+    }
+
+    #[test]
+    fn from_item_keeps_a_command_limit_that_validate_refuses_as_sent() {
+        let mut wild = item_with_commands();
+        wild.commands[0].command = "x".repeat(10_000);
+        wild.commands[1].timeout_minutes = 0;
+        wild.commands[2].timeout_minutes = u32::MAX;
+        let (_, read) = WorkflowContent::from_item(wild).expect("kept");
+        assert_eq!(read.commands[0].command.len(), 10_000);
+        assert_eq!(read.commands[1].timeout_minutes, 0);
+        assert_eq!(read.commands[2].timeout_minutes, u32::MAX);
+        // A command with only the command reads with the wire defaults.
+        let bare: WorkflowItem = serde_json::from_value(serde_json::json!({
+            "name": "x",
+            "author": { "preset_name": "Claude" },
+            "commands": [{ "id": "00000000-0000-0000-0000-0000000000c1", "command": "make" }]
+        }))
+        .expect("parses");
+        let (_, read) = WorkflowContent::from_item(bare).expect("kept");
+        assert_eq!(
+            read.commands[0].timeout_minutes,
+            DEFAULT_COMMAND_TIMEOUT_MINUTES
+        );
+        assert_eq!(read.commands[0].before, CommandSlot::Author);
+        assert!(!read.commands[0].stop_on_failure);
+    }
+
+    /// A named change to make to the commands of some content.
+    type CommandEdit = (&'static str, fn(&mut WorkflowContent));
+
+    #[test]
+    fn a_change_to_the_commands_is_reported_alone() {
+        let edits: [CommandEdit; 9] = [
+            ("text", |c| c.commands[0].command.push_str(" --force")),
+            ("name", |c| c.commands[1].name.push('!')),
+            ("slot", |c| c.commands[0].before = CommandSlot::End),
+            ("slot review", |c| {
+                c.commands[1].before = CommandSlot::Review {
+                    id: Uuid::from_u128(0xB2),
+                }
+            }),
+            ("time limit", |c| c.commands[2].timeout_minutes += 1),
+            ("stop on failure", |c| {
+                c.commands[0].stop_on_failure = !c.commands[0].stop_on_failure;
+            }),
+            ("id", |c| c.commands[1].id = Uuid::from_u128(0xC9)),
+            ("one more", |c| c.commands.push(c.commands[0].clone())),
+            ("order", |c| c.commands.reverse()),
+        ];
+        let approved = content_with_commands();
+        for (what, edit) in edits {
+            let mut now = approved.clone();
+            edit(&mut now);
+            assert_ne!(now, approved, "{what}");
+            assert_eq!(
+                content_changes(&approved, &now),
+                vec![WorkflowChange::Commands],
+                "{what}"
+            );
+            assert_eq!(
+                content_changes(&now, &approved),
+                vec![WorkflowChange::Commands],
+                "{what}"
+            );
+        }
+        // Gaining the first command, and losing the last.
+        assert_eq!(
+            content_changes(&content(), &approved),
+            vec![WorkflowChange::Commands]
+        );
+        let mut none = approved.clone();
+        none.commands.clear();
+        assert_eq!(
+            content_changes(&approved, &none),
+            vec![WorkflowChange::Commands]
+        );
+        // They come between the reviews and the fix rounds, each change once.
+        let mut now = approved.clone();
+        now.keep_panes = !now.keep_panes;
+        now.max_fix_rounds += 1;
+        now.commands.clear();
+        now.reviews[0].prompt.push('!');
+        now.prompt.push('!');
+        assert_eq!(
+            content_changes(&approved, &now),
+            vec![
+                WorkflowChange::Prompt,
+                WorkflowChange::Reviews,
+                WorkflowChange::Commands,
+                WorkflowChange::FixRounds,
+                WorkflowChange::KeepPanes,
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_workflows_with_commands_round_trip_through_toml() {
+        let mut with = state();
+        with.approved = content_with_commands();
+        let settings = Settings {
+            shared_workflows: vec![with.clone(), state()],
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).expect("serialize");
+        let back: Settings = toml::from_str(&text).expect("reload");
+        assert_eq!(back.shared_workflows, settings.shared_workflows, "{text}");
+        assert_eq!(back.shared_workflows[0].approved.commands.len(), 3);
+        // The approved text reads back exactly, line breaks and all.
+        assert_eq!(
+            back.shared_workflows[0].approved.commands[1].command,
+            "cargo test\ncargo clippy"
+        );
+        // A workflow with none writes none: the saved copy is what it was.
+        let plain = toml::to_string(&Settings {
+            shared_workflows: vec![state()],
+            ..Default::default()
+        })
+        .expect("serialize");
+        assert!(!plain.contains("commands"), "{plain}");
+    }
+
+    #[test]
+    fn content_approved_before_commands_existed_loads_with_none() {
+        let text = toml::to_string(&Settings {
+            shared_workflows: vec![state()],
+            ..Default::default()
+        })
+        .expect("serialize");
+        assert!(!text.contains("commands"));
+        let back: Settings = toml::from_str(&text).expect("loads");
+        assert!(back.shared_workflows[0].approved.commands.is_empty());
+        assert_eq!(back.shared_workflows[0].approved, content());
+        // So it equals the content of the same team item, which has none.
+        let (_, read) = WorkflowContent::from_item(item()).expect("kept");
+        assert_eq!(
+            content_changes(&back.shared_workflows[0].approved, &read),
+            vec![]
         );
     }
 

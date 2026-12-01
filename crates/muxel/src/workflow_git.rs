@@ -111,6 +111,11 @@ fn describe(cmd: &Command) -> String {
 }
 
 /// Kill `child` and everything it started, then reap it.
+///
+/// On Unix `child` must have been started with [`new_session`]: its pid is then
+/// the id of a process group that holds the whole tree. On Windows the tree is
+/// killed with `taskkill /T`, as for every other process muxel runs under a
+/// deadline.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -123,18 +128,17 @@ fn kill_tree(child: &mut Child) {
     }
     #[cfg(not(unix))]
     {
-        let _ = child.kill();
+        integrations::kill_process_tree(child);
     }
     let _ = child.wait();
 }
 
-/// Run `cmd` to its end or to `deadline`, whichever comes first.
-///
-/// The command gets no terminal and a non-interactive environment, and `stdin`
-/// is fed to it when given (it has none otherwise). Past `deadline` the command
-/// and its children are killed and the result is an error saying it timed out.
-fn run(mut cmd: Command, stdin: Option<&[u8]>, deadline: Instant) -> Result<Finished> {
-    muxel_core::child_env::remove_profiler_env(&mut cmd);
+/// Make what `cmd` runs unable to wait for a person: the environment that turns
+/// off the prompts, editors and credential dialogs of git, `gh` and ssh, and no
+/// colour. Shared with the runner of a workflow's command steps, which runs
+/// whatever the person wrote under the same promise.
+pub(crate) fn non_interactive(cmd: &mut Command) {
+    muxel_core::child_env::remove_profiler_env(cmd);
     // Set after anything else so that nothing inherited undoes it. An empty
     // `GIT_ASKPASS` makes git skip every askpass program (`GIT_ASKPASS`,
     // `core.askPass`, `SSH_ASKPASS`), and ssh itself never runs `SSH_ASKPASS`.
@@ -147,31 +151,45 @@ fn run(mut cmd: Command, stdin: Option<&[u8]>, deadline: Instant) -> Result<Fini
         .env("GIT_SEQUENCE_EDITOR", "true")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid` is async-signal-safe and the only call between fork
-        // and exec. A new session has no controlling terminal, so git and ssh
-        // cannot open /dev/tty to prompt, and the child leads its own process
-        // group so the whole tree can be killed.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        .env("NO_COLOR", "1");
+}
+
+/// Start `cmd`'s child in a session of its own, so that it has no controlling
+/// terminal to open and leads a process group that [`kill_tree`] can kill whole.
+#[cfg(unix)]
+pub(crate) fn new_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe and the only call between fork
+    // and exec. A new session has no controlling terminal, so git and ssh
+    // cannot open /dev/tty to prompt, and the child leads its own process
+    // group so the whole tree can be killed.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
+}
+
+/// Run `cmd` to its end or to `deadline`, whichever comes first.
+///
+/// The command gets no terminal and a non-interactive environment, and `stdin`
+/// is fed to it when given (it has none otherwise). Past `deadline` the command
+/// and its children are killed and the result is an error saying it timed out.
+fn run(mut cmd: Command, stdin: Option<&[u8]>, deadline: Instant) -> Result<Finished> {
+    non_interactive(&mut cmd);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    new_session(&mut cmd);
 
     let what = describe(&cmd);
     let mut child = match cmd.spawn() {

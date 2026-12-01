@@ -970,6 +970,30 @@ feature is added or changed, update the matching entry here in the same change**
 - **Task on changes** — when a review still wants changes at the end of a run,
   file a task for it (a muxel Cloud feature).
 - **Keep the run's panes open** — leave a run's panes where they are once it ends.
+- **Command steps** — beside the agents, a workflow can run shell commands (up to
+  ten): install dependencies before the author starts, run the tests before a
+  review, publish at the end of a run. Each command runs without a terminal in the
+  run's folder (in your login shell on macOS and Linux, in `cmd.exe` on Windows;
+  the first line only), and what it prints goes to the next step: to the next
+  command's standard input, or, when an agent follows it, into that agent's prompt.
+  A command sits before the author (once), before a review step (every time that
+  review starts, so again after a fix round), or at the end of the run (once, after
+  every review has passed, before anything is published). Each has an optional
+  name (the first line of the command stands in for it), a time limit of 1 to 120
+  minutes (10 by default) and a switch, **Stop the run if it fails**: off, the run
+  goes on and the next step is told how the command ended; on, a failing command
+  ends the run as failed. The editor's step list shows the pipeline in the order a
+  run does it, commands as rows of their own with a terminal icon; **Add command**
+  puts a new one before the step shown, or after the command shown. A command can be
+  moved among those that run at the same point, and removing a review step moves
+  its commands to the next review, or to the end of the run. The panel shows each
+  command as a chip in the same order, lights it while it runs ("Running …" in the
+  status line), and a run's history lists each command with its name, how it ended
+  (`exit 0`, the exit code, timed out, could not start, stopped), how long it took
+  and, when the run is opened, what it printed. A run a command ended names that
+  command. Commands synced between your computers arrive with the workflow, which a
+  sync switches off on the receiving computer when it adds a command or changes
+  what one runs or where, until you have looked at it again.
 - **One editor** — a workflow is created and edited in the Workflows view itself:
   **Edit** on a panel, **New workflow** or a starter template opens its editor in
   place of the panels, with a way back at the top and **Save workflow** and
@@ -984,16 +1008,25 @@ feature is added or changed, update the matching entry here in the same change**
 - **Workflows view** — the hotbar's **Workflows** button shows a panel per
   workflow, each the same fixed size, laid out from the left and wrapping onto the
   next row (narrower only in a window too narrow for one): its project, its
-  schedule and when it runs next, its steps as a row of agents (with the model a
-  step overrides), the run in progress with its phase and how long it has run (or
-  "Waiting on you" when its agent needs input), the last result with when it ended
-  and what it changed, and the runs before it, each opening to its steps.
-  Workflows that need you come first, and the button counts them. **Run now**,
-  **Stop** (asks first), **Open pane**, **View changes**, **Open PR**, **Dismiss**
-  and **Edit** (which opens the editor in this view) sit on the panel, a switch
-  turns its schedule on or off, and **Pause all** holds back every schedule. A
-  workflow whose project is open in another workspace is shown dimmed and
-  read-only, below the rest.
+  schedule and when it runs next, its steps (agents, with the model a step
+  overrides, and commands) as a row of chips in the order a run does them, the run
+  in progress with its phase and how long it has run (or "Waiting on you" when its
+  agent needs input), the last result with when it ended and what it changed, and
+  the runs before it, each opening to its steps. Workflows that need you come
+  first, and the button counts them. The panel's outline says how it stands, in
+  the colours the panes use for their agents and heavier than the plain line (the
+  panel never changes size for it): the theme's working colour while a run's step
+  works, its warning colour while that step waits on you for a permission or a
+  question, its danger colour when the last run failed or needs you, warning when
+  it still wanted changes, and its success colour when it passed, each until you
+  dismiss it. The chip of the step concerned takes the same colour: the step that
+  is running or waiting, the agent step or command that went wrong, the review that
+  still wants changes. **Run now**, **Stop** (asks first), **Open pane**, **View
+  changes**, **Open PR**, **Dismiss** (for a result that needs you, and for one that
+  passed) and **Edit** (which opens the editor in this view) sit on the panel, a
+  switch turns its schedule on or off, and **Pause all** holds back every
+  schedule. A workflow whose project is open in another workspace is shown dimmed
+  and read-only, below the rest.
 - **Starter templates** — four ready-made workflows to start from: Nightly test
   fixer, Dependency update, Docs drift check and Security sweep. Pick one from
   **From template** in the Workflows view's header, or from the list on the view's
@@ -1011,12 +1044,14 @@ feature is added or changed, update the matching entry here in the same change**
   the project open.
 - **Team workflows** — with permission to edit team settings, a workflow's editor
   offers **Share with team**. The team's copy has the prompt, the agents, the
-  review steps, the schedule and the limits, and leaves out the project, pull
-  requests, tasks and chaining. Nothing a teammate wrote runs until you switch it
-  on, from the team's section of Settings → Workflows (below your own list) or from
-  its card, after seeing all of it (every prompt in full, each step's agent, model
-  and effort, the schedule and limits) and picking a project, an agent for any step
-  whose agent you don't have, and whether to open draft pull requests and file
+  review steps, the command steps, the schedule and the limits, and leaves out the
+  project, pull requests, tasks and chaining. Nothing a teammate wrote runs until
+  you switch it on, from the team's section of Settings → Workflows (below your own
+  list) or from its card, after seeing all of it (every prompt in full, each step's
+  agent, model and effort, every command in full under "Commands this workflow runs
+  on your computer" with where it runs, its time limit and whether it stops the run
+  when it fails, the schedule and limits) and picking a project, an agent for any
+  step whose agent you don't have, and whether to open draft pull requests and file
   tasks. It always runs in a new worktree. When the team changes it, it is switched
   off with a notification saying what changed, and stays off until you review and
   switch it on again; a run already going finishes with what you approved. Its

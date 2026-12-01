@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::command::CommandEnd;
 use super::verdict::Verdict;
 use super::{ChainWhen, Isolation, LocalClock, SECONDS_PER_DAY, Workflow};
 
@@ -86,6 +87,8 @@ pub enum StepKind {
         #[serde(default)]
         round: u8,
     },
+    /// A command step ran. The record says which, and how it ended.
+    Command,
 }
 
 /// Why a prompt never reached the agent.
@@ -165,6 +168,10 @@ pub enum Phase {
     Author,
     /// Checking whether the author changed anything.
     CheckingChanges,
+    /// Checking whether the run's folder holds anything, after the command step at
+    /// this index of the workflow's commands failed and, being set to, ended the
+    /// run. It is not [`Phase::CheckingChanges`]: that one is the author's.
+    CheckingFailedCommand(usize),
     /// A review step is working.
     Review {
         #[serde(default)]
@@ -186,6 +193,8 @@ pub enum Phase {
         #[serde(default)]
         round: u8,
     },
+    /// The command step at this index of the workflow's commands is running.
+    Command(usize),
     /// Publishing a passed run.
     Publishing(PublishStage),
     /// Wrapping up.
@@ -221,6 +230,9 @@ pub enum FailReason {
     Prepare,
     /// This step's pane could not be started.
     Spawn(StepKind),
+    /// The command step at this index of the workflow's commands failed, and it
+    /// ends the run when it does.
+    Command(usize),
 }
 
 /// What cut a run short.
@@ -340,6 +352,17 @@ pub struct StepRecord {
     /// What a review step decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// What a command step is called ([`super::CommandStep::display_name`]).
+    /// Empty for every other step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_name: String,
+    /// How a command step ended. `None` while it runs, and for every other step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_end: Option<CommandEnd>,
+    /// The last of a command step's output ([`super::command::command_excerpt`]).
+    /// Empty for every other step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_output: String,
 }
 
 /// A finished run.
@@ -750,6 +773,7 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
+    use super::CommandEnd;
     use super::{
         Attention, DayCount, DeliveryFailure, FailReason, FireDecision, Gates, HISTORY_CAP,
         InterruptReason, LostReason, MAX_KEPT_WORKTREES, Phase, PublishStage, RUN_FILE_VERSION,
@@ -795,6 +819,9 @@ mod tests {
             finished_at: end.map(|_| 160),
             end,
             verdict,
+            command_name: String::new(),
+            command_end: None,
+            command_output: String::new(),
         }
     }
 
@@ -2209,5 +2236,162 @@ mod tests {
         // The workflow is the one each names.
         assert_eq!(run.workflow(), id(1));
         assert_eq!(stop.workflow(), id(2));
+    }
+
+    // --- command steps ---
+
+    /// The record of a command step that ended as `end`.
+    fn command_step(name: &str, end: Option<CommandEnd>, output: &str) -> StepRecord {
+        StepRecord {
+            kind: StepKind::Command,
+            preset_name: String::new(),
+            model: None,
+            started_at: 100,
+            finished_at: end.map(|_| 130),
+            end: None,
+            verdict: None,
+            command_name: name.to_string(),
+            command_end: end,
+            command_output: output.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_command_step_round_trips_with_its_name_end_and_output() {
+        for end in [
+            None,
+            Some(CommandEnd::Exited(0)),
+            Some(CommandEnd::Exited(101)),
+            Some(CommandEnd::TimedOut),
+            Some(CommandEnd::NotStarted),
+            Some(CommandEnd::Killed),
+        ] {
+            round_trips(command_step(
+                "cargo test",
+                end,
+                "1 failed\nerror: test failed",
+            ));
+        }
+        let record = command_step("cargo test", Some(CommandEnd::Exited(101)), "1 failed");
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["kind"], "command");
+        assert_eq!(value["command_name"], "cargo test");
+        assert_eq!(value["command_end"], serde_json::json!({"exited": 101}));
+        assert_eq!(value["command_output"], "1 failed");
+        // A run holding one reads back whole.
+        let mut file = full_file();
+        file.history[0].steps.insert(1, record.clone());
+        file.in_flight
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(command_step("", None, ""));
+        let back: WorkflowRunFile =
+            serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(back, file);
+        assert_eq!(back.history[0].steps[1], record);
+    }
+
+    #[test]
+    fn the_record_of_an_agent_step_is_what_it_was() {
+        let value =
+            serde_json::to_value(step(StepKind::Author, Some(TurnEnd::Settled), None)).unwrap();
+        let object = value.as_object().unwrap();
+        for key in ["command_name", "command_end", "command_output"] {
+            assert!(!object.contains_key(key), "{key}");
+        }
+        // A command step that has not ended has no end to write either.
+        let running = serde_json::to_value(command_step("make", None, "")).unwrap();
+        assert!(!running.as_object().unwrap().contains_key("command_end"));
+        assert!(!running.as_object().unwrap().contains_key("command_output"));
+        assert_eq!(running["command_name"], "make");
+    }
+
+    #[test]
+    fn a_run_file_written_before_command_steps_loads() {
+        let json = r#"{
+            "version": 1,
+            "workflow_id": "00000000-0000-0000-0000-000000000001",
+            "history": [{
+                "id": "00000000-0000-0000-0000-00000000000a",
+                "outcome": "passed",
+                "steps": [
+                    {"kind": "author", "preset_name": "Claude", "started_at": 5,
+                     "finished_at": 9, "end": "settled"},
+                    {"kind": {"review": {"step": 0, "attempt": 1}}, "preset_name": "Codex",
+                     "started_at": 9, "finished_at": 12, "end": "settled", "verdict": "pass"}
+                ]
+            }],
+            "in_flight": {
+                "run_id": "00000000-0000-0000-0000-00000000000b",
+                "phase": {"review": {"step": 0, "attempt": 1}},
+                "steps": [{"kind": "author", "preset_name": "Claude", "started_at": 5}]
+            }
+        }"#;
+        let file: WorkflowRunFile = serde_json::from_str(json).unwrap();
+        let steps = &file.history[0].steps;
+        assert_eq!(steps.len(), 2);
+        for record in steps.iter().chain(&file.in_flight.as_ref().unwrap().steps) {
+            assert!(record.command_name.is_empty());
+            assert_eq!(record.command_end, None);
+            assert!(record.command_output.is_empty());
+        }
+        assert_eq!(steps[0].end, Some(TurnEnd::Settled));
+        assert_eq!(steps[1].verdict, Some(Verdict::Pass));
+    }
+
+    #[test]
+    fn the_command_step_kind_phase_and_failure_are_written_in_snake_case() {
+        assert_eq!(json(&StepKind::Command), r#""command""#);
+        assert_eq!(json(&Phase::Command(3)), r#"{"command":3}"#);
+        assert_eq!(
+            json(&Phase::CheckingFailedCommand(3)),
+            r#"{"checking_failed_command":3}"#
+        );
+        assert_eq!(json(&FailReason::Command(2)), r#"{"command":2}"#);
+        assert_eq!(
+            json(&RunOutcome::Failed(FailReason::Command(2))),
+            r#"{"failed":{"command":2}}"#
+        );
+        for kind in [StepKind::Command, StepKind::Author] {
+            round_trips(kind);
+            round_trips(Attention::Step {
+                kind,
+                end: TurnEnd::Exited,
+            });
+        }
+        round_trips(Phase::Command(0));
+        round_trips(Phase::Command(9));
+        round_trips(Phase::CheckingFailedCommand(0));
+        round_trips(Phase::CheckingFailedCommand(9));
+        round_trips(FailReason::Command(4));
+        round_trips(RunOutcome::Failed(FailReason::Command(4)));
+        // The phase a run is saved in while a command runs reads back.
+        let mut file = full_file();
+        file.in_flight.as_mut().unwrap().phase = Phase::Command(1);
+        round_trips(file.clone());
+        file.in_flight.as_mut().unwrap().phase = Phase::CheckingFailedCommand(1);
+        round_trips(file);
+    }
+
+    #[test]
+    fn a_run_that_a_command_failed_wants_attention_and_stops_a_chain() {
+        let outcome = RunOutcome::Failed(FailReason::Command(0));
+        assert!(outcome.wants_attention());
+        assert!(!outcome.chain_finished());
+        let workflow = scheduled();
+        let mut file = WorkflowRunFile::new(id(1));
+        file.push_record(record(7, 200, outcome));
+        assert!(needs_attention(&workflow, Some(&file), true, false));
+        // A chain that follows a run that finished does not follow this one.
+        let upstream = upstream_with(record(7, 200, outcome));
+        assert_eq!(
+            chain_due(
+                &chained(ChainWhen::Finished),
+                &armed_at(100),
+                Some(&upstream)
+            ),
+            None
+        );
     }
 }

@@ -1404,6 +1404,11 @@ impl MuxelApp {
         self.interrupt_pending_input(cx);
         // Every way of quitting passes here, and none can be taken back from here.
         self.interrupt_workflows(None, cx);
+        // Stopping the runs set the flags that have their commands killed within a
+        // few milliseconds, which quitting can beat: kill what is still running now.
+        // Leaving a workspace (the other caller of `interrupt_workflows`) does not
+        // need it: the app goes on, and the flags are enough.
+        crate::workflow_command::kill_all_running();
         self.finalize_all_closes(cx);
         // Save failures are reported, but must not make an explicit Quit a no-op.
         self.try_persist();

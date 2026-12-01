@@ -631,8 +631,12 @@ mod editor_tests {
     use gpui::{Context, Window};
     use muxel_core::AgentPreset;
     use muxel_core::control::CreationPolicy;
-    use muxel_core::workflow::Workflow;
     use muxel_core::workflow::run::WorkflowRunFile;
+    use muxel_core::workflow::{
+        CommandSlot, CommandStep, DEFAULT_COMMAND_TIMEOUT_MINUTES, MAX_COMMANDS, PipelineItem,
+        ReviewStep, Workflow,
+    };
+    use uuid::Uuid;
 
     use crate::app::workflows_labels::template_label;
     use crate::app::workflows_settings::Repeat;
@@ -1310,6 +1314,582 @@ mod editor_tests {
         });
     }
 
+    // --- Command steps ---
+
+    const LOOK: Uuid = Uuid::from_u128(0xA1);
+    const CHECK: Uuid = Uuid::from_u128(0xA2);
+
+    /// A saved workflow with two reviews, `Look` and `Check`, ready to run.
+    pub(super) fn with_two_reviews(app: &mut MuxelApp) -> Workflow {
+        let mut workflow = set_up(app, CreationPolicy::Allow);
+        workflow.reviews = [(LOOK, "Look"), (CHECK, "Check")]
+            .into_iter()
+            .map(|(id, name)| ReviewStep {
+                id,
+                name: name.into(),
+                agent: workflow.author.clone(),
+                prompt: format!("Check {name}."),
+            })
+            .collect();
+        app.workflows = vec![workflow.clone()];
+        workflow
+    }
+
+    /// A command that is ready to save, running before `before`.
+    pub(super) fn command(name: &str, text: &str, before: CommandSlot) -> CommandStep {
+        CommandStep {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            command: text.into(),
+            before,
+            timeout_minutes: DEFAULT_COMMAND_TIMEOUT_MINUTES,
+            stop_on_failure: false,
+        }
+    }
+
+    pub(super) fn draft(app: &MuxelApp) -> Workflow {
+        app.settings_ui.wf_draft.clone().expect("a draft")
+    }
+
+    /// What the row shown is, in the pipeline.
+    fn shown_item(app: &MuxelApp) -> PipelineItem {
+        draft(app).pipeline()[app.settings_ui.wf_step]
+    }
+
+    /// The names of the commands in the order a run does them.
+    pub(super) fn command_names(workflow: &Workflow) -> Vec<String> {
+        workflow
+            .pipeline()
+            .into_iter()
+            .filter_map(|item| match item {
+                PipelineItem::Command(index) => Some(workflow.commands[index].name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commands_added_before_the_author_a_review_and_the_end_are_saved_in_order() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let workflow = with_two_reviews(app);
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    assert_eq!(app.settings_ui.wf_step, 0);
+
+                    // Before the author, which is shown: the new command is row 0.
+                    app.add_command_step(window, cx);
+                    assert_eq!(app.settings_ui.wf_step, 0);
+                    assert!(matches!(shown_item(app), PipelineItem::Command(_)));
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "");
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "");
+                    type_into(
+                        &app.settings_ui.wf_step_name.clone(),
+                        " Install ",
+                        window,
+                        cx,
+                    );
+                    type_into(&app.settings_ui.wf_prompt.clone(), "npm ci", window, cx);
+
+                    // Before the second review: the pipeline is the command, the
+                    // author, the first review, then this one's.
+                    app.select_workflow_step(3, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "Check Check.");
+                    assert_eq!(draft(app).commands[0].command, "npm ci");
+                    app.add_command_step(window, cx);
+                    assert_eq!(app.settings_ui.wf_step, 3);
+                    assert_eq!(
+                        draft(app).commands[1].before,
+                        CommandSlot::Review { id: CHECK }
+                    );
+                    type_into(
+                        &app.settings_ui.wf_prompt.clone(),
+                        "cargo clippy\ncargo test",
+                        window,
+                        cx,
+                    );
+
+                    // After the one shown, where it runs: still before that review.
+                    app.add_command_step(window, cx);
+                    assert_eq!(app.settings_ui.wf_step, 4);
+                    assert_eq!(
+                        draft(app).commands[2].before,
+                        CommandSlot::Review { id: CHECK }
+                    );
+                    // And at the end of the run, which is chosen for it.
+                    let last = draft(app).commands[2].id;
+                    app.set_command_slot_of(last, CommandSlot::End, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Command(2));
+                    assert_eq!(app.settings_ui.wf_step, 5, "the command stays shown");
+                    type_into(&app.settings_ui.wf_step_name.clone(), "Publish", window, cx);
+                    type_into(
+                        &app.settings_ui.wf_prompt.clone(),
+                        "./publish.sh",
+                        window,
+                        cx,
+                    );
+
+                    // Switching rows and back loses nothing.
+                    for step in [0, 1, 3, 5] {
+                        app.select_workflow_step(step, window, cx);
+                    }
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "./publish.sh");
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "Publish");
+                    app.select_workflow_step(0, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "npm ci");
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "Install");
+                    app.select_workflow_step(3, window, cx);
+                    assert_eq!(
+                        shown(&app.settings_ui.wf_prompt, cx),
+                        "cargo clippy\ncargo test"
+                    );
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "");
+
+                    app.save_workflow(window, cx);
+                    assert_eq!(app.settings_ui.wf_error, None);
+                    let saved = &app.workflows[0];
+                    assert_eq!(saved.commands.len(), 3);
+                    let at = |index: usize| {
+                        let command = &saved.commands[index];
+                        (
+                            command.name.as_str(),
+                            command.command.as_str(),
+                            command.before,
+                        )
+                    };
+                    assert_eq!(at(0), ("Install", "npm ci", CommandSlot::Author));
+                    assert_eq!(
+                        at(1),
+                        (
+                            "",
+                            "cargo clippy\ncargo test",
+                            CommandSlot::Review { id: CHECK }
+                        )
+                    );
+                    assert_eq!(at(2), ("Publish", "./publish.sh", CommandSlot::End));
+                    assert!(
+                        saved
+                            .commands
+                            .iter()
+                            .all(|c| c.timeout_minutes == DEFAULT_COMMAND_TIMEOUT_MINUTES
+                                && !c.stop_on_failure)
+                    );
+                    // The pipeline puts each where it said, in order.
+                    assert_eq!(
+                        saved.pipeline(),
+                        [
+                            PipelineItem::Command(0),
+                            PipelineItem::Author,
+                            PipelineItem::Review(0),
+                            PipelineItem::Command(1),
+                            PipelineItem::Review(1),
+                            PipelineItem::Command(2),
+                        ]
+                    );
+                    assert_eq!(saved.commands[1].display_name(), "cargo clippy");
+                    assert!(saved.validate(&app.presets, &app.workflows).is_empty());
+                    assert_eq!(on_disk(), app.workflows);
+                    // Nothing else of the workflow changed.
+                    assert_eq!(saved.reviews, workflow.reviews);
+                    assert_eq!(saved.prompt, workflow.prompt);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn changing_where_a_command_runs_keeps_it_shown_and_what_was_typed() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.commands = vec![
+                        command("first", "one", CommandSlot::Author),
+                        command("second", "two", CommandSlot::End),
+                    ];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // [first, author, look, check, second]
+                    app.select_workflow_step(4, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "two");
+                    type_into(
+                        &app.settings_ui.wf_prompt.clone(),
+                        "two, edited",
+                        window,
+                        cx,
+                    );
+
+                    let id = draft(app).commands[1].id;
+                    app.set_command_slot_of(id, CommandSlot::Review { id: LOOK }, cx);
+                    // Now before the first review: [first, author, second, look, check].
+                    assert_eq!(app.settings_ui.wf_step, 2);
+                    assert_eq!(shown_item(app), PipelineItem::Command(1));
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "two, edited");
+
+                    // Moved to before the author: after the one already there.
+                    app.set_command_slot_of(id, CommandSlot::Author, cx);
+                    assert_eq!(app.settings_ui.wf_step, 1);
+                    assert_eq!(command_names(&draft(app)), ["first", "second"]);
+
+                    // Another row shown stays shown as the command moves.
+                    app.select_workflow_step(2, window, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Author);
+                    app.set_command_slot_of(id, CommandSlot::End, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Author);
+                    assert_eq!(app.settings_ui.wf_step, 1);
+                    app.select_workflow_step(4, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "two, edited");
+                    assert_eq!(draft(app).commands[1].command, "two, edited");
+                    assert_eq!(draft(app).commands[1].before, CommandSlot::End);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_command_moves_among_those_that_run_at_the_same_place() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.commands = vec![
+                        command("a", "one", CommandSlot::Author),
+                        command("z", "end", CommandSlot::End),
+                        command("b", "two", CommandSlot::Author),
+                        command("c", "three", CommandSlot::Author),
+                    ];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // [a, b, c, author, look, check, z]
+                    app.select_workflow_step(1, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "b");
+
+                    app.move_command_step(true, cx);
+                    assert_eq!(command_names(&draft(app)), ["a", "c", "b", "z"]);
+                    assert_eq!(app.settings_ui.wf_step, 2, "b is still the one shown");
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "b");
+                    // At the bottom of its place it goes no further.
+                    app.move_command_step(true, cx);
+                    assert_eq!(command_names(&draft(app)), ["a", "c", "b", "z"]);
+                    app.move_command_step(false, cx);
+                    app.move_command_step(false, cx);
+                    assert_eq!(command_names(&draft(app)), ["b", "a", "c", "z"]);
+                    assert_eq!(app.settings_ui.wf_step, 0);
+                    // The command at the end has no company, and a review is not moved.
+                    app.select_workflow_step(6, window, cx);
+                    app.move_command_step(false, cx);
+                    app.move_command_step(true, cx);
+                    assert_eq!(command_names(&draft(app)), ["b", "a", "c", "z"]);
+                    app.select_workflow_step(4, window, cx);
+                    app.move_command_step(true, cx);
+                    assert_eq!(draft(app).reviews, workflow.reviews);
+                    assert_eq!(shown_item(app), PipelineItem::Review(0));
+
+                    // Moving a command typed into saves what was typed first.
+                    app.select_workflow_step(2, window, cx);
+                    type_into(
+                        &app.settings_ui.wf_prompt.clone(),
+                        "three, edited",
+                        window,
+                        cx,
+                    );
+                    app.move_command_step(false, cx);
+                    let moved = draft(app);
+                    let three = moved.commands.iter().find(|c| c.name == "c").unwrap();
+                    assert_eq!(three.command, "three, edited");
+                    assert_eq!(command_names(&moved), ["b", "c", "a", "z"]);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn removing_a_command_shows_the_step_above_it() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.commands = vec![
+                        command("a", "one", CommandSlot::Author),
+                        command("b", "two", CommandSlot::Author),
+                        command("z", "end", CommandSlot::End),
+                    ];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // [a, b, author, look, check, z]
+                    app.select_workflow_step(1, window, cx);
+                    app.remove_command_step(window, cx);
+                    assert_eq!(command_names(&draft(app)), ["a", "z"]);
+                    assert_eq!(app.settings_ui.wf_step, 0);
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "a");
+
+                    // The first row has nothing above: the one that comes up is shown.
+                    app.remove_command_step(window, cx);
+                    assert_eq!(command_names(&draft(app)), ["z"]);
+                    assert_eq!(shown_item(app), PipelineItem::Author);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), workflow.prompt);
+
+                    // The last one, from the end: the review above it is shown.
+                    app.select_workflow_step(3, window, cx);
+                    app.remove_command_step(window, cx);
+                    assert!(draft(app).commands.is_empty());
+                    assert_eq!(shown_item(app), PipelineItem::Review(1));
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "Check Check.");
+                    // A row that is not a command removes nothing.
+                    app.remove_command_step(window, cx);
+                    assert_eq!(draft(app).reviews, workflow.reviews);
+                    // Nothing was saved along the way.
+                    assert_eq!(app.workflows, [workflow]);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn removing_a_review_moves_its_commands_and_shows_the_step_above_it() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.commands = vec![
+                        command("end", "done", CommandSlot::End),
+                        command("own", "before check", CommandSlot::Review { id: CHECK }),
+                        command("look", "before look", CommandSlot::Review { id: LOOK }),
+                    ];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // [author, look-cmd, look, own, check, end]
+                    app.select_workflow_step(2, window, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Review(0));
+
+                    app.remove_review_step(window, cx);
+                    let now = draft(app);
+                    assert_eq!(now.reviews.len(), 1);
+                    assert_eq!(now.reviews[0].id, CHECK);
+                    // Its command runs before the review that is next, ahead of that
+                    // review's own command.
+                    assert_eq!(command_names(&now), ["look", "own", "end"]);
+                    assert!(
+                        now.commands[..]
+                            .iter()
+                            .filter(|c| c.name != "end")
+                            .all(|c| c.before == CommandSlot::Review { id: CHECK })
+                    );
+                    // The step above the review was the command before it, and it is shown.
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "look");
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "before look");
+                    assert!(now.validate(&app.presets, &app.workflows).is_empty());
+
+                    // The last review: its commands go to the end of the run.
+                    // [author, look-cmd, own, check, end]
+                    app.select_workflow_step(3, window, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Review(0));
+                    app.remove_review_step(window, cx);
+                    let now = draft(app);
+                    assert!(now.reviews.is_empty());
+                    assert!(now.commands.iter().all(|c| c.before == CommandSlot::End));
+                    assert_eq!(command_names(&now), ["look", "own", "end"]);
+                    assert!(now.validate(&app.presets, &app.workflows).is_empty());
+                    // None points at a review that is gone, so Save is not refused.
+                    app.save_workflow(window, cx);
+                    assert_eq!(app.settings_ui.wf_error, None);
+                    assert_eq!(app.workflows[0].commands.len(), 3);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_workflow_cannot_have_more_commands_than_the_limit() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let workflow = with_two_reviews(app);
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    for _ in 0..MAX_COMMANDS + 3 {
+                        app.add_command_step(window, cx);
+                    }
+                    assert_eq!(draft(app).commands.len(), MAX_COMMANDS);
+                    // A refused add leaves the row shown as it was.
+                    let step = app.settings_ui.wf_step;
+                    app.add_command_step(window, cx);
+                    assert_eq!(app.settings_ui.wf_step, step);
+                    assert_eq!(draft(app).commands.len(), MAX_COMMANDS);
+                    // And a review can still be added.
+                    app.add_review_step(window, cx);
+                    assert_eq!(draft(app).reviews.len(), 3);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_blank_command_is_refused_on_save_and_nothing_is_saved() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let workflow = with_two_reviews(app);
+                    let path = muxel_store::settings_path().unwrap();
+                    let before = std::fs::read_to_string(&path).ok();
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    app.add_command_step(window, cx);
+
+                    // Nothing written, and then only blanks.
+                    for text in ["", "  \n\t "] {
+                        type_into(&app.settings_ui.wf_prompt.clone(), text, window, cx);
+                        app.save_workflow(window, cx);
+                        let error = app.settings_ui.wf_error.clone().expect("a problem");
+                        assert!(error.contains("Command 1"), "{error}");
+                        assert!(error.contains("nothing to run"), "{error}");
+                        assert_eq!(app.workflows, std::slice::from_ref(&workflow));
+                        assert_eq!(std::fs::read_to_string(&path).ok(), before);
+                        // The command, and the editor, are as they were.
+                        assert_eq!(draft(app).commands.len(), 1);
+                        assert_eq!(app.settings_ui.selected_workflow, Some(workflow.id));
+                    }
+
+                    // A name alone does not make one.
+                    type_into(&app.settings_ui.wf_step_name.clone(), "Tests", window, cx);
+                    app.save_workflow(window, cx);
+                    assert!(app.settings_ui.wf_error.is_some());
+                    assert_eq!(app.workflows, std::slice::from_ref(&workflow));
+
+                    // Written, it is saved.
+                    type_into(&app.settings_ui.wf_prompt.clone(), "cargo test", window, cx);
+                    app.save_workflow(window, cx);
+                    assert_eq!(app.settings_ui.wf_error, None);
+                    assert_eq!(app.workflows[0].commands.len(), 1);
+                    assert_eq!(app.workflows[0].commands[0].name, "Tests");
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_command_whose_review_is_gone_is_a_row_that_can_be_fixed() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.commands = vec![command(
+                        "lost",
+                        "make",
+                        CommandSlot::Review {
+                            id: Uuid::from_u128(0x99),
+                        },
+                    )];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // The pipeline leaves it out; the step list still has its row.
+                    assert_eq!(workflow.pipeline().len(), 3);
+                    app.select_workflow_step(3, window, cx);
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "lost");
+                    app.save_workflow(window, cx);
+                    let error = app.settings_ui.wf_error.clone().expect("a problem");
+                    assert!(error.contains("review step that is gone"), "{error}");
+                    assert_eq!(app.settings_ui.wf_step, 3, "the row shown is kept");
+
+                    // Picking a place for it fixes it, and its row follows it up.
+                    let id = draft(app).commands[0].id;
+                    app.set_command_slot_of(id, CommandSlot::Review { id: CHECK }, cx);
+                    assert_eq!(shown_item(app), PipelineItem::Command(0));
+                    assert_eq!(app.settings_ui.wf_step, 2, "now before the second review");
+                    app.save_workflow(window, cx);
+                    assert_eq!(app.settings_ui.wf_error, None);
+                    assert_eq!(
+                        app.workflows[0].commands[0].before,
+                        CommandSlot::Review { id: CHECK }
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_duplicate_runs_its_commands_before_its_own_reviews() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut first = with_two_reviews(app);
+                    first.commands = vec![
+                        command("look", "one", CommandSlot::Review { id: LOOK }),
+                        command("start", "two", CommandSlot::Author),
+                        command("check", "three", CommandSlot::Review { id: CHECK }),
+                        command("end", "four", CommandSlot::End),
+                    ];
+                    app.workflows = vec![first.clone()];
+
+                    app.duplicate_workflow(first.id, window, cx);
+
+                    assert_eq!(app.workflows.len(), 2);
+                    assert_eq!(app.workflows[0], first, "the original is left alone");
+                    let copy = &app.workflows[1];
+                    assert_ne!(copy.reviews[0].id, LOOK);
+                    assert_ne!(copy.reviews[1].id, CHECK);
+                    assert_eq!(copy.commands.len(), 4);
+                    let slots: Vec<CommandSlot> = copy.commands.iter().map(|c| c.before).collect();
+                    assert_eq!(
+                        slots,
+                        [
+                            CommandSlot::Review {
+                                id: copy.reviews[0].id
+                            },
+                            CommandSlot::Author,
+                            CommandSlot::Review {
+                                id: copy.reviews[1].id
+                            },
+                            CommandSlot::End,
+                        ]
+                    );
+                    let texts = |workflow: &Workflow| -> Vec<String> {
+                        workflow
+                            .commands
+                            .iter()
+                            .map(|c| c.command.clone())
+                            .collect()
+                    };
+                    assert_eq!(texts(copy), texts(&first));
+                    // So the copy is as good as the original, and its pipeline reads the same.
+                    assert!(copy.validate(&app.presets, &app.workflows).is_empty());
+                    assert_eq!(copy.pipeline(), first.pipeline());
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_agent_inputs_are_left_alone_by_a_command_and_the_names_are_put_back() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut workflow = with_two_reviews(app);
+                    workflow.author.model = Some("opus".into());
+                    workflow.commands = vec![command("make", "make", CommandSlot::Author)];
+                    app.workflows = vec![workflow.clone()];
+                    app.open_workflow_editor(workflow.id, window, cx);
+                    // The author is shown, with the command above it.
+                    assert_eq!(app.settings_ui.wf_step, 1);
+                    assert_eq!(shown(&app.settings_ui.wf_model, cx), "opus");
+
+                    // Typing into a command and leaving it must not copy the
+                    // author's model or the command's text anywhere else.
+                    app.select_workflow_step(0, window, cx);
+                    type_into(&app.settings_ui.wf_prompt.clone(), "make all", window, cx);
+                    app.select_workflow_step(1, window, cx);
+                    app.select_workflow_step(2, window, cx);
+                    // A review: the command's name is not the review's.
+                    assert_eq!(shown(&app.settings_ui.wf_step_name, cx), "Look");
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), "Check Look.");
+                    let saved = draft(app);
+                    assert_eq!(saved.commands[0].command, "make all");
+                    assert_eq!(saved.author.model.as_deref(), Some("opus"));
+                    assert_eq!(saved.reviews[0].agent.model, None);
+                    assert_eq!(saved.prompt, workflow.prompt);
+                })
+                .unwrap();
+        });
+    }
+
     /// The page, drawn in a window with the settings open on it, for every kind
     /// of schedule and each step of a workflow with problems of every sort. It
     /// skips macOS, where `Root` needs the native window a test window lacks.
@@ -1867,6 +2447,9 @@ mod view_tests {
                     finished_at: Some(now - 650),
                     end: Some(TurnEnd::Settled),
                     verdict,
+                    command_name: String::new(),
+                    command_end: None,
+                    command_output: String::new(),
                 };
                 for n in 0..10u64 {
                     file.push_record(RunRecord {
@@ -2311,7 +2894,9 @@ mod view_tests {
 // --- The editor in the Workflows view -----------------------------------------
 
 mod editor_view_tests {
-    use super::editor_tests::{on_disk, shown, type_into};
+    use super::editor_tests::{
+        command, command_names, draft, on_disk, shown, type_into, with_two_reviews,
+    };
     use super::{set_up, with_app};
     use crate::app::hotbar::MainView;
     use crate::app::workflows_settings::Repeat;
@@ -2320,7 +2905,7 @@ mod editor_view_tests {
     use gpui::{Context, Window, point, px};
     use muxel_core::control::CreationPolicy;
     use muxel_core::workflow::templates::WorkflowTemplate;
-    use muxel_core::workflow::{TimeOfDay, Trigger, Workflow};
+    use muxel_core::workflow::{CommandSlot, PipelineItem, TimeOfDay, Trigger, Workflow};
 
     /// The app on the Workflows view, with one saved workflow whose editor the
     /// view shows.
@@ -2336,6 +2921,217 @@ mod editor_view_tests {
     /// The id of the workflow the view shows the editor of.
     fn shown_id(app: &MuxelApp) -> Option<uuid::Uuid> {
         app.workflows_editing().map(|draft| draft.id)
+    }
+
+    #[test]
+    fn commands_are_added_edited_moved_removed_and_saved_through_the_page_in_the_view() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let workflow = with_two_reviews(app);
+                    app.show_terms = false;
+                    app.show_workspace_selector = false;
+                    app.set_main_view(MainView::Workflows, window, cx);
+                    app.edit_workflow_in_view(workflow.id, window, cx);
+                    assert_eq!(shown_id(app), Some(workflow.id));
+
+                    // Before the author, then before the second review.
+                    app.add_command_step(window, cx);
+                    type_into(&app.settings_ui.wf_step_name.clone(), "Install", window, cx);
+                    type_into(&app.settings_ui.wf_prompt.clone(), "npm ci", window, cx);
+                    app.select_workflow_step(3, window, cx);
+                    app.add_command_step(window, cx);
+                    type_into(&app.settings_ui.wf_prompt.clone(), "cargo test", window, cx);
+                    // A third, which runs where the second does and after it, and is
+                    // sent to the end of the run.
+                    app.add_command_step(window, cx);
+                    type_into(
+                        &app.settings_ui.wf_prompt.clone(),
+                        "./publish.sh",
+                        window,
+                        cx,
+                    );
+                    let publish = draft(app).commands[2].id;
+                    app.set_command_slot_of(publish, CommandSlot::End, cx);
+                    assert_eq!(
+                        command_names(&draft(app)),
+                        ["Install", "", "" /* the end */]
+                    );
+
+                    // Moved about: nothing to move it past, as it is alone there.
+                    app.move_command_step(false, cx);
+                    assert_eq!(draft(app).commands[2].before, CommandSlot::End);
+
+                    // A blank one keeps the page open and says which.
+                    app.add_command_step(window, cx);
+                    app.save_workflow_in_view(window, cx);
+                    assert_eq!(shown_id(app), Some(workflow.id));
+                    let error = app.settings_ui.wf_error.clone().expect("a problem");
+                    assert!(error.contains("Command 4"), "{error}");
+                    assert_eq!(app.workflows, std::slice::from_ref(&workflow));
+                    assert!(on_disk().is_empty());
+
+                    // Removed, it is saved and the cards are back.
+                    app.remove_command_step(window, cx);
+                    assert_eq!(draft(app).commands.len(), 3);
+                    app.save_workflow_in_view(window, cx);
+                    assert_eq!(shown_id(app), None);
+                    assert_eq!(app.settings_ui.wf_error, None);
+                    assert_eq!(app.workflows[0].commands.len(), 3);
+                    assert_eq!(on_disk(), app.workflows);
+                    assert_eq!(
+                        app.workflows[0].pipeline(),
+                        [
+                            PipelineItem::Command(0),
+                            PipelineItem::Author,
+                            PipelineItem::Review(0),
+                            PipelineItem::Command(1),
+                            PipelineItem::Review(1),
+                            PipelineItem::Command(2),
+                        ]
+                    );
+
+                    // Opened again, it shows the author, as it always has, and a
+                    // review that goes takes its place for the commands before it.
+                    app.edit_workflow_in_view(workflow.id, window, cx);
+                    assert_eq!(app.settings_ui.wf_step, 1);
+                    assert_eq!(shown(&app.settings_ui.wf_prompt, cx), workflow.prompt);
+                    app.select_workflow_step(4, window, cx);
+                    app.remove_review_step(window, cx);
+                    assert_eq!(draft(app).reviews.len(), 1);
+                    assert!(draft(app).validate(&app.presets, &app.workflows).is_empty());
+                    app.save_workflow_in_view(window, cx);
+                    assert_eq!(shown_id(app), None);
+                    assert_eq!(
+                        app.workflows[0].commands[1].before,
+                        CommandSlot::End,
+                        "the command before the last review runs at the end now"
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    /// The editor with commands in it, drawn in Settings and on the page in the
+    /// view: each row shown in turn (an agent step, a command at each place, and
+    /// one whose review is gone), then with every command a workflow can have.
+    /// It sees that it draws and where; not what it looks like. It skips macOS,
+    /// where `Root` needs the native window a test window lacks.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_editor_draws_its_commands_in_settings_and_in_the_view() {
+        use crate::settings_view::SettingsSection;
+        use crate::theme;
+        use gpui::{AppContext as _, TestAppContext, VisualTestContext, size};
+        use gpui_component::Root;
+        use muxel_core::workflow::MAX_COMMANDS;
+
+        let root =
+            std::env::temp_dir().join(format!("muxel-workflows-commands-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = muxel_store::test_support::set_root(root.clone());
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            theme::register_bundled_themes(cx);
+            cx.set_global(theme::UiScale(1.0));
+            cx.set_global(theme::UiFontSize(14.0));
+            theme::apply_initial_theme("", cx);
+        });
+        let mut app = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| MuxelApp::new(window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        let id = visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                let mut workflow = with_two_reviews(app);
+                workflow.commands = vec![
+                    command("first", "make\nmake test", CommandSlot::Author),
+                    command(
+                        "",
+                        "cargo test",
+                        CommandSlot::Review {
+                            id: uuid::Uuid::from_u128(0xA2),
+                        },
+                    ),
+                    command("last", "./publish.sh", CommandSlot::End),
+                    command(
+                        "lost",
+                        "make",
+                        CommandSlot::Review {
+                            id: uuid::Uuid::from_u128(0x99),
+                        },
+                    ),
+                ];
+                workflow.commands[2].stop_on_failure = true;
+                workflow.commands[2].timeout_minutes = 120;
+                app.workflows[0] = workflow.clone();
+                app.toggle_settings(window, cx);
+                app.settings_ui.section = SettingsSection::Workflows;
+                app.open_workflow_editor(workflow.id, window, cx);
+                workflow.id
+            })
+        });
+
+        // Settings: every row shown in turn.
+        for step in 0..8 {
+            visual.update(|window, cx| {
+                app.update(cx, |app, cx| app.select_workflow_step(step, window, cx))
+            });
+            draw(&mut visual);
+        }
+        // And with every command a workflow can have.
+        visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for _ in 0..MAX_COMMANDS {
+                    app.add_command_step(window, cx);
+                }
+                assert_eq!(draft(app).commands.len(), MAX_COMMANDS);
+            })
+        });
+        draw(&mut visual);
+
+        // The page in the view, at a narrow window and a wide one.
+        visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_settings(window, cx);
+                app.set_main_view(MainView::Workflows, window, cx);
+                app.refresh_workflows_view(cx);
+                app.edit_workflow_in_view(id, window, cx);
+            })
+        });
+        for (width, height) in [(700.0, 900.0), (1_900.0, 1_100.0)] {
+            visual.simulate_resize(size(px(width), px(height)));
+            for step in 0..8 {
+                visual.update(|window, cx| {
+                    app.update(cx, |app, cx| app.select_workflow_step(step, window, cx))
+                });
+                draw(&mut visual);
+                let sections = visual
+                    .debug_bounds("workflow editor sections")
+                    .unwrap_or_else(|| panic!("the page is drawn at {width}, row {step}"));
+                assert!(sections.right() <= px(width), "{sections:?}");
+            }
+        }
+
+        drop(visual);
+        drop(app);
+        drop(cx);
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5740,6 +6536,151 @@ mod team_tests {
         draw(&mut visual);
         let (shown, chip) = card(&mut visual);
         assert!(shown.is_some() && chip.is_some());
+
+        drop(visual);
+        drop(app);
+        drop(cx);
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The switch-on dialog of a team's workflow that has commands: the heading
+    /// over them, and each command's whole text in a block of its own, as tall as
+    /// the text needs and inside the dialog, however long the text. With none, no
+    /// heading. It skips macOS, where `Root` needs the native window a test window
+    /// lacks.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_dialog_shows_every_command_of_the_workflow_in_full() {
+        use crate::settings_view::SettingsSection;
+        use crate::theme;
+        use gpui::{AppContext as _, TestAppContext, VisualTestContext, px};
+        use gpui_component::Root;
+
+        let root = std::env::temp_dir().join(format!("muxel-workflows-dialog-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = muxel_store::test_support::set_root(root.clone());
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            theme::register_bundled_themes(cx);
+            cx.set_global(theme::UiScale(1.0));
+            cx.set_global(theme::UiFontSize(14.0));
+            theme::apply_initial_theme("", cx);
+        });
+        let mut app = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| MuxelApp::new(window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        let draw = |visual: &mut VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        let rig = visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let rig = rig(app, cx, "Sweep the repo.");
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                app.toggle_settings(window, cx);
+                app.settings_ui.section = SettingsSection::Workflows;
+                cx.notify();
+                rig
+            })
+        });
+
+        // None: the dialog has no heading for them.
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.open_workflow_switch_on(rig.team, rig.item, cx)
+            })
+        });
+        draw(&mut visual);
+        assert!(visual.debug_bounds("workflow switch-on dialog").is_some());
+        assert!(
+            visual
+                .debug_bounds("workflow switch-on commands heading")
+                .is_none()
+        );
+        visual.update(|_, cx| app.update(cx, |app, _| app.library_dialog = None));
+
+        // Three commands: one short, one of several lines, and one long enough
+        // to wrap many times over.
+        let short = Uuid::from_u128(0xC1);
+        let lines = Uuid::from_u128(0xC2);
+        let long = Uuid::from_u128(0xC3);
+        let script: String = (1..=12)
+            .map(|n| format!("echo step {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let wide = "cargo test --workspace -- ".to_string() + &"--nocapture ".repeat(60);
+        visual.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                let item = &mut app.cloud.teams[0].items.get_mut("workflows").unwrap()[0].1;
+                item["commands"] = json!([
+                    { "id": short, "name": "Install", "command": "npm ci",
+                      "before": { "kind": "author" }, "timeout_minutes": 30,
+                      "stop_on_failure": true },
+                    { "id": lines, "name": "", "command": script,
+                      "before": { "kind": "review", "id": REVIEW }, "timeout_minutes": 5,
+                      "stop_on_failure": false },
+                    { "id": long, "name": "Tests", "command": wide,
+                      "before": { "kind": "end" }, "timeout_minutes": 120,
+                      "stop_on_failure": false },
+                ]);
+                app.sync_team_library(cx);
+                app.open_workflow_switch_on(rig.team, rig.item, cx);
+                let Some(LibraryDialog::WorkflowSwitchOn(dialog)) = app.library_dialog.clone()
+                else {
+                    panic!("the dialog is open");
+                };
+                assert_eq!(dialog.shown.commands.len(), 3);
+                assert_eq!(dialog.shown.commands[2].command, wide);
+            })
+        });
+        draw(&mut visual);
+        let dialog = visual
+            .debug_bounds("workflow switch-on dialog")
+            .expect("the dialog is drawn");
+        assert!(
+            visual
+                .debug_bounds("workflow switch-on commands heading")
+                .is_some()
+        );
+        let block = |visual: &mut VisualTestContext, id: Uuid| {
+            let selector: &'static str = format!("wf-switch-on-command-{}", id.simple()).leak();
+            visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("the block of {id} is drawn"))
+        };
+        let (short, lines, long) = (
+            block(&mut visual, short),
+            block(&mut visual, lines),
+            block(&mut visual, long),
+        );
+        // Each is inside the dialog's width, wrapped rather than cut.
+        for block in [short, lines, long] {
+            assert!(block.origin.x >= dialog.origin.x && block.right() <= dialog.right());
+            assert!(block.size.width > px(100.0));
+        }
+        // And as tall as its text: a line to a line, and the long one's many
+        // wrapped lines more than the short one's single line, however narrow.
+        let line = short.size.height - px(18.0);
+        assert!(line > px(10.0), "{short:?}");
+        assert!(lines.size.height >= line * 12.0, "{lines:?} {short:?}");
+        assert!(
+            long.size.height >= short.size.height * 4.0,
+            "{long:?} {short:?}"
+        );
+        // None is cut to a height of its own: the dialog scrolls instead.
+        assert!(long.size.height < px(1_000.0));
+        assert!(lines.size.height < px(1_000.0));
 
         drop(visual);
         drop(app);

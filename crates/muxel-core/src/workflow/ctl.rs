@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::run::{Phase, RunRecord, SkipReason, StepRecord, WorkflowRunFile};
-use super::{StepAgent, Workflow};
+use super::{CommandStep, PipelineItem, StepAgent, Workflow};
 use crate::control::{Error, id_like, id_matches, short_id};
 
 /// A saved workflow as a typed reference is matched against it.
@@ -188,9 +188,41 @@ fn agent_value(agent: &StepAgent, preset_name: &dyn Fn(Option<Uuid>) -> Option<S
     })
 }
 
-/// A workflow's `status`: its [`list_entry`] and its steps, settings, run in
-/// flight and its newest `runs` finished runs, newest first. `preset_name` names
-/// a preset from its id.
+/// One command step of a workflow's `status`: its `id` and `uuid`, its `name` (as
+/// the app shows it), where it runs (`before`: `author`, `end`, or
+/// `{"review": n}` for the review step at index `n` of `reviews`; null when the
+/// workflow has no such review), its time limit, whether a failure ends the run,
+/// and the `command` line itself. `index` is the command's place in the workflow's
+/// commands and `pipeline` is [`Workflow::pipeline`].
+fn command_value(command: &CommandStep, pipeline: &[PipelineItem], index: usize) -> Value {
+    let before = pipeline
+        .iter()
+        .position(|item| *item == PipelineItem::Command(index))
+        .map(|at| {
+            match pipeline[at..]
+                .iter()
+                .find(|item| !matches!(item, PipelineItem::Command(_)))
+            {
+                Some(PipelineItem::Author) => json!("author"),
+                Some(PipelineItem::Review(step)) => json!({ "review": step }),
+                _ => json!("end"),
+            }
+        })
+        .unwrap_or(Value::Null);
+    json!({
+        "id": short_id(command.id),
+        "uuid": command.id,
+        "name": command.display_name(),
+        "before": before,
+        "timeout_minutes": command.timeout_minutes,
+        "stop_on_failure": command.stop_on_failure,
+        "command": command.command,
+    })
+}
+
+/// A workflow's `status`: its [`list_entry`] and its steps, commands, settings,
+/// run in flight and its newest `runs` finished runs, newest first. `preset_name`
+/// names a preset from its id.
 pub fn status_value(
     workflow: &Workflow,
     file: &WorkflowRunFile,
@@ -209,6 +241,15 @@ pub fn status_value(
                 step["name"] = json!(review.name);
                 step
             })
+            .collect::<Vec<_>>()
+    );
+    let pipeline = workflow.pipeline();
+    value["commands"] = json!(
+        workflow
+            .commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| command_value(command, &pipeline, index))
             .collect::<Vec<_>>()
     );
     value["max_fix_rounds"] = json!(workflow.max_fix_rounds);
@@ -258,11 +299,12 @@ mod tests {
         EntryView, WorkflowRef, list_entry, refusal_reason, resolve_workflow, status_value,
     };
     use crate::control::{Error, short_id, skill};
+    use crate::workflow::command::CommandEnd;
     use crate::workflow::run::{
         Phase, RunRecord, RunSnapshot, RunTrigger, SkipReason, StepKind, StepRecord, TurnEnd,
         WorkflowRunFile,
     };
-    use crate::workflow::{ReviewStep, Workflow};
+    use crate::workflow::{CommandSlot, CommandStep, ReviewStep, Workflow};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -587,6 +629,9 @@ mod tests {
                 finished_at: Some(1_700_000_020),
                 end: Some(TurnEnd::Settled),
                 verdict: None,
+                command_name: String::new(),
+                command_end: None,
+                command_output: String::new(),
             }],
         }
     }
@@ -793,5 +838,186 @@ mod tests {
             let word = format!("`{word}`");
             assert!(text.contains(&word), "the skill doesn't explain {word}");
         }
+    }
+
+    /// A command step that stops the run when it fails if `n` is even.
+    fn command(n: u128, name: &str, text: &str, before: CommandSlot) -> CommandStep {
+        CommandStep {
+            id: id(n),
+            name: name.into(),
+            command: text.into(),
+            before,
+            timeout_minutes: 15,
+            stop_on_failure: n.is_multiple_of(2),
+        }
+    }
+
+    #[test]
+    fn a_status_lists_the_commands_and_where_they_run() {
+        let mut workflow = workflow("Nightly");
+        let review = |n: u128, name: &str| ReviewStep {
+            id: id(n),
+            name: name.into(),
+            agent: Default::default(),
+            prompt: "look".into(),
+        };
+        workflow.reviews = vec![review(0x51, "Security"), review(0x52, "Style")];
+        workflow.commands = vec![
+            command(0xc1, "Run tests", "cargo test", CommandSlot::End),
+            command(0xc2, "", "  npm ci\nnpm run build", CommandSlot::Author),
+            command(
+                0xc3,
+                "Lint",
+                "cargo clippy",
+                CommandSlot::Review { id: id(0x52) },
+            ),
+            command(0xc4, "Orphan", "true", CommandSlot::Review { id: id(0x99) }),
+        ];
+        let file = WorkflowRunFile::new(workflow.id);
+        let status = status_value(&workflow, &file, &view(), &no_names, 5);
+        assert_eq!(
+            status["commands"],
+            json!([
+                {
+                    "id": short_id(id(0xc1)), "uuid": id(0xc1).to_string(),
+                    "name": "Run tests", "before": "end",
+                    "timeout_minutes": 15, "stop_on_failure": false,
+                    "command": "cargo test",
+                },
+                {
+                    "id": short_id(id(0xc2)), "uuid": id(0xc2).to_string(),
+                    // No name: the first line of the command.
+                    "name": "npm ci", "before": "author",
+                    "timeout_minutes": 15, "stop_on_failure": true,
+                    "command": "  npm ci\nnpm run build",
+                },
+                {
+                    "id": short_id(id(0xc3)), "uuid": id(0xc3).to_string(),
+                    "name": "Lint", "before": { "review": 1 },
+                    "timeout_minutes": 15, "stop_on_failure": false,
+                    "command": "cargo clippy",
+                },
+                {
+                    "id": short_id(id(0xc4)), "uuid": id(0xc4).to_string(),
+                    // A review this workflow does not have: it runs nowhere.
+                    "name": "Orphan", "before": null,
+                    "timeout_minutes": 15, "stop_on_failure": true,
+                    "command": "true",
+                },
+            ])
+        );
+        // The list is in the order the commands are saved, not the order they run.
+        // A workflow with none has an empty list, not a missing one.
+        let bare = status_value(&self::workflow("Bare"), &file, &view(), &no_names, 5);
+        assert_eq!(bare["commands"], json!([]));
+    }
+
+    #[test]
+    fn a_command_that_runs_before_a_review_names_the_review_by_its_place() {
+        let mut workflow = workflow("Nightly");
+        workflow.reviews = vec![
+            ReviewStep {
+                id: id(0x51),
+                name: String::new(),
+                agent: Default::default(),
+                prompt: "look".into(),
+            },
+            ReviewStep {
+                id: id(0x52),
+                name: String::new(),
+                agent: Default::default(),
+                prompt: "look".into(),
+            },
+        ];
+        workflow.commands = vec![
+            command(1, "first", "a", CommandSlot::Review { id: id(0x51) }),
+            command(3, "second", "b", CommandSlot::Review { id: id(0x52) }),
+        ];
+        let file = WorkflowRunFile::new(workflow.id);
+        let status = status_value(&workflow, &file, &view(), &no_names, 5);
+        assert_eq!(status["commands"][0]["before"], json!({ "review": 0 }));
+        assert_eq!(status["commands"][1]["before"], json!({ "review": 1 }));
+    }
+
+    #[test]
+    fn a_status_shows_a_command_step_of_a_run_with_its_name_end_and_output() {
+        let workflow = workflow("Nightly");
+        let mut file = WorkflowRunFile::new(workflow.id);
+        let mut snapshot = snapshot();
+        snapshot.phase = Phase::Command(1);
+        snapshot.steps.push(StepRecord {
+            kind: StepKind::Command,
+            preset_name: String::new(),
+            model: None,
+            started_at: 1_700_000_030,
+            finished_at: Some(1_700_000_050),
+            end: None,
+            verdict: None,
+            command_name: "Run tests".into(),
+            command_end: Some(CommandEnd::Exited(101)),
+            command_output: "1 failed".into(),
+        });
+        snapshot.steps.push(StepRecord {
+            kind: StepKind::Command,
+            preset_name: String::new(),
+            model: None,
+            started_at: 1_700_000_060,
+            finished_at: None,
+            end: None,
+            verdict: None,
+            command_name: "Lint".into(),
+            command_end: None,
+            command_output: String::new(),
+        });
+        file.in_flight = Some(snapshot);
+        let running = EntryView {
+            running: Some(Phase::Command(1)),
+            ..view()
+        };
+        let status = status_value(&workflow, &file, &running, &no_names, 5);
+        assert_eq!(status["phase"], json!({ "command": 1 }));
+        assert_eq!(status["run"]["phase"], json!({ "command": 1 }));
+        // And while git is asked what a command that ended the run left behind.
+        let checking = EntryView {
+            running: Some(Phase::CheckingFailedCommand(1)),
+            ..view()
+        };
+        let checked = status_value(&workflow, &file, &checking, &no_names, 5);
+        assert_eq!(checked["phase"], json!({ "checking_failed_command": 1 }));
+        let steps = status["run"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["kind"], "author");
+        assert!(steps[0].get("command_name").is_none());
+        assert_eq!(steps[1]["kind"], "command");
+        assert_eq!(steps[1]["command_name"], "Run tests");
+        assert_eq!(steps[1]["command_end"], json!({ "exited": 101 }));
+        assert_eq!(steps[1]["command_output"], "1 failed");
+        assert_eq!(steps[1]["started_at"], 1_700_000_030_000_u64);
+        assert_eq!(steps[1]["finished_at"], 1_700_000_050_000_u64);
+        // One still running has no end and nothing printed yet.
+        assert_eq!(steps[2]["command_name"], "Lint");
+        assert!(steps[2].get("command_end").is_none());
+        assert!(steps[2].get("finished_at").is_none());
+        // The same in a finished run's record.
+        let finished: RunRecord = serde_json::from_value(json!({
+            "id": id(5),
+            "outcome": { "failed": { "command": 0 } },
+            "steps": [{
+                "kind": "command", "started_at": 100, "finished_at": 130,
+                "command_name": "Install", "command_end": "timed_out",
+                "command_output": "downloading…",
+            }],
+        }))
+        .unwrap();
+        let mut file = WorkflowRunFile::new(workflow.id);
+        file.push_record(finished);
+        let status = status_value(&workflow, &file, &view(), &no_names, 5);
+        let newest = &status["history"][0];
+        assert_eq!(newest["outcome"], json!({ "failed": { "command": 0 } }));
+        assert_eq!(newest["steps"][0]["command_end"], "timed_out");
+        assert_eq!(newest["steps"][0]["command_name"], "Install");
+        assert_eq!(newest["steps"][0]["command_output"], "downloading…");
+        assert_eq!(newest["steps"][0]["started_at"], 100_000);
+        assert_eq!(status["last"]["outcome"], newest["outcome"]);
     }
 }

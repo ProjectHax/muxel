@@ -64,6 +64,11 @@ fn verdict_line(line: &str) -> Option<Verdict> {
     }
 }
 
+/// Whether `line` is a verdict line, for text that must not be taken for one.
+pub(super) fn is_verdict_line(line: &str) -> bool {
+    verdict_line(line).is_some()
+}
+
 /// The verdict of a review report file: its first non-blank line must be a
 /// verdict line, else [`Verdict::Missing`].
 pub fn verdict_from_report(text: &str) -> Verdict {

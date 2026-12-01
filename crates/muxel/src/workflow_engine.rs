@@ -9,6 +9,12 @@
 //! host, so this module knows nothing of the UI and a fake host can drive a
 //! whole run.
 //!
+//! A command step is asked of the host like the other work that must not block:
+//! the engine hands it a job and a cancel flag, and its result comes back through
+//! [`Engine::deliver`]. The engine cleans a command's output once, gives it to the
+//! next command as standard input, and puts it in an agent's prompt only through
+//! `command_feed`. A run that ends while a command runs sets its flag.
+//!
 //! [`Engine::tick`] is the scheduling half: about every 30 seconds it answers
 //! queued requests from other windows and `muxel ctl`, fires the workflows whose
 //! schedule or chain link has come due, and keeps the run files honest.
@@ -16,9 +22,14 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use muxel_core::control::AgentState;
+use muxel_core::workflow::command::{
+    CommandEnd, clean_output, command_excerpt, command_feed, command_stdin,
+};
 use muxel_core::workflow::prompts::{self, ReviewContext};
 use muxel_core::workflow::reducer::{self, RunAction, RunEvent, RunPlan, RunState};
 use muxel_core::workflow::run::{
@@ -31,10 +42,13 @@ use muxel_core::workflow::step::{
 };
 use muxel_core::workflow::verdict::{Verdict, report_summary};
 use muxel_core::workflow::{
-    Isolation, LocalClock, StepAgent, Workflow, WorkflowProblem, step_preset,
+    Isolation, LocalClock, PipelineItem, StepAgent, Workflow, WorkflowProblem, command_feeding,
+    step_preset,
 };
 use muxel_core::{AgentPreset, Uuid};
 use muxel_store::workflows::WorkflowStore;
+
+use crate::workflow_command::CommandJob;
 
 /// The longest stretch one [`Engine::observe`] adds to a step's elapsed time, in
 /// milliseconds. A computer that slept for an hour adds this much, not an hour.
@@ -175,6 +189,13 @@ pub(crate) enum Delivery {
     FixSent(Result<i64, DeliveryFailure>),
     /// `Ok(Some(url))` from the pull-request stage, `Ok(None)` from the others.
     Published(Result<Option<String>, String>),
+    /// Command step `command` of the workflow is over: how, and what it wrote,
+    /// raw.
+    Command {
+        command: usize,
+        end: CommandEnd,
+        output: Vec<u8>,
+    },
 }
 
 /// Something the person should hear about.
@@ -232,6 +253,17 @@ pub(crate) trait Host {
     fn read_verdict(&mut self, ticket: Ticket, job: VerdictJob);
     fn send_fix(&mut self, ticket: Ticket, pane: Uuid, text: String);
     fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob);
+    /// Run command step `command` of the run's workflow, as `job` says, and
+    /// deliver [`Delivery::Command`] when it is over, however it ends. Setting
+    /// `cancel` is the engine telling the host the run no longer wants the command:
+    /// it is to be killed, and its delivery will be dropped.
+    fn run_command(
+        &mut self,
+        ticket: Ticket,
+        command: usize,
+        job: CommandJob,
+        cancel: Arc<AtomicBool>,
+    );
 
     // Immediate.
     /// Start a step's pane. `Ok` is the new pane's id.
@@ -303,6 +335,13 @@ impl Watching {
     }
 }
 
+/// What a command step printed and how it ended, kept for the item it feeds.
+struct CommandOutcome {
+    end: CommandEnd,
+    /// Cleaned once ([`clean_output`]), when it came in.
+    output: String,
+}
+
 /// How a step is to be started.
 struct Launch {
     kind: StepKind,
@@ -326,6 +365,12 @@ pub(crate) struct ActiveRun {
     workspace: Option<RunWorkspace>,
     steps: Vec<StepRecord>,
     watching: Option<Watching>,
+    /// The cancel flag of the command step that is running, if one is.
+    running_command: Option<Arc<AtomicBool>>,
+    /// What each command step last printed, by its index in the workflow's
+    /// commands. A command that runs again, as a review's does after a fix round,
+    /// replaces its entry.
+    command_results: HashMap<usize, CommandOutcome>,
     blocked: bool,
     changes: Option<ChangeSummary>,
     /// One line from each review step's latest report, in the order they were
@@ -361,6 +406,8 @@ impl ActiveRun {
             workspace: None,
             steps: Vec::new(),
             watching: None,
+            running_command: None,
+            command_results: HashMap::new(),
             blocked: false,
             changes: None,
             summaries: Vec::new(),
@@ -501,11 +548,12 @@ impl ActiveRun {
                 None
             }
             RunAction::SpawnAuthor => {
+                let feed = self.feed_before(PipelineItem::Author);
                 let launch = Launch {
                     kind: StepKind::Author,
                     agent: self.workflow.author.clone(),
                     pane_name: self.workflow.name.clone(),
-                    prompt: prompts::author_prompt(&self.workflow),
+                    prompt: prompts::author_prompt(&self.workflow, feed.as_deref()),
                     beside: None,
                 };
                 Some(self.spawn(io, launch))
@@ -513,6 +561,7 @@ impl ActiveRun {
             RunAction::SpawnReviewer { step, attempt } => {
                 Some(self.spawn_reviewer(io, step, attempt))
             }
+            RunAction::RunCommand { command } => self.run_command(io, command),
             RunAction::CheckChanges => {
                 let Some(workspace) = self.workspace.clone() else {
                     return Some(self.lacks("workspace", RunEvent::ChangesChecked(None)));
@@ -651,6 +700,7 @@ impl ActiveRun {
         } else {
             format!("{}: {}", self.workflow.name, review.name)
         };
+        let feed = self.feed_before(PipelineItem::Review(step));
         let prompt = prompts::review_prompt(
             &review.prompt,
             &ReviewContext {
@@ -658,6 +708,7 @@ impl ActiveRun {
                 base_sha: Some(&base_sha),
                 report_path: &prompts::report_rel_path(self.run, step, attempt),
                 attempt,
+                feed: feed.as_deref(),
             },
         );
         let launch = Launch {
@@ -668,6 +719,118 @@ impl ActiveRun {
             beside: self.state.author_pane,
         };
         self.spawn(io, launch)
+    }
+
+    /// What the command right before `item` printed, as the block its prompt
+    /// carries. The one place a command's output is put in front of an agent.
+    /// `None` when no command is right before it.
+    fn feed_before(&self, item: PipelineItem) -> Option<String> {
+        let command = command_feeding(&self.state.plan.pipeline, item)?;
+        let name = self.workflow.commands.get(command)?.display_name();
+        let result = self.command_results.get(&command)?;
+        Some(command_feed(&name, &result.end, &result.output))
+    }
+
+    /// Start command step `command`: give it a record, and have the host run it
+    /// with what the command right before it printed on its standard input. `Some`
+    /// is the event for a run that cannot do it.
+    fn run_command(&mut self, io: &mut Io<'_>, command: usize) -> Option<RunEvent> {
+        let failed = RunEvent::CommandDone {
+            command,
+            failed: true,
+        };
+        let Some(step) = self.workflow.commands.get(command) else {
+            return Some(self.lacks("such command step", failed));
+        };
+        let Some(workspace) = self.workspace.as_ref() else {
+            return Some(self.lacks("workspace", failed));
+        };
+        let name = step.display_name();
+        let mut env = vec![
+            (
+                "MUXEL_WORKFLOW_NAME".to_string(),
+                self.workflow.name.clone(),
+            ),
+            ("MUXEL_WORKFLOW_RUN_ID".to_string(), self.run.to_string()),
+        ];
+        if !workspace.base_sha.is_empty() {
+            env.push((
+                "MUXEL_WORKFLOW_BASE_SHA".to_string(),
+                workspace.base_sha.clone(),
+            ));
+        }
+        let job = CommandJob {
+            dir: workspace.dir.clone(),
+            command: step.command.clone(),
+            stdin: command_feeding(&self.state.plan.pipeline, PipelineItem::Command(command))
+                .and_then(|feeder| self.command_results.get(&feeder))
+                .map(|result| command_stdin(&result.output)),
+            timeout: Duration::from_secs(u64::from(step.timeout_minutes) * 60),
+            env,
+        };
+        self.steps.push(StepRecord {
+            kind: StepKind::Command,
+            preset_name: String::new(),
+            model: None,
+            started_at: io.host.now().clock.now,
+            finished_at: None,
+            end: None,
+            verdict: None,
+            command_name: name,
+            command_end: None,
+            command_output: String::new(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running_command = Some(Arc::clone(&cancel));
+        io.host.run_command(self.ticket(), command, job, cancel);
+        None
+    }
+
+    /// The running command step is over, however it ended: end its record, keep
+    /// what it printed for the item it feeds, and say how it went.
+    fn command_done(
+        &mut self,
+        io: &mut Io<'_>,
+        command: usize,
+        end: CommandEnd,
+        output: &[u8],
+    ) -> RunEvent {
+        self.running_command = None;
+        let output = clean_output(output);
+        let at = io.host.now().clock.now;
+        self.end_command_record(end, command_excerpt(&output), at);
+        self.command_results
+            .insert(command, CommandOutcome { end, output });
+        RunEvent::CommandDone {
+            command,
+            failed: end.failed(),
+        }
+    }
+
+    /// End the record of the command step that is running.
+    fn end_command_record(&mut self, end: CommandEnd, excerpt: String, at: u64) {
+        if let Some(record) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|record| record.kind == StepKind::Command && record.command_end.is_none())
+        {
+            record.finished_at = Some(at);
+            record.command_end = Some(end);
+            record.command_output = excerpt;
+        }
+    }
+
+    /// The run is over. A command step that is still running is not wanted any
+    /// more: its flag has the host kill it, and its record says it was stopped.
+    /// What the host delivers when it has, comes to a run that is gone.
+    fn stop_command(&mut self, io: &mut Io<'_>) {
+        let Some(cancel) = self.running_command.take() else {
+            return;
+        };
+        cancel.store(true, Ordering::SeqCst);
+        let at = io.host.now().clock.now;
+        self.end_command_record(CommandEnd::Killed, String::new(), at);
     }
 
     /// Start a step's pane. On success the step gets a record and a watch; the
@@ -714,6 +877,9 @@ impl ActiveRun {
                     finished_at: None,
                     end: None,
                     verdict: None,
+                    command_name: String::new(),
+                    command_end: None,
+                    command_output: String::new(),
                 });
                 self.watching = Some(Watching::new(pane, kind, self.timeout_secs(), None));
                 RunEvent::Spawned { kind, pane }
@@ -746,6 +912,9 @@ impl ActiveRun {
             finished_at: None,
             end: None,
             verdict: None,
+            command_name: String::new(),
+            command_end: None,
+            command_output: String::new(),
         }
     }
 
@@ -771,10 +940,12 @@ impl ActiveRun {
             .find(|pane| !self.closed.contains(pane))
     }
 
-    /// Write the run's record, clear its snapshot and tell the person. The
-    /// engine drops the run once the call returns, so by the time the host hears
-    /// of it the run is no longer in flight.
+    /// Write the run's record, clear its snapshot and tell the person. A command
+    /// step that is still running is stopped first. The engine drops the run once
+    /// the call returns, so by the time the host hears of it the run is no longer
+    /// in flight.
     fn finish(&mut self, io: &mut Io<'_>, outcome: RunOutcome) {
+        self.stop_command(io);
         let summary = self
             .summaries
             .last()
@@ -844,11 +1015,19 @@ impl ActiveRun {
                 self.detail = Some(text);
                 RunEvent::PrepareFailed
             }
-            (Phase::CheckingChanges, Delivery::Changes(Ok(summary))) => {
+            // The author's check, and the one after a command that ends the run
+            // when it fails: git is asked the same question and answers the same.
+            (
+                Phase::CheckingChanges | Phase::CheckingFailedCommand(_),
+                Delivery::Changes(Ok(summary)),
+            ) => {
                 self.changes = Some(summary);
                 RunEvent::ChangesChecked(Some(summary.commits > 0 || summary.dirty > 0))
             }
-            (Phase::CheckingChanges, Delivery::Changes(Err(text))) => {
+            (
+                Phase::CheckingChanges | Phase::CheckingFailedCommand(_),
+                Delivery::Changes(Err(text)),
+            ) => {
                 self.detail = Some(text);
                 RunEvent::ChangesChecked(None)
             }
@@ -869,6 +1048,15 @@ impl ActiveRun {
                 self.publish_error = Some(text);
                 RunEvent::Published(false)
             }
+            // Only the command the run waits for.
+            (
+                Phase::Command(running),
+                Delivery::Command {
+                    command,
+                    end,
+                    output,
+                },
+            ) if command == running => self.command_done(io, command, end, &output),
             _ => return,
         };
         self.apply(io, event);
@@ -989,6 +1177,8 @@ fn launch_preset(
         StepKind::Author => "author".to_string(),
         StepKind::Review { step, .. } => format!("review step {}", step + 1),
         StepKind::Fix { round } => format!("fix round {round}"),
+        // A command is not an agent: nothing launches a preset for one.
+        StepKind::Command => "command".to_string(),
     };
     let preset = step_preset(agent, presets)
         .map_err(|problem| format!("{step}: its agent preset cannot run ({problem:?})"))?;
@@ -1594,10 +1784,13 @@ mod tests {
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
 
+    use muxel_core::workflow::command::{
+        COMMAND_FEED_MAX_CHARS, COMMAND_RECORD_MAX_CHARS, COMMAND_STDIN_MAX_CHARS,
+    };
     use muxel_core::workflow::run::{Attention, FailReason, MAX_KEPT_WORKTREES, SkipRecord};
     use muxel_core::workflow::{
-        ChainTrigger, ChainWhen, DayMask, OnPass, PresetProblem, ReviewStep, StepRef, TimeOfDay,
-        Trigger, WorkflowSchedule,
+        ChainTrigger, ChainWhen, CommandSlot, CommandStep, DayMask, OnPass, PresetProblem,
+        ReviewStep, StepRef, TimeOfDay, Trigger, WorkflowSchedule,
     };
 
     use super::*;
@@ -1707,6 +1900,7 @@ mod tests {
         ReadVerdict(Ticket, VerdictJob),
         SendFix(Ticket, Uuid, String),
         Publish(Ticket, PublishStage, PublishJob),
+        RunCommand(Ticket, usize, CommandJob),
         Spawn(Box<StepSpawn>),
         ClosePane(Uuid),
         ReleaseWorktree(RunWorktree),
@@ -1729,6 +1923,8 @@ mod tests {
         /// The worktrees the workspace still has.
         worktrees: HashSet<Uuid>,
         calls: Vec<Call>,
+        /// The cancel flag of each command the host was asked to run, in order.
+        cancels: Vec<Arc<AtomicBool>>,
         /// The panes sampled, in order. Looking at a pane changes nothing, so
         /// these are not in `calls`.
         sampled: RefCell<Vec<Uuid>>,
@@ -1746,6 +1942,7 @@ mod tests {
                 task: Some(TASK),
                 worktrees: HashSet::new(),
                 calls: Vec::new(),
+                cancels: Vec::new(),
                 sampled: RefCell::new(Vec::new()),
             }
         }
@@ -1785,6 +1982,24 @@ mod tests {
             self.calls
                 .iter()
                 .any(|call| matches!(call, Call::ClosePane(_)))
+        }
+
+        /// The commands the host was asked to run, in order: the command's index
+        /// and its job.
+        fn commands_run(&self) -> Vec<(usize, &CommandJob)> {
+            self.calls
+                .iter()
+                .filter_map(|call| match call {
+                    Call::RunCommand(_, command, job) => Some((*command, job)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Whether the `n`th command the host was asked to run (from 0) was told
+        /// to stop.
+        fn cancelled(&self, n: usize) -> bool {
+            self.cancels[n].load(Ordering::SeqCst)
         }
     }
 
@@ -1827,6 +2042,17 @@ mod tests {
 
         fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob) {
             self.calls.push(Call::Publish(ticket, stage, job));
+        }
+
+        fn run_command(
+            &mut self,
+            ticket: Ticket,
+            command: usize,
+            job: CommandJob,
+            cancel: Arc<AtomicBool>,
+        ) {
+            self.calls.push(Call::RunCommand(ticket, command, job));
+            self.cancels.push(cancel);
         }
 
         fn spawn_step(&mut self, spawn: StepSpawn) -> Result<Uuid, String> {
@@ -2113,6 +2339,15 @@ mod tests {
             self.deliver(Delivery::Verdict {
                 verdict,
                 report: report.to_string(),
+            });
+        }
+
+        /// Command `command` is over: it ended as `end` and wrote `output`.
+        fn command_done(&mut self, command: usize, end: CommandEnd, output: &str) {
+            self.deliver(Delivery::Command {
+                command,
+                end,
+                output: output.as_bytes().to_vec(),
             });
         }
 
@@ -2416,6 +2651,7 @@ mod tests {
                 base_sha: Some(BASE),
                 report_path: &prompts::report_rel_path(run, 0, 1),
                 attempt: 1,
+                feed: None,
             },
         );
         assert_eq!(
@@ -2510,6 +2746,9 @@ mod tests {
                         finished_at: Some(T0 + 6),
                         end: Some(TurnEnd::Settled),
                         verdict: None,
+                        command_name: String::new(),
+                        command_end: None,
+                        command_output: String::new(),
                     },
                     StepRecord {
                         kind: StepKind::Review {
@@ -2522,6 +2761,9 @@ mod tests {
                         finished_at: Some(T0 + 12),
                         end: Some(TurnEnd::Settled),
                         verdict: Some(Verdict::Pass),
+                        command_name: String::new(),
+                        command_end: None,
+                        command_output: String::new(),
                     },
                 ],
                 summary: "No problems found.".to_string(),
@@ -3066,6 +3308,901 @@ mod tests {
         assert_eq!(record.worktree, None);
         assert_eq!(record.commits, None);
         assert!(record.steps.is_empty());
+    }
+
+    // --- commands ---
+
+    fn command_before(before: CommandSlot, stop_on_failure: bool) -> CommandStep {
+        CommandStep {
+            id: Uuid::new_v4(),
+            name: "Install".to_string(),
+            command: "make".to_string(),
+            before,
+            timeout_minutes: 10,
+            stop_on_failure,
+        }
+    }
+
+    /// A command step called `name` that runs `line` before `before`.
+    fn step(name: &str, line: &str, before: CommandSlot) -> CommandStep {
+        CommandStep {
+            name: name.to_string(),
+            command: line.to_string(),
+            ..command_before(before, false)
+        }
+    }
+
+    /// The slot of review step `index`, whose id `Rig::new` gives.
+    fn before_review(index: usize) -> CommandSlot {
+        CommandSlot::Review {
+            id: Uuid::from_u128(0x500 + index as u128),
+        }
+    }
+
+    const OK: CommandEnd = CommandEnd::Exited(0);
+
+    /// The calls that hold `needle`, which a command printed, anywhere in them.
+    fn holding<'a>(rig: &'a Rig, needle: &str) -> Vec<&'a Call> {
+        rig.host
+            .calls
+            .iter()
+            .filter(|call| format!("{call:?}").contains(needle))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_before_the_author_runs_first_and_its_output_reaches_the_authors_prompt() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![step("Install", "npm ci", CommandSlot::Author)];
+        let run = rig.start();
+        rig.prepared();
+
+        // The run waits for it: no pane yet, and what it was asked for is exact.
+        let ticket = rig.ticket();
+        assert_eq!(rig.run().phase(), Phase::Command(0));
+        assert!(rig.host.spawns_made().is_empty());
+        assert_eq!(
+            rig.host.calls.last(),
+            Some(&Call::RunCommand(
+                ticket,
+                0,
+                CommandJob {
+                    dir: worktree().path,
+                    command: "npm ci".to_string(),
+                    stdin: None,
+                    timeout: Duration::from_secs(600),
+                    env: vec![
+                        ("MUXEL_WORKFLOW_NAME".to_string(), "Nightly".to_string()),
+                        ("MUXEL_WORKFLOW_RUN_ID".to_string(), run.to_string()),
+                        ("MUXEL_WORKFLOW_BASE_SHA".to_string(), BASE.to_string()),
+                    ],
+                }
+            ))
+        );
+
+        rig.command_done(0, OK, "added 3 packages\n");
+        assert_eq!(rig.run().phase(), Phase::Author);
+        let feed = command_feed("Install", &OK, "added 3 packages\n");
+        let spawns = rig.host.spawns_made();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].kind, StepKind::Author);
+        assert_eq!(spawns[0].prompt, format!("{PROMPT}\n\n{feed}"));
+        assert!(spawns[0].prompt.contains("it exited with code 0"));
+        assert!(spawns[0].prompt.contains("added 3 packages"));
+    }
+
+    #[test]
+    fn a_command_runs_where_the_run_works_and_for_as_long_as_it_says() {
+        let mut rig = Rig::new(1);
+        rig.workflow.isolation = Isolation::InPlace;
+        rig.workflow.commands = vec![
+            CommandStep {
+                timeout_minutes: 3,
+                ..step("Quick", "true", CommandSlot::Author)
+            },
+            CommandStep {
+                timeout_minutes: 120,
+                ..step("Slow", "true", CommandSlot::Author)
+            },
+        ];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, OK, "");
+        let jobs = rig.host.commands_run();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].1.timeout, Duration::from_secs(180));
+        assert_eq!(jobs[1].1.timeout, Duration::from_secs(7_200));
+        // In place, the project's own folder.
+        assert_eq!(jobs[0].1.dir, root());
+        assert_eq!(jobs[1].1.dir, root());
+    }
+
+    #[test]
+    fn two_commands_in_a_row_the_second_reads_the_first_and_the_agent_only_the_second() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("Generate", "make gen", CommandSlot::Author),
+            step("Check", "make check", CommandSlot::Author),
+        ];
+        rig.start();
+        rig.prepared();
+        // The first has nothing to read.
+        assert_eq!(rig.host.commands_run().len(), 1);
+        assert_eq!(rig.host.commands_run()[0].1.stdin, None);
+
+        rig.command_done(0, OK, "\u{1b}[32mgenerated\u{1b}[0m 12 files\r\n");
+        let jobs = rig.host.commands_run();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].0, 1);
+        assert_eq!(jobs[1].1.command, "make check");
+        // What the first printed, cleaned, with its end of line.
+        assert_eq!(jobs[1].1.stdin.as_deref(), Some("generated 12 files\n"));
+        assert_eq!(rig.run().phase(), Phase::Command(1));
+        assert!(rig.host.spawns_made().is_empty());
+
+        rig.command_done(1, OK, "2 checks passed\n");
+        let prompt = &rig.host.spawns_made()[0].prompt;
+        assert!(prompt.contains("\"Check\""), "{prompt}");
+        assert!(prompt.contains("2 checks passed"));
+        assert!(!prompt.contains("Generate"));
+        assert!(!prompt.contains("generated"));
+        assert_eq!(rig.host.commands_run().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_command_is_still_read_by_the_next_one() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("Lint", "make lint", CommandSlot::Author),
+            step("Report", "make report", CommandSlot::Author),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, CommandEnd::Exited(1), "3 warnings\n");
+        let jobs = rig.host.commands_run();
+        assert_eq!(jobs[1].1.stdin.as_deref(), Some("3 warnings\n"));
+    }
+
+    #[test]
+    fn a_command_that_follows_an_agent_reads_nothing_and_an_agent_after_one_is_fed_by_it_alone() {
+        let mut rig = Rig::new(2);
+        rig.workflow.commands = vec![
+            step("Early", "make early", CommandSlot::Author),
+            step("Between", "make between", before_review(1)),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, OK, "SECRET-EARLY\n");
+        rig.settle(pane(1));
+        rig.changes_found();
+        // The first review follows the author: no command feeds it.
+        let spawns = rig.host.spawns_made();
+        assert!(!spawns[1].prompt.contains("SECRET"));
+        assert!(!spawns[1].prompt.contains("command output"));
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        // The command before the second review follows a review, so reads nothing.
+        let jobs = rig.host.commands_run();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].1.stdin, None);
+        rig.command_done(1, OK, "SECRET-BETWEEN\n");
+        let spawns = rig.host.spawns_made();
+        assert_eq!(spawns.len(), 3);
+        assert!(spawns[2].prompt.contains("SECRET-BETWEEN"));
+        assert!(!spawns[2].prompt.contains("SECRET-EARLY"));
+        // Only the author, which came after the early command, held its output.
+        assert_eq!(holding(&rig, "SECRET-EARLY").len(), 1);
+        assert_eq!(holding(&rig, "SECRET-BETWEEN").len(), 1);
+    }
+
+    #[test]
+    fn a_reviews_command_runs_again_after_a_fix_and_the_second_review_reads_its_new_output() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.workflow.commands = vec![step("Tests", "cargo test", before_review(0))];
+        rig.start();
+        rig.prepared();
+        // None before the author: it is told only what the workflow says.
+        assert!(rig.host.commands_run().is_empty());
+        rig.settle(pane(1));
+        rig.changes_found();
+        assert_eq!(rig.run().phase(), Phase::Command(0));
+        assert_eq!(rig.host.commands_run().len(), 1);
+        assert!(rig.host.spawns_made().len() == 1);
+
+        rig.command_done(0, CommandEnd::Exited(101), "SECRET-ONE 1 failed\n");
+        let spawns = rig.host.spawns_made();
+        assert_eq!(spawns.len(), 2);
+        assert_eq!(spawns[0].prompt, PROMPT);
+        assert_eq!(
+            spawns[1].kind,
+            StepKind::Review {
+                step: 0,
+                attempt: 1
+            }
+        );
+        assert!(spawns[1].prompt.contains("it exited with code 101"));
+        assert!(spawns[1].prompt.contains("SECRET-ONE 1 failed"));
+
+        // The reviewer asks for changes, and the author makes them.
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        rig.settle(pane(1));
+
+        // The command runs again before the review does, and the review waits.
+        assert_eq!(rig.run().phase(), Phase::Command(0));
+        assert_eq!(rig.host.commands_run().len(), 2);
+        assert_eq!(rig.host.commands_run()[1].0, 0);
+        assert_eq!(rig.host.spawns_made().len(), 2);
+
+        rig.command_done(0, OK, "SECRET-TWO all passed\n");
+        let spawns = rig.host.spawns_made();
+        assert_eq!(spawns.len(), 3);
+        assert_eq!(
+            spawns[2].kind,
+            StepKind::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        assert!(spawns[2].prompt.contains("it exited with code 0"));
+        assert!(spawns[2].prompt.contains("SECRET-TWO all passed"));
+        assert!(!spawns[2].prompt.contains("SECRET-ONE"));
+
+        // Nothing but a prompt holds an output, and the fix instruction is not one.
+        let holders = holding(&rig, "SECRET-ONE");
+        assert!(matches!(holders[..], [Call::Spawn(_)]), "{holders:?}");
+        let holders = holding(&rig, "SECRET-TWO");
+        assert!(matches!(holders[..], [Call::Spawn(_)]), "{holders:?}");
+
+        rig.settle(pane(3));
+        rig.verdict(Verdict::Pass, PASS);
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Passed);
+        let kinds: Vec<StepKind> = record.steps.iter().map(|step| step.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                StepKind::Author,
+                StepKind::Command,
+                StepKind::Review {
+                    step: 0,
+                    attempt: 1
+                },
+                StepKind::Fix { round: 1 },
+                StepKind::Command,
+                StepKind::Review {
+                    step: 0,
+                    attempt: 2
+                },
+            ]
+        );
+        assert_eq!(record.steps[1].command_end, Some(CommandEnd::Exited(101)));
+        assert_eq!(record.steps[4].command_end, Some(OK));
+        assert_eq!(record.steps[4].command_output, "SECRET-TWO all passed");
+        assert!(!rig.host.cancelled(0) && !rig.host.cancelled(1));
+    }
+
+    #[test]
+    fn end_commands_run_after_the_last_pass_and_before_anything_is_published() {
+        let mut rig = Rig::new(1);
+        rig.workflow.on_pass = OnPass::DraftPr;
+        rig.workflow.commands = vec![
+            step("Docs", "make docs", CommandSlot::End),
+            step("Tell", "./tell.sh", CommandSlot::End),
+        ];
+        rig.reach_review();
+        rig.settle(pane(2));
+        // The review is the last thing before them: no command reads its output.
+        assert!(rig.host.commands_run().is_empty());
+        rig.verdict(Verdict::Pass, PASS);
+
+        assert_eq!(rig.run().phase(), Phase::Command(0));
+        assert_eq!(rig.host.commands_run().len(), 1);
+        assert_eq!(rig.host.commands_run()[0].1.stdin, None);
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Publish(..)))
+        );
+        rig.command_done(0, OK, "docs built\n");
+        // The second reads the first's output.
+        assert_eq!(
+            rig.host.commands_run()[1].1.stdin.as_deref(),
+            Some("docs built\n")
+        );
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Publish(..)))
+        );
+        rig.command_done(1, OK, "");
+
+        assert_eq!(rig.run().phase(), Phase::Publishing(PublishStage::Commit));
+        let calls = &rig.host.calls;
+        let second = calls
+            .iter()
+            .position(|call| matches!(call, Call::RunCommand(_, 1, _)))
+            .expect("a command");
+        let publish = calls
+            .iter()
+            .position(|call| matches!(call, Call::Publish(..)))
+            .expect("publishing");
+        assert!(second < publish);
+        // No agent was handed their output.
+        assert_eq!(rig.host.spawns_made().len(), 2);
+        assert!(holding(&rig, "docs built").len() == 1);
+    }
+
+    #[test]
+    fn a_command_that_fails_without_stopping_the_run_still_feeds_the_next_item() {
+        for (end, said) in [
+            (CommandEnd::Exited(2), "it exited with code 2"),
+            (CommandEnd::TimedOut, "it timed out"),
+            (CommandEnd::NotStarted, "it could not be started"),
+            (CommandEnd::Killed, "it was stopped before it finished"),
+        ] {
+            let mut rig = Rig::new(1);
+            rig.workflow.commands = vec![step("Build", "make", CommandSlot::Author)];
+            rig.start();
+            rig.prepared();
+            rig.command_done(0, end, "partial output\n");
+
+            // The run went on, and the author was told how it went.
+            assert_eq!(rig.run().phase(), Phase::Author, "{end:?}");
+            let prompt = &rig.host.spawns_made()[0].prompt;
+            assert!(prompt.contains(said), "{end:?}: {prompt}");
+            assert!(prompt.contains("partial output"), "{end:?}");
+
+            rig.settle(pane(1));
+            rig.changes_found();
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Pass, PASS);
+            let record = rig.record();
+            assert_eq!(record.outcome, RunOutcome::Passed, "{end:?}");
+            assert_eq!(record.steps[0].command_end, Some(end));
+        }
+    }
+
+    #[test]
+    fn a_command_that_stops_the_run_does_so_only_when_it_fails() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![command_before(CommandSlot::Author, true)];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, OK, "fine\n");
+        // It passed: the run goes on to the author, with nothing asked of git.
+        assert_eq!(rig.run().phase(), Phase::Author);
+        assert!(!matches!(
+            rig.host.calls.last(),
+            Some(Call::CheckChanges(..))
+        ));
+        assert_eq!(rig.host.spawns_made().len(), 1);
+    }
+
+    #[test]
+    fn a_reviews_command_that_stops_the_run_leaves_the_changed_worktree_and_the_panes() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![CommandStep {
+            stop_on_failure: true,
+            ..step("Tests", "cargo test", before_review(0))
+        }];
+        rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.command_done(0, CommandEnd::TimedOut, "still running\n");
+        assert_eq!(rig.run().phase(), Phase::CheckingFailedCommand(0));
+        assert!(matches!(
+            rig.host.calls.last(),
+            Some(Call::CheckChanges(..))
+        ));
+
+        // The author changed things, which is why a review was due.
+        rig.deliver(found(1, 2, 3));
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Command(0)));
+        assert!(!record.worktree_gone);
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::DiscardWorktree(_) | Call::ClosePane(_)))
+        );
+        // No review was started, and the command had ended: nothing to stop.
+        assert_eq!(rig.host.spawns_made().len(), 1);
+        assert!(!rig.host.cancelled(0));
+        assert_eq!(record.steps.len(), 2);
+        assert_eq!(record.steps[1].command_end, Some(CommandEnd::TimedOut));
+    }
+
+    #[test]
+    fn stopping_the_run_while_a_command_runs_kills_it_and_a_late_result_changes_nothing() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![step("Install", "npm ci", CommandSlot::Author)];
+        let run = rig.start();
+        rig.prepared();
+        let ticket = rig.ticket();
+        assert!(!rig.host.cancelled(0));
+
+        rig.host.advance(4_000);
+        assert!(rig.stop());
+        assert!(rig.host.cancelled(0));
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Interrupted(InterruptReason::Stopped)
+        );
+        // The record of the command says what became of it.
+        assert_eq!(record.steps.len(), 1);
+        assert_eq!(record.steps[0].kind, StepKind::Command);
+        assert_eq!(record.steps[0].command_end, Some(CommandEnd::Killed));
+        assert_eq!(record.steps[0].finished_at, Some(T0 + 4));
+        assert_eq!(record.steps[0].command_output, "");
+
+        // What the killed command wrote, late, finds no run.
+        let calls = rig.host.calls.len();
+        let stored = rig.stored();
+        rig.engine.deliver(
+            &mut rig.host,
+            ticket,
+            Delivery::Command {
+                command: 0,
+                end: CommandEnd::Killed,
+                output: b"late".to_vec(),
+            },
+        );
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.stored(), stored);
+        assert!(rig.host.spawns_made().is_empty());
+        assert!(!rig.engine.is_running(rig.id()));
+    }
+
+    #[test]
+    fn quitting_kills_a_running_command_too() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![step("Install", "npm ci", CommandSlot::Author)];
+        rig.start();
+        rig.prepared();
+        rig.engine
+            .interrupt_all(&mut rig.host, InterruptReason::Quit);
+        assert!(rig.host.cancelled(0));
+        assert_eq!(
+            rig.record().outcome,
+            RunOutcome::Interrupted(InterruptReason::Quit)
+        );
+    }
+
+    #[test]
+    fn stopping_cancels_the_command_that_runs_and_not_the_ones_that_ended() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("Early", "make early", CommandSlot::Author),
+            step("Tests", "cargo test", before_review(0)),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, OK, "");
+        rig.settle(pane(1));
+        rig.changes_found();
+        assert_eq!(rig.run().phase(), Phase::Command(1));
+        assert!(rig.stop());
+        assert!(!rig.host.cancelled(0));
+        assert!(rig.host.cancelled(1));
+        let record = rig.record();
+        assert_eq!(record.steps[0].command_end, Some(OK));
+        assert_eq!(record.steps[1].kind, StepKind::Author);
+        assert_eq!(record.steps[2].kind, StepKind::Command);
+        assert_eq!(record.steps[2].command_end, Some(CommandEnd::Killed));
+    }
+
+    #[test]
+    fn a_run_that_ends_by_itself_cancels_no_command() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("Early", "make early", CommandSlot::Author),
+            step("Late", "make late", CommandSlot::End),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.command_done(0, OK, "");
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        rig.command_done(1, OK, "");
+        assert_eq!(rig.record().outcome, RunOutcome::Passed);
+        assert_eq!(rig.host.cancels.len(), 2);
+        assert!(!rig.host.cancelled(0) && !rig.host.cancelled(1));
+
+        // Nor does one that ends the run when it fails: it had ended.
+        let (mut rig, _) = rig_checking_a_failed_command();
+        rig.deliver(found(0, 0, 0));
+        assert!(!rig.host.cancelled(0));
+    }
+
+    #[test]
+    fn a_result_for_another_command_or_run_or_time_changes_nothing() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("One", "make one", CommandSlot::Author),
+            step("Two", "make two", CommandSlot::Author),
+        ];
+        let id = rig.id();
+        rig.start();
+        let result = |command: usize| Delivery::Command {
+            command,
+            end: OK,
+            output: b"text".to_vec(),
+        };
+        // Before the run has a place to work.
+        rig.deliver(result(0));
+        assert_eq!(rig.run().phase(), Phase::Preparing);
+        rig.prepared();
+        let calls = rig.host.calls.len();
+        let stored = rig.stored();
+
+        // Another command; another run; no run.
+        rig.deliver(result(1));
+        rig.deliver(result(7));
+        let run = rig.run().run_id();
+        for ticket in [
+            Ticket {
+                workflow: id,
+                run: Uuid::from_u128(0xDEAD),
+            },
+            Ticket {
+                workflow: Uuid::from_u128(0xBEEF),
+                run,
+            },
+        ] {
+            rig.engine.deliver(&mut rig.host, ticket, result(0));
+        }
+        assert_eq!(rig.run().phase(), Phase::Command(0));
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.stored(), stored);
+        assert!(!rig.host.cancelled(0));
+
+        // The right one, once: a second report of it is for a command that is no
+        // longer the one running.
+        rig.command_done(0, OK, "one\n");
+        assert_eq!(rig.run().phase(), Phase::Command(1));
+        let calls = rig.host.calls.len();
+        rig.deliver(result(0));
+        assert_eq!(rig.run().phase(), Phase::Command(1));
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.run().steps()[0].command_output, "one");
+        rig.command_done(1, OK, "two\n");
+        let calls = rig.host.calls.len();
+        rig.deliver(result(1));
+        assert_eq!(rig.host.calls.len(), calls);
+    }
+
+    #[test]
+    fn the_phase_and_the_step_of_a_running_command_are_saved() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![step("", "  \n npm ci\nnpm test", CommandSlot::Author)];
+        rig.start();
+        rig.prepared();
+        let snapshot = rig.stored().in_flight.expect("a run in flight");
+        assert_eq!(snapshot.phase, Phase::Command(0));
+        assert_eq!(snapshot.steps.len(), 1);
+        let record = &snapshot.steps[0];
+        assert_eq!(record.kind, StepKind::Command);
+        assert_eq!(record.command_name, "npm ci");
+        assert_eq!(record.started_at, T0);
+        assert_eq!((record.finished_at, record.command_end), (None, None));
+        assert_eq!(snapshot.panes, Vec::<Uuid>::new());
+
+        // A crash now leaves that, and the next launch settles it as it does any
+        // phase: an engine that knows no run, over the same files.
+        rig.engine = Engine::new(rig.second_store());
+        rig.recover();
+        let stored = rig.stored();
+        assert_eq!(stored.in_flight, None);
+        assert_eq!(
+            stored.history[0].outcome,
+            RunOutcome::Interrupted(InterruptReason::Crashed)
+        );
+        assert_eq!(stored.history[0].steps[0].command_end, None);
+    }
+
+    #[test]
+    fn the_records_of_a_finished_run_say_what_each_command_did() {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step(
+                "",
+                "\n  npm ci --ignore-scripts\nnpm test",
+                CommandSlot::Author,
+            ),
+            step("Docs", "make docs", CommandSlot::End),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.host.advance(7_000);
+        rig.command_done(0, OK, "up to date\n\n\n");
+        rig.settle(pane(1));
+        rig.changes_found();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        let started = rig.now_secs();
+        rig.host.advance(3_000);
+        rig.command_done(
+            1,
+            CommandEnd::Exited(4),
+            "\u{1b}[31mwarning\u{1b}[0m\nbroken\n",
+        );
+
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Passed);
+        let kinds: Vec<StepKind> = record.steps.iter().map(|step| step.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                StepKind::Command,
+                StepKind::Author,
+                StepKind::Review {
+                    step: 0,
+                    attempt: 1
+                },
+                StepKind::Command
+            ]
+        );
+        assert_eq!(
+            record.steps[0],
+            StepRecord {
+                kind: StepKind::Command,
+                preset_name: String::new(),
+                model: None,
+                started_at: T0,
+                finished_at: Some(T0 + 7),
+                end: None,
+                verdict: None,
+                command_name: "npm ci --ignore-scripts".to_string(),
+                command_end: Some(OK),
+                command_output: "up to date".to_string(),
+            }
+        );
+        assert_eq!(
+            record.steps[3],
+            StepRecord {
+                kind: StepKind::Command,
+                preset_name: String::new(),
+                model: None,
+                started_at: started,
+                finished_at: Some(started + 3),
+                end: None,
+                verdict: None,
+                command_name: "Docs".to_string(),
+                command_end: Some(CommandEnd::Exited(4)),
+                command_output: "warning\nbroken".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_huge_output_is_fed_cut_to_its_end_and_cleaned() {
+        let mut raw = b"\x1b]0;evil title\x07\x1b[201~".to_vec();
+        raw.extend(vec![b'x'; 3 << 20]);
+        raw.extend(b"\nthe end \x1b[31mred\x1b[0m\0\x1b[201~ done\n");
+
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![
+            step("Big", "make big", CommandSlot::Author),
+            step("Next", "make next", CommandSlot::Author),
+        ];
+        rig.start();
+        rig.prepared();
+        rig.deliver(Delivery::Command {
+            command: 0,
+            end: OK,
+            output: raw.clone(),
+        });
+        // The next command reads the end of it, cleaned.
+        let stdin = rig.host.commands_run()[1].1.stdin.clone().expect("input");
+        assert_eq!(stdin.chars().count(), COMMAND_STDIN_MAX_CHARS);
+        assert!(stdin.ends_with("\nthe end red done\n"));
+        assert!(!stdin.contains(['\u{1b}', '\0']));
+
+        // The author is fed the end of the output of the one before it.
+        rig.deliver(Delivery::Command {
+            command: 1,
+            end: OK,
+            output: raw,
+        });
+        let prompt = rig.host.spawns_made()[0].prompt.clone();
+        assert!(prompt.starts_with(PROMPT));
+        assert!(!prompt.contains(['\u{1b}', '\0', '\u{7}']), "{prompt:?}");
+        assert!(!prompt.contains("evil title"));
+        assert!(prompt.contains("the end red done\n"));
+        assert!(prompt.contains("were left out."));
+        assert!(
+            prompt.chars().count() < PROMPT.len() + COMMAND_FEED_MAX_CHARS + 400,
+            "{}",
+            prompt.chars().count()
+        );
+
+        // And the record keeps a few lines of it.
+        let excerpt = &rig.run().steps()[1].command_output;
+        assert_eq!(excerpt.chars().count(), COMMAND_RECORD_MAX_CHARS);
+        assert!(excerpt.ends_with("the end red done"));
+        assert!(!excerpt.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_workflow_without_commands_never_asks_for_one() {
+        let mut rig = Rig::new(1);
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Pass, PASS);
+        assert!(rig.host.commands_run().is_empty());
+        assert!(rig.host.cancels.is_empty());
+        let record = rig.record();
+        assert!(
+            record
+                .steps
+                .iter()
+                .all(|step| step.kind != StepKind::Command && step.command_name.is_empty())
+        );
+        // The prompts are the workflow's own.
+        assert_eq!(rig.host.spawns_made()[0].prompt, PROMPT);
+        assert!(!rig.host.spawns_made()[1].prompt.contains("command output"));
+    }
+
+    /// A rig whose only command stops the run when it fails, brought to where git
+    /// is being asked what the folder holds: the command failed.
+    fn rig_checking_a_failed_command() -> (Rig, Uuid) {
+        let mut rig = Rig::new(1);
+        rig.workflow.commands = vec![command_before(CommandSlot::Author, true)];
+        let run = rig.start();
+        rig.prepared();
+        rig.command_done(0, CommandEnd::Exited(2), "no such file\n");
+        (rig, run)
+    }
+
+    fn found(commits: u32, dirty: u32, files: u32) -> Delivery {
+        Delivery::Changes(Ok(ChangeSummary {
+            commits,
+            dirty,
+            files,
+        }))
+    }
+
+    #[test]
+    fn a_command_that_stops_the_run_has_git_asked_what_the_folder_holds() {
+        let (rig, _) = rig_checking_a_failed_command();
+        assert_eq!(rig.run().phase(), Phase::CheckingFailedCommand(0));
+        assert!(matches!(
+            rig.host.calls.last(),
+            Some(Call::CheckChanges(..))
+        ));
+        // Nothing was started or touched while it waits, and the phase is saved.
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Spawn(_) | Call::DiscardWorktree(_)))
+        );
+        assert_eq!(
+            rig.stored().in_flight.map(|run| run.phase),
+            Some(Phase::CheckingFailedCommand(0))
+        );
+    }
+
+    #[test]
+    fn the_answer_about_a_failed_commands_folder_reaches_the_run_like_the_authors() {
+        // Nothing changed: the worktree goes, as for a run with no changes, and the
+        // run is still a failed one.
+        let (mut rig, run) = rig_checking_a_failed_command();
+        rig.deliver(found(0, 0, 0));
+        assert!(rig.host.calls.contains(&Call::DiscardWorktree(worktree())));
+        assert!(!rig.engine.is_running(rig.id()));
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Command(0)));
+        assert!(record.worktree_gone);
+        assert_eq!(record.worktree, Some(worktree()));
+        assert_eq!(record.commits, Some(0));
+        // Only the command that failed ran.
+        assert_eq!(record.steps.len(), 1);
+        assert_eq!(record.steps[0].kind, StepKind::Command);
+        assert_eq!(record.steps[0].command_end, Some(CommandEnd::Exited(2)));
+
+        // Something changed: the worktree is kept for a person.
+        let (mut rig, _) = rig_checking_a_failed_command();
+        rig.deliver(found(0, 2, 2));
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Command(0)));
+        assert!(!record.worktree_gone);
+        assert_eq!(record.worktree, Some(worktree()));
+        assert_eq!(record.files_changed, Some(2));
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Spawn(_) | Call::DiscardWorktree(_)))
+        );
+
+        // A commit counts as a change as well.
+        let (mut rig, _) = rig_checking_a_failed_command();
+        rig.deliver(found(1, 0, 1));
+        assert!(!rig.record().worktree_gone);
+
+        // Git could not say: in doubt, nothing is discarded.
+        let (mut rig, _) = rig_checking_a_failed_command();
+        rig.deliver(Delivery::Changes(Err("bad object".to_string())));
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Command(0)));
+        assert!(!record.worktree_gone);
+        assert_eq!(record.detail.as_deref(), Some("bad object"));
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::DiscardWorktree(_)))
+        );
+    }
+
+    #[test]
+    fn an_answer_reported_twice_is_used_once() {
+        let (mut rig, _) = rig_checking_a_failed_command();
+        let ticket = rig.ticket();
+        rig.deliver(found(0, 0, 0));
+        let calls = rig.host.calls.len();
+        let outcome = rig.record().outcome;
+        rig.engine.deliver(&mut rig.host, ticket, found(0, 2, 2));
+        assert_eq!(rig.host.calls.len(), calls);
+        assert_eq!(rig.record().outcome, outcome);
+        assert!(rig.record().worktree_gone);
+    }
+
+    #[test]
+    fn stopping_while_git_is_asked_about_a_failed_command_interrupts_the_run() {
+        let (mut rig, run) = rig_checking_a_failed_command();
+        let ticket = rig.ticket();
+        let calls = rig.host.calls.len();
+        assert!(rig.stop());
+        assert_eq!(rig.host.calls.len(), calls);
+        let record = rig.record();
+        assert_eq!(record.id, run);
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Interrupted(InterruptReason::Stopped)
+        );
+        assert!(!record.worktree_gone);
+        // The answer, late, finds no run.
+        rig.engine.deliver(&mut rig.host, ticket, found(0, 0, 0));
+        assert_eq!(rig.host.calls.len(), calls);
+        assert!(!rig.record().worktree_gone);
+    }
+
+    #[test]
+    fn a_failed_command_that_stops_an_in_place_run_has_no_worktree_to_discard() {
+        let (mut rig, _) = {
+            let mut rig = Rig::new(1);
+            rig.workflow.isolation = Isolation::InPlace;
+            rig.workflow.commands = vec![command_before(CommandSlot::Author, true)];
+            let run = rig.start();
+            rig.prepared();
+            rig.command_done(0, CommandEnd::Exited(1), "");
+            (rig, run)
+        };
+        rig.deliver(found(0, 0, 0));
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::Failed(FailReason::Command(0)));
+        assert_eq!(record.worktree, None);
+        assert!(
+            !rig.host
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::DiscardWorktree(_) | Call::ClosePane(_)))
+        );
     }
 
     #[test]
@@ -4512,6 +5649,9 @@ mod tests {
                 finished_at: None,
                 end: None,
                 verdict: None,
+                command_name: String::new(),
+                command_end: None,
+                command_output: String::new(),
             }],
         }
     }

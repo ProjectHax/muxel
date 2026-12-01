@@ -536,7 +536,7 @@ mod tests {
         assert!(!changed);
     }
 
-    /// Everything a workflow has, none of it at its default.
+    /// Everything a workflow has but command steps, none of it at its default.
     fn busy_workflow() -> Workflow {
         let step = |n: u128| StepAgent {
             preset_id: Some(Uuid::from_u128(n)),
@@ -559,6 +559,7 @@ mod tests {
                 agent: step(11),
                 prompt: "rp".into(),
             }],
+            commands: Vec::new(),
             max_fix_rounds: 2,
             isolation: Isolation::InPlace,
             schedule: WorkflowSchedule {

@@ -13,10 +13,10 @@ use super::run::{
     Attention, FailReason, InterruptReason, Phase, PublishStage, RunOutcome, StepKind, TurnEnd,
 };
 use super::verdict::Verdict;
-use super::{MAX_FIX_ROUNDS, OnPass, Workflow};
+use super::{MAX_FIX_ROUNDS, OnPass, PipelineItem, Workflow};
 
 /// The parts of a workflow a run needs to decide what comes next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunPlan {
     /// How many review steps there are.
     pub reviews: usize,
@@ -28,6 +28,13 @@ pub struct RunPlan {
     pub task_on_changes: bool,
     /// Leave the run's panes open once it ends.
     pub keep_panes: bool,
+    /// What the run does, in order: [`Workflow::pipeline`]. Without commands it
+    /// is the author, then each review step. `reviews` is how many of its items
+    /// are review steps.
+    pub pipeline: Vec<PipelineItem>,
+    /// For each command step, by its index in the workflow's commands, whether the
+    /// run ends as failed when the command fails.
+    pub stop_on_failure: Vec<bool>,
 }
 
 impl RunPlan {
@@ -40,7 +47,48 @@ impl RunPlan {
             on_pass: workflow.on_pass,
             task_on_changes: workflow.task_on_changes,
             keep_panes: workflow.keep_panes,
+            pipeline: workflow.pipeline(),
+            stop_on_failure: workflow
+                .commands
+                .iter()
+                .map(|command| command.stop_on_failure)
+                .collect(),
         }
+    }
+
+    /// The command that starts the commands run right before `item`, if any do:
+    /// the earliest of the commands that sit directly before it in the pipeline.
+    fn first_command_before(&self, item: PipelineItem) -> Option<usize> {
+        let at = self.pipeline.iter().position(|other| *other == item)?;
+        self.first_command_ending_at(at)
+    }
+
+    /// The command that starts the commands at the end of the pipeline, if any.
+    fn first_command_at_end(&self) -> Option<usize> {
+        self.first_command_ending_at(self.pipeline.len())
+    }
+
+    /// The earliest command of the run of commands that ends right before
+    /// position `end` of the pipeline.
+    fn first_command_ending_at(&self, end: usize) -> Option<usize> {
+        let mut first = None;
+        for item in self.pipeline[..end].iter().rev() {
+            match item {
+                PipelineItem::Command(command) => first = Some(*command),
+                PipelineItem::Author | PipelineItem::Review(_) => break,
+            }
+        }
+        first
+    }
+
+    /// What comes right after `command` in the pipeline. `None` when it is the
+    /// last item (or is not in the pipeline at all).
+    fn after_command(&self, command: usize) -> Option<PipelineItem> {
+        let at = self
+            .pipeline
+            .iter()
+            .position(|item| *item == PipelineItem::Command(command))?;
+        self.pipeline.get(at + 1).copied()
     }
 }
 
@@ -104,6 +152,10 @@ pub enum RunEvent {
     SpawnFailed { kind: StepKind },
     /// A step's turn ended.
     TurnEnded { pane: Uuid, end: TurnEnd },
+    /// A command step ended, whichever way. `failed` is whether it failed: it
+    /// exited with anything but 0, could not be started, or was stopped at its
+    /// time limit.
+    CommandDone { command: usize, failed: bool },
     /// Git was asked whether the author changed anything. `Some` is its answer;
     /// `None` means the check itself failed.
     ChangesChecked(Option<bool>),
@@ -123,9 +175,14 @@ pub enum RunEvent {
 pub enum RunAction {
     /// Make the place to work.
     Prepare,
+    /// Run command step `command` of the workflow now, in the folder the run works
+    /// in, and say how it went with [`RunEvent::CommandDone`].
+    RunCommand { command: usize },
     /// Start the author's pane and give it the prompt.
     SpawnAuthor,
-    /// Ask git whether the author changed anything.
+    /// Ask git whether the run's folder holds anything: what the author changed,
+    /// or, after a command that ends the run when it fails has failed, what the
+    /// author or any command did.
     CheckChanges,
     /// Start a review step's pane and give it its prompt.
     SpawnReviewer { step: usize, attempt: u8 },
@@ -160,6 +217,8 @@ pub fn step(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
     }
     match state.phase {
         Phase::Preparing => preparing(state, event),
+        Phase::Command(command) => running_command(state, command, event),
+        Phase::CheckingFailedCommand(command) => checking_failed_command(state, command, event),
         Phase::Author => author(state, event),
         Phase::CheckingChanges => checking_changes(state, event),
         Phase::Review { step, attempt } => review(state, step, attempt, event),
@@ -175,8 +234,14 @@ fn preparing(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
         RunEvent::Start => vec![RunAction::Prepare],
         RunEvent::Prepared { worktree } => {
             state.has_worktree = worktree;
-            state.phase = Phase::Author;
-            vec![RunAction::SpawnAuthor]
+            // Nothing has run in the folder yet, bar the commands that come first.
+            match state.plan.first_command_before(PipelineItem::Author) {
+                Some(command) => run_command(state, command),
+                None => {
+                    state.phase = Phase::Author;
+                    vec![RunAction::SpawnAuthor]
+                }
+            }
         }
         RunEvent::PrepareFailed => finish(
             state,
@@ -186,6 +251,76 @@ fn preparing(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
         ),
         _ => Vec::new(),
     }
+}
+
+/// Start command step `command`.
+fn run_command(state: &mut RunState, command: usize) -> Vec<RunAction> {
+    state.phase = Phase::Command(command);
+    vec![RunAction::RunCommand { command }]
+}
+
+/// A command step is running. When it ends the run goes on to what follows it in
+/// the pipeline, unless it failed and ends the run when it does.
+fn running_command(state: &mut RunState, command: usize, event: RunEvent) -> Vec<RunAction> {
+    // Only the command the run is waiting for, and only once: it is no longer
+    // the one running when the next thing starts.
+    let RunEvent::CommandDone {
+        command: done,
+        failed,
+    } = event
+    else {
+        return Vec::new();
+    };
+    if done != command {
+        return Vec::new();
+    }
+    if failed && state.plan.stop_on_failure.get(command) == Some(&true) {
+        // The command may have changed files in the folder the run works in, so
+        // nothing is discarded until git has said what the folder holds.
+        state.phase = Phase::CheckingFailedCommand(command);
+        return vec![RunAction::CheckChanges];
+    }
+    match state.plan.after_command(command) {
+        Some(PipelineItem::Command(next)) => run_command(state, next),
+        Some(PipelineItem::Author) => {
+            state.phase = Phase::Author;
+            vec![RunAction::SpawnAuthor]
+        }
+        Some(PipelineItem::Review(step)) => {
+            let attempt = state.attempt;
+            state.phase = Phase::Review { step, attempt };
+            vec![RunAction::SpawnReviewer { step, attempt }]
+        }
+        None => concluded(state, Vec::new()),
+    }
+}
+
+/// Command step `command` failed and ends the run, and git is being asked whether
+/// the run's folder holds anything. Either way the run ends as failed. When the
+/// folder holds nothing it is cleaned up as a run that changed nothing is
+/// ([`clean_up_unchanged`]), so a command that checks a precondition and fails
+/// does not leave an empty worktree behind for every run. When it holds something,
+/// or git could not say, nothing is discarded, released or closed: the folder is
+/// left as it is for a person to look at, as when a review's pane cannot be
+/// started.
+fn checking_failed_command(
+    state: &mut RunState,
+    command: usize,
+    event: RunEvent,
+) -> Vec<RunAction> {
+    let RunEvent::ChangesChecked(changed) = event else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    if changed == Some(false) {
+        clean_up_unchanged(state, &mut actions);
+    }
+    finish(
+        state,
+        RunOutcome::Failed(FailReason::Command(command)),
+        None,
+        actions,
+    )
 }
 
 fn author(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
@@ -240,20 +375,8 @@ fn checking_changes(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
         return Vec::new();
     };
     match changed {
-        Some(true) if state.plan.reviews == 0 => {
-            finish(state, RunOutcome::Unreviewed, None, Vec::new())
-        }
-        Some(true) => {
-            state.attempt = 1;
-            state.phase = Phase::Review {
-                step: 0,
-                attempt: 1,
-            };
-            vec![RunAction::SpawnReviewer {
-                step: 0,
-                attempt: 1,
-            }]
-        }
+        Some(true) if state.plan.reviews == 0 => passed(state, Vec::new()),
+        Some(true) => enter_review(state, 0, 1),
         Some(false) => finish(state, RunOutcome::NoChanges, None, Vec::new()),
         None => finish(
             state,
@@ -261,6 +384,47 @@ fn checking_changes(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
             None,
             Vec::new(),
         ),
+    }
+}
+
+/// Begin review step `step`'s `attempt`: the commands that run before it, if it
+/// has any (every time, so again after a fix round), then its pane.
+fn enter_review(state: &mut RunState, step: usize, attempt: u8) -> Vec<RunAction> {
+    state.attempt = attempt;
+    match state.plan.first_command_before(PipelineItem::Review(step)) {
+        Some(command) => run_command(state, command),
+        None => {
+            state.phase = Phase::Review { step, attempt };
+            vec![RunAction::SpawnReviewer { step, attempt }]
+        }
+    }
+}
+
+/// The run's changes passed every review, or there are no reviews and the author
+/// changed something: the commands at the end of the pipeline run before anything
+/// is published. `actions` are what the caller has already asked for.
+fn passed(state: &mut RunState, mut actions: Vec<RunAction>) -> Vec<RunAction> {
+    match state.plan.first_command_at_end() {
+        Some(command) => {
+            actions.extend(run_command(state, command));
+            actions
+        }
+        None => concluded(state, actions),
+    }
+}
+
+/// What a run that has passed does once its commands at the end are done: with no
+/// review steps it ends unreviewed; else it is published when it is to be, else it
+/// passes.
+fn concluded(state: &mut RunState, mut actions: Vec<RunAction>) -> Vec<RunAction> {
+    if state.plan.reviews == 0 {
+        finish(state, RunOutcome::Unreviewed, None, actions)
+    } else if state.plan.on_pass == OnPass::DraftPr && state.has_worktree {
+        state.phase = Phase::Publishing(PublishStage::Commit);
+        actions.push(RunAction::Publish(PublishStage::Commit));
+        actions
+    } else {
+        finish(state, RunOutcome::Passed, None, actions)
     }
 }
 
@@ -321,22 +485,10 @@ fn reading_verdict(
         Verdict::Pass => {
             let mut actions = close_review_pane(state);
             if step + 1 < state.plan.reviews {
-                state.attempt = 1;
-                state.phase = Phase::Review {
-                    step: step + 1,
-                    attempt: 1,
-                };
-                actions.push(RunAction::SpawnReviewer {
-                    step: step + 1,
-                    attempt: 1,
-                });
-                actions
-            } else if state.plan.on_pass == OnPass::DraftPr && state.has_worktree {
-                state.phase = Phase::Publishing(PublishStage::Commit);
-                actions.push(RunAction::Publish(PublishStage::Commit));
+                actions.extend(enter_review(state, step + 1, 1));
                 actions
             } else {
-                finish(state, RunOutcome::Passed, None, actions)
+                passed(state, actions)
             }
         }
         Verdict::Changes => {
@@ -388,10 +540,8 @@ fn fixing(state: &mut RunState, step: usize, round: u8, event: RunEvent) -> Vec<
         // Until the fix has gone in, the author's turn is not about it.
         RunEvent::TurnEnded { pane, end } if state.fix_sent && state.author_pane == Some(pane) => {
             if end == TurnEnd::Settled {
-                state.attempt = state.attempt.saturating_add(1);
-                let attempt = state.attempt;
-                state.phase = Phase::Review { step, attempt };
-                vec![RunAction::SpawnReviewer { step, attempt }]
+                let attempt = state.attempt.saturating_add(1);
+                enter_review(state, step, attempt)
             } else {
                 let attention = Attention::Step {
                     kind: StepKind::Fix { round },
@@ -429,6 +579,20 @@ fn publishing(state: &mut RunState, stage: PublishStage, event: RunEvent) -> Vec
     }
 }
 
+/// What a run that changed nothing leaves to clean up, unless it keeps its panes:
+/// the worktree made for it, which takes its panes with it, or, in place, the
+/// author's pane.
+fn clean_up_unchanged(state: &RunState, actions: &mut Vec<RunAction>) {
+    if state.plan.keep_panes {
+        return;
+    }
+    if state.has_worktree {
+        actions.push(RunAction::DiscardWorktree);
+    } else {
+        actions.extend(state.author_pane.map(RunAction::ClosePane));
+    }
+}
+
 /// End the run: record the outcome and return `actions`, then what the outcome
 /// leaves to clean up, then `task` where one is called for, then
 /// [`RunAction::Finish`].
@@ -452,15 +616,7 @@ fn finish(
             }
             actions.extend(task);
         }
-        RunOutcome::NoChanges => {
-            if close_panes {
-                if state.has_worktree {
-                    actions.push(RunAction::DiscardWorktree);
-                } else {
-                    actions.extend(state.author_pane.map(RunAction::ClosePane));
-                }
-            }
-        }
+        RunOutcome::NoChanges => clean_up_unchanged(state, &mut actions),
         RunOutcome::NeedsAttention(_) | RunOutcome::Failed(_) | RunOutcome::Interrupted(_) => {}
     }
     actions.push(RunAction::Finish(outcome));
@@ -479,7 +635,10 @@ mod tests {
         RunOutcome, StepKind, TurnEnd,
     };
     use crate::workflow::verdict::Verdict;
-    use crate::workflow::{MAX_FIX_ROUNDS, OnPass, ReviewStep, StepAgent, Workflow};
+    use crate::workflow::{
+        CommandSlot, CommandStep, MAX_FIX_ROUNDS, OnPass, PipelineItem, ReviewStep, StepAgent,
+        Workflow,
+    };
 
     const AUTHOR: Uuid = Uuid::from_u128(1);
     const OTHER: Uuid = Uuid::from_u128(2);
@@ -496,6 +655,10 @@ mod tests {
             on_pass: OnPass::Nothing,
             task_on_changes: false,
             keep_panes: false,
+            pipeline: std::iter::once(PipelineItem::Author)
+                .chain((0..reviews).map(PipelineItem::Review))
+                .collect(),
+            stop_on_failure: Vec::new(),
         }
     }
 
@@ -652,6 +815,12 @@ mod tests {
                 on_pass: OnPass::DraftPr,
                 task_on_changes: true,
                 keep_panes: true,
+                pipeline: vec![
+                    PipelineItem::Author,
+                    PipelineItem::Review(0),
+                    PipelineItem::Review(1),
+                ],
+                stop_on_failure: Vec::new(),
             }
         );
         workflow.max_fix_rounds = 2;
@@ -668,6 +837,8 @@ mod tests {
                 on_pass: OnPass::Nothing,
                 task_on_changes: false,
                 keep_panes: false,
+                pipeline: vec![PipelineItem::Author],
+                stop_on_failure: Vec::new(),
             }
         );
     }
@@ -867,7 +1038,7 @@ mod tests {
         };
         for worktree in [true, false] {
             assert_eq!(
-                no_changes(kept, worktree),
+                no_changes(kept.clone(), worktree),
                 [finished(RunOutcome::NoChanges)],
                 "worktree {worktree}"
             );
@@ -1980,7 +2151,7 @@ mod tests {
 
     /// The state before the first event of `scenario` and after each of them.
     fn walk(scenario: &Scenario) -> Vec<(String, RunState)> {
-        let mut state = RunState::new(scenario.plan);
+        let mut state = RunState::new(scenario.plan.clone());
         let mut states = vec![(format!("{}: new", scenario.name), state.clone())];
         for event in &scenario.events {
             step(&mut state, *event);
@@ -2068,7 +2239,7 @@ mod tests {
     #[test]
     fn keep_panes_suppresses_every_close() {
         for scenario in scenarios() {
-            let unkept = play(scenario.plan, &scenario.events);
+            let unkept = play(scenario.plan.clone(), &scenario.events);
             assert_eq!(
                 closes_a_pane(&unkept),
                 scenario.closes_panes,
@@ -2078,7 +2249,7 @@ mod tests {
 
             let kept = RunPlan {
                 keep_panes: true,
-                ..scenario.plan
+                ..scenario.plan.clone()
             };
             let actions = play(kept, &scenario.events);
             assert!(!closes_a_pane(&actions), "{}: {actions:?}", scenario.name);
@@ -2144,6 +2315,7 @@ mod tests {
             RunEvent::Spawned { .. } => "spawned",
             RunEvent::SpawnFailed { .. } => "spawn_failed",
             RunEvent::TurnEnded { .. } => "turn_ended",
+            RunEvent::CommandDone { .. } => "command_done",
             RunEvent::ChangesChecked(_) => "changes_checked",
             RunEvent::VerdictRead(_) => "verdict_read",
             RunEvent::FixSent(_) => "fix_sent",
@@ -2159,6 +2331,8 @@ mod tests {
             Phase::Done => false,
             _ if name == "cancel" => true,
             Phase::Preparing => matches!(name, "start" | "prepared" | "prepare_failed"),
+            Phase::Command(_) => name == "command_done",
+            Phase::CheckingFailedCommand(_) => name == "changes_checked",
             Phase::Author | Phase::Review { .. } => {
                 matches!(name, "spawned" | "spawn_failed" | "turn_ended")
             }
@@ -2359,6 +2533,1432 @@ mod tests {
                     assert!(unchanged, "{context}");
                 }
             }
+        }
+    }
+
+    // --- command steps ---
+
+    /// The id of review step `index` of a workflow built by `command_plan`.
+    fn review_id(index: usize) -> Uuid {
+        Uuid::from_u128(0x500 + index as u128)
+    }
+
+    /// A command step that runs before `before`.
+    fn command(before: CommandSlot, stop_on_failure: bool) -> CommandStep {
+        CommandStep {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            command: "make".to_string(),
+            before,
+            timeout_minutes: 10,
+            stop_on_failure,
+        }
+    }
+
+    fn before_review(index: usize) -> CommandSlot {
+        CommandSlot::Review {
+            id: review_id(index),
+        }
+    }
+
+    /// The plan of a workflow with `reviews` review steps, `max_fix_rounds` fix
+    /// rounds and these command steps, each with whether it stops the run.
+    fn command_plan(
+        reviews: usize,
+        max_fix_rounds: u8,
+        commands: &[(CommandSlot, bool)],
+    ) -> RunPlan {
+        let mut workflow = Workflow::new("Nightly", Uuid::from_u128(9));
+        workflow.reviews = (0..reviews)
+            .map(|index| ReviewStep {
+                id: review_id(index),
+                name: String::new(),
+                agent: StepAgent::default(),
+                prompt: "Look.".to_string(),
+            })
+            .collect();
+        workflow.max_fix_rounds = max_fix_rounds;
+        workflow.commands = commands
+            .iter()
+            .map(|(before, stop)| command(*before, *stop))
+            .collect();
+        RunPlan::of(&workflow)
+    }
+
+    /// Command `command` ended without failing.
+    fn done(command: usize) -> RunEvent {
+        RunEvent::CommandDone {
+            command,
+            failed: false,
+        }
+    }
+
+    /// Command `command` failed.
+    fn failed(command: usize) -> RunEvent {
+        RunEvent::CommandDone {
+            command,
+            failed: true,
+        }
+    }
+
+    fn run_command(command: usize) -> RunAction {
+        RunAction::RunCommand { command }
+    }
+
+    fn spawn_reviewer(step: usize, attempt: u8) -> RunAction {
+        RunAction::SpawnReviewer { step, attempt }
+    }
+
+    /// Whether `actions` ask for any command to run.
+    fn runs_a_command(actions: &[RunAction]) -> bool {
+        actions
+            .iter()
+            .any(|action| matches!(action, RunAction::RunCommand { .. }))
+    }
+
+    #[test]
+    fn the_plan_of_a_workflow_with_commands_holds_its_pipeline_and_which_stop() {
+        let plan = command_plan(
+            2,
+            1,
+            &[
+                (CommandSlot::End, true),
+                (CommandSlot::Author, false),
+                (before_review(1), true),
+            ],
+        );
+        assert_eq!(
+            plan.pipeline,
+            vec![
+                PipelineItem::Command(1),
+                PipelineItem::Author,
+                PipelineItem::Review(0),
+                PipelineItem::Command(2),
+                PipelineItem::Review(1),
+                PipelineItem::Command(0),
+            ]
+        );
+        // By command, not by place in the pipeline.
+        assert_eq!(plan.stop_on_failure, vec![true, false, true]);
+        assert_eq!(plan.reviews, 2);
+        // A workflow with none has the pipeline it always had, and nothing stops.
+        assert_eq!(command_plan(2, 1, &[]), plan_of_reviews(2, 1));
+    }
+
+    /// What `plan(reviews, max_fix_rounds)` is, for comparing with `RunPlan::of`.
+    fn plan_of_reviews(reviews: usize, max_fix_rounds: u8) -> RunPlan {
+        plan(reviews, max_fix_rounds)
+    }
+
+    #[test]
+    fn a_workflow_without_commands_acts_as_it_did() {
+        // The plan a workflow makes and the plan the other tests build by hand give
+        // the same run, action for action.
+        for reviews in 0..3 {
+            let play = |plan: RunPlan| {
+                let mut run = Run::new(plan);
+                if reviews == 0 {
+                    run.begin(true);
+                    run.send(settled(AUTHOR));
+                    run.send(RunEvent::ChangesChecked(Some(true)));
+                } else {
+                    run.reach_first_review(true);
+                    run.fix(0, 1);
+                    run.send(settled(AUTHOR));
+                    run.spawn_reviewer(0, 2);
+                    run.review(0, 2, Verdict::Pass);
+                    if reviews == 2 {
+                        run.spawn_reviewer(1, 1);
+                        run.review(1, 1, Verdict::Pass);
+                    }
+                }
+                (run.asked, run.state)
+            };
+            let mut workflow = Workflow::new("Nightly", Uuid::from_u128(9));
+            workflow.reviews = (0..reviews)
+                .map(|index| ReviewStep {
+                    id: review_id(index),
+                    name: String::new(),
+                    agent: StepAgent::default(),
+                    prompt: "Look.".to_string(),
+                })
+                .collect();
+            workflow.max_fix_rounds = 1;
+            let (asked, state) = play(RunPlan::of(&workflow));
+            let (by_hand, hand_state) = play(plan(reviews, 1));
+            assert_eq!(asked, by_hand, "{reviews} reviews");
+            assert!(!runs_a_command(&asked));
+            assert_eq!(state.outcome, hand_state.outcome);
+            assert_eq!(state.phase, Phase::Done);
+        }
+    }
+
+    #[test]
+    fn a_workflow_without_commands_never_asks_git_about_a_failed_command() {
+        // Every run the existing scenarios walk asks git at most once, for the
+        // author's changes, and is never in the phase that follows a failed command.
+        for scenario in scenarios() {
+            let actions = play(scenario.plan.clone(), &scenario.events);
+            let checks = actions
+                .iter()
+                .filter(|action| **action == RunAction::CheckChanges)
+                .count();
+            assert!(checks <= 1, "{}: {actions:?}", scenario.name);
+            assert!(!runs_a_command(&actions), "{}", scenario.name);
+        }
+        for (name, state) in snapshots() {
+            assert!(
+                !matches!(state.phase, Phase::CheckingFailedCommand(_)),
+                "{name}"
+            );
+        }
+        // A failure reported to a run with no commands is ignored in every phase.
+        for (name, state) in snapshots() {
+            for command in 0..3 {
+                assert_ignored(&state, failed(command), &name);
+            }
+        }
+    }
+
+    // Commands before the author.
+
+    #[test]
+    fn commands_before_the_author_run_after_prepared_and_before_the_author() {
+        let mut run = Run::new(command_plan(
+            1,
+            0,
+            &[(CommandSlot::Author, false), (CommandSlot::Author, false)],
+        ));
+        assert_eq!(run.send(RunEvent::Start), [RunAction::Prepare]);
+        assert_eq!(
+            run.send(RunEvent::Prepared { worktree: true }),
+            [run_command(0)]
+        );
+        assert_eq!(run.state.phase, Phase::Command(0));
+        assert!(run.state.has_worktree);
+        // The author is not started, and does not get ahead of its commands.
+        assert_ignored(
+            &run.state,
+            RunEvent::Spawned {
+                kind: StepKind::Author,
+                pane: AUTHOR,
+            },
+            "a command is running",
+        );
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        assert_eq!(run.state.phase, Phase::Command(1));
+        assert_eq!(run.send(done(1)), [RunAction::SpawnAuthor]);
+        assert_eq!(run.state.phase, Phase::Author);
+        run.send(RunEvent::Spawned {
+            kind: StepKind::Author,
+            pane: AUTHOR,
+        });
+        assert_eq!(run.state.author_pane, Some(AUTHOR));
+        // And the run goes on as it does without them.
+        assert_eq!(
+            run.author_changed(),
+            [RunAction::SpawnReviewer {
+                step: 0,
+                attempt: 1
+            }]
+        );
+        assert_eq!(run.state.attempt, 1);
+    }
+
+    #[test]
+    fn commands_before_the_author_run_once_and_not_in_a_fix_round() {
+        let mut run = Run::new(command_plan(1, 2, &[(CommandSlot::Author, false)]));
+        run.send(RunEvent::Start);
+        run.send(RunEvent::Prepared { worktree: true });
+        run.send(done(0));
+        run.send(RunEvent::Spawned {
+            kind: StepKind::Author,
+            pane: AUTHOR,
+        });
+        run.author_changed();
+        run.spawn_reviewer(0, 1);
+        run.fix(0, 1);
+        // The author settles after the fix and the review begins at once.
+        assert_eq!(run.send(settled(AUTHOR)), [spawn_reviewer(0, 2)]);
+        run.spawn_reviewer(0, 2);
+        run.fix(0, 2);
+        assert_eq!(run.send(settled(AUTHOR)), [spawn_reviewer(0, 3)]);
+        run.spawn_reviewer(0, 3);
+        run.review(0, 3, Verdict::Pass);
+        let commands = run
+            .asked
+            .iter()
+            .filter(|action| matches!(action, RunAction::RunCommand { .. }))
+            .count();
+        assert_eq!(commands, 1);
+    }
+
+    // Commands before a review.
+
+    #[test]
+    fn a_reviews_commands_run_before_each_start_of_it_including_after_a_fix() {
+        // Two before the first review, one before the second.
+        let mut run = Run::new(command_plan(
+            2,
+            1,
+            &[
+                (before_review(0), false),
+                (before_review(0), false),
+                (before_review(1), false),
+            ],
+        ));
+        run.begin(true);
+        // The author's changes are found: the first review's commands run first.
+        assert_eq!(run.author_changed(), [run_command(0)]);
+        assert_eq!(run.state.phase, Phase::Command(0));
+        assert_eq!(run.state.attempt, 1);
+        assert_eq!(run.state.review_pane, None);
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        assert_eq!(run.send(done(1)), [spawn_reviewer(0, 1)]);
+        assert_eq!(
+            run.state.phase,
+            Phase::Review {
+                step: 0,
+                attempt: 1
+            }
+        );
+        run.spawn_reviewer(0, 1);
+        run.fix(0, 1);
+        // After the fix round the same commands run again before the review.
+        assert_eq!(run.send(settled(AUTHOR)), [run_command(0)]);
+        assert_eq!(run.state.phase, Phase::Command(0));
+        assert_eq!(run.state.attempt, 2, "the review the commands are for");
+        assert_eq!(run.state.fix_rounds, 1);
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        assert_eq!(run.send(done(1)), [spawn_reviewer(0, 2)]);
+        assert_eq!(
+            run.state.phase,
+            Phase::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        run.spawn_reviewer(0, 2);
+        // A pass closes the review, then the next review's commands run.
+        assert_eq!(
+            run.review(0, 2, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(0, 2)), run_command(2)]
+        );
+        assert_eq!(run.state.phase, Phase::Command(2));
+        assert_eq!(run.state.attempt, 1);
+        assert_eq!(run.send(done(2)), [spawn_reviewer(1, 1)]);
+        run.spawn_reviewer(1, 1);
+        assert_eq!(
+            run.review(1, 1, Verdict::Pass),
+            [
+                RunAction::ClosePane(reviewer(1, 1)),
+                RunAction::ReleaseWorktree,
+                RunAction::ClosePane(AUTHOR),
+                finished(RunOutcome::Passed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_review_without_commands_starts_at_once_beside_one_with_them() {
+        let mut run = Run::new(command_plan(2, 0, &[(before_review(1), false)]));
+        run.reach_first_review(true);
+        // The first review has none: it started without a command.
+        assert!(!runs_a_command(&run.asked));
+        assert_eq!(
+            run.review(0, 1, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(0, 1)), run_command(0)]
+        );
+    }
+
+    #[test]
+    fn the_command_of_a_review_that_sits_after_the_authors_waits_for_its_review() {
+        // Listed first, but it runs before the second review, not before the author.
+        let mut run = Run::new(command_plan(
+            2,
+            0,
+            &[(before_review(1), false), (CommandSlot::Author, false)],
+        ));
+        run.send(RunEvent::Start);
+        assert_eq!(
+            run.send(RunEvent::Prepared { worktree: false }),
+            [run_command(1)]
+        );
+        assert_eq!(run.send(done(1)), [RunAction::SpawnAuthor]);
+        run.send(RunEvent::Spawned {
+            kind: StepKind::Author,
+            pane: AUTHOR,
+        });
+        assert_eq!(run.author_changed(), [spawn_reviewer(0, 1)]);
+        run.spawn_reviewer(0, 1);
+        assert_eq!(
+            run.review(0, 1, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(0, 1)), run_command(0)]
+        );
+    }
+
+    // Commands at the end.
+
+    #[test]
+    fn end_commands_run_after_the_last_pass_and_before_publishing() {
+        let mut run = Run::new(RunPlan {
+            on_pass: OnPass::DraftPr,
+            ..command_plan(
+                1,
+                0,
+                &[(CommandSlot::End, false), (CommandSlot::End, false)],
+            )
+        });
+        run.reach_first_review(true);
+        assert_eq!(
+            run.review(0, 1, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(0, 1)), run_command(0)]
+        );
+        assert_eq!(run.state.phase, Phase::Command(0));
+        assert_eq!(run.state.outcome, None);
+        assert!(
+            !run.asked
+                .iter()
+                .any(|action| matches!(action, RunAction::Publish(_)))
+        );
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        assert_eq!(
+            run.send(done(1)),
+            [RunAction::Publish(PublishStage::Commit)]
+        );
+        assert_eq!(run.state.phase, Phase::Publishing(PublishStage::Commit));
+        run.send(RunEvent::Published(true));
+        run.send(RunEvent::Published(true));
+        assert_eq!(
+            run.send(RunEvent::Published(true)),
+            [
+                RunAction::ReleaseWorktree,
+                RunAction::ClosePane(AUTHOR),
+                finished(RunOutcome::Passed),
+            ]
+        );
+    }
+
+    #[test]
+    fn end_commands_run_before_a_pass_that_does_not_publish() {
+        // In place a draft pull request is not opened, and nothing else follows.
+        for (worktree, on_pass) in [
+            (true, OnPass::Nothing),
+            (false, OnPass::Nothing),
+            (false, OnPass::DraftPr),
+        ] {
+            let mut run = Run::new(RunPlan {
+                on_pass,
+                ..command_plan(1, 0, &[(CommandSlot::End, false)])
+            });
+            run.reach_first_review(worktree);
+            assert_eq!(
+                run.review(0, 1, Verdict::Pass),
+                [RunAction::ClosePane(reviewer(0, 1)), run_command(0)]
+            );
+            let mut expected = Vec::new();
+            if worktree {
+                expected.push(RunAction::ReleaseWorktree);
+            }
+            expected.extend([RunAction::ClosePane(AUTHOR), finished(RunOutcome::Passed)]);
+            assert_eq!(run.send(done(0)), expected, "{worktree} {on_pass:?}");
+            assert_eq!(run.state.outcome, Some(RunOutcome::Passed));
+        }
+    }
+
+    #[test]
+    fn end_commands_wait_for_the_last_of_several_reviews() {
+        let mut run = Run::new(command_plan(2, 0, &[(CommandSlot::End, false)]));
+        run.reach_first_review(true);
+        assert_eq!(
+            run.review(0, 1, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(0, 1)), spawn_reviewer(1, 1)]
+        );
+        run.spawn_reviewer(1, 1);
+        assert_eq!(
+            run.review(1, 1, Verdict::Pass),
+            [RunAction::ClosePane(reviewer(1, 1)), run_command(0)]
+        );
+    }
+
+    #[test]
+    fn end_commands_run_when_there_are_no_reviews_and_the_author_changed_something() {
+        let mut run = Run::new(command_plan(
+            0,
+            0,
+            &[(CommandSlot::End, false), (CommandSlot::End, false)],
+        ));
+        run.begin(true);
+        run.send(settled(AUTHOR));
+        assert_eq!(
+            run.send(RunEvent::ChangesChecked(Some(true))),
+            [run_command(0)]
+        );
+        assert_eq!(run.state.phase, Phase::Command(0));
+        assert_eq!(run.state.outcome, None);
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        assert_eq!(
+            run.send(done(1)),
+            [
+                RunAction::ReleaseWorktree,
+                RunAction::ClosePane(AUTHOR),
+                finished(RunOutcome::Unreviewed),
+            ]
+        );
+        assert_eq!(run.state.outcome, Some(RunOutcome::Unreviewed));
+    }
+
+    #[test]
+    fn end_commands_do_not_run_when_the_run_ends_without_a_pass() {
+        // No changes.
+        for worktree in [true, false] {
+            let mut run = Run::new(command_plan(1, 1, &[(CommandSlot::End, false)]));
+            run.begin(worktree);
+            run.send(settled(AUTHOR));
+            let actions = run.send(RunEvent::ChangesChecked(Some(false)));
+            assert_eq!(actions.last(), Some(&finished(RunOutcome::NoChanges)));
+            assert!(!runs_a_command(&run.asked), "no changes, {worktree}");
+        }
+        // Without reviews too.
+        let mut run = Run::new(command_plan(0, 0, &[(CommandSlot::End, false)]));
+        run.begin(true);
+        run.send(settled(AUTHOR));
+        run.send(RunEvent::ChangesChecked(Some(false)));
+        assert!(!runs_a_command(&run.asked));
+        assert_eq!(run.state.outcome, Some(RunOutcome::NoChanges));
+
+        // Changes still requested, with no fix rounds and with the rounds spent.
+        let mut run = Run::new(command_plan(1, 0, &[(CommandSlot::End, false)]));
+        run.reach_first_review(true);
+        run.review(0, 1, Verdict::Changes);
+        assert!(!runs_a_command(&run.asked));
+        assert_eq!(run.state.outcome, Some(RunOutcome::ChangesRequested));
+        let mut run = Run::new(command_plan(1, 1, &[(CommandSlot::End, false)]));
+        run.reach_first_review(true);
+        run.fix(0, 1);
+        run.send(settled(AUTHOR));
+        run.spawn_reviewer(0, 2);
+        run.review(0, 2, Verdict::Changes);
+        assert!(!runs_a_command(&run.asked));
+        assert_eq!(run.state.outcome, Some(RunOutcome::ChangesRequested));
+
+        // Nor when a person has to look.
+        let mut run = Run::new(command_plan(1, 1, &[(CommandSlot::End, false)]));
+        run.reach_first_review(true);
+        run.review(0, 1, Verdict::Missing);
+        assert!(!runs_a_command(&run.asked));
+        let mut run = Run::new(command_plan(1, 1, &[(CommandSlot::End, false)]));
+        run.begin(true);
+        run.send(settled(AUTHOR));
+        run.send(RunEvent::ChangesChecked(None));
+        assert!(!runs_a_command(&run.asked));
+    }
+
+    // Failure.
+
+    /// The positions in a pipeline where a command can run, as a plan whose
+    /// commands are 0 before the author, 1 before review 0, 2 before review 1 and
+    /// 3 at the end, and the events that lead to each.
+    fn staged_plan(stops: bool) -> RunPlan {
+        command_plan(
+            2,
+            1,
+            &[
+                (CommandSlot::Author, stops),
+                (before_review(0), stops),
+                (before_review(1), stops),
+                (CommandSlot::End, stops),
+            ],
+        )
+    }
+
+    /// A run of `staged_plan` brought to where command `command` is running, and
+    /// the actions asked on the way.
+    fn run_at(plan: RunPlan, command: usize, worktree: bool) -> Run {
+        let mut run = Run::new(plan);
+        run.send(RunEvent::Start);
+        run.send(RunEvent::Prepared { worktree });
+        if command == 0 {
+            return run;
+        }
+        run.send(done(0));
+        run.send(RunEvent::Spawned {
+            kind: StepKind::Author,
+            pane: AUTHOR,
+        });
+        run.send(settled(AUTHOR));
+        run.send(RunEvent::ChangesChecked(Some(true)));
+        if command == 1 {
+            return run;
+        }
+        run.send(done(1));
+        run.spawn_reviewer(0, 1);
+        // The pass of review 0 is what runs command 2.
+        run.review(0, 1, Verdict::Pass);
+        if command == 2 {
+            return run;
+        }
+        run.send(done(2));
+        run.spawn_reviewer(1, 1);
+        run.review(1, 1, Verdict::Pass);
+        assert_eq!(run.state.phase, Phase::Command(3));
+        run
+    }
+
+    #[test]
+    fn the_staged_run_reaches_each_command_in_turn() {
+        for command in 0..4 {
+            let run = run_at(staged_plan(false), command, true);
+            assert_eq!(
+                run.state.phase,
+                Phase::Command(command),
+                "command {command}"
+            );
+            assert_eq!(run.state.outcome, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_command_that_does_not_stop_the_run_changes_nothing() {
+        for command in 0..4 {
+            for worktree in [true, false] {
+                let mut after_success = run_at(staged_plan(false), command, worktree);
+                let mut after_failure = run_at(staged_plan(false), command, worktree);
+                assert_eq!(after_success.state, after_failure.state);
+                let success = after_success.send(done(command));
+                let failure = after_failure.send(failed(command));
+                assert_eq!(success, failure, "command {command}");
+                assert_eq!(
+                    after_success.state, after_failure.state,
+                    "command {command}"
+                );
+                assert_ne!(after_failure.state.phase, Phase::Command(command));
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_succeeds_never_stops_the_run() {
+        for command in 0..4 {
+            let mut run = run_at(staged_plan(true), command, true);
+            let actions = run.send(done(command));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, RunAction::Finish(RunOutcome::Failed(_)))),
+                "command {command}: {actions:?}"
+            );
+            // Only the last command of the run is the end of it.
+            if command == 3 {
+                assert_eq!(run.state.outcome, Some(RunOutcome::Passed));
+            } else {
+                assert_eq!(run.state.outcome, None, "command {command}");
+            }
+        }
+    }
+
+    /// The author's pane a run of `staged_plan` has when command `command` runs:
+    /// none before the author starts.
+    fn author_pane_at(command: usize) -> Option<Uuid> {
+        (command > 0).then_some(AUTHOR)
+    }
+
+    /// What a run that changed nothing cleans up, where it works in a worktree or
+    /// in place, and holds `author_pane`.
+    fn unchanged_clean_up(
+        worktree: bool,
+        keep_panes: bool,
+        author_pane: Option<Uuid>,
+    ) -> Vec<RunAction> {
+        if keep_panes {
+            Vec::new()
+        } else if worktree {
+            vec![RunAction::DiscardWorktree]
+        } else {
+            author_pane.map(RunAction::ClosePane).into_iter().collect()
+        }
+    }
+
+    /// A run of `staged_plan(true)` at command `command`, and the state it is in.
+    fn staged_run(command: usize, worktree: bool, keep_panes: bool) -> Run {
+        run_at(
+            RunPlan {
+                keep_panes,
+                ..staged_plan(true)
+            },
+            command,
+            worktree,
+        )
+    }
+
+    #[test]
+    fn a_failed_command_that_stops_the_run_first_asks_what_the_run_changed() {
+        // At every point a command can run, with or without a worktree, and whether
+        // or not the run keeps its panes. Nothing is discarded, released or closed
+        // before git has answered.
+        for command in 0..4 {
+            for worktree in [true, false] {
+                for keep_panes in [false, true] {
+                    let mut run = staged_run(command, worktree, keep_panes);
+                    let before = run.state.clone();
+                    let why = format!("command {command}, worktree {worktree}, keep {keep_panes}");
+                    assert_eq!(
+                        run.send(failed(command)),
+                        [RunAction::CheckChanges],
+                        "{why}"
+                    );
+                    assert_eq!(
+                        run.state.phase,
+                        Phase::CheckingFailedCommand(command),
+                        "{why}"
+                    );
+                    assert_eq!(run.state.outcome, None, "{why}");
+                    // Nothing else about the run moved.
+                    let mut expected = before;
+                    expected.phase = Phase::CheckingFailedCommand(command);
+                    assert_eq!(run.state, expected, "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_that_finds_nothing_ends_the_run_failed_as_a_run_with_no_changes_ends() {
+        for command in 0..4 {
+            for worktree in [true, false] {
+                for keep_panes in [false, true] {
+                    let mut run = staged_run(command, worktree, keep_panes);
+                    let before = run.state.clone();
+                    let why = format!("command {command}, worktree {worktree}, keep {keep_panes}");
+                    run.send(failed(command));
+                    let outcome = RunOutcome::Failed(FailReason::Command(command));
+                    let mut expected =
+                        unchanged_clean_up(worktree, keep_panes, author_pane_at(command));
+                    expected.push(finished(outcome));
+                    assert_eq!(
+                        run.send(RunEvent::ChangesChecked(Some(false))),
+                        expected,
+                        "{why}"
+                    );
+                    assert_eq!(run.state.phase, Phase::Done, "{why}");
+                    assert_eq!(run.state.outcome, Some(outcome), "{why}");
+                    assert_eq!(run.state.has_worktree, worktree, "{why}");
+                    assert_eq!(run.state.author_pane, before.author_pane, "{why}");
+                    assert_eq!(run.state.review_pane, before.review_pane, "{why}");
+
+                    // It is what a plain run that found no changes does, bar the
+                    // outcome: the same actions in the same order.
+                    if command > 0 {
+                        let plain = no_changes(
+                            RunPlan {
+                                keep_panes,
+                                ..plan(1, 0)
+                            },
+                            worktree,
+                        );
+                        assert_eq!(plain.last(), Some(&finished(RunOutcome::NoChanges)));
+                        assert_eq!(
+                            plain[..plain.len() - 1],
+                            expected[..expected.len() - 1],
+                            "{why}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_that_finds_something_or_fails_leaves_everything_as_it_is() {
+        // When in doubt, nothing is discarded, released or closed.
+        for answer in [Some(true), None] {
+            for command in 0..4 {
+                for worktree in [true, false] {
+                    for keep_panes in [false, true] {
+                        let mut run = staged_run(command, worktree, keep_panes);
+                        let before = run.state.clone();
+                        let why = format!(
+                            "{answer:?}, command {command}, worktree {worktree}, keep {keep_panes}"
+                        );
+                        run.send(failed(command));
+                        let outcome = RunOutcome::Failed(FailReason::Command(command));
+                        assert_eq!(
+                            run.send(RunEvent::ChangesChecked(answer)),
+                            [finished(outcome)],
+                            "{why}"
+                        );
+                        assert_eq!(run.state.phase, Phase::Done, "{why}");
+                        assert_eq!(run.state.outcome, Some(outcome), "{why}");
+                        assert_eq!(run.state.has_worktree, worktree, "{why}");
+                        assert_eq!(run.state.author_pane, before.author_pane, "{why}");
+                        assert_eq!(run.state.review_pane, before.review_pane, "{why}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_while_git_is_asked_about_a_failed_command_interrupts_the_run() {
+        for reason in [
+            InterruptReason::Stopped,
+            InterruptReason::Quit,
+            InterruptReason::Crashed,
+        ] {
+            for command in 0..4 {
+                for worktree in [true, false] {
+                    let mut run = staged_run(command, worktree, false);
+                    let before = run.state.clone();
+                    run.send(failed(command));
+                    let outcome = RunOutcome::Interrupted(reason);
+                    assert_eq!(
+                        run.send(RunEvent::Cancel(reason)),
+                        [finished(outcome)],
+                        "command {command}"
+                    );
+                    assert_eq!(run.state.phase, Phase::Done);
+                    assert_eq!(run.state.outcome, Some(outcome));
+                    assert_eq!(run.state.author_pane, before.author_pane);
+                    assert_eq!(run.state.review_pane, before.review_pane);
+                    // The answer, late, changes nothing.
+                    for late in [Some(true), Some(false), None] {
+                        assert_ignored(&run.state, RunEvent::ChangesChecked(late), "after cancel");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_after_a_failed_command_is_not_mistaken_for_the_authors() {
+        for command in 0..4 {
+            let mut run = staged_run(command, true, false);
+            // While the command runs, an answer about changes is not for it.
+            for answer in [Some(true), Some(false), None] {
+                assert_ignored(
+                    &run.state,
+                    RunEvent::ChangesChecked(answer),
+                    "a command runs",
+                );
+            }
+            run.send(failed(command));
+            // While git is asked, nothing but the answer moves the run.
+            for event in every_command_event() {
+                if !matches!(event, RunEvent::ChangesChecked(_) | RunEvent::Cancel(_)) {
+                    assert_ignored(&run.state, event, "git is being asked");
+                }
+            }
+        }
+        // And the author's own check still ends in no changes, with commands about.
+        let mut run = Run::new(command_plan(1, 0, &[(CommandSlot::End, true)]));
+        run.begin(true);
+        run.send(settled(AUTHOR));
+        assert_eq!(run.state.phase, Phase::CheckingChanges);
+        assert_eq!(
+            run.send(RunEvent::ChangesChecked(Some(false))),
+            [RunAction::DiscardWorktree, finished(RunOutcome::NoChanges)]
+        );
+    }
+
+    #[test]
+    fn a_command_that_stops_a_run_after_a_fix_round_ends_it_with_the_fix_counted() {
+        for (worktree, answer) in [(true, Some(true)), (true, None), (false, Some(true))] {
+            let mut run = Run::new(command_plan(1, 1, &[(before_review(0), true)]));
+            run.begin(worktree);
+            run.author_changed();
+            run.send(done(0));
+            run.spawn_reviewer(0, 1);
+            run.fix(0, 1);
+            assert_eq!(run.send(settled(AUTHOR)), [run_command(0)]);
+            assert_eq!(run.send(failed(0)), [RunAction::CheckChanges]);
+            let outcome = RunOutcome::Failed(FailReason::Command(0));
+            assert_eq!(
+                run.send(RunEvent::ChangesChecked(answer)),
+                [finished(outcome)]
+            );
+            assert_eq!(run.state.fix_rounds, 1);
+            assert_eq!(run.state.attempt, 2);
+            assert_eq!(run.state.review_pane, None);
+            assert_eq!(run.state.author_pane, Some(AUTHOR));
+        }
+        // With nothing found it ends as a run with no changes does: the worktree
+        // goes, or in place the author's pane.
+        for (worktree, expected) in [
+            (true, RunAction::DiscardWorktree),
+            (false, RunAction::ClosePane(AUTHOR)),
+        ] {
+            let mut run = Run::new(command_plan(1, 1, &[(before_review(0), true)]));
+            run.begin(worktree);
+            run.author_changed();
+            run.send(done(0));
+            run.spawn_reviewer(0, 1);
+            run.fix(0, 1);
+            run.send(settled(AUTHOR));
+            run.send(failed(0));
+            let outcome = RunOutcome::Failed(FailReason::Command(0));
+            assert_eq!(
+                run.send(RunEvent::ChangesChecked(Some(false))),
+                [expected, finished(outcome)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_that_stops_the_run_at_the_end_publishes_nothing() {
+        for answer in [Some(true), Some(false), None] {
+            let mut run = Run::new(RunPlan {
+                on_pass: OnPass::DraftPr,
+                ..command_plan(1, 0, &[(CommandSlot::End, true)])
+            });
+            run.reach_first_review(true);
+            run.review(0, 1, Verdict::Pass);
+            let outcome = RunOutcome::Failed(FailReason::Command(0));
+            assert_eq!(run.send(failed(0)), [RunAction::CheckChanges]);
+            let expected = if answer == Some(false) {
+                vec![RunAction::DiscardWorktree, finished(outcome)]
+            } else {
+                vec![finished(outcome)]
+            };
+            assert_eq!(run.send(RunEvent::ChangesChecked(answer)), expected);
+            assert!(
+                !run.asked.iter().any(|action| matches!(
+                    action,
+                    RunAction::Publish(_) | RunAction::ReleaseWorktree
+                )),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_on_failure_is_the_flag_of_the_command_that_failed() {
+        // The commands are listed in an order that is not their order in the run:
+        // 0 runs last and stops the run, 1 runs first and does not.
+        let plan = command_plan(
+            1,
+            0,
+            &[(CommandSlot::End, true), (CommandSlot::Author, false)],
+        );
+        let mut run = Run::new(plan.clone());
+        run.send(RunEvent::Start);
+        assert_eq!(
+            run.send(RunEvent::Prepared { worktree: true }),
+            [run_command(1)]
+        );
+        assert_eq!(run.send(failed(1)), [RunAction::SpawnAuthor]);
+        run.send(RunEvent::Spawned {
+            kind: StepKind::Author,
+            pane: AUTHOR,
+        });
+        run.author_changed();
+        run.spawn_reviewer(0, 1);
+        run.review(0, 1, Verdict::Pass);
+        let outcome = RunOutcome::Failed(FailReason::Command(0));
+        assert_eq!(run.send(failed(0)), [RunAction::CheckChanges]);
+        assert_eq!(
+            run.send(RunEvent::ChangesChecked(Some(true))),
+            [finished(outcome)]
+        );
+    }
+
+    #[test]
+    fn a_failure_reported_for_a_command_the_plan_does_not_know_does_not_stop_the_run() {
+        // No flag for it: the run is not stopped over a command it never planned.
+        let mut run = Run::new(RunPlan {
+            stop_on_failure: Vec::new(),
+            ..command_plan(1, 0, &[(CommandSlot::Author, true)])
+        });
+        run.send(RunEvent::Start);
+        run.send(RunEvent::Prepared { worktree: true });
+        assert_eq!(run.send(failed(0)), [RunAction::SpawnAuthor]);
+    }
+
+    // Cancelling and stray reports.
+
+    #[test]
+    fn cancel_while_a_command_runs_interrupts_the_run_like_any_other_phase() {
+        for reason in [
+            InterruptReason::Stopped,
+            InterruptReason::Quit,
+            InterruptReason::Crashed,
+        ] {
+            for command in 0..4 {
+                for worktree in [true, false] {
+                    let mut run = run_at(staged_plan(true), command, worktree);
+                    let before = run.state.clone();
+                    let outcome = RunOutcome::Interrupted(reason);
+                    assert_eq!(
+                        run.send(RunEvent::Cancel(reason)),
+                        [finished(outcome)],
+                        "command {command}"
+                    );
+                    assert_eq!(run.state.phase, Phase::Done);
+                    assert_eq!(run.state.outcome, Some(outcome));
+                    // Panes and counters are left as they were.
+                    assert_eq!(run.state.author_pane, before.author_pane);
+                    assert_eq!(run.state.review_pane, before.review_pane);
+                    assert_eq!(run.state.fix_rounds, before.fix_rounds);
+                    // The command's own report, late, changes nothing.
+                    for late in [done(command), failed(command)] {
+                        assert_ignored(&run.state, late, "after the cancel");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_for_a_command_that_is_not_the_one_running_is_ignored() {
+        for command in 0..4 {
+            let run = run_at(staged_plan(true), command, true);
+            for other in (0..6).filter(|other| *other != command) {
+                for event in [done(other), failed(other)] {
+                    assert_ignored(&run.state, event, "another command");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_is_reported_once() {
+        let mut run = Run::new(command_plan(
+            1,
+            0,
+            &[(CommandSlot::Author, false), (CommandSlot::Author, false)],
+        ));
+        run.send(RunEvent::Start);
+        run.send(RunEvent::Prepared { worktree: true });
+        assert_eq!(run.send(done(0)), [run_command(1)]);
+        // Command 0 reported again while command 1 runs: no effect.
+        assert_ignored(&run.state, done(0), "repeated");
+        assert_ignored(&run.state, failed(0), "repeated");
+        assert_eq!(run.send(done(1)), [RunAction::SpawnAuthor]);
+        // And once the author has started, neither is a command's to report.
+        for event in [done(0), done(1), failed(0), failed(1)] {
+            assert_ignored(&run.state, event, "the author is running");
+        }
+    }
+
+    #[test]
+    fn a_report_of_a_command_outside_a_command_phase_is_ignored_in_every_phase() {
+        for (name, state) in command_snapshots() {
+            for command in 0..5 {
+                for event in [done(command), failed(command)] {
+                    if state.phase != Phase::Command(command) {
+                        assert_ignored(&state, event, &name);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_events_of_other_phases_are_ignored_while_a_command_runs() {
+        for (name, state) in command_snapshots() {
+            if !matches!(state.phase, Phase::Command(_)) {
+                continue;
+            }
+            for event in every_event() {
+                if !belongs(state.phase, &event) {
+                    assert_ignored(&state, event, &name);
+                }
+            }
+        }
+    }
+
+    /// Ways a run with commands in every place can go.
+    fn command_scenarios() -> Vec<Scenario> {
+        // 0 before the author, 1 before review 0, 2 before review 1, 3 and 4 at the end.
+        let plan = |stops: [bool; 5]| RunPlan {
+            on_pass: OnPass::DraftPr,
+            ..command_plan(
+                2,
+                2,
+                &[
+                    (CommandSlot::Author, stops[0]),
+                    (before_review(0), stops[1]),
+                    (before_review(1), stops[2]),
+                    (CommandSlot::End, stops[3]),
+                    (CommandSlot::End, stops[4]),
+                ],
+            )
+        };
+        let start = |worktree| {
+            vec![
+                RunEvent::Start,
+                RunEvent::Prepared { worktree },
+                done(0),
+                RunEvent::Spawned {
+                    kind: StepKind::Author,
+                    pane: AUTHOR,
+                },
+                settled(AUTHOR),
+                RunEvent::ChangesChecked(Some(true)),
+                done(1),
+                RunEvent::Spawned {
+                    kind: review_kind(0, 1),
+                    pane: reviewer(0, 1),
+                },
+                settled(reviewer(0, 1)),
+            ]
+        };
+        let fix_and_pass = [
+            RunEvent::VerdictRead(Verdict::Changes),
+            RunEvent::FixSent(true),
+            settled(AUTHOR),
+            done(1),
+            RunEvent::Spawned {
+                kind: review_kind(0, 2),
+                pane: reviewer(0, 2),
+            },
+            settled(reviewer(0, 2)),
+            RunEvent::VerdictRead(Verdict::Pass),
+            done(2),
+            RunEvent::Spawned {
+                kind: review_kind(1, 1),
+                pane: reviewer(1, 1),
+            },
+            settled(reviewer(1, 1)),
+            RunEvent::VerdictRead(Verdict::Pass),
+        ];
+        let published = [
+            RunEvent::Published(true),
+            RunEvent::Published(true),
+            RunEvent::Published(true),
+        ];
+        vec![
+            Scenario {
+                name: "commands everywhere, passed and published",
+                plan: plan([false; 5]),
+                events: then(
+                    then(then(start(true), fix_and_pass), [done(3), failed(4)]),
+                    published,
+                ),
+                outcome: RunOutcome::Passed,
+                closes_panes: true,
+            },
+            Scenario {
+                name: "a command before the author stops the run, the folder changed",
+                plan: plan([true; 5]),
+                events: vec![
+                    RunEvent::Start,
+                    RunEvent::Prepared { worktree: true },
+                    failed(0),
+                    RunEvent::ChangesChecked(Some(true)),
+                ],
+                outcome: RunOutcome::Failed(FailReason::Command(0)),
+                closes_panes: false,
+            },
+            Scenario {
+                name: "a command before the author stops the run, nothing changed",
+                plan: plan([true; 5]),
+                events: vec![
+                    RunEvent::Start,
+                    RunEvent::Prepared { worktree: true },
+                    failed(0),
+                    RunEvent::ChangesChecked(Some(false)),
+                ],
+                outcome: RunOutcome::Failed(FailReason::Command(0)),
+                // The worktree goes, and its panes with it: no pane is closed itself.
+                closes_panes: false,
+            },
+            Scenario {
+                name: "a command before a review stops the run, the check failed",
+                plan: plan([false, true, false, false, false]),
+                events: then(
+                    start(true)[..6].to_vec(),
+                    [failed(1), RunEvent::ChangesChecked(None)],
+                ),
+                outcome: RunOutcome::Failed(FailReason::Command(1)),
+                closes_panes: false,
+            },
+            Scenario {
+                name: "a command before a review stops the run, in place, nothing changed",
+                plan: plan([false, true, false, false, false]),
+                events: then(
+                    start(false)[..6].to_vec(),
+                    [failed(1), RunEvent::ChangesChecked(Some(false))],
+                ),
+                outcome: RunOutcome::Failed(FailReason::Command(1)),
+                closes_panes: true,
+            },
+            Scenario {
+                name: "a command at the end stops the run, the folder changed",
+                plan: plan([false, false, false, true, false]),
+                events: then(
+                    then(start(true), fix_and_pass),
+                    [failed(3), RunEvent::ChangesChecked(Some(true))],
+                ),
+                outcome: RunOutcome::Failed(FailReason::Command(3)),
+                // The reviews that passed closed their panes on the way.
+                closes_panes: true,
+            },
+            Scenario {
+                name: "a command at the end stops the run, nothing changed",
+                plan: plan([false, false, false, true, false]),
+                events: then(
+                    then(start(true), fix_and_pass),
+                    [failed(3), RunEvent::ChangesChecked(Some(false))],
+                ),
+                outcome: RunOutcome::Failed(FailReason::Command(3)),
+                closes_panes: true,
+            },
+            Scenario {
+                name: "stopped while git is asked about a failed command",
+                plan: plan([false, true, false, false, false]),
+                events: then(
+                    start(true)[..6].to_vec(),
+                    [failed(1), RunEvent::Cancel(InterruptReason::Quit)],
+                ),
+                outcome: RunOutcome::Interrupted(InterruptReason::Quit),
+                closes_panes: false,
+            },
+            Scenario {
+                name: "stopped while a command runs",
+                plan: plan([false; 5]),
+                events: then(
+                    start(true)[..6].to_vec(),
+                    [RunEvent::Cancel(InterruptReason::Stopped)],
+                ),
+                outcome: RunOutcome::Interrupted(InterruptReason::Stopped),
+                closes_panes: false,
+            },
+            Scenario {
+                name: "no changes beside commands",
+                plan: plan([false; 5]),
+                events: then(
+                    start(false)[..5].to_vec(),
+                    [RunEvent::ChangesChecked(Some(false))],
+                ),
+                outcome: RunOutcome::NoChanges,
+                closes_panes: true,
+            },
+            Scenario {
+                name: "unreviewed after the end commands",
+                plan: RunPlan {
+                    on_pass: OnPass::Nothing,
+                    ..command_plan(
+                        0,
+                        0,
+                        &[(CommandSlot::Author, false), (CommandSlot::End, false)],
+                    )
+                },
+                events: vec![
+                    RunEvent::Start,
+                    RunEvent::Prepared { worktree: true },
+                    done(0),
+                    RunEvent::Spawned {
+                        kind: StepKind::Author,
+                        pane: AUTHOR,
+                    },
+                    settled(AUTHOR),
+                    RunEvent::ChangesChecked(Some(true)),
+                    done(1),
+                ],
+                outcome: RunOutcome::Unreviewed,
+                closes_panes: true,
+            },
+        ]
+    }
+
+    fn command_snapshots() -> Vec<(String, RunState)> {
+        command_scenarios().iter().flat_map(walk).collect()
+    }
+
+    /// `every_event`, and a report of each command either way.
+    fn every_command_event() -> Vec<RunEvent> {
+        let mut events = every_event();
+        for command in 0..6 {
+            events.extend([done(command), failed(command)]);
+        }
+        events
+    }
+
+    #[test]
+    fn every_command_scenario_ends_as_it_should() {
+        for scenario in command_scenarios() {
+            let (_, state) = walk(&scenario).pop().expect("a state");
+            assert_eq!(state.phase, Phase::Done, "{}", scenario.name);
+            assert_eq!(state.outcome, Some(scenario.outcome), "{}", scenario.name);
+            let actions = play(scenario.plan.clone(), &scenario.events);
+            assert_eq!(
+                actions.last(),
+                Some(&finished(scenario.outcome)),
+                "{}",
+                scenario.name
+            );
+            // The panes a run closes are closed, or not, as the scenario says.
+            let mut unkept = actions;
+            unkept.retain(|action| matches!(action, RunAction::ClosePane(_)));
+            assert_eq!(
+                !unkept.is_empty(),
+                scenario.closes_panes,
+                "{}",
+                scenario.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_command_scenarios_visit_every_command_and_phase() {
+        let snapshots = command_snapshots();
+        for command in 0..5 {
+            assert!(
+                snapshots
+                    .iter()
+                    .any(|(_, state)| state.phase == Phase::Command(command)),
+                "command {command}"
+            );
+        }
+        for command in [0, 1, 3] {
+            assert!(
+                snapshots
+                    .iter()
+                    .any(|(_, state)| state.phase == Phase::CheckingFailedCommand(command)),
+                "the check after command {command}"
+            );
+        }
+        for phase in [Phase::Author, Phase::CheckingChanges, Phase::Done] {
+            assert!(snapshots.iter().any(|(_, state)| state.phase == phase));
+        }
+        assert!(
+            snapshots
+                .iter()
+                .any(|(_, state)| matches!(state.phase, Phase::Fixing { .. }))
+        );
+        assert!(
+            snapshots
+                .iter()
+                .any(|(_, state)| matches!(state.phase, Phase::Publishing(_)))
+        );
+    }
+
+    #[test]
+    fn a_command_is_asked_for_only_by_the_phase_that_waits_for_it() {
+        for scenario in command_scenarios() {
+            let mut state = RunState::new(scenario.plan.clone());
+            for event in &scenario.events {
+                let actions = step(&mut state, *event);
+                for action in &actions {
+                    if let RunAction::RunCommand { command } = action {
+                        assert_eq!(
+                            state.phase,
+                            Phase::Command(*command),
+                            "{}: {event:?} asked for {actions:?}",
+                            scenario.name
+                        );
+                        // And it is the last thing asked for.
+                        assert_eq!(action, actions.last().unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_attempt_follows_the_review_while_commands_come_before_it() {
+        for (name, state) in command_snapshots() {
+            match state.phase {
+                Phase::Review { attempt, .. } | Phase::ReadingVerdict { attempt, .. } => {
+                    assert_eq!(state.attempt, attempt, "{name}");
+                }
+                // Commands that come before a review are for an attempt of it.
+                Phase::Command(command) => {
+                    let pipeline = &state.plan.pipeline;
+                    let at = pipeline
+                        .iter()
+                        .position(|item| *item == PipelineItem::Command(command))
+                        .expect("a command that is running is in the pipeline");
+                    let next = pipeline[at..]
+                        .iter()
+                        .find(|item| !matches!(item, PipelineItem::Command(_)));
+                    if matches!(next, Some(PipelineItem::Review(_))) {
+                        assert!(state.attempt >= 1, "{name}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_is_sent_a_run_with_commands_finishes_at_most_once_and_last() {
+        for (name, state) in command_snapshots() {
+            for event in every_command_event() {
+                let mut after = state.clone();
+                let actions = step(&mut after, event);
+                let context = format!("{name}: {event:?} gave {actions:?}");
+                let finishes = actions
+                    .iter()
+                    .filter(|action| matches!(action, RunAction::Finish(_)))
+                    .count();
+                let ends_with_finish = matches!(actions.last(), Some(RunAction::Finish(_)));
+                let unchanged = after == state && actions.is_empty();
+                assert!(
+                    unchanged || finishes == 0 || (finishes == 1 && ends_with_finish),
+                    "{context}"
+                );
+                assert_eq!(
+                    after.outcome.is_some(),
+                    after.phase == Phase::Done,
+                    "{context}"
+                );
+                assert_eq!(
+                    finishes == 1,
+                    state.phase != Phase::Done && after.phase == Phase::Done,
+                    "{context}"
+                );
+                if state.phase == Phase::Done {
+                    assert!(unchanged, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn events_that_belong_to_another_phase_are_ignored_in_a_run_with_commands() {
+        for (name, state) in command_snapshots() {
+            for event in every_command_event() {
+                if !belongs(state.phase, &event) {
+                    assert_ignored(&state, event, &name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_in_every_phase_of_a_run_with_commands_only_finishes() {
+        for (name, state) in command_snapshots() {
+            if state.phase == Phase::Done {
+                continue;
+            }
+            let mut run = state.clone();
+            let outcome = RunOutcome::Interrupted(InterruptReason::Quit);
+            assert_eq!(
+                step(&mut run, RunEvent::Cancel(InterruptReason::Quit)),
+                [finished(outcome)],
+                "{name}"
+            );
+            assert_eq!(run.author_pane, state.author_pane, "{name}");
+            assert_eq!(run.review_pane, state.review_pane, "{name}");
+        }
+    }
+
+    #[test]
+    fn keep_panes_suppresses_every_close_in_a_run_with_commands() {
+        for scenario in command_scenarios() {
+            let kept = RunPlan {
+                keep_panes: true,
+                ..scenario.plan.clone()
+            };
+            let actions = play(kept, &scenario.events);
+            assert!(!closes_a_pane(&actions), "{}: {actions:?}", scenario.name);
+            assert_eq!(
+                actions.last(),
+                Some(&finished(scenario.outcome)),
+                "{}",
+                scenario.name
+            );
         }
     }
 }
