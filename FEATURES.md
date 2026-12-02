@@ -253,6 +253,13 @@ feature is added or changed, update the matching entry here in the same change**
   homepage) — switch the type and edit the fields in Settings → Agents.
   With Program blank, a shell muxel launches directly receives only Extra
   arguments, while a tmux or SSH pane opens its own shell without them.
+- **Custom default shell command** — Settings → General → Default shell command
+  accepts a shell executable with quoted arguments (for example, `fish -l` or
+  `pwsh -NoLogo`). New local panes opened from the UI or `ctl new` whose preset
+  leaves Program blank (such as **Shell**, or **PowerShell** on Windows) run
+  that command, directly or inside local tmux, with the preset's **Extra
+  arguments** following the command's own arguments. Clearing the field restores
+  the system shell for new panes.
 - **Git Bash on Windows** — when Git for Windows is installed, a **Git Bash**
   preset runs its `bash.exe` as an interactive login shell, so the pane gets the
   MSYS tools (`ls`, `grep`, `ssh`, …) rather than a bare shell. muxel finds bash

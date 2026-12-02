@@ -813,6 +813,21 @@ impl Instance {
         }
     }
 
+    /// Apply the configured default shell command to a new local terminal pane
+    /// whose preset leaves `program` blank. Preset arguments follow the
+    /// command's own arguments.
+    pub fn apply_default_shell_command(&mut self, project: &Project, command: &[String]) {
+        if self.kind == InstanceKind::Terminal
+            && self.program.is_none()
+            && !project.is_remote()
+            && let Some((program, args)) = command.split_first()
+            && !program.trim().is_empty()
+        {
+            self.program = Some(program.clone());
+            self.args.splice(..0, args.iter().cloned());
+        }
+    }
+
     /// Create a read-only git-diff instance for `dir` (the directory to diff).
     pub fn diff(project_id: Uuid, dir: PathBuf) -> Self {
         Self {
@@ -2852,6 +2867,10 @@ pub struct Settings {
     /// Id (or, for back-compat, name) of the default preset for new agents.
     #[serde(default)]
     pub default_preset: String,
+    /// Shell command and arguments for new local panes whose preset leaves
+    /// Program blank. Empty keeps the system shell.
+    #[serde(default)]
+    pub default_shell_command: Vec<String>,
     /// The agent preset library.
     #[serde(default = "default_presets")]
     pub presets: Vec<AgentPreset>,
@@ -3452,6 +3471,7 @@ impl Default for Settings {
             tmux_install_offered: false,
             preset_seed_version: PRESET_SEED_VERSION,
             default_preset: String::new(),
+            default_shell_command: Vec::new(),
             presets: AgentPreset::defaults(),
             theme: String::new(),
             theme_mode: String::new(),
@@ -6232,7 +6252,10 @@ mod identity_tests {
 
 #[cfg(test)]
 mod build_instance_tests {
-    use super::{AgentPreset, InjectionMode, Loop, LoopSchedule, PostRunAction, Runner};
+    use super::{
+        AgentPreset, InjectionMode, Instance, Loop, LoopSchedule, PostRunAction, Project,
+        RemoteRef, Runner,
+    };
     use uuid::Uuid;
 
     fn agent() -> AgentPreset {
@@ -6331,5 +6354,37 @@ mod build_instance_tests {
     fn loop_build_instance_keeps_prompt_without_placeholder() {
         let inst = lp("  run the checks").build_instance(&agent());
         assert_eq!(inst.system_prompt.as_deref(), Some("  run the checks"));
+    }
+
+    #[test]
+    fn default_shell_command_applies_only_to_local_blank_program_terminals() {
+        let local = Project::new("local", "/tmp/local");
+        let mut remote = Project::new("remote", "/tmp/remote");
+        remote.remote = Some(RemoteRef {
+            host_id: Uuid::new_v4(),
+            remote_root: "/tmp/remote".into(),
+        });
+        let command = vec!["fish".to_string(), "-l".to_string()];
+
+        let mut shell_preset = AgentPreset::shell();
+        shell_preset.args = vec!["--init-command".into(), "echo hi".into()];
+        let mut local_shell = Instance::from_preset(local.id, &shell_preset);
+        local_shell.apply_default_shell_command(&local, &command);
+        assert_eq!(local_shell.program.as_deref(), Some("fish"));
+        assert_eq!(local_shell.args, ["-l", "--init-command", "echo hi"]);
+
+        let mut remote_shell = Instance::from_preset(remote.id, &shell_preset);
+        remote_shell.apply_default_shell_command(&remote, &command);
+        assert!(remote_shell.program.is_none());
+        assert_eq!(remote_shell.args, ["--init-command", "echo hi"]);
+
+        let mut explicit = Instance::from_preset(local.id, &AgentPreset::codex());
+        explicit.apply_default_shell_command(&local, &command);
+        assert_eq!(explicit.program, AgentPreset::codex().program);
+
+        let mut blank_program = Instance::from_preset(local.id, &AgentPreset::shell());
+        blank_program.apply_default_shell_command(&local, &["   ".into(), "-l".into()]);
+        assert!(blank_program.program.is_none());
+        assert!(blank_program.args.is_empty());
     }
 }

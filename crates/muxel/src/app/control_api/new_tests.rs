@@ -1378,3 +1378,46 @@ fn antigravity_startup_task_leaves_the_typed_input_path() {
     let unowned = control_launch_spec(Some(&instance), None, None, restored);
     assert!(unowned.startup_input.is_none() && unowned.startup_argument.is_none());
 }
+
+#[test]
+fn control_new_honors_default_shell_command_for_blank_program_presets() {
+    let mut app = MuxelApp::fixture();
+    app.settings.default_shell_command = vec!["fish".into(), "-l".into()];
+    app.presets[0].args = vec!["--init-command".into(), "echo hi".into()];
+    let pid = app.workspace.projects[0].id;
+    let shell_options = ctl::NewOptions {
+        preset: Some(app.presets[0].name.clone()),
+        ..Default::default()
+    };
+
+    // With shell creation disabled, a configured shell command is still refused.
+    let err = app.prepare_control_new(pid, &shell_options).unwrap_err();
+    assert_eq!(err.code, Some(ErrorCode::CommandPermissionRequired));
+
+    app.settings.control_allow_shells = true;
+    let shell = app.prepare_control_new(pid, &shell_options).unwrap();
+    assert_eq!(shell.program.as_deref(), Some("fish"));
+    assert_eq!(shell.args, ["-l", "--init-command", "echo hi"]);
+    assert_eq!(app.creation_decision(&shell), ctl::CreationDecision::Ask);
+
+    // Explicit agent presets keep their own program.
+    let agent = app
+        .prepare_control_new(
+            pid,
+            &ctl::NewOptions {
+                preset: Some("Codex".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(agent.program.as_deref(), Some("codex"));
+    assert_eq!(app.creation_decision(&agent), ctl::CreationDecision::Allow);
+
+    // A non-shell default_shell_command is classified as Program (Ask), not Shell.
+    app.settings.control_allow_shells = false;
+    app.settings.default_shell_command = vec!["custom-wrapper".into(), "--flag".into()];
+    let custom = app.prepare_control_new(pid, &shell_options).unwrap();
+    assert_eq!(custom.program.as_deref(), Some("custom-wrapper"));
+    assert_eq!(custom.args, ["--flag", "--init-command", "echo hi"]);
+    assert_eq!(app.creation_decision(&custom), ctl::CreationDecision::Ask);
+}

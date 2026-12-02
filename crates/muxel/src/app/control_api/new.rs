@@ -74,7 +74,8 @@ impl MuxelApp {
                     .or_else(|| self.settings.default_preset_index(&self.presets))
                     .unwrap_or(0)
             };
-        let instance = options.instance(project, &self.presets, default_index)?;
+        let mut instance = options.instance(project, &self.presets, default_index)?;
+        instance.apply_default_shell_command(project, &self.settings.default_shell_command);
         if let ctl::CreationDecision::Refuse(code) = self.creation_decision(&instance) {
             return Err(ctl::creation_refusal(code));
         }

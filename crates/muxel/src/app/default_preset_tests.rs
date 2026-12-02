@@ -255,3 +255,117 @@ fn restore_repairs_only_matching_legacy_shell_arguments() {
         );
     }
 }
+
+#[test]
+fn new_default_shell_pane_keeps_the_configured_command_and_arguments() {
+    let mut settings = Settings::default();
+    let index = settings
+        .presets
+        .iter()
+        .position(|p| p.program.is_none())
+        .unwrap();
+    settings.presets[index].args = vec!["extra argument".into()];
+    let mut persisted = serde_json::to_value(settings).unwrap();
+    persisted["default_shell_command"] =
+        serde_json::json!(["fish", "--init-command", "echo hello"]);
+    let settings: Settings = serde_json::from_value(persisted).unwrap();
+    let (program, args) = with_app(&settings, |app, window, cx| {
+        let project = app
+            .workspace
+            .add_project(Project::new("fixture", muxel_store::data_dir().unwrap()));
+        app.workspace.active_project = Some(project);
+        app.use_tmux = false;
+        app.use_worktree = false;
+        app.place_with_preset(None, super::PlacementMode::Tab, index, window, cx);
+        let iid = app
+            .workspace
+            .project(project)
+            .unwrap()
+            .first_instance()
+            .unwrap();
+        let spec = app.command_for(iid, None).unwrap().0;
+        (spec.program, spec.args)
+    });
+    assert_eq!(program, "fish");
+    assert_eq!(args, ["--init-command", "echo hello", "extra argument"]);
+}
+
+#[test]
+fn default_shell_command_editor_saves_quoted_arguments_and_rejects_invalid_input() {
+    use super::settings_shell::TextSetting;
+
+    with_app(&Settings::default(), |app, window, cx| {
+        app.show_settings = true;
+        let input = app.settings_ui.default_shell_command.clone();
+        let command = r#""/opt/shells/my fish" --init-command "echo hi""#;
+        input.update(cx, |field, cx| field.set_value(command, window, cx));
+        app.apply_text_setting(TextSetting::DefaultShellCommand, window, cx);
+        let saved = || {
+            muxel_store::try_load_settings()
+                .unwrap()
+                .unwrap()
+                .default_shell_command
+        };
+        assert_eq!(
+            saved(),
+            ["/opt/shells/my fish", "--init-command", "echo hi"]
+        );
+
+        // Untouched field does not re-validate or emit an event when flushed.
+        let notifs_before = app.notifications.len();
+        app.load_behavior_inputs(window, cx);
+        app.apply_text_setting(TextSetting::DefaultShellCommand, window, cx);
+        assert_eq!(app.notifications.len(), notifs_before);
+
+        input.update(cx, |field, cx| field.set_value(r#""unclosed"#, window, cx));
+        app.apply_text_setting(TextSetting::DefaultShellCommand, window, cx);
+        assert_eq!(
+            saved(),
+            ["/opt/shells/my fish", "--init-command", "echo hi"]
+        );
+        assert_eq!(
+            muxel_core::split_preset_args(input.read(cx).value().as_ref()).unwrap(),
+            saved(),
+        );
+
+        #[cfg(not(windows))]
+        {
+            input.update(cx, |field, cx| field.set_value("fish value\\ ", window, cx));
+            app.apply_text_setting(TextSetting::DefaultShellCommand, window, cx);
+            assert_eq!(saved(), ["fish", "value "]);
+        }
+
+        input.update(cx, |field, cx| field.set_value("", window, cx));
+        app.apply_text_setting(TextSetting::DefaultShellCommand, window, cx);
+        assert!(saved().is_empty());
+    });
+}
+
+#[test]
+fn default_shell_command_leaves_remote_and_explicit_programs_to_their_presets() {
+    let settings = Settings {
+        default_shell_command: vec!["fish".into(), "-l".into()],
+        ..Settings::default()
+    };
+    with_app(&settings, |app, _, _| {
+        let mut remote = Project::new("remote", "/tmp/remote");
+        remote.remote = Some(muxel_core::RemoteRef {
+            host_id: Uuid::new_v4(),
+            remote_root: "/tmp/remote".into(),
+        });
+        let remote = app.workspace.add_project(remote);
+        let local = app
+            .workspace
+            .add_project(Project::new("local", "/tmp/local"));
+        let preset = AgentPreset::codex();
+        assert_eq!(
+            app.instance_from_preset(local, &preset).program,
+            preset.program
+        );
+        assert!(
+            app.instance_from_preset(remote, &AgentPreset::shell())
+                .program
+                .is_none()
+        );
+    });
+}

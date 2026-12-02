@@ -9,6 +9,7 @@ pub(crate) struct PreparedCreation {
     pid: Uuid,
     options: ctl::NewOptions,
     preset: Option<AgentPreset>,
+    default_shell_command: Vec<String>,
     preview: Instance,
 }
 
@@ -95,6 +96,7 @@ impl MuxelApp {
                 pid,
                 options,
                 preset,
+                default_shell_command: self.settings.default_shell_command.clone(),
                 preview,
             })
         })();
@@ -152,8 +154,18 @@ impl MuxelApp {
                                 return Err("the workspace changed before the pane could open".into());
                             }
                             let unchanged = match &prepared.preset {
-                                Some(expected) => app.presets.iter().any(|p| p == expected),
-                                None => prepared.preview.literal_argv || app.presets.is_empty(),
+                                Some(expected) => {
+                                    app.presets.iter().any(|p| p == expected)
+                                        && (expected.program.is_some()
+                                            || app.settings.default_shell_command
+                                                == prepared.default_shell_command)
+                                }
+                                None => {
+                                    prepared.preview.literal_argv
+                                        || (app.presets.is_empty()
+                                            && app.settings.default_shell_command
+                                                == prepared.default_shell_command)
+                                }
                             };
                             if !unchanged {
                                 return Err(
