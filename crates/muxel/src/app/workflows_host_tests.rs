@@ -2009,11 +2009,7 @@ mod view_tests {
     use gpui::{point, px};
     use muxel_core::control::CreationPolicy;
     use muxel_core::workflow::Workflow;
-    use muxel_core::workflow::run::{
-        FailReason, RunOutcome, RunRecord, RunSnapshot, RunTrigger, StepKind, StepRecord, TurnEnd,
-        WorkflowRunFile,
-    };
-    use muxel_core::workflow::verdict::Verdict;
+    use muxel_core::workflow::run::{FailReason, RunOutcome, RunRecord, WorkflowRunFile};
     use uuid::Uuid;
 
     /// A finished run that ended `outcome`.
@@ -2894,9 +2890,7 @@ mod view_tests {
 // --- The editor in the Workflows view -----------------------------------------
 
 mod editor_view_tests {
-    use super::editor_tests::{
-        command, command_names, draft, on_disk, shown, type_into, with_two_reviews,
-    };
+    use super::editor_tests::{command_names, draft, on_disk, shown, type_into, with_two_reviews};
     use super::{set_up, with_app};
     use crate::app::hotbar::MainView;
     use crate::app::workflows_settings::Repeat;
@@ -4765,7 +4759,7 @@ mod sync_tests {
 
 mod cloud_page_tests {
     use super::with_app;
-    use crate::app::cloud_ui::{CloudPhase, cloud_held_back_notes};
+    use crate::app::cloud_ui::cloud_held_back_notes;
     use crate::i18n::t;
     use muxel_core::cloud::items::Collection;
 
