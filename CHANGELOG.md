@@ -5,6 +5,8 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-02
+
 ### Added
 - **Workflows: scheduled agent runs that another agent reviews** — a new
   **Workflows** button in the hotbar. A workflow runs a prompt on an author
@@ -34,13 +36,85 @@ All notable changes to muxel are documented here. This project adheres to
   outline is heavier and takes the colours the panes use for their agents while
   a run works or waits on you, and when the last run failed, still wants
   changes or passed, with the step concerned marked the same way.
+- **Open an issue by its number** — in a project that is a GitHub checkout,
+  hold Ctrl (Cmd on macOS) over `#123` in a terminal and it underlines; click
+  it and issue 123 opens, or the pull request with that number, since GitHub
+  sends you there. `owner/repo#45` opens issue 45 in the repository it names.
+  Typing `#123` in the command palette offers **Open issue #123** and shows
+  where it leads before you open it. The issue tracker comes from the
+  project's `upstream` remote first, then `github`, then `origin`, so a fork
+  links to the project it came from. Links open in the built-in browser when
+  it is on, otherwise in your system browser. Things that only look like issue
+  numbers, such as `#include`, `#fff` or a number glued to a word, stay plain
+  text, and nothing links in an SSH pane, in a folder without a GitHub remote,
+  or for GitHub Enterprise hosts. Thanks to [@railapex](https://github.com/railapex)
+  ([#207](https://github.com/ProjectHax/muxel/pull/207)).
+- **Choose the shell new panes open** — Settings → General has a new
+  **Default shell command**, such as `fish -l` or `pwsh -NoLogo`. New local
+  panes whose preset leaves Program blank (Shell, or PowerShell on Windows) run
+  it, directly or inside local tmux, with the preset's Extra arguments after
+  the command's own. Panes opened with `muxel ctl new` use it too. Clear the
+  field to go back to the system shell.
 
 ### Fixed
+- **Closing an idle PowerShell pane on Windows no longer asks** — muxel had no
+  way to tell an idle PowerShell prompt from a running command, so closing any
+  PowerShell pane asked for confirmation every time. The PowerShell muxel
+  starts now marks its prompt, so an idle pane closes straight into the Undo
+  countdown, while one running a command, a background job or other background
+  work still asks. Your profile and prompt theme load as before. cmd,
+  PowerShell started with a script or `-Command`, and a theme that replaces the
+  prompt after startup keep asking, as they did. Thanks to
+  [@railapex](https://github.com/railapex) ([#205](https://github.com/ProjectHax/muxel/pull/205)).
+- **Restart now no longer leaves you with nothing running** — clicking
+  **Restart now** in the update dialog quit muxel even when the updated muxel
+  was missing or failed to start, so a bad update left nothing open and no
+  message. It also skipped the last workspace save that Quit makes, so a
+  terminal closed just before restarting could come back. Restart now checks
+  that the new muxel has started; if it hasn't, the update dialog stays open,
+  says why and lets you try again. Once it has, muxel quits the way Quit does,
+  and the new muxel waits for the old one to let go of the workspace before
+  opening it. The check runs in the muxel you are updating from, so it first
+  protects the update after this one. Thanks to
+  [@railapex](https://github.com/railapex) ([#202](https://github.com/ProjectHax/muxel/pull/202)).
+- **Text you type stays in the pane you're typing into** — text that arrived
+  just after you switched panes could still land in the pane you had left,
+  until the window redrew. With an input method, popping a terminal out or
+  docking it could carry a half-composed preview into its new window. The
+  preview now clears when a pane loses focus, its window goes to the
+  background or it moves to another window, and late text meant for the old
+  pane is dropped instead of being typed anywhere. The candidate window
+  follows the cursor of the pane that has focus. Thanks to
+  [@railapex](https://github.com/railapex) ([#203](https://github.com/ProjectHax/muxel/pull/203)).
+- **`muxel ctl send` finishes when the pointer passes over the pane** — in a
+  pane whose program asks to hear about mouse movement, such as tmux with the
+  mouse on, moving the pointer over the pane between the paste and the Enter
+  made `ctl send` stop with `input_changed`, leaving the prompt pasted but not
+  sent. Plain pointer movement no longer counts as someone editing the prompt.
+  A key, a paste, a click, a drag or a scroll still makes `send` hold back its
+  Enter, because the program may have acted on it. Thanks to
+  [@railapex](https://github.com/railapex) ([#201](https://github.com/ProjectHax/muxel/pull/201)).
+- **Unbound Command shortcuts on macOS don't type letters** — pressing Command
+  with a letter that has no shortcut, such as Cmd+B, typed the plain letter
+  into the terminal. Those keys now do nothing.
 - **A task edit could be lost when muxel Cloud read everything again** — after
   a full re-read (a new team key, for instance), a task you had edited on this
   computer and that hadn't been sent yet was marked as sent. The edit never
   reached your other computers, and a later change from one of them could
   replace it. The edit is now sent.
+
+### Changed
+- **Quit tells you what muxel is still typing** — muxel types into panes in
+  steps spread over time: `muxel ctl send` pastes a prompt and presses Enter a
+  moment later, a pane with a startup prompt waits for its program before
+  typing, and input for tmux panes waits its turn. Quitting dropped whatever
+  was half done without a word, and a script waiting on `ctl send` saw its
+  connection close. The Quit dialog now lists each pending input with its
+  pane, and confirming stops them cleanly. A waiting `ctl` command gets a
+  reply first: `departing` when nothing was typed, or `input_changed` when some
+  of it may already be in the pane. With nothing pending, the dialog reads as
+  before. Thanks to [@railapex](https://github.com/railapex)
+  ([#206](https://github.com/ProjectHax/muxel/pull/206)).
 
 ## [0.4.2] — 2026-11-28
 
