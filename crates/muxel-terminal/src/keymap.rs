@@ -157,7 +157,8 @@ pub fn key_to_bytes(
         _ => {}
     }
 
-    if key.len() == 1 {
+    // Unhandled Command chords must not turn into literal terminal input.
+    if key.len() == 1 && !(cfg!(target_os = "macos") && mods.platform) {
         return Some(key.as_bytes().to_vec());
     }
 
@@ -258,6 +259,23 @@ mod tests {
             key_to_bytes("backspace", None, &mods(false, false, true), false),
             Some(vec![0x17])
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unhandled_command_letters_are_not_typed_into_the_terminal() {
+        let mods = KeyModifiers {
+            platform: true,
+            ..KeyModifiers::default()
+        };
+        for key in ["a", "b", "x"] {
+            assert_eq!(key_to_bytes(key, None, &mods, false), None, "Cmd+{key}");
+        }
+        let shifted = KeyModifiers {
+            shift: true,
+            ..mods
+        };
+        assert_eq!(key_to_bytes("x", None, &shifted, false), None);
     }
 
     #[test]
