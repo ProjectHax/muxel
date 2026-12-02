@@ -2010,6 +2010,10 @@ mod view_tests {
     use muxel_core::control::CreationPolicy;
     use muxel_core::workflow::Workflow;
     use muxel_core::workflow::run::{FailReason, RunOutcome, RunRecord, WorkflowRunFile};
+    #[cfg(not(target_os = "macos"))]
+    use muxel_core::workflow::run::{RunSnapshot, RunTrigger, StepKind, StepRecord, TurnEnd};
+    #[cfg(not(target_os = "macos"))]
+    use muxel_core::workflow::verdict::Verdict;
     use uuid::Uuid;
 
     /// A finished run that ended `outcome`.
@@ -2890,6 +2894,8 @@ mod view_tests {
 // --- The editor in the Workflows view -----------------------------------------
 
 mod editor_view_tests {
+    #[cfg(not(target_os = "macos"))]
+    use super::editor_tests::command;
     use super::editor_tests::{command_names, draft, on_disk, shown, type_into, with_two_reviews};
     use super::{set_up, with_app};
     use crate::app::hotbar::MainView;
@@ -4759,6 +4765,8 @@ mod sync_tests {
 
 mod cloud_page_tests {
     use super::with_app;
+    #[cfg(not(target_os = "macos"))]
+    use crate::app::cloud_ui::CloudPhase;
     use crate::app::cloud_ui::cloud_held_back_notes;
     use crate::i18n::t;
     use muxel_core::cloud::items::Collection;
