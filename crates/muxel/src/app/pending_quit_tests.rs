@@ -3,7 +3,8 @@ use super::{Quit, pending_input::PendingKind, register_actions};
 use gpui::{AppContext as _, VisualTestContext};
 use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity};
 use muxel_core::{Instance, PaneNode, Project};
-use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalView};
+use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -63,53 +64,109 @@ fn tray_quit_exits_when_quiet_and_cannot_confirm_a_pending_input_dialog() {
     });
 }
 
+/// Arm Auto on a fresh idle pane showing pending todos, so its next tick
+/// continues. Returns its session.
+fn armed_auto_pane(
+    cx: &mut gpui::TestAppContext,
+    window: gpui::WindowHandle<super::MuxelApp>,
+) -> Arc<TerminalSession> {
+    let (pane, view, session) = window
+        .update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            let pane = Uuid::new_v4();
+            let spec = CommandSpec::program(
+                "cmd.exe",
+                ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+            )
+            .with_status_program(Some("claude".into()));
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+            let session = view.read(cx).session().clone();
+            app.terminals.insert(pane, view.clone());
+            (pane, view, session)
+        })
+        .unwrap();
+    session
+        .process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n");
+    // Reconcile the injected report with the view before running Auto.
+    session.clear_bell();
+    cx.run_until_parked();
+    window
+        .update(cx, |app, _, cx| {
+            let view = view.read(cx);
+            assert!(matches!(
+                view.status(),
+                AgentStatus::Idle | AgentStatus::Done
+            ));
+            let screen = view.visible_text();
+            assert!(screen.contains("3 pending, 1 completed"));
+            let mut auto = AutoContinue::default();
+            auto.enable();
+            for _ in 0..16 {
+                if auto.clone().step(PaneActivity::Paused, &screen) != AutoAction::None {
+                    break;
+                }
+                auto.step(PaneActivity::Paused, &screen);
+            }
+            assert_eq!(
+                auto.clone().step(PaneActivity::Paused, &screen),
+                AutoAction::Continue
+            );
+            app.auto.insert(pane, auto);
+        })
+        .unwrap();
+    session
+}
+
+#[test]
+fn auto_continue_presses_enter_only_after_the_submit_delay() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        let before = session.input_rev();
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        let typed = session.input_rev();
+        assert_ne!(typed, before, "the message was not typed");
+        assert!(
+            !session.has_submitted_turn(),
+            "Enter went with the text in one write"
+        );
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_ne!(session.input_rev(), typed, "Enter was never pressed");
+        assert!(session.has_submitted_turn());
+    });
+}
+
+#[test]
+fn auto_continue_withholds_enter_when_the_user_types_first() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        session.write_input(b"x");
+        let typed = session.input_rev();
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(
+            session.input_rev(),
+            typed,
+            "Enter went over the user's typing"
+        );
+        assert!(!session.has_submitted_turn());
+    });
+}
+
 #[test]
 fn auto_continue_cannot_type_after_departure_starts() {
     with_app_drawing(false, |cx, window| {
-        let (pane, view, session) = window
-            .update(cx, |app, window, cx| {
-                app._status_timer = gpui::Task::ready(());
-                let pane = Uuid::new_v4();
-                let spec = CommandSpec::program(
-                    "cmd.exe",
-                    ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
-                )
-                .with_status_program(Some("claude".into()));
-                let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
-                let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
-                let session = view.read(cx).session().clone();
-                app.terminals.insert(pane, view.clone());
-                (pane, view, session)
-            })
-            .unwrap();
-        session.process_probe_output(
-            b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n",
-        );
-        // Reconcile the injected report with the view before running Auto.
-        session.clear_bell();
-        cx.run_until_parked();
+        let session = armed_auto_pane(cx, window);
         window
             .update(cx, |app, _, cx| {
-                let view = view.read(cx);
-                assert!(matches!(
-                    view.status(),
-                    AgentStatus::Idle | AgentStatus::Done
-                ));
-                let screen = view.visible_text();
-                assert!(screen.contains("3 pending, 1 completed"));
-                let mut auto = AutoContinue::default();
-                auto.enable();
-                for _ in 0..16 {
-                    if auto.clone().step(PaneActivity::Paused, &screen) != AutoAction::None {
-                        break;
-                    }
-                    auto.step(PaneActivity::Paused, &screen);
-                }
-                assert_eq!(
-                    auto.clone().step(PaneActivity::Paused, &screen),
-                    AutoAction::Continue
-                );
-                app.auto.insert(pane, auto);
                 app.interrupt_pending_input(cx);
                 let before = session.input_rev();
                 app.tick_auto_continue(cx);
@@ -117,6 +174,25 @@ fn auto_continue_cannot_type_after_departure_starts() {
                 assert!(!session.has_submitted_turn());
             })
             .unwrap();
+    });
+}
+
+#[test]
+fn auto_continue_withholds_enter_once_departure_starts() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        let typed = window
+            .update(cx, |app, _, cx| {
+                app.tick_auto_continue(cx);
+                app.interrupt_pending_input(cx);
+                session.input_rev()
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), typed, "Quit let Enter through");
+        assert!(!session.has_submitted_turn());
     });
 }
 

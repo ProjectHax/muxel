@@ -16958,19 +16958,66 @@ impl MuxelApp {
     /// Typed as literal keystrokes (not a bracketed paste): it's a short one-line
     /// command (Settings → General), and typing it is exactly what the user would
     /// do, with no paste-mode markers for an agent's input box to mishandle.
-    fn send_continue(&self, iid: Uuid, cx: &App) {
+    ///
+    /// Enter follows [`control_api::SUBMIT_DELAY_MS`] later, as for `ctl send`,
+    /// not in the same instant: text and Enter written back to back can reach
+    /// the agent as one input chunk (Windows ConPTY does this readily), which
+    /// some TUIs (pi, for one) take as a paste and so never submit.
+    fn send_continue(&self, iid: Uuid, cx: &mut Context<Self>) {
         if self.is_closing(iid) {
             return;
         }
-        if let Some(session) = self
+        let Some(session) = self
             .terminals
             .get(&iid)
             .map(|v| v.read(cx).session().clone())
+        else {
+            return;
+        };
+        if session
+            .try_write_input(self.continue_message_for(iid).as_bytes())
+            .is_err()
         {
-            session.write_input(self.continue_message_for(iid).as_bytes());
-            session.mark_prompt_submitted();
-            session.write_input(b"\r");
+            return;
         }
+        let typed = session.prompt_input_rev();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.press_continue_enter(iid, &session, typed, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Press Enter on the auto-continue message typed into `session` — unless
+    /// the pane was replaced, exited or is closing, muxel is quitting, or
+    /// anything else was typed into it since (its input revision moved past
+    /// `typed`). Withholding leaves the text in the agent's input box rather
+    /// than submitting something the user is in the middle of.
+    fn press_continue_enter(
+        &self,
+        iid: Uuid,
+        session: &Arc<TerminalSession>,
+        typed: u64,
+        cx: &App,
+    ) {
+        if self.is_closing(iid)
+            || self.pending_inputs.departing()
+            || session.prompt_input_rev() != typed
+        {
+            return;
+        }
+        let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
+            return;
+        };
+        if !Arc::ptr_eq(view.session(), session) || view.exited() {
+            return;
+        }
+        session.mark_prompt_submitted();
+        session.write_input(b"\r");
     }
 
     /// What auto-continue types into pane `iid`: the pane's own message if it has
