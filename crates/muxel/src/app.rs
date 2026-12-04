@@ -16974,6 +16974,12 @@ impl MuxelApp {
         else {
             return;
         };
+        let Ok(pending) = self
+            .pending_inputs
+            .begin(pending_input::PendingKind::AutoContinue, Some(iid))
+        else {
+            return;
+        };
         if session
             .try_write_input(self.continue_message_for(iid).as_bytes())
             .is_err()
@@ -16986,7 +16992,9 @@ impl MuxelApp {
                 .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.press_continue_enter(iid, &session, typed, cx)
+                if !pending.interrupted() {
+                    app.press_continue_enter(iid, &session, typed, cx);
+                }
             });
         })
         .detach();
@@ -17004,10 +17012,7 @@ impl MuxelApp {
         typed: u64,
         cx: &App,
     ) {
-        if self.is_closing(iid)
-            || self.pending_inputs.departing()
-            || session.prompt_input_rev() != typed
-        {
+        if self.is_closing(iid) || session.prompt_input_rev() != typed {
             return;
         }
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {

@@ -2573,7 +2573,8 @@ feature is added or changed, update the matching entry here in the same change**
   waits on a slow host.
 - **Pending input on Quit** — the confirmation lists any input muxel is still
   preparing or typing, including control sends and keys, dictation, remote upload
-  pastes, startup prompts, the wake sweep, and queued tmux input. Confirming
+  pastes, startup prompts, auto-continue messages and workflow fix prompts
+  waiting for Enter, the wake sweep, and queued tmux input. Confirming
   interrupts the operations registered at that moment. A tmux job already in
   progress may finish. The worker drops later jobs before typing them.
   A control caller gets `departing` if nothing was typed. If some input may

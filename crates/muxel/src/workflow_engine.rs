@@ -1383,6 +1383,22 @@ impl Engine {
         }
     }
 
+    /// Record a fix whose Enter was withheld, even if Quit ends the run
+    /// before the delivery timer wakes.
+    pub fn note_cancelled_fix(&mut self, ticket: Ticket, now: u64) {
+        if let Some(run) = self.active.get_mut(&ticket.workflow)
+            && run.run == ticket.run
+            && let Phase::Fixing { round, .. } = run.state.phase
+            && !run.state.fix_sent
+        {
+            run.finish_step(
+                StepKind::Fix { round },
+                TurnEnd::NotDelivered(DeliveryFailure::Cancelled),
+                now,
+            );
+        }
+    }
+
     /// Cut a workflow's run short. Returns whether there was one.
     pub fn stop(&mut self, host: &mut dyn Host, workflow: Uuid, reason: InterruptReason) -> bool {
         if !self.active.contains_key(&workflow) {
@@ -1778,6 +1794,9 @@ impl Engine {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use tests::workflow_waiting_for_fix_verdict;
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -2143,6 +2162,35 @@ mod tests {
             }
         }
         panic!("the pane never settled");
+    }
+
+    /// Drive the real engine to a pending review verdict without running agents
+    /// or git. The app fixture delivers the verdict through its own host.
+    #[cfg(windows)]
+    pub(crate) fn workflow_waiting_for_fix_verdict(
+        store: WorkflowStore,
+        author: Uuid,
+    ) -> (Engine, Ticket, Delivery) {
+        let mut rig = Rig::new(1);
+        let review = pane(2);
+        rig.engine = Engine::new(store);
+        rig.workflow.max_fix_rounds = 1;
+        rig.host.spawns.extend([Ok(author), Ok(review)]);
+        rig.start();
+        rig.prepared();
+        rig.settle(author);
+        rig.changes_found();
+        rig.settle(review);
+        let ticket = rig.ticket();
+        assert!(matches!(rig.host.calls.last(), Some(Call::ReadVerdict(..))));
+        (
+            rig.engine,
+            ticket,
+            Delivery::Verdict {
+                verdict: Verdict::Changes,
+                report: CHANGES.into(),
+            },
+        )
     }
 
     /// One workflow on one project, an engine over a fresh store, and a fake host.
@@ -3179,6 +3227,60 @@ mod tests {
         assert_eq!(fix.end, Some(TurnEnd::NotDelivered(DeliveryFailure::Busy)));
         assert!(fix.finished_at.is_some());
         assert_eq!(record.fix_rounds, 1);
+    }
+
+    #[test]
+    fn a_cancelled_fix_is_recorded_once_whether_or_not_the_engine_already_quit() {
+        for quit in [true, false] {
+            let mut rig = Rig::new(1);
+            rig.workflow.max_fix_rounds = 1;
+            rig.reach_review();
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Changes, CHANGES);
+            let ticket = rig.ticket();
+            let cancelled_at = rig.now_secs();
+            rig.engine.note_cancelled_fix(ticket, cancelled_at);
+
+            let interrupted = quit.then(|| {
+                rig.engine
+                    .interrupt_all(&mut rig.host, InterruptReason::Quit);
+                rig.record()
+            });
+            rig.host.advance(1_000);
+            let cancelled = Delivery::FixSent(Err(DeliveryFailure::Cancelled));
+            rig.engine.deliver(&mut rig.host, ticket, cancelled.clone());
+            let record = rig.record();
+            if let Some(interrupted) = interrupted {
+                assert_eq!(record, interrupted);
+                assert_eq!(
+                    record.outcome,
+                    RunOutcome::Interrupted(InterruptReason::Quit)
+                );
+            } else {
+                assert_eq!(
+                    record.outcome,
+                    RunOutcome::NeedsAttention(Attention::FixNotSent)
+                );
+            }
+            let mut fixes = record
+                .steps
+                .iter()
+                .filter(|step| matches!(step.kind, StepKind::Fix { .. }));
+            let fix = fixes.next().expect("the cancelled fix was recorded");
+            assert!(
+                fixes.next().is_none(),
+                "the cancelled fix was recorded twice"
+            );
+            assert_eq!(fix.kind, StepKind::Fix { round: 1 });
+            assert_eq!(fix.finished_at, Some(cancelled_at));
+            assert_eq!(
+                fix.end,
+                Some(TurnEnd::NotDelivered(DeliveryFailure::Cancelled))
+            );
+
+            rig.engine.deliver(&mut rig.host, ticket, cancelled);
+            assert_eq!(rig.stored_of(rig.id()).history.as_slice(), [record]);
+        }
     }
 
     #[test]

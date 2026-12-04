@@ -17,6 +17,7 @@
 //! empty; none of it goes through the `muxel ctl` typing path.
 
 use super::control_api::{ControlTurn, SUBMIT_DELAY_MS};
+use super::pending_input::PendingKind;
 use super::*;
 use crate::editor::{DiskStamp, disk_stamp};
 use crate::workflow_command::{self, CommandJob, CommandResult};
@@ -830,6 +831,14 @@ impl Host for AppHost<'_, '_> {
                 return;
             }
         };
+        let Ok(pending) = self
+            .app
+            .pending_inputs
+            .begin(PendingKind::WorkflowFix(ticket), Some(pane))
+        else {
+            self.deliver_later(ticket, Delivery::FixSent(Err(DeliveryFailure::Cancelled)));
+            return;
+        };
         if session.try_paste(&text).is_err() {
             let failure = DeliveryFailure::WriteFailed;
             self.deliver_later(ticket, Delivery::FixSent(Err(failure)));
@@ -842,7 +851,11 @@ impl Host for AppHost<'_, '_> {
                     .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    let sent = app.submit_fix(pane, launch, cx);
+                    let sent = if pending.interrupted() {
+                        Err(DeliveryFailure::Cancelled)
+                    } else {
+                        app.submit_fix(pane, launch, cx)
+                    };
                     app.workflow_inbox.push(WorkflowResult::Delivery {
                         ticket,
                         delivery: Delivery::FixSent(sent),
