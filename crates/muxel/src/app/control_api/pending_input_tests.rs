@@ -160,7 +160,14 @@ fn ask(
     response
 }
 
-fn quit_during_delayed_send(workflow: bool, confirm: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    ConfirmQuit,
+    DismissQuit,
+    FailedRestart,
+}
+
+fn departure_during_delayed_send(workflow: bool, departure: Departure) {
     use crate::workflow_engine::{Delivery, Host as _, Ticket};
     use muxel_core::workflow::run::DeliveryFailure;
 
@@ -193,7 +200,23 @@ fn quit_during_delayed_send(workflow: bool, confirm: bool) {
         assert_ne!(typed, before, "the sender did not type its text");
         assert!(!session.has_submitted_turn());
 
-        cx.dispatch_action(window.into(), Quit);
+        if departure == Departure::FailedRestart {
+            window
+                .update(cx, |app, _, cx| {
+                    app.update_state = crate::app::UpdateState::Ready {
+                        plan: crate::update::RelaunchPlan::Executable(
+                            muxel_store::data_dir()
+                                .unwrap()
+                                .join("missing replacement.exe"),
+                        ),
+                        error: None,
+                    };
+                    app.apply_update_restart(cx);
+                })
+                .unwrap();
+        } else {
+            cx.dispatch_action(window.into(), Quit);
+        }
         let mut visual = VisualTestContext::from_window(window.into(), &*cx);
         visual.update(|window, cx| {
             let _ = window.draw(cx);
@@ -204,7 +227,33 @@ fn quit_during_delayed_send(workflow: bool, confirm: bool) {
             "Auto-continue: Input fixture"
         };
         let listed = visual.debug_bounds(label).is_some();
-        if confirm {
+        let confirm = departure != Departure::DismissQuit;
+        if departure == Departure::FailedRestart {
+            window
+                .update(cx, |app, _, cx| app.confirm_quit_dialog(cx))
+                .unwrap();
+            // Native writer acknowledgements may arrive after the GUI parks.
+            // Keep the virtual clock below the sender's Enter until the restart fails.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if window
+                    .read_with(cx, |app, _| {
+                        matches!(&app.update_state, crate::app::UpdateState::Ready {
+                    error: Some(message), ..
+                } if message.contains(label))
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the failed restart did not name {label}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else if confirm {
             cx.dispatch_action(window.into(), Quit);
             assert!(window.read_with(cx, |app, _| app.confirm_quit).unwrap());
         } else {
@@ -254,7 +303,7 @@ fn quit_during_delayed_send(workflow: bool, confirm: bool) {
 
 #[test]
 fn quit_lists_workflow_fix_and_withholds_enter_when_confirmed() {
-    quit_during_delayed_send(true, true);
+    departure_during_delayed_send(true, Departure::ConfirmQuit);
 }
 
 #[test]
@@ -319,17 +368,24 @@ fn confirmed_quit_persists_the_withheld_workflow_fix() {
 
 #[test]
 fn cancelling_quit_lets_the_workflow_fix_submit() {
-    quit_during_delayed_send(true, false);
+    departure_during_delayed_send(true, Departure::DismissQuit);
 }
 
 #[test]
 fn quit_lists_auto_continue_and_withholds_enter_when_confirmed() {
-    quit_during_delayed_send(false, true);
+    departure_during_delayed_send(false, Departure::ConfirmQuit);
 }
 
 #[test]
 fn cancelling_quit_lets_auto_continue_submit() {
-    quit_during_delayed_send(false, false);
+    departure_during_delayed_send(false, Departure::DismissQuit);
+}
+
+#[test]
+fn a_failed_restart_keeps_both_delayed_enters_cancelled() {
+    for workflow in [false, true] {
+        departure_during_delayed_send(workflow, Departure::FailedRestart);
+    }
 }
 
 #[test]

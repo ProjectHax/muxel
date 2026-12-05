@@ -2,8 +2,8 @@
 
 use super::*;
 
-fn countdown_label(deadline: Instant) -> SharedString {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+fn countdown_label(group: &CloseGroup) -> SharedString {
+    let remaining = group.countdown_remaining(Instant::now());
     let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
     tf("Undo {seconds}", &[("seconds", &seconds.to_string())]).into()
 }
@@ -99,7 +99,7 @@ impl MuxelApp {
         } else if latest.checking || latest.syncing() || multiple {
             t("Undo")
         } else {
-            countdown_label(latest.deadline)
+            countdown_label(latest)
         };
         (label, button)
     }
@@ -259,7 +259,7 @@ impl MuxelApp {
                 } else if group.checking || group.syncing() {
                     t("Checking before close…")
                 } else {
-                    countdown_label(group.deadline)
+                    countdown_label(group)
                 };
                 div()
                     .flex()

@@ -20,6 +20,14 @@ impl MuxelApp {
     }
 
     pub(super) fn quit_pending_input_rows(&self, cx: &App) -> Vec<String> {
+        self.pending_input_rows(cx, true)
+    }
+
+    pub(super) fn pending_restart_cancel_rows(&self, cx: &App) -> Vec<String> {
+        self.pending_input_rows(cx, false)
+    }
+
+    fn pending_input_rows(&self, cx: &App, for_confirmation: bool) -> Vec<String> {
         let mut rows: Vec<_> = self
             .pending_inputs
             .pending()
@@ -42,18 +50,18 @@ impl MuxelApp {
             if session.pending_startup_input() {
                 terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
             }
-            for _ in 0..session.untracked_tmux_input_count() {
-                terminal_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(iid)));
+            if for_confirmation {
+                for _ in 0..session.untracked_tmux_input_count() {
+                    terminal_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(iid)));
+                }
             }
         }
-        for (&iid, ticket) in &self.terminal_launching {
-            if ticket.pending_startup.unwrap_or_else(|| {
-                ticket
-                    .startup
-                    .as_ref()
-                    .is_some_and(|owner| owner.is_pending())
-            }) {
-                terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
+        // For an abandoned Restart, these rows come from the actual interruption.
+        if for_confirmation {
+            for (&iid, ticket) in &self.terminal_launching {
+                if ticket.has_pending_startup() {
+                    terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
+                }
             }
         }
         terminal_rows.sort_unstable();
@@ -73,7 +81,7 @@ impl MuxelApp {
         }
     }
 
-    pub(super) fn interrupt_pending_input(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn interrupt_pending_input(&mut self, cx: &mut Context<Self>) -> Vec<String> {
         let interrupted = self.pending_inputs.depart();
         if let Some(engine) = &mut self.workflow_engine {
             let now = super::unix_now();
@@ -83,8 +91,20 @@ impl MuxelApp {
                 }
             }
         }
-        for (_, session) in self.live_sessions(cx) {
-            session.interrupt_pending_input();
+        let mut cancelled = Vec::new();
+        for (&iid, ticket) in &mut self.terminal_launching {
+            if ticket.interrupt_startup() {
+                cancelled.push(iid);
+            }
+        }
+        let mut cancelled_rows: Vec<_> = cancelled
+            .into_iter()
+            .map(|iid| self.pending_input_row(&t("Startup prompt"), Some(iid)))
+            .collect();
+        for (pane, session) in self.live_sessions(cx) {
+            for _ in 0..session.interrupt_pending_input() {
+                cancelled_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(pane)));
+            }
         }
         if let Some((recording, _pending)) = self.stt_recording.take() {
             cx.background_executor()
@@ -95,5 +115,7 @@ impl MuxelApp {
         }
         self.stt_state = super::SttState::Idle;
         self.stt_hold = false;
+        cancelled_rows.sort_unstable();
+        cancelled_rows
     }
 }

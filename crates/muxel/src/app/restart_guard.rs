@@ -105,6 +105,10 @@ impl PendingRestarts {
         self.pending.contains_key(&iid)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub fn lease(&self, iid: Uuid) -> Option<RestartLease> {
         self.pending.get(&iid).map(|restart| restart.lease.clone())
     }

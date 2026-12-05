@@ -1239,7 +1239,9 @@ impl MuxelApp {
             "muxel-cloud-export-{}.json",
             chrono::Local::now().format("%Y-%m-%d")
         );
-        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        let Some(rx) = self.file_dialog(|| cx.prompt_for_new_path(&dir, Some(&name))) else {
+            return;
+        };
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;

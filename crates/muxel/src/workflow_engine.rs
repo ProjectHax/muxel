@@ -421,8 +421,6 @@ impl ActiveRun {
         }
     }
 
-    // For tests: nothing else asks.
-    #[cfg(test)]
     pub fn run_id(&self) -> Uuid {
         self.run
     }
@@ -470,8 +468,6 @@ impl ActiveRun {
     }
 
     /// The workflow as it was when the run started.
-    // For tests: nothing else asks.
-    #[cfg(test)]
     pub fn workflow(&self) -> &Workflow {
         &self.workflow
     }

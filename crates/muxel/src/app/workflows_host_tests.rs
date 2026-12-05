@@ -130,6 +130,217 @@ fn queued(app: &MuxelApp) -> Vec<RunRequest> {
         .collect()
 }
 
+mod restart_workflows {
+    use super::*;
+    use crate::app::UpdateState;
+    use crate::app::workflows_host::WorkflowResult;
+    use crate::update::RelaunchPlan;
+    use crate::workflow_engine::{Delivery, RunWorkspace, Ticket};
+    use muxel_core::workflow::Isolation;
+    use muxel_core::workflow::run::{InterruptReason, RunOutcome};
+
+    fn workflow(app: &mut MuxelApp) -> Workflow {
+        let mut workflow = set_up(app, CreationPolicy::Allow);
+        workflow.isolation = Isolation::InPlace;
+        let dir = &app
+            .workspace
+            .project(workflow.project_id)
+            .unwrap()
+            .root_path;
+        app.presets[0].program = Some(dir.join("claude").to_string_lossy().into_owned());
+        app.workflows = vec![workflow.clone()];
+        workflow
+    }
+
+    // Deliver the result at a precise point between GUI actions, as the
+    // background git worker does. Only the observer can apply it.
+    fn ready(app: &mut MuxelApp, workflow: &Workflow) {
+        let run = app
+            .workflow_engine
+            .as_ref()
+            .unwrap()
+            .active(workflow.id)
+            .unwrap()
+            .run_id();
+        let dir = app
+            .workspace
+            .project(workflow.project_id)
+            .unwrap()
+            .root_path
+            .clone();
+        app.workflow_inbox.push(WorkflowResult::Delivery {
+            ticket: Ticket {
+                workflow: workflow.id,
+                run,
+            },
+            delivery: Delivery::Prepared(Ok(RunWorkspace {
+                dir,
+                base_sha: "1234567".into(),
+                worktree: None,
+            })),
+        });
+    }
+
+    #[test]
+    fn restart_names_the_running_workflow_before_it_has_a_pane() {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let mut workflow = workflow(app);
+                workflow.commands.push(editor_tests::command(
+                    "Check",
+                    "echo ready",
+                    muxel_core::workflow::CommandSlot::Author,
+                ));
+                app.workflows = vec![workflow.clone()];
+                assert!(app.restart_question_rows(cx).is_empty());
+                app.run_workflow_now(workflow.id, window, cx);
+                ready(app, &workflow);
+                app.observe_workflows(window, cx);
+                assert_eq!(
+                    app.workflow_engine
+                        .as_ref()
+                        .unwrap()
+                        .active(workflow.id)
+                        .unwrap()
+                        .phase(),
+                    muxel_core::workflow::run::Phase::Command(0)
+                );
+                assert!(app.workspace.instances.is_empty());
+                assert_eq!(
+                    app.restart_question_rows(cx),
+                    ["Running workflow: Nightly test fixer"]
+                );
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn restart_of_a_quiet_workspace_holds_manual_and_queued_workflow_starts() {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let workflow = workflow(app);
+                ask(app, run(&workflow.name), cx).unwrap();
+                assert_eq!(queued(app).len(), 1);
+                app.update_state = UpdateState::Ready {
+                    plan: RelaunchPlan::Executable(
+                        muxel_store::data_dir().unwrap().join("missing replacement"),
+                    ),
+                    error: None,
+                };
+                app.apply_update_restart(cx);
+                assert!(app.restart_preparing);
+                assert!(!app.show_quit_confirm);
+                app.run_workflow_now(workflow.id, window, cx);
+                app.tick_workflows(window, cx);
+                app.observe_workflows(window, cx);
+                assert!(
+                    !app.workflow_engine
+                        .as_ref()
+                        .unwrap()
+                        .is_running(workflow.id)
+                );
+                assert_eq!(queued(app).len(), 1);
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn restart_holds_the_next_step_until_a_failed_relaunch_resumes_the_run() {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let workflow = workflow(app);
+                app.run_workflow_now(workflow.id, window, cx);
+                app.update_state = UpdateState::Ready {
+                    plan: RelaunchPlan::Executable(
+                        muxel_store::data_dir().unwrap().join("missing replacement"),
+                    ),
+                    error: None,
+                };
+                app.begin_pending_restart(cx);
+                ready(app, &workflow);
+                app.observe_workflows(window, cx);
+                assert!(
+                    app.workspace.instances.is_empty(),
+                    "preparation placed a pane during Restart"
+                );
+                assert!(app.control_turns.is_empty());
+                assert_eq!(app.workflow_inbox.len(), 1);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            main.update(cx, |app, window, cx| {
+                assert!(
+                    matches!(&app.update_state, UpdateState::Ready { error: Some(message), .. }
+                    if message.contains("Deferred workflow step: Nightly test fixer"))
+                );
+                app.observe_workflows(window, cx);
+                assert_eq!(app.workspace.instances.len(), 1, "the held step resumed");
+                assert_eq!(app.control_turns.len(), 1);
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn quit_and_successful_restart_save_no_pane_for_a_deferred_workflow_step() {
+        for restart in [false, true] {
+            with_app(|cx, main| {
+                let workflow = main
+                    .update(cx, |app, window, cx| {
+                        let workflow = workflow(app);
+                        app.run_workflow_now(workflow.id, window, cx);
+                        if restart {
+                            #[cfg(windows)]
+                            let program =
+                                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                                    .join("System32/where.exe");
+                            #[cfg(not(windows))]
+                            let program = std::path::PathBuf::from("/usr/bin/true");
+                            app.update_state = UpdateState::Ready {
+                                plan: RelaunchPlan::Executable(program),
+                                error: None,
+                            };
+                            app.apply_update_restart(cx);
+                            app.confirm_quit_dialog(cx);
+                            ready(app, &workflow);
+                            app.observe_workflows(window, cx);
+                        } else {
+                            ready(app, &workflow);
+                            app.open_quit_dialog(cx);
+                            assert!(app.quit_pending_input_rows(cx).is_empty());
+                            app.confirm_quit_dialog(cx);
+                        }
+                        workflow
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                main.read_with(cx, |app, _| {
+                    assert!(app.confirm_quit);
+                    assert_eq!(app.restart_committed, restart);
+                    let file = app
+                        .workflow_engine
+                        .as_ref()
+                        .unwrap()
+                        .store()
+                        .load_runs(workflow.id);
+                    assert_eq!(
+                        file.last_run().unwrap().outcome,
+                        RunOutcome::Interrupted(InterruptReason::Quit)
+                    );
+                    let path =
+                        muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+                    let saved = muxel_store::load_workspace_from(&path).unwrap();
+                    assert!(saved.instances.is_empty());
+                    assert!(saved.project(workflow.project_id).unwrap().layout.is_none());
+                })
+                .unwrap();
+            });
+        }
+    }
+}
+
 fn save_runs(app: &MuxelApp, file: &WorkflowRunFile) {
     let engine = app.workflow_engine.as_ref().expect("an engine");
     engine.store().save_runs(file).unwrap();

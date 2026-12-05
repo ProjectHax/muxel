@@ -15,6 +15,7 @@ use crate::split::{h_resizable, resizable_panel, v_resizable};
 use crate::theme;
 use crate::ui_profile;
 use anyhow::Context as _;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState, Position};
@@ -117,6 +118,13 @@ mod remote_reconnect_tests;
 #[cfg(all(test, windows))]
 mod restart_completion_tests;
 mod restart_guard;
+mod restart_pending;
+#[cfg(all(test, windows))]
+mod restart_refused_launch_tests;
+use restart_pending::RestartPhase;
+#[cfg(all(test, windows))]
+mod restart_pending_tests;
+mod restart_question;
 #[cfg(all(test, windows))]
 mod rich_copy_tests;
 mod session_discovery;
@@ -714,6 +722,42 @@ struct LaunchTicket {
     startup: Option<muxel_core::control::StartupTurnOwner>,
     /// Resolved in command preparation, before the PTY worker starts.
     pending_startup: Option<bool>,
+    /// A restart can time out before this generation installs its terminal.
+    /// Keep its startup typing cancelled even after other input resumes.
+    suppress_startup: bool,
+}
+
+impl LaunchTicket {
+    fn startup_argument_dispatched(&self) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(|owner| owner.argument_dispatched())
+    }
+
+    fn has_pending_startup(&self) -> bool {
+        if self.suppress_startup || self.pending_startup == Some(false) {
+            return false;
+        }
+        self.startup
+            .as_ref()
+            .map_or(self.pending_startup == Some(true), |owner| {
+                owner.is_pending() && !owner.argument_dispatched()
+            })
+    }
+
+    fn interrupt_startup(&mut self) -> bool {
+        let pending = self.has_pending_startup();
+        self.suppress_startup = true;
+        // A reservation still building its command applies suppression there,
+        // so it can distinguish a cancelled argv launch from an ordinary pane.
+        if pending
+            && self.pending_startup.is_some()
+            && let Some(owner) = &self.startup
+        {
+            return owner.cancel_for_departure();
+        }
+        pending
+    }
 }
 
 /// Whether a running launch still holds restore admission at `now`.
@@ -6280,7 +6324,7 @@ enum UpdateState {
         plan: crate::update::RelaunchPlan,
         error: Option<String>,
     },
-    Restarting,
+    Restarting(RestartPhase),
     /// The last check or download failed.
     Error(String),
 }
@@ -7045,6 +7089,7 @@ pub struct MuxelApp {
     /// the gap where the pane has no view yet and another ensure pass could
     /// start the same agent twice.
     terminal_launching: HashMap<Uuid, LaunchTicket>,
+    restart_refused_launches: HashMap<Uuid, muxel_core::TerminalLaunchReason>,
     next_terminal_launch_token: u64,
     /// A restart owns its pane across remote discovery and teardown. Repeated
     /// clicks cannot launch another lookup against a different namesake.
@@ -7224,6 +7269,11 @@ pub struct MuxelApp {
     /// Whether the "Quit?" confirmation modal is shown (close was intercepted).
     show_quit_confirm: bool,
     pending_inputs: pending_input::PendingInputs,
+    restart_question: Option<Vec<String>>,
+    restart_preparing: bool,
+    restart_committed: bool,
+    restart_writers: restart_pending::RestartWriters,
+    open_file_dialogs: std::rc::Rc<std::cell::Cell<usize>>,
     /// Quit dialog: also kill muxel's LOCAL tmux sessions (off by default;
     /// reset each time the dialog opens).
     quit_kill_tmux_local: bool,
@@ -9701,6 +9751,11 @@ impl MuxelApp {
             pending_browser_redock: Vec::new(),
             show_quit_confirm: false,
             pending_inputs: Default::default(),
+            restart_question: None,
+            restart_preparing: false,
+            restart_committed: false,
+            restart_writers: Default::default(),
+            open_file_dialogs: Default::default(),
             quit_kill_tmux_local: false,
             quit_kill_tmux_remote: false,
             show_keys: false,
@@ -9792,6 +9847,7 @@ impl MuxelApp {
             last_tray_model: muxel_tray::TrayModel::default(),
             terminal_launches: HashMap::new(),
             terminal_launching: HashMap::new(),
+            restart_refused_launches: HashMap::new(),
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
             failed_launches: HashMap::new(),
@@ -9851,8 +9907,10 @@ impl MuxelApp {
         cx.on_app_quit(|this, cx| {
             this.interrupt_pending_input(cx);
             let replies = this.pending_inputs.take_reply_writes();
-            this.finalize_all_closes(cx);
-            this.persist();
+            if !this.restart_committed {
+                this.finalize_all_closes(cx);
+                this.persist();
+            }
             this.close_departure = None;
             this.close_departure_task = None;
             let kills = std::mem::take(&mut this.close_tmux_kills);
@@ -9885,6 +9943,9 @@ impl MuxelApp {
             cx.defer(move |cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
+                        if this.restart_committed {
+                            return;
+                        }
                         this.handle_secondary_closed(window_id, cx);
                         this.close_popout(window_id, cx);
                         // The generational ID cannot match a replacement window.
@@ -9918,20 +9979,7 @@ impl MuxelApp {
             weak.upgrade()
                 .map(|app| {
                     app.update(cx, |this, cx| {
-                        if this.confirm_quit {
-                            this.quit_after_closes(cx);
-                            return false;
-                        }
-                        // Minimize-to-tray: iconify and keep running (the tray is
-                        // the way back) instead of prompting to quit.
-                        if this.minimize_to_tray_active() {
-                            window.minimize_window();
-                            return false;
-                        }
-                        this.quit_kill_tmux_local = false;
-                        this.quit_kill_tmux_remote = false;
-                        this.show_quit_confirm = true;
-                        cx.notify();
+                        this.request_window_close(window, cx);
                         false
                     })
                 })
@@ -11168,7 +11216,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_restarts.contains(instance_id) {
+        if self.defer_launch_during_restart(instance_id, reason)
+            || self.terminal_restarts.contains(instance_id)
+        {
             return;
         }
         if reason != muxel_core::TerminalLaunchReason::NewPane {
@@ -11296,6 +11346,77 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        if self.defer_launch_during_restart(instance_id, reason) {
+            return None;
+        }
+        self.reserve_admitted_spawn(instance_id, reason, window, cx)
+    }
+
+    fn defer_launch_during_restart(
+        &mut self,
+        iid: Uuid,
+        reason: muxel_core::TerminalLaunchReason,
+    ) -> bool {
+        if !self.restart_in_progress() {
+            return false;
+        }
+        if self.restart_preparing
+            && !self.confirm_quit
+            && self.launch_permitted(iid, reason)
+            && !self.terminal_launching.contains_key(&iid)
+            && !self.terminal_restarts.contains(iid)
+            && self.terminal_view(iid).is_none()
+        {
+            // Preserve the first admission reason. A later restore attempt
+            // must not replace an explicitly requested launch.
+            self.restart_refused_launches.entry(iid).or_insert(reason);
+        }
+        true
+    }
+
+    pub(super) fn retry_restart_launches(&mut self, cx: &mut Context<Self>) {
+        use muxel_core::TerminalLaunchReason::{ProjectSelection, Restore};
+        let launches = std::mem::take(&mut self.restart_refused_launches);
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let mut restore_projects = HashSet::new();
+            for (iid, reason) in launches {
+                let Some(pid) = this
+                    .read_with(cx, |app, _| {
+                        let instance = app.workspace.instance(iid)?;
+                        (app.terminal_view(iid).is_none()
+                            && app.launch_permitted(iid, reason)
+                            && !app.confirm_quit)
+                            .then_some(instance.project_id)
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+                if matches!(reason, Restore | ProjectSelection) {
+                    restore_projects.insert(pid);
+                    continue;
+                }
+                Self::in_project_or_main(&this, Some(pid), cx, |app, window, cx| {
+                    app.spawn_terminal_deferred(iid, reason, window, cx);
+                });
+            }
+            for pid in restore_projects {
+                Self::reactivate_project(&this, pid, cx);
+            }
+        });
+    }
+
+    /// A pane restart that already owns its SSH teardown continues into its
+    /// launch while an application restart is waiting for it.
+    fn reserve_admitted_spawn(
+        &mut self,
+        instance_id: Uuid,
+        reason: muxel_core::TerminalLaunchReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let _phase = ui_profile::phase("activation", "reserve-terminal", Some(instance_id));
         // A queued restart owns this pane's launch and startup lease until its
         // confirmed teardown completes. Merely requesting a launch cannot cancel it.
@@ -11343,6 +11464,7 @@ impl MuxelApp {
                 since: Instant::now(),
                 startup,
                 pending_startup: None,
+                suppress_startup: self.restart_preparing,
             },
         );
         self.reset_terminal_runtime(instance_id);
@@ -11450,6 +11572,7 @@ impl MuxelApp {
                         since: Instant::now(),
                         startup: None,
                         pending_startup: None,
+                        suppress_startup: self.restart_preparing,
                     },
                 );
                 token
@@ -11605,7 +11728,16 @@ impl MuxelApp {
             }
         };
         let ticket = self.terminal_launching.get_mut(&instance_id)?;
-        ticket.pending_startup = Some(spec.startup_input.is_some() || spec.auto_mode_presses > 0);
+        ticket.pending_startup = Some(
+            spec.startup_input.is_some()
+                || spec.startup_argument.is_some()
+                || spec.auto_mode_presses > 0,
+        );
+        if ticket.suppress_startup
+            && let Some(owner) = &spec.startup_turn
+        {
+            owner.cancel_for_departure();
+        }
         let started = ticket.since;
         let program = spec.program.clone();
         let cwd = spec.cwd.clone().unwrap_or_default();
@@ -11642,7 +11774,36 @@ impl MuxelApp {
             release_launch_token(&mut self.terminal_launching, instance_id, token);
             return;
         }
-        self.terminal_launching.remove(&instance_id);
+        let ticket = self
+            .terminal_launching
+            .remove(&instance_id)
+            .expect("current launch still holds its ticket");
+        if ticket.suppress_startup
+            && let Ok(launch) = &result
+        {
+            launch.suppress_startup();
+        }
+        if result
+            .as_ref()
+            .is_err_and(TerminalLaunch::is_startup_cancelled)
+        {
+            self.settle_loop_launch(instance_id, token, false, cx);
+            // The cancelled task must not replay. Its pane can still open if
+            // Restart fails, including when this worker lands after a timeout.
+            if ticket.suppress_startup
+                && !self.confirm_quit
+                && (self.restart_preparing || !self.pending_inputs.departing())
+            {
+                self.restart_refused_launches
+                    .entry(instance_id)
+                    .or_insert(ticket.reason);
+                if !self.restart_preparing {
+                    self.retry_restart_launches(cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         // A launch that failed to start its program still installs a fallback
         // view showing the error; an Err installs nothing.
         let launched = result.is_ok();
@@ -11834,6 +11995,10 @@ impl MuxelApp {
             view.set_cursor_shape(cursor_shape);
             view
         });
+        if self.restart_preparing {
+            self.restart_writers
+                .hold(instance_id, view.read(cx).session().clone());
+        }
         let has_durable_activity = self
             .workspace
             .instance(instance_id)
@@ -13583,6 +13748,13 @@ impl MuxelApp {
     /// Persist and report whether the write completed. Workspace switching uses
     /// this to preserve an unsaved auto-title or finalized hold on a failed flush.
     fn try_persist(&mut self) -> bool {
+        if self.restart_committed {
+            return true;
+        }
+        self.save_workspace_now()
+    }
+
+    fn save_workspace_now(&mut self) -> bool {
         let Some(id) = self.current_workspace else {
             return true; // no workspace chosen yet (selector still open)
         };
@@ -13613,6 +13785,9 @@ impl MuxelApp {
     /// Tear down the current workspace's terminals and load another workspace's
     /// workspace. Used at launch (from the selector) and to switch workspaces.
     fn enter_workspace(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_in_progress() {
+            return;
+        }
         let _phase = ui_profile::phase("workspace", "enter", None);
         // Re-entering the current workspace is a no-op except for closing the
         // selector — don't tear it down and re-lock (we already hold the lock).
@@ -14251,12 +14426,16 @@ impl MuxelApp {
 
     /// Open a native folder picker, then create a project rooted at the choice.
     fn new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(t("Open")),
-        });
+        let Some(receiver) = self.file_dialog(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(t("Open")),
+            })
+        }) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = receiver.await
                 && let Some(dir) = paths.pop()
@@ -15237,7 +15416,7 @@ impl MuxelApp {
             UpdateState::Available(_)
                 | UpdateState::Downloading
                 | UpdateState::Ready { .. }
-                | UpdateState::Restarting
+                | UpdateState::Restarting(_)
         )
     }
 
@@ -15249,7 +15428,7 @@ impl MuxelApp {
             UpdateState::Checking
                 | UpdateState::Downloading
                 | UpdateState::Ready { .. }
-                | UpdateState::Restarting
+                | UpdateState::Restarting(_)
         ) {
             return;
         }
@@ -15338,41 +15517,26 @@ impl MuxelApp {
         .detach();
     }
 
-    /// Finish the update through Quit once the replacement has started.
+    /// The click confirms a quiet restart. Otherwise ask about the work it
+    /// would interrupt before changing any input or starting the update.
     fn apply_update_restart(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Ready { plan, .. } = &self.update_state else {
+        if !matches!(self.update_state, UpdateState::Ready { .. }) || self.confirm_quit {
             return;
-        };
-        let plan = plan.clone();
-        let args = crate::restart_handoff::args_for(
-            self.current_workspace,
-            std::env::var_os(muxel_store::USER_DATA_DIR_ENV),
-        );
-        self.update_state = UpdateState::Restarting;
-        cx.notify();
-        let launch = cx.background_executor().spawn(async move {
-            let result = plan.relaunch(&args);
-            (plan, result)
-        });
-        cx.spawn(async move |this, cx| {
-            let (plan, result) = launch.await;
-            let _ = this.update(cx, |app, cx| match result {
-                Ok(()) => {
-                    app.confirm_quit = true;
-                    app.quit_after_closes(cx);
-                }
-                Err(error) => {
-                    log::warn!("restart failed: {error:#}");
-                    app.update_state = UpdateState::Ready {
-                        plan,
-                        error: Some(format!("{error:#}")),
-                    };
-                    app.show_update_modal = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        }
+        // A quiet confirmation and its input cancellation must see the same
+        // launch admissions. Workers do not hold this lock during native spawn.
+        let _dispatch = muxel_core::control::StartupTurnOwner::hold_argument_dispatch();
+        let rows = self.restart_question_rows(cx);
+        if (rows.is_empty() && !self.startup_argument_dispatching())
+            || self.open_file_dialogs.get() > 0
+        {
+            self.begin_pending_restart(cx);
+        } else {
+            self.show_update_modal = false;
+            self.restart_question = Some(rows);
+            self.show_quit_confirm = true;
+            cx.notify();
+        }
     }
 
     pub(crate) fn report_restart_wait_timeout(&mut self, id: Uuid) {
@@ -17150,7 +17314,7 @@ impl MuxelApp {
     /// resume a stalled-but-unfinished agent, or stand down when it's clearly
     /// getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
-        if self.auto.is_empty() || self.pending_inputs.departing() {
+        if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
         }
         // Snapshot (activity, screen) for the armed panes first, so the mutable
@@ -17325,6 +17489,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.restart_in_progress() {
+            return;
+        }
         let Some(lp) = self.loops.get(idx).cloned() else {
             return;
         };
@@ -20009,7 +20176,10 @@ impl MuxelApp {
             .path()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let rx = cx.prompt_for_new_path(&dir, suggested.as_deref());
+        let Some(rx) = self.file_dialog(|| cx.prompt_for_new_path(&dir, suggested.as_deref()))
+        else {
+            return;
+        };
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;
@@ -24773,7 +24943,7 @@ impl MuxelApp {
             if self.confirm_in(window) {
                 self.cancel_confirm(cx);
             } else {
-                self.show_quit_confirm = false;
+                self.cancel_quit_dialog();
                 cx.notify();
             }
             return true;
@@ -25103,6 +25273,9 @@ impl MuxelApp {
     /// a resume-capable agent comes back on its saved conversation (e.g. to pick
     /// up an updated harness binary). Other programs (shells, …) start over.
     fn restart_agent(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_in_progress() {
+            return;
+        }
         if self.is_closing(iid) {
             return;
         }
@@ -25400,7 +25573,14 @@ impl MuxelApp {
             if let Some(view) = this.terminals.remove(&iid) {
                 view.read(cx).session().kill();
             }
-            this.spawn_terminal(iid, window, cx);
+            if this.restart_preparing {
+                let reason = muxel_core::TerminalLaunchReason::Recovery;
+                if let Some(token) = this.reserve_admitted_spawn(iid, reason, window, cx) {
+                    this.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
+                }
+            } else {
+                this.spawn_terminal(iid, window, cx);
+            }
             if this.active_instance == Some(iid) {
                 this.focus_instance(iid, window, cx);
             }
@@ -27079,10 +27259,13 @@ impl MuxelApp {
                 }
             }
             muxel_tray::TrayAction::Quit => {
-                if self.confirm_quit {
+                if self.confirm_quit || self.restart_in_progress() {
                     return;
                 }
-                if self.show_quit_confirm {
+                if self.restart_question.is_some() {
+                    self.open_quit_dialog(cx);
+                    window.activate_window();
+                } else if self.show_quit_confirm {
                     window.activate_window();
                 } else if self.quit_pending_input_rows(cx).is_empty() {
                     self.confirm_quit = true;
@@ -29441,10 +29624,7 @@ impl MuxelApp {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(Button::new("terms-quit").ghost().label(t("Quit")).on_click(
-                        cx.listener(|this, _e, _w, cx| {
-                            this.confirm_quit = true;
-                            this.quit_after_closes(cx);
-                        }),
+                        cx.listener(|this, _e, _w, cx| this.request_quit(cx)),
                     ))
                     .child(
                         Button::new("terms-accept")
@@ -29644,10 +29824,7 @@ impl MuxelApp {
                             Button::new("quit-selector")
                                 .ghost()
                                 .label(t("Quit"))
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.confirm_quit = true;
-                                    this.quit_after_closes(cx);
-                                })),
+                                .on_click(cx.listener(|this, _e, _w, cx| this.request_quit(cx))),
                         )
                         .child(
                             Button::new("new-window-selector")
@@ -32130,11 +32307,8 @@ impl MuxelApp {
     /// use it where that's right. A popped-out project window wants
     /// [`Self::render_secondary_titlebar`] instead.
     fn render_minimal_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Self::minimal_titlebar().on_close_window(cx.listener(|this, _ev, _window, cx| {
-            // Nothing is running yet — quit directly (no confirm needed).
-            this.confirm_quit = true;
-            this.quit_after_closes(cx);
-        }))
+        Self::minimal_titlebar()
+            .on_close_window(cx.listener(|this, _ev, _window, cx| this.request_quit(cx)))
     }
 
     /// The title bar for a popped-out project window: a sidebar toggle plus the app
@@ -32199,12 +32373,7 @@ impl MuxelApp {
         // or, with minimize-to-tray on, iconifies to the tray instead.
         TitleBar::new()
             .on_close_window(cx.listener(|this, _ev, window, cx| {
-                if this.minimize_to_tray_active() {
-                    window.minimize_window();
-                } else {
-                    this.show_quit_confirm = true;
-                    cx.notify();
-                }
+                this.request_window_close(window, cx);
             }))
             .child(
                 div()
@@ -32430,6 +32599,9 @@ impl MuxelApp {
     /// Save the current main-window geometry (called debounced from the
     /// window-bounds observer).
     fn save_window_geom(&self, window: &Window) {
+        if self.restart_committed {
+            return;
+        }
         let (bounds, maximized) = match window.inner_window_bounds() {
             WindowBounds::Windowed(b) => (b, false),
             WindowBounds::Maximized(b) => (b, true),
@@ -33416,12 +33588,16 @@ impl MuxelApp {
 
     /// Pick an SSH identity file via the OS file dialog, into the host editor.
     fn browse_identity_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(t("Choose key")),
-        });
+        let Some(receiver) = self.file_dialog(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(t("Choose key")),
+            })
+        }) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = receiver.await
                 && let Some(path) = paths.pop()
@@ -33572,12 +33748,16 @@ impl MuxelApp {
 
     /// Pick an SSH identity file via the OS file dialog, into the identity editor.
     fn browse_identity_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(t("Choose key")),
-        });
+        let Some(receiver) = self.file_dialog(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(t("Choose key")),
+            })
+        }) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = receiver.await
                 && let Some(path) = paths.pop()
@@ -33777,12 +33957,16 @@ impl MuxelApp {
         let Some(pid) = self.settings_ui.selected_project else {
             return;
         };
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(t("Open")),
-        });
+        let Some(receiver) = self.file_dialog(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(t("Open")),
+            })
+        }) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = receiver.await
                 && let Some(dir) = paths.pop()
@@ -35023,13 +35207,25 @@ impl MuxelApp {
     }
 
     fn render_quit_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let heading = t("Quit muxel?");
-        let description = t("Running terminals will be closed.");
+        let restart = self.restart_question.is_some();
+        let dispatching = restart && self.startup_argument_dispatching();
+        let heading = if restart {
+            t("Restart muxel?")
+        } else {
+            t("Quit muxel?")
+        };
+        let description = if dispatching {
+            restart_pending::RestartPhase::Launches.message()
+        } else if restart {
+            t("Restart may interrupt this work.")
+        } else {
+            t("Running terminals will be closed.")
+        };
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
-                    this.show_quit_confirm = false;
+                    this.cancel_quit_dialog();
                     cx.notify();
                 }),
             )
@@ -35060,52 +35256,65 @@ impl MuxelApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(description),
                     )
-                    .children(self.render_quit_pending_input(cx))
+                    .children(self.render_exit_rows(cx))
                     // tmux-backed panes survive a quit by design; offer cleanup
                     // per scope (local vs remote sessions).
-                    .children({
-                        let sessions = self.tmux_sessions();
-                        let has_local = sessions.iter().any(|(_, _, remote)| !remote);
-                        let has_remote = sessions.iter().any(|(_, _, remote)| *remote);
-                        [
-                            has_local.then(|| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new("quit-kill-tmux-local")
-                                            .checked(self.quit_kill_tmux_local)
-                                            .on_click(cx.listener(|this, c: &bool, _w, cx| {
-                                                this.quit_kill_tmux_local = *c;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div().text_sm().child(t("Also kill local tmux sessions")),
-                                    )
-                            }),
-                            has_remote.then(|| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new("quit-kill-tmux-remote")
-                                            .checked(self.quit_kill_tmux_remote)
-                                            .on_click(cx.listener(|this, c: &bool, _w, cx| {
-                                                this.quit_kill_tmux_remote = *c;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div().text_sm().child(t("Also kill remote tmux sessions")),
-                                    )
-                            }),
-                        ]
-                        .into_iter()
-                        .flatten()
-                    })
+                    .children(
+                        (!restart)
+                            .then(|| {
+                                let sessions = self.tmux_sessions();
+                                let has_local = sessions.iter().any(|(_, _, remote)| !remote);
+                                let has_remote = sessions.iter().any(|(_, _, remote)| *remote);
+                                [
+                                    has_local.then(|| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("quit-kill-tmux-local")
+                                                    .checked(self.quit_kill_tmux_local)
+                                                    .on_click(cx.listener(
+                                                        |this, c: &bool, _w, cx| {
+                                                            this.quit_kill_tmux_local = *c;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .child(t("Also kill local tmux sessions")),
+                                            )
+                                    }),
+                                    has_remote.then(|| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("quit-kill-tmux-remote")
+                                                    .checked(self.quit_kill_tmux_remote)
+                                                    .on_click(cx.listener(
+                                                        |this, c: &bool, _w, cx| {
+                                                            this.quit_kill_tmux_remote = *c;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .child(t("Also kill remote tmux sessions")),
+                                            )
+                                    }),
+                                ]
+                                .into_iter()
+                                .flatten()
+                            })
+                            .into_iter()
+                            .flatten(),
+                    )
                     .child(
                         div()
                             .flex()
@@ -35117,25 +35326,48 @@ impl MuxelApp {
                                     .ghost()
                                     .label(t("Cancel"))
                                     .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.show_quit_confirm = false;
+                                        this.cancel_quit_dialog();
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                Button::new("quit-confirm")
-                                    .danger()
-                                    .label(t("Quit"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.confirm_quit_dialog(cx);
-                                    })),
+                                div()
+                                    .when(restart, |button| {
+                                        button.debug_selector(|| "restart-confirm".into())
+                                    })
+                                    .child(
+                                        Button::new("quit-confirm")
+                                            .danger()
+                                            .disabled(dispatching)
+                                            .label(if restart { t("Restart") } else { t("Quit") })
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.confirm_quit_dialog(cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
             .into_any_element()
     }
 
+    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_in_progress() {
+            return;
+        }
+        if self.confirm_quit {
+            self.quit_after_closes(cx);
+        } else if self.minimize_to_tray_active() {
+            window.minimize_window();
+        } else {
+            self.open_quit_dialog(cx);
+        }
+    }
+
     fn request_quit(&mut self, cx: &mut Context<Self>) {
-        if self.show_quit_confirm {
+        if self.restart_in_progress() {
+            return;
+        }
+        if self.show_quit_confirm && self.restart_question.is_none() {
             self.confirm_quit_dialog(cx);
         } else if self.show_terms || self.show_workspace_selector {
             self.confirm_quit = true;
@@ -35143,7 +35375,7 @@ impl MuxelApp {
         } else {
             self.open_quit_dialog(cx);
             // The confirmation is drawn in the main window even when the user
-            // asks from the tray, menu bar, or a pop-out.
+            // asks from the menu bar or a pop-out.
             if let Some(main) = self.main_window {
                 let _ = main.update(cx, |_, window, _| window.activate_window());
             }
@@ -35151,6 +35383,7 @@ impl MuxelApp {
     }
 
     fn open_quit_dialog(&mut self, cx: &mut Context<Self>) {
+        self.restart_question = None;
         self.quit_kill_tmux_local = false;
         self.quit_kill_tmux_remote = false;
         self.show_quit_confirm = true;
@@ -35158,14 +35391,46 @@ impl MuxelApp {
     }
 
     fn confirm_quit_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.restart_in_progress() {
+            return;
+        }
+        let _dispatch = self
+            .restart_question
+            .is_some()
+            .then(muxel_core::control::StartupTurnOwner::hold_argument_dispatch);
+        if self.restart_question.is_some() && self.startup_argument_dispatching() {
+            cx.notify();
+            return;
+        }
+        if let Some(shown) = self.restart_question.take() {
+            let now = self.restart_question_rows(cx);
+            if !now.is_empty() && now != shown {
+                self.restart_question = Some(now);
+            } else {
+                self.show_quit_confirm = false;
+                self.begin_pending_restart(cx);
+            }
+            cx.notify();
+            return;
+        }
         self.interrupt_pending_input(cx);
         self.kill_checked_tmux_sessions();
         self.confirm_quit = true;
         self.quit_after_closes(cx);
     }
 
-    fn render_quit_pending_input(&self, cx: &App) -> Option<impl IntoElement> {
-        let rows = self.quit_pending_input_rows(cx);
+    fn cancel_quit_dialog(&mut self) {
+        self.show_quit_confirm = false;
+        if self.restart_question.take().is_some() {
+            self.show_update_modal = true;
+        }
+    }
+
+    fn render_exit_rows(&self, cx: &App) -> Option<impl IntoElement> {
+        let rows = self
+            .restart_question
+            .clone()
+            .unwrap_or_else(|| self.quit_pending_input_rows(cx));
         (!rows.is_empty()).then(|| {
             div()
                 .debug_selector(|| "quit-pending-input".to_string())
@@ -35173,7 +35438,9 @@ impl MuxelApp {
                 .flex_col()
                 .gap_1()
                 .text_sm()
-                .child(t("Quitting will interrupt this input."))
+                .when(self.restart_question.is_none(), |list| {
+                    list.child(t("Quitting will interrupt this input."))
+                })
                 .child(
                     div()
                         .id("quit-pending-input")
@@ -35662,14 +35929,16 @@ impl MuxelApp {
                         .child(t("Update installed. Restart muxel to finish.")),
                 );
                 if let Some(reason) = error {
-                    body = body.child(div().text_sm().child(tf(
-                        "The new version could not start. {reason}",
-                        &[("reason", reason)],
-                    )));
+                    body = body.child(div().text_sm().child(reason.clone()));
                 }
             }
-            UpdateState::Restarting => {
-                body = body.child(div().text_sm().child(t("Restarting…")));
+            UpdateState::Restarting(phase) => {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "restart-progress".into())
+                        .text_sm()
+                        .child(phase.message()),
+                );
             }
             UpdateState::Error(e) => {
                 body = body.child(
@@ -35681,15 +35950,23 @@ impl MuxelApp {
         }
 
         // Footer: Close + a state-specific primary action.
-        let mut footer = div().flex().gap_2().justify_end().pt_2().child(
-            Button::new("update-close")
-                .ghost()
-                .label(t("Close"))
-                .on_click(cx.listener(|this, _e, _w, cx| {
-                    this.show_update_modal = false;
-                    cx.notify();
-                })),
-        );
+        let mut footer =
+            div()
+                .flex()
+                .gap_2()
+                .justify_end()
+                .pt_2()
+                .when(!self.restart_in_progress(), |footer| {
+                    footer.child(
+                        Button::new("update-close")
+                            .ghost()
+                            .label(t("Close"))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.show_update_modal = false;
+                                cx.notify();
+                            })),
+                    )
+                });
         match &self.update_state {
             UpdateState::Available(_) if self_updatable => {
                 footer = footer.child(
@@ -35731,15 +36008,17 @@ impl MuxelApp {
                         .on_click(cx.listener(|this, _e, _w, cx| this.check_for_updates(cx))),
                 );
             }
-            UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting => {}
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting(_) => {}
         }
 
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
-                    this.show_update_modal = false;
-                    cx.notify();
+                    if !this.restart_in_progress() {
+                        this.show_update_modal = false;
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
@@ -36929,6 +37208,7 @@ mod restore_wave_policy_tests {
                         since,
                         startup: None,
                         pending_startup: None,
+                        suppress_startup: false,
                     },
                 )
             })
@@ -36948,6 +37228,7 @@ mod restore_wave_policy_tests {
                 since: Instant::now(),
                 startup: old.claim(),
                 pending_startup: None,
+                suppress_startup: false,
             },
         )]);
         let command = tickets[&iid].startup.clone();
@@ -36964,6 +37245,7 @@ mod restore_wave_policy_tests {
                 since: Instant::now(),
                 startup: current.claim(),
                 pending_startup: None,
+                suppress_startup: false,
             },
         );
         assert!(!release_launch_token(&mut tickets, iid, 1));
@@ -37302,6 +37584,7 @@ mod restore_wave_policy_tests {
                 since: deadline,
                 startup: None,
                 pending_startup: None,
+                suppress_startup: false,
             },
         );
         assert!(!launch_token_current(&launching, a, 7));

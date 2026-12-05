@@ -242,11 +242,9 @@ impl QueuedWriteProgress {
         }
     }
 
-    fn start(&self, departure: &AtomicU64, generation: u64) -> bool {
+    fn start(&self) -> bool {
         let mut progress = self.0.lock();
-        if !matches!(*progress, WriteProgress::Queued)
-            || departure.load(Ordering::Acquire) != generation
-        {
+        if !matches!(*progress, WriteProgress::Queued) {
             return false;
         }
         *progress = WriteProgress::Started;
@@ -327,9 +325,26 @@ struct Shared {
     gate: Arc<crate::session::InputGate>,
     pending: AtomicUsize,
     untracked: AtomicUsize,
+    dispatch: Mutex<Dispatch>,
+    completed: AtomicU64,
+}
+
+#[derive(Default)]
+struct Dispatch {
     /// The low bit holds admission closed. Jobs also carry the generation so
     /// reopening after an aborted departure cannot revive cancelled jobs.
-    departure: AtomicU64,
+    generation: u64,
+    /// Standalone writes that have not crossed the dispatch boundary.
+    queued_untracked: usize,
+    worker_end: Option<u64>,
+}
+
+struct WorkerEnd<'a>(&'a Shared);
+
+impl Drop for WorkerEnd<'_> {
+    fn drop(&mut self) {
+        self.0.dispatch.lock().worker_end = Some(self.0.completed.load(Ordering::Acquire));
+    }
 }
 
 /// The submitting terminal, admission time and whether this follows a prompt.
@@ -338,11 +353,33 @@ type Submission = (Weak<crate::TerminalSession>, SystemTime, bool);
 struct PendingWrite {
     shared: Arc<Shared>,
     untracked: bool,
+    queued: bool,
+    generation: u64,
+}
+
+impl PendingWrite {
+    fn start(&mut self, progress: &QueuedWriteProgress) -> bool {
+        let mut dispatch = self.shared.dispatch.lock();
+        self.queued = false;
+        if self.generation != dispatch.generation {
+            return false;
+        }
+        if self.untracked {
+            dispatch.queued_untracked -= 1;
+        }
+        progress.start()
+    }
 }
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
         if self.untracked {
+            if self.queued {
+                let mut dispatch = self.shared.dispatch.lock();
+                if self.generation == dispatch.generation {
+                    dispatch.queued_untracked -= 1;
+                }
+            }
             self.shared.untracked.fetch_sub(1, Ordering::AcqRel);
         }
         self.shared.pending.fetch_sub(1, Ordering::AcqRel);
@@ -352,11 +389,18 @@ impl Drop for PendingWrite {
 struct Job {
     input: ControlInput,
     epoch: u64,
-    departure: u64,
     done: async_channel::Sender<Delivered>,
     submit: Option<Submission>,
     pending: PendingWrite,
     progress: QueuedWriteProgress,
+}
+
+enum Work {
+    Write(Job),
+    Fence {
+        completed: u64,
+        done: async_channel::Sender<io::Result<()>>,
+    },
 }
 
 /// A terminal's tmux route and its ordered input worker. ctl writes to one
@@ -364,7 +408,7 @@ struct Job {
 pub(crate) struct TmuxInput {
     route: TmuxInputRoute,
     shared: Arc<Shared>,
-    worker: Mutex<Option<mpsc::Sender<Job>>>,
+    worker: Mutex<Option<mpsc::Sender<Work>>>,
 }
 
 impl TmuxInput {
@@ -378,7 +422,8 @@ impl TmuxInput {
                 gate,
                 pending: AtomicUsize::new(0),
                 untracked: AtomicUsize::new(0),
-                departure: AtomicU64::new(0),
+                dispatch: Mutex::default(),
+                completed: AtomicU64::new(0),
             }),
             worker: Mutex::new(None),
         }
@@ -401,8 +446,19 @@ impl TmuxInput {
         self.shared.untracked.load(Ordering::Acquire)
     }
 
-    pub(crate) fn interrupt(&self) {
-        self.shared.departure.fetch_or(1, Ordering::AcqRel);
+    pub(crate) fn interrupt(&self) -> usize {
+        // Serialize with both admission (including a failed send) and dispatch.
+        let _worker = self.worker.lock();
+        let mut dispatch = self.shared.dispatch.lock();
+        dispatch.generation |= 1;
+        std::mem::take(&mut dispatch.queued_untracked)
+    }
+
+    pub(crate) fn resume_departure(&self) {
+        let mut dispatch = self.shared.dispatch.lock();
+        if dispatch.generation & 1 != 0 {
+            dispatch.generation = dispatch.generation.wrapping_add(1);
+        }
     }
 
     /// Queue `input`, admitted in input `epoch`, for the agent's pane, which
@@ -413,57 +469,86 @@ impl TmuxInput {
         epoch: u64,
         submit: Option<Submission>,
         tracked: bool,
+        queued: impl FnOnce(),
     ) -> Result<ControlWrite, ControlWriteError> {
-        let departure = self.shared.departure.load(Ordering::Acquire);
-        if departure & 1 != 0 {
+        let mut worker = self.worker.lock();
+        // A writer and a fence share this lock. The gate check under it
+        // puts each admitted write before the fence.
+        let generation = self.shared.dispatch.lock().generation;
+        if generation & 1 != 0 {
             return Err(ControlWriteError::Departing);
+        }
+        if !self.shared.gate.accepts(epoch) {
+            return Err(ControlWriteError::Closed("terminal input is held".into()));
+        }
+        if worker.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let route = self.route.clone();
+            let shared = self.shared.clone();
+            std::thread::Builder::new()
+                .name("muxel-tmux-input".into())
+                .spawn(move || {
+                    // Publish the end after unwinding the receiver and its jobs.
+                    let _end = WorkerEnd(&shared);
+                    work(&route, &shared, rx);
+                })
+                .map_err(|error| {
+                    ControlWriteError::Refused(format!(
+                        "muxel couldn't start its tmux input worker ({error})"
+                    ))
+                })?;
+            *worker = Some(tx);
         }
         let (tx, rx) = async_channel::bounded(1);
         self.shared.pending.fetch_add(1, Ordering::AcqRel);
         if !tracked {
             self.shared.untracked.fetch_add(1, Ordering::AcqRel);
+            self.shared.dispatch.lock().queued_untracked += 1;
         }
         let progress = QueuedWriteProgress::default();
-        let job = Job {
-            input,
-            epoch,
-            departure,
-            done: tx,
-            submit,
-            pending: PendingWrite {
-                shared: self.shared.clone(),
-                untracked: !tracked,
-            },
-            progress: progress.clone(),
-        };
-        if let Err(job) = self.send(job) {
-            drop(job);
-            return Err(ControlWriteError::Refused(
-                "muxel couldn't start its tmux input worker".into(),
-            ));
-        }
-        Ok(ControlWrite::queued(rx, progress))
-    }
-
-    fn send(&self, job: Job) -> Result<(), Job> {
-        let mut worker = self.worker.lock();
-        if worker.is_none() {
-            let (tx, rx) = mpsc::channel();
-            let route = self.route.clone();
-            let shared = self.shared.clone();
-            let spawned = std::thread::Builder::new()
-                .name("muxel-tmux-input".into())
-                .spawn(move || work(&route, &shared, rx));
-            if spawned.is_err() {
-                return Err(job);
-            }
-            *worker = Some(tx);
-        }
         worker
             .as_ref()
             .expect("worker started above")
-            .send(job)
-            .map_err(|error| error.0)
+            .send(Work::Write(Job {
+                input,
+                epoch,
+                done: tx,
+                submit,
+                pending: PendingWrite {
+                    shared: self.shared.clone(),
+                    untracked: !tracked,
+                    queued: true,
+                    generation,
+                },
+                progress: progress.clone(),
+            }))
+            .map_err(|_| ControlWriteError::Refused("muxel's tmux input worker stopped".into()))?;
+        queued();
+        Ok(ControlWrite::queued(rx, progress))
+    }
+
+    /// Hold actor input and fence work admitted before the hold. Serialize
+    /// admission and the worker-end snapshot with that boundary.
+    pub(crate) fn fence_after<R>(
+        &self,
+        hold: impl FnOnce() -> R,
+    ) -> (R, Option<async_channel::Receiver<io::Result<()>>>) {
+        let worker = self.worker.lock();
+        let dispatch = self.shared.dispatch.lock();
+        let completed = self.shared.completed.load(Ordering::Acquire);
+        let ended_before_hold = dispatch.worker_end == Some(completed) && !self.has_pending();
+        let held = hold();
+        drop(dispatch);
+        let fence = worker
+            .as_ref()
+            .filter(|_| !ended_before_hold)
+            .map(|worker| {
+                let (done, acked) = async_channel::bounded(1);
+                // A worker lost during this hold drops the acknowledgement.
+                let _ = worker.send(Work::Fence { completed, done });
+                acked
+            });
+        (held, fence)
     }
 }
 
@@ -475,22 +560,38 @@ impl Drop for TmuxInput {
     }
 }
 
-fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Job>) {
-    while let Ok(Job {
-        input,
-        epoch,
-        departure,
-        done,
-        submit,
-        pending,
-        progress,
-    }) = jobs.recv()
-    {
-        let result = if !progress.start(&shared.departure, departure) {
+fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
+    // A fence reports failures among the writes outstanding at its own
+    // boundary. A later departure must not inherit an abandoned fence's
+    // acknowledgement or a delivery failure that has already settled.
+    let mut last_failure = None::<(u64, ControlWriteError)>;
+    let mut completed = 0;
+    while let Ok(work) = jobs.recv() {
+        let Job {
+            input,
+            epoch,
+            done,
+            submit,
+            mut pending,
+            progress,
+        } = match work {
+            Work::Write(job) => job,
+            Work::Fence { completed, done } => {
+                let result = match &last_failure {
+                    Some((failed, error)) if *failed > completed => {
+                        Err(io::Error::other(format!("tmux input failed: {error}")))
+                    }
+                    _ => Ok(()),
+                };
+                let _ = done.try_send(result);
+                continue;
+            }
+        };
+        let result = if !pending.start(&progress) {
             Err(ControlWriteError::Departing)
         } else if shared.closed.load(Ordering::Acquire) {
             Err(ControlWriteError::Refused("the terminal closed".into()))
-        } else if !shared.gate.accepts(epoch) {
+        } else if !shared.gate.current(epoch) {
             // As a held PTY write fails: the pane closed, or was closed and
             // brought back, after this write was queued.
             Err(ControlWriteError::Closed("terminal is closing".into()))
@@ -505,6 +606,16 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Job>) {
             session.commit_submission(at, prompt);
         }
         progress.finish(result.clone());
+        completed += 1;
+        if let Err(error) = &result
+            && !matches!(
+                error,
+                ControlWriteError::Departing | ControlWriteError::Closed(_)
+            )
+        {
+            last_failure = Some((completed, error.clone()));
+        }
+        shared.completed.store(completed, Ordering::Release);
         drop(pending);
         let _ = done.try_send(result);
     }
@@ -737,7 +848,7 @@ mod tests {
         ControlInput, ControlWrite, ControlWriteError, PinBackoff, Shared, TmuxInput,
         TmuxInputRoute, pinned_pane,
     };
-    use crate::session::{CommandSpec, TerminalSession};
+    use crate::session::{CommandSpec, PtyChunk, TerminalSession};
     use muxel_core::control::Key;
     use parking_lot::Mutex;
     use std::{
@@ -820,7 +931,7 @@ mod tests {
     }
 
     fn deliver(input: &TmuxInput, write: ControlInput) -> Result<(), ControlWriteError> {
-        finish(input.deliver(write, 0, None, false)?)
+        finish(input.deliver(write, 0, None, false, || {})?)
     }
 
     /// Drive a write to its end, as the app's foreground task awaits it.
@@ -1235,7 +1346,7 @@ mod tests {
         start.recv_timeout(Duration::from_secs(15)).unwrap();
         assert!(session.pending_tmux_input());
         drop(write);
-        session.interrupt_pending_input();
+        assert_eq!(session.interrupt_pending_input(), 0);
         assert!(session.pending_tmux_input());
         assert!(!session.has_submitted_turn());
         release.send(()).unwrap();
@@ -1282,7 +1393,8 @@ mod tests {
         let third = session.control_write(ControlInput::SubmitKey);
         assert_eq!(session.untracked_tmux_input_count(), 2);
 
-        session.interrupt_pending_input();
+        assert_eq!(session.interrupt_pending_input(), 1);
+        assert_eq!(session.interrupt_pending_input(), 0);
         assert_eq!(in_flight.departure_result(), None);
         assert_eq!(
             second.queued_progress().unwrap().departure_result(),
@@ -1291,15 +1403,186 @@ mod tests {
         let refused = session.control_write(ControlInput::Submit);
         assert_eq!(refused.ready(), Some(Err(ControlWriteError::Departing)));
 
+        // Reopening while the first write is still blocked admits new input
+        // without resurrecting either cancelled job.
+        session.resume_pending_input();
+        let after_resume = session.control_write(ControlInput::Submit);
         release.send(()).unwrap();
         assert_eq!(finish(first), Ok(()));
         assert_eq!(in_flight.departure_result(), Some(Ok(())));
         assert!(session.has_submitted_turn());
         assert_eq!(finish(second), Err(ControlWriteError::Departing));
         assert_eq!(finish(third), Err(ControlWriteError::Departing));
-        assert_eq!(writes.load(Ordering::Acquire), 1);
+        assert_eq!(finish(after_resume), Ok(()));
+        assert_eq!(writes.load(Ordering::Acquire), 2);
         assert_eq!(session.untracked_tmux_input_count(), 0);
         session.kill();
+    }
+
+    #[test]
+    fn a_tmux_fence_reports_failed_queued_input_and_a_retry_has_its_own_boundary() {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let route = TmuxInputRoute::new("muxel_p_1", true, move |args, _| {
+            Ok(match admitted_args(args)[0].as_str() {
+                "list-panes" => output(0, AGENT_PANES, ""),
+                "send-keys" => {
+                    started.send(()).unwrap();
+                    released.lock().recv().unwrap()
+                }
+                _ => output(0, "%7\n", ""),
+            })
+        });
+        let gate = Arc::new(crate::session::InputGate::default());
+        let input = TmuxInput::new(route, gate.clone());
+        let epoch = gate.epoch();
+        let first = input
+            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .unwrap();
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (_, fence) = input.fence_after(|| gate.hold_departure());
+        let fence = fence.unwrap();
+        let refused = input.deliver(ControlInput::Submit, epoch, None, false, || {
+            panic!("a held write must commit no admission facts");
+        });
+        assert!(matches!(refused, Err(ControlWriteError::Closed(_))));
+        assert!(matches!(
+            fence.try_recv(),
+            Err(async_channel::TryRecvError::Empty)
+        ));
+        release.send(output(1, "", "delivery failed")).unwrap();
+        assert!(matches!(finish(first), Err(ControlWriteError::Refused(_))));
+        let error = fence.recv_blocking().unwrap().unwrap_err();
+        assert!(error.to_string().contains("delivery failed"), "{error}");
+
+        gate.release_departure();
+        let second = input
+            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .unwrap();
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cancelled = input
+            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .unwrap();
+        gate.hold();
+        gate.resume();
+        let (_, retry) = input.fence_after(|| gate.hold_departure());
+        let retry = retry.unwrap();
+        assert!(matches!(
+            retry.try_recv(),
+            Err(async_channel::TryRecvError::Empty)
+        ));
+        release.send(output(0, "", "")).unwrap();
+        finish(second).unwrap();
+        assert!(matches!(
+            finish(cancelled),
+            Err(ControlWriteError::Closed(_))
+        ));
+        retry.recv_blocking().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_tmux_worker_that_dies_fails_only_the_hold_with_outstanding_input() {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let route = TmuxInputRoute::new("muxel_p_1", true, move |args, _| {
+            if admitted_args(args)[0] == "list-panes" {
+                return Ok(output(0, AGENT_PANES, ""));
+            }
+            started.send(()).unwrap();
+            released.lock().recv().unwrap();
+            panic!("fixture stops the worker inside a command");
+        });
+        let gate = Arc::new(crate::session::InputGate::default());
+        let input = TmuxInput::new(route, gate.clone());
+        let write = input
+            .deliver(ControlInput::Submit, gate.epoch(), None, false, || {})
+            .unwrap();
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let queued = input
+            .deliver(ControlInput::Submit, gate.epoch(), None, false, || {})
+            .unwrap();
+        let (_, fence) = input.fence_after(|| gate.hold_departure());
+        let fence = fence.unwrap();
+        release.send(()).unwrap();
+        assert!(fence.recv_blocking().is_err());
+        assert!(matches!(finish(write), Err(ControlWriteError::Unknown(_))));
+        assert!(matches!(finish(queued), Err(ControlWriteError::Unknown(_))));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while input.shared.dispatch.lock().worker_end.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the worker's exit was not recorded"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gate.release_departure();
+        let (_, retry) = input.fence_after(|| gate.hold_departure());
+        assert!(
+            retry.is_none_or(|fence| matches!(fence.recv_blocking(), Ok(Ok(())))),
+            "an earlier worker exit blocked the next hold"
+        );
+        gate.release_departure();
+        assert!(matches!(
+            input.deliver(ControlInput::Submit, gate.epoch(), None, false, || {}),
+            Err(ControlWriteError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn an_exited_pty_without_actor_input_does_not_block_a_tmux_fence() {
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let route = TmuxInputRoute::new("muxel_p_1", true, move |args, _| {
+            Ok(match admitted_args(args)[0].as_str() {
+                "list-panes" => output(0, AGENT_PANES, ""),
+                "send-keys" => {
+                    started.send(()).unwrap();
+                    released.lock().recv().unwrap();
+                    output(0, "", "")
+                }
+                _ => output(0, "%7\n", ""),
+            })
+        });
+        let spec = if cfg!(windows) {
+            CommandSpec::program(
+                "cmd.exe",
+                ["/D", "/C", "exit", "0"].map(String::from).to_vec(),
+            )
+        } else {
+            CommandSpec::program("/bin/sh", vec!["-c".into(), "exit 0".into()])
+        };
+        let (session, output) =
+            TerminalSession::spawn(spec.with_tmux_input(route), 80, 24).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match output.try_recv() {
+                Ok(PtyChunk::Exit { .. }) => break,
+                Ok(PtyChunk::Output(_)) | Err(async_channel::TryRecvError::Empty) => {}
+                Err(async_channel::TryRecvError::Closed) => panic!("fixture lost its exit event"),
+            }
+            assert!(Instant::now() < deadline, "the PTY child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let write = session.control_write(ControlInput::Submit);
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut acked = std::pin::pin!(session.hold_for_departure().acked());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(acked.as_mut().poll(&mut cx).is_pending());
+        release.send(()).unwrap();
+        finish(write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let std::task::Poll::Ready(result) = acked.as_mut().poll(&mut cx) {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "the tmux fence did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        result.unwrap();
     }
 
     /// Held for closing, a tmux client's pane takes no ctl input, and a write
@@ -1534,7 +1817,8 @@ mod tests {
             gate: Arc::default(),
             pending: AtomicUsize::new(0),
             untracked: AtomicUsize::new(0),
-            departure: Default::default(),
+            dispatch: Mutex::default(),
+            completed: Default::default(),
         };
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);

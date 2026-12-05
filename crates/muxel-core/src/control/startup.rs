@@ -9,6 +9,8 @@ use super::{
 use crate::AgentActivity;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+static ARGUMENT_DISPATCH: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupTurnState {
     Pending,
@@ -58,6 +60,7 @@ struct Tracked {
     state: StartupTurnState,
     claimed: bool,
     may_have_pasted: bool,
+    argument_dispatching: bool,
     argument_dispatched: bool,
     /// The writer admitted the task's Enter. Kept when the task fails, which
     /// `state` alone forgets.
@@ -78,6 +81,7 @@ impl Default for StartupTurn {
             state: StartupTurnState::Pending,
             claimed: false,
             may_have_pasted: false,
+            argument_dispatching: false,
             argument_dispatched: false,
             entered: false,
             guard: None,
@@ -230,6 +234,14 @@ impl Drop for Lease {
 pub struct StartupTurnOwner(Arc<Lease>);
 
 impl StartupTurnOwner {
+    /// Keep new native spawn calls from claiming tasks while the app checks
+    /// and confirms departure. Native spawn never holds this lock.
+    pub fn hold_argument_dispatch() -> MutexGuard<'static, ()> {
+        ARGUMENT_DISPATCH
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     pub fn record_guard(&self, launch: uuid::Uuid, input_revision: u64) {
         self.0.0.lock().guard = Some((launch, input_revision));
     }
@@ -258,6 +270,28 @@ impl StartupTurnOwner {
         self.0.0.cancel();
     }
 
+    pub fn argument_dispatched(&self) -> bool {
+        self.0.0.lock().argument_dispatched
+    }
+
+    pub fn argument_dispatching(&self) -> bool {
+        self.0.0.lock().argument_dispatching
+    }
+
+    /// Cancel input that can still be withheld. Once the worker commits to
+    /// native spawn, the argument belongs to the child and has no later write.
+    pub fn cancel_for_departure(&self) -> bool {
+        let mut tracked = self.0.0.lock();
+        if tracked.argument_dispatching
+            || tracked.argument_dispatched
+            || !tracked.state.is_pending()
+        {
+            return false;
+        }
+        tracked.state = StartupTurnState::Cancelled;
+        true
+    }
+
     /// A successful writer admission only starts the bounded acceptance check.
     pub fn enter_admitted(&self, at: i64) {
         let mut tracked = self.0.0.lock();
@@ -269,14 +303,28 @@ impl StartupTurnOwner {
 
     /// Claim the argument once, immediately before the native process launch.
     /// It may run later, but it has neither received an Enter nor confirmed a turn.
-    pub fn argument_admitted(&self, at: i64) -> bool {
+    pub fn argument_admitted(&self) -> bool {
+        let _dispatch = Self::hold_argument_dispatch();
         let mut tracked = self.0.0.lock();
-        if tracked.state != StartupTurnState::Pending {
+        if tracked.state != StartupTurnState::Pending || tracked.argument_dispatching {
             return false;
         }
-        tracked.argument_dispatched = true;
-        tracked.state = StartupTurnState::AwaitingAcceptance(at);
+        tracked.argument_dispatching = true;
         true
+    }
+
+    pub fn argument_finished(&self, spawned_at: Option<i64>) {
+        let mut tracked = self.0.0.lock();
+        tracked.argument_dispatching = false;
+        if let Some(at) = spawned_at {
+            tracked.argument_dispatched = true;
+            if tracked.state == StartupTurnState::Pending {
+                tracked.state = StartupTurnState::AwaitingAcceptance(at);
+            }
+        } else if tracked.state == StartupTurnState::Pending {
+            // The launch error reports why it failed. No child received the task.
+            tracked.state = StartupTurnState::Cancelled;
+        }
     }
 
     /// Fresh provider-owned turn evidence, observed by this launch's automation.
@@ -312,8 +360,14 @@ mod tests {
         use crate::control::PromptOutcome;
         let turn = StartupTurn::default();
         let owner = turn.claim().unwrap();
-        assert!(owner.argument_admitted(10));
-        assert!(!owner.argument_admitted(11));
+        assert!(owner.argument_admitted());
+        assert!(!owner.argument_admitted());
+        assert!(owner.argument_dispatching());
+        assert!(!owner.argument_dispatched());
+        assert!(!owner.cancel_for_departure());
+        owner.argument_finished(Some(10));
+        assert!(!owner.argument_dispatching());
+        assert!(owner.argument_dispatched());
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(10));
         let pending = turn.delivery("pane", false);
         assert!(pending.prompt_pending && !pending.enter_admitted);
@@ -326,7 +380,8 @@ mod tests {
 
         let unconfirmed = StartupTurn::default();
         let owner = unconfirmed.claim().unwrap();
-        assert!(owner.argument_admitted(13));
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(13));
         owner.fail(StartupFailure::ArgumentUnconfirmed);
         assert_eq!(
             unconfirmed.delivery("pane", false).outcome,

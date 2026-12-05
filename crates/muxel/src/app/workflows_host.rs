@@ -222,6 +222,24 @@ pub(super) enum WorkflowResult {
     },
 }
 
+impl WorkflowResult {
+    /// Preparation completed, but the observer has not started the next step.
+    pub(super) fn prepared_run(&self) -> Option<Ticket> {
+        match self {
+            Self::Delivery {
+                ticket,
+                delivery: Delivery::Prepared(Ok(_)),
+            }
+            | Self::Worktree(MadeWorktree {
+                ticket,
+                made: Ok(_),
+                ..
+            }) => Some(*ticket),
+            _ => None,
+        }
+    }
+}
+
 /// The outcome of making a run's worktree, with what registering it needs.
 pub(super) struct MadeWorktree {
     ticket: Ticket,
@@ -1077,6 +1095,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Engine, &mut AppHost<'_, '_>, &WorkflowLists) -> R,
     ) -> Option<R> {
+        if self.restart_in_progress() {
+            return None;
+        }
         self.with_workflow_host(Some(window), cx, work)
     }
 
@@ -1116,7 +1137,9 @@ impl MuxelApp {
     /// and look at the panes the runs are watching. Called once a second, so with
     /// nothing queued and no run in flight it only reads the store's stamp.
     pub(super) fn observe_workflows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current_workspace.is_none() {
+        // Keep the inbox, config changes and pending requests for the next
+        // observer tick if the replacement fails. Quit handles them on success.
+        if self.current_workspace.is_none() || self.restart_in_progress() {
             return;
         }
         let Some(engine) = self.workflow_engine.as_ref() else {

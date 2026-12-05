@@ -51,10 +51,10 @@ pub use present_flag::{mark_present_needed, take_present_needed};
 pub use profile::startup_event;
 pub use program_status::ProgramStatusKind;
 pub use session::{
-    CommandSpec, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY, PTY_OUTPUT_QUEUE_CHUNK_CAPACITY,
-    PtyChunk, PtyOutputQueueStats, PtyReceiver, ShellCloseCheck, ShellCloseReading,
-    TerminalSession, TitleSource, literal_program_for_spawn, muse_config_supported,
-    sanitize_appimage_command_env,
+    CommandSpec, InputFence, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY,
+    PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, ShellCloseCheck,
+    ShellCloseReading, TerminalSession, TitleSource, literal_program_for_spawn,
+    muse_config_supported, sanitize_appimage_command_env,
 };
 pub use view::{
     AgentStatus, DisplayEpoch, LocalPaste, LocalPasteHandler, OpenLink, OpenLinkBackground,

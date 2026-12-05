@@ -7,6 +7,136 @@ use std::time::Instant;
 use uuid::Uuid;
 
 #[test]
+fn quit_cancels_only_the_antigravity_startup_that_has_not_spawned() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            const TASK: &str = "first task from the controller";
+            let root = muxel_store::data_dir().unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            let project = app.workspace.add_project(Project::new("startup", root));
+            let preset = AgentPreset::agy();
+            app.presets.push(preset.clone());
+            let mut specs = Vec::new();
+            for name in ["waiting for spawn", "launching child"] {
+                let mut instance = Instance::from_preset(project, &preset);
+                instance.custom_name = Some(name.into());
+                instance.control_created = true;
+                instance.control_prompt = true;
+                instance.system_prompt = Some(TASK.into());
+                instance.use_tmux = false;
+                instance.auto_submit = true;
+                let pane = instance.id;
+                app.workspace.add_instance(instance);
+                app.control_turns
+                    .insert(pane, ControlTurn::startup(TASK.into()));
+                let token = app
+                    .reserve_admitted_spawn(pane, TerminalLaunchReason::NewPane, window, cx)
+                    .unwrap();
+                let (meta, spec, size) = app
+                    .prepare_resolved_terminal_spawn(
+                        pane,
+                        token,
+                        TerminalLaunchReason::NewPane,
+                        None,
+                        cx,
+                    )
+                    .unwrap();
+                assert_eq!(spec.startup_argument.as_deref(), Some(TASK));
+                specs.push((meta, spec, size));
+            }
+
+            let pending = app.quit_pending_input_rows(cx);
+            assert_eq!(
+                pending,
+                [
+                    "Startup prompt: launching child",
+                    "Startup prompt: waiting for spawn"
+                ]
+            );
+            let launched = specs[1].1.startup_turn.as_ref().unwrap();
+            let mut fixture = specs[1].1.clone();
+            fixture.program = "cmd.exe".into();
+            fixture.args = vec!["/C".into(), "exit".into()];
+            let child = muxel_terminal::TerminalLaunch::spawn(fixture, specs[1].2)
+                .expect("harmless test child spawned");
+            assert_eq!(
+                app.quit_pending_input_rows(cx),
+                ["Startup prompt: waiting for spawn"]
+            );
+            assert!(
+                app.restart_question_rows(cx)
+                    .iter()
+                    .any(|row| { row == "launching child: Terminal may have work in progress" })
+            );
+            let cancelled = app.interrupt_pending_input(cx);
+            assert_eq!(cancelled, ["Startup prompt: waiting for spawn"]);
+            let pending = specs[0].1.startup_turn.as_ref().unwrap();
+            assert_eq!(pending.signal().state(), StartupTurnState::Cancelled);
+            assert!(matches!(
+                launched.signal().state(),
+                StartupTurnState::AwaitingAcceptance(_)
+            ));
+            drop(child);
+            let (meta, mut spec, size) = specs.remove(0);
+            // Exercise the real launch and completion path without invoking a provider.
+            spec.program = "cmd.exe".into();
+            spec.args = vec!["/C".into(), "exit".into()];
+            let pane = meta.instance_id;
+            let result = muxel_terminal::TerminalLaunch::spawn_for_instance(spec, size, pane);
+            assert!(result.is_err());
+            app.finish_terminal_spawn(meta, result, window, cx);
+            assert!(!app.terminal_launching.contains_key(&pane));
+            assert!(!app.terminals.contains_key(&pane));
+            assert!(!app.failed_launches.contains_key(&pane));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn restart_accounts_for_antigravity_startup_until_child_launch_with_unresolved_spawn() {
+    with_app(|cx, main| {
+        main.update(cx, |app, _, cx| {
+            let project = app
+                .workspace
+                .add_project(Project::new("startup", muxel_store::data_dir().unwrap()));
+            let instance = Instance::from_preset(project, &AgentPreset::agy());
+            let pane = instance.id;
+            app.workspace.add_instance(instance);
+            let signal = muxel_core::control::StartupTurn::default();
+            let owner = signal.claim().unwrap();
+            app.terminal_launching.insert(
+                pane,
+                LaunchTicket {
+                    token: 17,
+                    reason: TerminalLaunchReason::NewPane,
+                    since: Instant::now(),
+                    startup: Some(owner.clone()),
+                    pending_startup: Some(true),
+                    suppress_startup: false,
+                },
+            );
+            app.restart_question = Some(app.restart_question_rows(cx));
+            app.show_quit_confirm = true;
+            assert!(owner.argument_admitted());
+            app.confirm_quit_dialog(cx);
+            assert!(app.show_quit_confirm);
+            assert!(app.restart_question.is_some());
+            assert!(!app.pending_inputs.departing());
+
+            owner.argument_finished(None);
+            assert_eq!(signal.state(), StartupTurnState::Cancelled);
+            assert!(
+                !app.restart_question_rows(cx)
+                    .iter()
+                    .any(|row| { row.contains("Terminal may have work in progress") })
+            );
+        })
+        .unwrap();
+    });
+}
+
+#[test]
 fn retained_tmux_reservation_claims_the_first_task_once_for_its_generation() {
     with_app(|cx, main| {
         main.update(cx, |app, _, _| {
@@ -22,6 +152,7 @@ fn retained_tmux_reservation_claims_the_first_task_once_for_its_generation() {
                     since: Instant::now(),
                     startup: None,
                     pending_startup: None,
+                    suppress_startup: false,
                 },
             );
             app.claim_reserved_control_startup(iid, 16);
@@ -74,6 +205,7 @@ fn retained_reservation_refusal_cancels_its_unclaimed_task_before_preparation() 
                     since: Instant::now(),
                     startup: None,
                     pending_startup: None,
+                    suppress_startup: false,
                 },
             );
 
@@ -107,6 +239,7 @@ fn tmux_preparation_failure_cancels_a_task_before_or_after_claiming_it() {
                         since: Instant::now(),
                         startup,
                         pending_startup: None,
+                        suppress_startup: false,
                     },
                 );
                 app.fail_tmux_launch(iid, "owner preparation refused".into());
@@ -166,6 +299,7 @@ fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
                     since: Instant::now(),
                     startup: owner,
                     pending_startup: None,
+                    suppress_startup: false,
                 },
             );
             let cases: [(&str, Uuid, Option<&str>, &[&str]); 5] = [
