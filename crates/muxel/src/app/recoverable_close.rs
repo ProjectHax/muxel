@@ -3,11 +3,12 @@
 use super::*;
 use muxel_core::control::AgentState;
 use muxel_core::recoverable_close::{
-    CloseDecision, CloseEvidence, CloseFacts, CloseStage, ExpiredCloseSync, HeldLaunch, HeldView,
-    LayoutWait, UndoLaunch, decide, departure_finalizes, exit_proves_closed, expired_close_sync,
-    held_launch, may_finalize, rehide_held, session_may_outlive, shell_close_evidence, undo_launch,
+    CloseClass, CloseDecision, CloseFacts, CloseReason, CloseStage, ExpiredCloseSync, HeldLaunch,
+    HeldView, LayoutWait, UndoLaunch, close_class, close_reason, decide, departure_finalizes,
+    exit_proves_closed, expired_close_sync, held_launch, may_finalize, rehide_held,
+    session_may_outlive, undo_launch,
 };
-use muxel_terminal::{ShellCloseCheck, TerminalStatusReason};
+use muxel_terminal::ShellCloseCheck;
 use std::borrow::Cow;
 
 pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(15);
@@ -88,48 +89,6 @@ impl CloseGroup {
         } else {
             CloseStage::CountingDown
         }
-    }
-}
-
-/// The close evidence behind an agent's status badge. A program's own report
-/// is provider-owned, like a hook; `decide` still treats only an Idle or Done
-/// report as quiet. An error report ends the turn without saying the program
-/// is idle, so it asks.
-fn reason_close_evidence(reason: TerminalStatusReason) -> CloseEvidence {
-    match reason {
-        TerminalStatusReason::ProcessExit => CloseEvidence::Process,
-        TerminalStatusReason::ProgramStatus(_) => CloseEvidence::Program,
-        TerminalStatusReason::ProgramStatusError => CloseEvidence::Quiet,
-        TerminalStatusReason::ProviderHook => CloseEvidence::Hook,
-        TerminalStatusReason::ProviderTitle => CloseEvidence::Title,
-        TerminalStatusReason::ProviderScreen | TerminalStatusReason::BackgroundWork => {
-            CloseEvidence::Screen
-        }
-        TerminalStatusReason::BlockedMarker | TerminalStatusReason::WorkingMarker => {
-            CloseEvidence::Output
-        }
-        TerminalStatusReason::Bell => CloseEvidence::Bell,
-        TerminalStatusReason::RecentOutput => CloseEvidence::Output,
-        TerminalStatusReason::Quiet => CloseEvidence::Quiet,
-    }
-}
-
-/// Whether the close prompt should name a pane's listed work: only when that is
-/// why the pane counts as busy. A pane waiting for input or working in the
-/// foreground says so instead.
-fn listed_work_is_why_busy(status: AgentStatus, reason: TerminalStatusReason) -> bool {
-    matches!(status, AgentStatus::Idle | AgentStatus::Done)
-        || reason == TerminalStatusReason::BackgroundWork
-}
-
-/// A close kills what runs beside a finished turn, so it counts as busy and asks.
-fn close_state(
-    state: AgentState,
-    background: Option<muxel_core::control::BackgroundWork>,
-) -> AgentState {
-    match state {
-        AgentState::Idle | AgentState::Done if background.is_some() => AgentState::Working,
-        state => state,
     }
 }
 
@@ -259,50 +218,24 @@ impl MuxelApp {
         session_may_outlive(inst.literal_argv, remote_unix, inst.tmux_session.is_some())
     }
 
+    #[cfg(test)]
     pub(super) fn close_facts(&self, iid: Uuid, cx: &App) -> CloseFacts {
         self.close_facts_in(iid, cx, &ShellCloseCheck::default())
     }
 
-    fn close_facts_in(&self, iid: Uuid, cx: &App, shell_check: &ShellCloseCheck) -> CloseFacts {
+    pub(super) fn close_facts_in(
+        &self,
+        iid: Uuid,
+        cx: &App,
+        shell_check: &ShellCloseCheck,
+    ) -> CloseFacts {
         let inst = self.workspace.instance(iid);
-        let mut state = inst
-            .and_then(|inst| self.control_state(inst, cx))
-            .unwrap_or(AgentState::NotRunning);
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        let snapshot = view.map(TerminalView::runtime_snapshot);
-        let attributable = view.zip(snapshot).is_some_and(|(view, snapshot)| {
-            snapshot.is_attributable_to(view.session().binding_revision())
-        });
-        let mut shell_marks = 0;
-        let evidence = if let Some(view) = view {
-            if !muxel_core::is_known_agent_program(inst.and_then(|inst| inst.program.as_deref())) {
-                let program = inst.and_then(|inst| inst.program.as_deref());
-                let via_client = inst.is_some_and(|inst| {
-                    inst.tmux_session.is_some()
-                        || self
-                            .workspace
-                            .project(inst.project_id)
-                            .is_some_and(Project::is_remote)
-                });
-                let (foreground, shell) = view.session().shell_close_probe(shell_check);
-                shell_marks = shell.marks;
-                shell_close_evidence(program, via_client, foreground, shell.idle)
-            } else if !attributable {
-                CloseEvidence::Settling
-            } else {
-                reason_close_evidence(view.runtime_snapshot().reason)
-            }
-        } else {
-            CloseEvidence::Settling
-        };
-        if evidence == CloseEvidence::ShellPrompt && state != AgentState::Exited {
-            state = AgentState::Idle;
-        }
-        state = close_state(state, snapshot.and_then(|snapshot| snapshot.background));
+        let work = self.close_work(inst, view, shell_check);
         let awaiting_reply = inst.is_some_and(|inst| {
             self.control_turns.get(&iid).is_some_and(|turn| {
                 turn.awaiting_reply(
-                    Some(state),
+                    Some(work.status),
                     &inst.activity,
                     chrono::Local::now().timestamp_millis(),
                 )
@@ -316,9 +249,9 @@ impl MuxelApp {
                 .is_none_or(|count| count > 1)
         });
         CloseFacts {
-            status: state,
-            evidence,
-            attributable: attributable || evidence == CloseEvidence::ShellPrompt,
+            status: work.status,
+            evidence: work.evidence,
+            attributable: work.attributable,
             awaiting_reply,
             another_tmux_client,
             session_may_outlive: inst.is_some_and(|inst| self.close_session_may_outlive(inst)),
@@ -326,7 +259,8 @@ impl MuxelApp {
             binding_rev: view.map_or(0, |view| view.session().binding_revision()),
             input_rev: view.map_or(0, |view| view.session().input_rev()),
             completion_rev: view.map_or(0, TerminalView::launch_completion_revision),
-            shell_marks,
+            shell_marks: work.shell_marks,
+            shell_child: work.shell_child,
         }
     }
 
@@ -419,30 +353,18 @@ impl MuxelApp {
     fn ask_close_request(
         &mut self,
         ids: Vec<Uuid>,
-        busy: &[(Uuid, CloseFacts)],
+        reasons: &[(Uuid, CloseReason)],
         cx: &mut Context<Self>,
     ) {
-        let message = busy
+        let message = reasons
             .iter()
-            .map(|&(iid, facts)| {
+            .map(|&(iid, reason)| {
                 let inst = self.workspace.instance(iid).unwrap();
-                if facts.session_may_outlive
-                    && matches!(
-                        facts.status,
-                        AgentState::Exited | AgentState::NotRunning | AgentState::Failed
-                    )
+                if reason == CloseReason::Background
+                    && let Some(work) = self
+                        .terminal_view(iid)
+                        .and_then(|view| view.read(cx).background_work())
                 {
-                    return tf(
-                        "{name}'s tmux session may still be running.",
-                        &[("name", inst.display_name())],
-                    );
-                }
-                if let Some(work) = self.terminal_view(iid).and_then(|view| {
-                    let view = view.read(cx);
-                    let runtime = view.runtime_snapshot();
-                    view.background_work()
-                        .filter(|_| listed_work_is_why_busy(runtime.status, runtime.reason))
-                }) {
                     return tf(
                         "{name} is still running {work}.",
                         &[
@@ -451,23 +373,15 @@ impl MuxelApp {
                         ],
                     );
                 }
-                let state = match facts.status {
-                    AgentState::Working => t("working"),
-                    AgentState::Idle | AgentState::Done => {
-                        return tf(
-                            "Muxel cannot confirm that {name} is idle.",
-                            &[("name", inst.display_name())],
-                        );
-                    }
-                    AgentState::Blocked => t("waiting for input"),
-                    AgentState::Exited => t("exited"),
-                    AgentState::Starting => t("starting"),
-                    AgentState::NotRunning => t("not running"),
-                    AgentState::Failed => t("unable to start"),
-                };
                 tf(
-                    "{name} is {status}.",
-                    &[("name", inst.display_name()), ("status", state.as_ref())],
+                    "{name} · {reason}",
+                    &[
+                        ("name", inst.display_name()),
+                        (
+                            "reason",
+                            super::recoverable_close_ui::close_reason_text(reason).as_ref(),
+                        ),
+                    ],
                 )
             })
             .collect::<Vec<_>>()
@@ -522,10 +436,9 @@ impl MuxelApp {
     ) {
         // Decide every pane first. Closing one can finish its worktree, and a file
         // answer has to know by then whether this close takes all its panes.
-        let ask_busy =
-            admission == CloseAdmission::IdleOnly || self.settings.confirm_close_terminal;
         let mut steps = Vec::new();
-        let mut busy = Vec::new();
+        let mut reasons = Vec::new();
+        let mut needs_confirmation = false;
         for &iid in &ids {
             let Some(inst) = self.workspace.instance(iid) else {
                 continue;
@@ -544,9 +457,22 @@ impl MuxelApp {
                 }
             } else {
                 let facts = read(self, iid, cx);
-                match decide(facts, ask_busy) {
+                if admission == CloseAdmission::Requested
+                    && let Some(reason) = close_reason(facts)
+                {
+                    reasons.push((iid, reason));
+                }
+                match decide(facts, self.settings.confirm_close_terminal) {
+                    _ if admission == CloseAdmission::IdleOnly
+                        && close_class(facts) != CloseClass::Quiet =>
+                    {
+                        AcceptedClose::Stays
+                    }
                     CloseDecision::Immediate => AcceptedClose::Now,
-                    CloseDecision::Hold { forced } => AcceptedClose::Hold { forced, facts },
+                    CloseDecision::Hold { forced } => AcceptedClose::Hold {
+                        forced: forced || admission == CloseAdmission::Confirmed,
+                        facts,
+                    },
                     CloseDecision::Ask if admission == CloseAdmission::Confirmed => {
                         AcceptedClose::Hold {
                             forced: true,
@@ -554,15 +480,15 @@ impl MuxelApp {
                         }
                     }
                     CloseDecision::Ask => {
-                        busy.push((iid, facts));
+                        needs_confirmation = true;
                         AcceptedClose::Stays
                     }
                 }
             };
             steps.push((iid, step));
         }
-        if admission == CloseAdmission::Requested && !busy.is_empty() {
-            self.ask_close_request(ids, &busy, cx);
+        if admission == CloseAdmission::Requested && needs_confirmation {
+            self.ask_close_request(ids, &reasons, cx);
             return;
         }
         self.settle_worktree_answers(&steps);
@@ -1161,10 +1087,6 @@ impl MuxelApp {
                 .members
                 .iter()
                 .filter_map(|&iid| {
-                    let inst = self.workspace.instance(iid)?;
-                    if muxel_core::is_known_agent_program(inst.program.as_deref()) {
-                        return None;
-                    }
                     let view = self.terminal_view(iid)?.read(cx);
                     let session = view.session();
                     (!view.exited() && session.needs_expiry_snapshot()).then(|| session.clone())
@@ -1373,9 +1295,24 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Leaving the workspace: finish unshared running countdowns, and keep the
-    /// panes of a group still being checked, waiting for Close / Keep, or being
-    /// restored. A kept pane is back in its layout, so the save reopens it.
+    pub(super) fn departure_can_finish(&self, iid: Uuid, held: &HeldClose, cx: &App) -> bool {
+        if held.forced {
+            return true;
+        }
+        let before = held.facts;
+        if close_class(before) != CloseClass::Quiet {
+            return false;
+        }
+        let Some(launch) = before.launch_id else {
+            return false;
+        };
+        let check = ShellCloseCheck::at_departure(launch, before.shell_child);
+        let now = self.close_facts_in(iid, cx, &check);
+        exit_proves_closed(now) || may_finalize(before, now, false)
+    }
+
+    /// On departure, finish forced closes and recheck quiet closes in
+    /// unshared countdowns. Restore other panes so the next visit reopens them.
     pub(super) fn finalize_all_closes(&mut self, cx: &mut Context<Self>) -> bool {
         let had_closes = !self.close_groups.is_empty();
         let was_preserving = self.preserve_close_worktrees;
@@ -1393,9 +1330,16 @@ impl MuxelApp {
             }
             let finalize =
                 finalize && self.close_layout_sync(gid, Instant::now()) == ExpiredCloseSync::Finish;
-            if finalize {
-                self.finish_close_group(gid, cx);
-            } else if let Some(index) = self.close_groups.iter().position(|g| g.id == gid) {
+            if finalize && let Some(group) = self.close_groups.iter().find(|g| g.id == gid) {
+                for iid in group.members.clone() {
+                    if self.closing.get(&iid).is_some_and(|held| {
+                        held.group == gid && self.departure_can_finish(iid, held, cx)
+                    }) {
+                        self.close_instance_inner(iid, "close (countdown)", cx);
+                    }
+                }
+            }
+            if let Some(index) = self.close_groups.iter().position(|g| g.id == gid) {
                 for (iid, _) in self.release_close_group(index, cx).1 {
                     if let Some(inst) = self.workspace.instance(iid) {
                         muxel_store::append_event_log(&format!(
@@ -1817,74 +1761,11 @@ impl MuxelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseGroup, close_state, listed_work_is_why_busy, reason_close_evidence};
-    use muxel_core::control::AgentState;
-    use muxel_core::recoverable_close::{
-        CloseDecision, CloseFacts, CloseStage, decide, departure_finalizes,
-    };
-    use muxel_terminal::{AgentStatus, ProgramStatusKind, TerminalStatusReason};
+    use super::CloseGroup;
+    use muxel_core::recoverable_close::{CloseStage, departure_finalizes};
     use std::collections::HashMap;
     use std::time::Instant;
     use uuid::Uuid;
-
-    fn facts(status: AgentState, reason: TerminalStatusReason) -> CloseFacts {
-        CloseFacts {
-            status,
-            evidence: reason_close_evidence(reason),
-            attributable: true,
-            awaiting_reply: false,
-            another_tmux_client: false,
-            session_may_outlive: true,
-            launch_id: None,
-            binding_rev: 0,
-            input_rev: 0,
-            completion_rev: 0,
-            shell_marks: 0,
-        }
-    }
-
-    /// A dev server past its hold reads done, and a close would still kill it.
-    #[test]
-    fn a_close_asks_while_anything_runs_beside_a_finished_turn() {
-        let shell = muxel_core::control::BackgroundWork {
-            shells: 1,
-            ..Default::default()
-        };
-        let program = TerminalStatusReason::ProgramStatus(None);
-        let ask = |state, background| {
-            decide(facts(close_state(state, background), program), true) == CloseDecision::Ask
-        };
-        assert!(!ask(AgentState::Done, None), "a finished turn counts down");
-        assert!(ask(AgentState::Done, Some(shell)));
-        assert!(ask(AgentState::Idle, Some(shell)));
-    }
-
-    #[test]
-    fn program_reports_are_quiet_only_when_idle_or_done() {
-        let report = TerminalStatusReason::ProgramStatus(None);
-        for status in [AgentState::Idle, AgentState::Done] {
-            assert_eq!(
-                decide(facts(status, report), true),
-                CloseDecision::Hold { forced: false },
-                "{status:?}"
-            );
-        }
-        let blocked = TerminalStatusReason::ProgramStatus(Some(ProgramStatusKind::Question));
-        for (status, reason) in [
-            (AgentState::Working, report),
-            (AgentState::Blocked, blocked),
-        ] {
-            assert_eq!(decide(facts(status, reason), true), CloseDecision::Ask);
-        }
-        // An error report shows Done, but it is no proof the program is idle.
-        assert_eq!(
-            decide(
-                facts(AgentState::Done, TerminalStatusReason::ProgramStatusError),
-                true
-            ),
-            CloseDecision::Ask
-        );
-    }
 
     #[test]
     fn a_close_waiting_on_the_shared_layout_is_an_undecided_check() {
@@ -1924,24 +1805,6 @@ mod tests {
             assert_eq!(group.stage(), stage);
             assert!(!group.syncing(), "{stage:?}");
             assert!(!departure_finalizes(stage), "{stage:?}");
-        }
-    }
-
-    #[test]
-    fn the_close_prompt_names_listed_work_only_when_it_makes_the_pane_busy() {
-        use TerminalStatusReason::{BackgroundWork, BlockedMarker, ProviderScreen, ProviderTitle};
-        for (status, reason, named) in [
-            (AgentStatus::Done, ProviderTitle, true),
-            (AgentStatus::Idle, ProviderTitle, true),
-            (AgentStatus::Working, BackgroundWork, true),
-            (AgentStatus::Working, ProviderScreen, false),
-            (AgentStatus::Blocked, BlockedMarker, false),
-        ] {
-            assert_eq!(
-                listed_work_is_why_busy(status, reason),
-                named,
-                "{status:?} by {reason:?}"
-            );
         }
     }
 }

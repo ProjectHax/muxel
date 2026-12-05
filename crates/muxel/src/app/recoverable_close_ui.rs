@@ -1,6 +1,32 @@
 //! Countdown controls and the shared close confirmation in a popout window.
 
 use super::*;
+use muxel_core::recoverable_close::{CloseReason, CloseStage, close_reason};
+
+pub(super) fn close_reason_text(reason: CloseReason) -> SharedString {
+    match reason {
+        CloseReason::Starting => t("starting"),
+        CloseReason::Working => t("turn in progress"),
+        CloseReason::WaitingForAnswer => t("waiting for an answer"),
+        CloseReason::ReplyDue => t("waiting for a ctl reply"),
+        CloseReason::AnotherClient => t("tmux session may have another client"),
+        CloseReason::SessionMayOutlive => t("tmux session may still be running"),
+        CloseReason::Command => t("shell is running a command"),
+        CloseReason::Job => t("program is running"),
+        CloseReason::Background => t("background work is running"),
+        CloseReason::UnmarkedPrompt => t("unmarked prompt"),
+        CloseReason::UnobservableWork => t("muxel can't see the work in this pane"),
+        CloseReason::UnsentLine => t("unsent line"),
+        CloseReason::UncheckedLine => t("couldn't read the input line"),
+        CloseReason::UncheckedChild => t("couldn't check shell processes"),
+        CloseReason::BellOnly => t("only a bell indicated idle"),
+        CloseReason::OutputOnly => t("only terminal output indicated idle"),
+        CloseReason::StartupReport => t("program reported working during startup"),
+        CloseReason::ProviderSettling => t("provider switch is settling"),
+        CloseReason::ProviderError => t("program reported an error"),
+        CloseReason::UnconfirmedIdle => t("idle hasn't been confirmed"),
+    }
+}
 
 fn countdown_label(group: &CloseGroup) -> SharedString {
     let remaining = group.countdown_remaining(Instant::now());
@@ -91,6 +117,36 @@ impl MuxelApp {
                 &[("name", self.close_group_name(latest).as_ref())],
             )
             .into()
+        };
+        let label = if latest.stage() == CloseStage::CountingDown {
+            let mut reasons = Vec::new();
+            for iid in self
+                .close_groups
+                .iter()
+                .filter(|group| group.stage() == CloseStage::CountingDown)
+                .flat_map(|group| &group.members)
+            {
+                if let Some(reason) = self
+                    .closing
+                    .get(iid)
+                    .and_then(|held| close_reason(held.facts))
+                    && !reasons.contains(&reason)
+                {
+                    reasons.push(reason);
+                }
+            }
+            if reasons.is_empty() {
+                label
+            } else {
+                let mut text = label.to_string();
+                for reason in reasons {
+                    text.push_str(" · ");
+                    text.push_str(close_reason_text(reason).as_ref());
+                }
+                text.into()
+            }
+        } else {
+            label
         };
         let button = if decision {
             t("Keep")

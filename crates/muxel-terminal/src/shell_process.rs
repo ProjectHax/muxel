@@ -212,6 +212,15 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(super) fn without_children_for_test(started: Instant, pid: u32) -> Self {
+        Self {
+            started,
+            present: [pid].into(),
+            children: HashMap::new(),
+        }
+    }
+
     pub(super) fn started(&self) -> Instant {
         self.started
     }
@@ -251,44 +260,33 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn has_no_children(
+    /// Whether the still-identifiable shell has a child of its own.
+    pub(super) fn has_children(
         &self,
         pid: u32,
         creation: u64,
-        prompt_observed: Instant,
         selected_git_image: Option<&Path>,
-    ) -> bool {
-        // A batch may read another pane after this snapshot. Its later prompt
-        // cannot be paired with an earlier view of the process table.
-        if prompt_observed > self.started
-            || !self.present.contains(&pid)
-            || started(pid) != Some(creation)
-        {
-            return false;
+    ) -> Option<bool> {
+        if !self.present.contains(&pid) || started(pid) != Some(creation) {
+            return None;
         }
         let mut only = None;
         for &child in self.children.get(&pid).into_iter().flatten() {
-            let Some(time) = started(child) else {
-                return false;
-            };
+            let time = started(child)?;
             if time < creation {
                 continue;
             }
             if only.replace((child, time)).is_some() {
-                return false;
+                return Some(true);
             }
         }
         let Some((child, child_creation)) = only else {
-            return true;
+            return Some(false);
         };
-        let Some(parent_image) = image(pid) else {
-            return false;
-        };
-        let Some(child_image) = image(child) else {
-            return false;
-        };
+        let parent_image = image(pid)?;
+        let child_image = image(child)?;
         let system_root = std::env::var_os("SystemRoot").map(PathBuf::from);
-        launcher_child(
+        if !launcher_child(
             &parent_image,
             &child_image,
             system_root.as_deref(),
@@ -296,12 +294,18 @@ impl Snapshot {
             registered_git_root,
             wsl_installed_image,
             || wsl_package(child),
-        ) && started(child) == Some(child_creation)
-            && self.children.get(&child).is_none_or(|children| {
-                children
-                    .iter()
-                    .all(|child| started(*child).is_some_and(|time| time < child_creation))
-            })
+        ) {
+            return Some(true);
+        }
+        if started(child) != Some(child_creation) {
+            return None;
+        }
+        for &grandchild in self.children.get(&child).into_iter().flatten() {
+            if started(grandchild)? >= child_creation {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 }
 

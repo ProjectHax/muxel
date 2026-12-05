@@ -22,7 +22,9 @@ use alacritty_terminal::term::{
 };
 use alacritty_terminal::vte::ansi::Processor;
 use anyhow::{Context as _, Result};
+use muxel_core::pane_work::{LaunchWork, ShellFacts};
 use muxel_core::path_paste::{PastePathError, PasteShell};
+use muxel_core::recoverable_close::{PromptLine, ShellReading};
 use parking_lot::{Condvar, Mutex};
 #[cfg(unix)]
 use portable_pty::Child;
@@ -39,22 +41,29 @@ use uuid::Uuid;
 mod input_hold;
 pub(crate) use input_hold::InputGate;
 pub use input_hold::ShellCloseReading;
+use input_hold::{ShellMarks, ShellPrompt};
+
+#[path = "prompt_line.rs"]
+mod prompt_line;
+use prompt_line::PromptEnd;
 
 /// One close pass shares a fresh process snapshot across its shell panes.
-/// It is acquired only if a pane otherwise has idle prompt evidence. Use a
-/// new check at expiry; it must not retain the admission snapshot.
+/// Use a new check at expiry; it must not retain the admission snapshot.
 #[derive(Default)]
 pub struct ShellCloseCheck {
+    departure: Option<(Uuid, Option<bool>)>,
     #[cfg(windows)]
     processes: std::cell::OnceCell<Option<crate::shell_process::Snapshot>>,
     #[cfg(windows)]
     expiry: Option<ExpiryShellReadings>,
+    #[cfg(test)]
+    after_child_probe: Option<fn(&TerminalSession, Option<bool>)>,
 }
 
 #[cfg(windows)]
 struct ExpiryShellReadings {
     started: Option<Instant>,
-    readings: std::collections::HashMap<Uuid, ShellCloseReading>,
+    readings: std::collections::HashMap<Uuid, (ShellCloseReading, Option<bool>)>,
 }
 
 #[cfg(windows)]
@@ -62,14 +71,14 @@ const MAX_EXPIRY_SNAPSHOT_AGE: Duration = Duration::from_millis(100);
 
 #[cfg(windows)]
 impl ExpiryShellReadings {
-    fn certifies(&self, id: Uuid, current: ShellCloseReading, now: Instant) -> bool {
+    fn children(&self, id: Uuid, current: ShellCloseReading, now: Instant) -> Option<bool> {
         // A child can start without a mark. Bound the age from the beginning
         // of the walk, including time spent waiting to return to the UI.
-        current.idle
-            && self.started.is_some_and(|started| {
-                now.saturating_duration_since(started) <= MAX_EXPIRY_SNAPSHOT_AGE
-            })
-            && self.readings.get(&id) == Some(&current)
+        let started = self.started?;
+        let &(sampled, children) = self.readings.get(&id)?;
+        (sampled == current && now.saturating_duration_since(started) <= MAX_EXPIRY_SNAPSHOT_AGE)
+            .then_some(children)
+            .flatten()
     }
 }
 
@@ -83,28 +92,156 @@ fn expiry_reading_requires_a_fresh_snapshot_of_the_same_launch_and_prompt() {
         marks: 2,
         observed: Some(started),
         revision: 1,
+        ..ShellCloseReading::default()
     };
     let mut expiry = ExpiryShellReadings {
         started: Some(started),
-        readings: [(id, prompt)].into(),
+        readings: [(id, (prompt, Some(true)))].into(),
     };
-    assert!(expiry.certifies(id, prompt, started + Duration::from_millis(100)));
-    assert!(!expiry.certifies(id, prompt, started + Duration::from_millis(101)));
-    assert!(!expiry.certifies(Uuid::new_v4(), prompt, started));
-    assert!(!expiry.certifies(id, ShellCloseReading { marks: 3, ..prompt }, started,));
-    assert!(!expiry.certifies(
-        id,
-        ShellCloseReading {
-            revision: 2,
-            ..prompt
-        },
-        started,
-    ));
+    assert_eq!(
+        expiry.children(id, prompt, started + Duration::from_millis(100)),
+        Some(true)
+    );
+    assert_eq!(
+        expiry.children(id, prompt, started + Duration::from_millis(101)),
+        None
+    );
+    assert_eq!(expiry.children(Uuid::new_v4(), prompt, started), None);
+    assert_eq!(
+        expiry.children(id, ShellCloseReading { marks: 3, ..prompt }, started),
+        None
+    );
+    assert_eq!(
+        expiry.children(
+            id,
+            ShellCloseReading {
+                revision: 2,
+                ..prompt
+            },
+            started
+        ),
+        None
+    );
+    expiry.readings.insert(id, (prompt, Some(false)));
+    assert_eq!(expiry.children(id, prompt, started), Some(false));
     expiry.started = None;
-    assert!(!expiry.certifies(id, prompt, started));
+    assert_eq!(expiry.children(id, prompt, started), None);
+}
+
+#[cfg(all(windows, test))]
+fn close_probe_cmd() -> (Arc<TerminalSession>, PtyReceiver) {
+    TerminalSession::spawn(
+        CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()]),
+        80,
+        24,
+    )
+    .expect("spawn a shell for the process probe")
+}
+
+#[cfg(windows)]
+#[test]
+fn close_admission_reuses_an_older_snapshot_that_covers_the_prompt() {
+    let (session, _output) = close_probe_cmd();
+    let pid = session.child_pid.expect("shell pid");
+    let check = ShellCloseCheck {
+        processes: std::cell::OnceCell::from(Some(
+            crate::shell_process::Snapshot::without_children_for_test(
+                Instant::now() - Duration::from_millis(101),
+                pid,
+            ),
+        )),
+        ..ShellCloseCheck::default()
+    };
+    assert_eq!(session.shell_close_facts(&check, false).child, Some(false));
+    ShellMarks::default().advance(b"\x1b]133;A\x07\x1b]133;B\x07", &session.shell_prompt);
+    assert!(session.shell_at_prompt());
+    assert_eq!(session.shell_close_facts(&check, false).child, None);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_command_mark_during_the_foreground_probe_blocks_expiry() {
+    let (session, _output) = close_probe_cmd();
+    ShellMarks::default().advance(b"\x1b]133;A\x07\x1b]133;B\x07", &session.shell_prompt);
+    let check = ShellCloseCheck {
+        expiry: Some(ExpiryShellReadings {
+            started: Some(Instant::now()),
+            readings: [(session.id, (session.shell_prompt.reading(), Some(false)))].into(),
+        }),
+        ..ShellCloseCheck::default()
+    };
+    assert_command_mark_during_foreground_probe(&session, check);
+}
+
+#[cfg(all(test, any(windows, unix)))]
+fn assert_command_mark_during_foreground_probe(
+    session: &TerminalSession,
+    mut check: ShellCloseCheck,
+) {
+    assert!(session.shell_at_prompt());
+    check.after_child_probe = Some(|session, child| {
+        assert_eq!(child, Some(false), "the process probe saw an idle shell");
+        ShellMarks::default().advance(b"\x1b]133;C\x07", &session.shell_prompt);
+    });
+    let facts = session.shell_close_facts(&check, true);
+    assert!(facts.command_started);
+    assert!(!facts.reading.at_prompt);
+    assert_eq!(facts.child, None);
+}
+
+#[cfg(any(unix, test))]
+fn unix_foreground_children<Group: Eq>(
+    shell_group: Group,
+    mut foreground: impl FnMut() -> Option<Group>,
+    inspect_shell: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if foreground()? != shell_group {
+        return Some(true);
+    }
+    let child = inspect_shell();
+    if foreground()? != shell_group {
+        return Some(true);
+    }
+    child
+}
+
+#[test]
+fn unix_foreground_work_takes_precedence_over_shell_identity() {
+    assert_eq!(
+        unix_foreground_children(
+            10,
+            || Some(20),
+            || panic!("foreign group needs no identity")
+        ),
+        Some(true)
+    );
+    let mut groups = [Some(10), Some(20)].into_iter();
+    assert_eq!(
+        unix_foreground_children(10, || groups.next().flatten(), || Some(false)),
+        Some(true)
+    );
+    let mut groups = [Some(10), None].into_iter();
+    assert_eq!(
+        unix_foreground_children(10, || groups.next().flatten(), || Some(false)),
+        None
+    );
 }
 
 impl ShellCloseCheck {
+    /// A synchronous departure read never starts a process check. Carry the
+    /// admission answer only for the launch that supplied it.
+    pub fn at_departure(launch: Uuid, child: Option<bool>) -> Self {
+        Self {
+            departure: Some((launch, child)),
+            #[cfg(windows)]
+            processes: std::cell::OnceCell::new(),
+            #[cfg(windows)]
+            expiry: None,
+            #[cfg(test)]
+            after_child_probe: None,
+        }
+    }
+
     /// Collect Windows process and identity evidence on the background executor.
     /// Returned expiry checks cannot start a walk, even for an unsampled pane.
     /// An empty batch performs no I/O.
@@ -116,7 +253,13 @@ impl ShellCloseCheck {
             let check = Self::default();
             let readings = sessions
                 .iter()
-                .map(|session| (session.id, session.shell_close_reading_in(&check)))
+                .map(|session| {
+                    let reading = session.shell_prompt.reading();
+                    (
+                        session.id,
+                        (reading, check.windows_children(session, reading)),
+                    )
+                })
                 .collect();
             let started = check
                 .processes
@@ -133,53 +276,31 @@ impl ShellCloseCheck {
             Self::default()
         }
     }
-}
-use input_hold::{ShellMarks, ShellPrompt};
 
-fn read_shell_after_foreground(
-    foreground: impl FnOnce() -> Option<bool>,
-    prompt: impl FnOnce() -> ShellCloseReading,
-) -> (Option<bool>, ShellCloseReading) {
-    // A builtin can start and emit C while still owning a childless foreground.
-    let idle = foreground();
-    (idle, prompt())
-}
-
-#[test]
-fn a_command_mark_during_the_foreground_probe_blocks_expiry() {
-    use muxel_core::control::AgentState;
-    use muxel_core::recoverable_close::{
-        CloseEvidence, CloseFacts, may_finalize, shell_close_evidence,
-    };
-
-    let prompt = ShellPrompt::default();
-    ShellMarks::default().advance(b"\x1b]133;A\x07\x1b]133;B\x07", &prompt);
-    let facts = |foreground, reading: ShellCloseReading| CloseFacts {
-        status: AgentState::Idle,
-        evidence: shell_close_evidence(Some("bash"), false, foreground, reading.idle),
-        attributable: true,
-        awaiting_reply: false,
-        another_tmux_client: false,
-        session_may_outlive: false,
-        launch_id: None,
-        binding_rev: 0,
-        input_rev: 0,
-        completion_rev: 0,
-        shell_marks: reading.marks,
-    };
-    let before = facts(Some(true), prompt.reading());
-    assert_eq!(before.evidence, CloseEvidence::ShellPrompt);
-    let (foreground, reading) = read_shell_after_foreground(
-        || {
-            ShellMarks::default().advance(b"\x1b]133;C\x07", &prompt);
-            Some(true)
-        },
-        || prompt.reading(),
-    );
-    assert!(
-        !may_finalize(before, facts(foreground, reading), false),
-        "accepted the old idle mark after the foreground probe"
-    );
+    #[cfg(windows)]
+    fn windows_children(
+        &self,
+        session: &TerminalSession,
+        reading: ShellCloseReading,
+    ) -> Option<bool> {
+        let (pid, creation) = session.child_pid.zip(session.child_started)?;
+        let snapshot = self
+            .processes
+            .get_or_init(crate::shell_process::Snapshot::read)
+            .as_ref()?;
+        // Admission shares a walk across the close batch. It must cover the
+        // observed prompt, but only expiry bounds the age of that walk.
+        if reading
+            .observed
+            .is_some_and(|observed| observed > snapshot.started())
+        {
+            return None;
+        }
+        let children = snapshot.has_children(pid, creation, session.selected_git_image.as_deref());
+        (session.shell_prompt.reading() == reading)
+            .then_some(children)
+            .flatten()
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -189,6 +310,54 @@ mod unix_shell_idle_tests;
 #[cfg(all(test, windows))]
 #[path = "windows_shell_close_tests.rs"]
 mod windows_shell_close_tests;
+
+struct TermScreen<'a> {
+    term: &'a Term<MuxelListener>,
+    held: bool,
+}
+
+impl<'a> TermScreen<'a> {
+    fn new(term: &'a Term<MuxelListener>, processor: &Processor) -> Self {
+        Self {
+            term,
+            held: processor.sync_timeout().sync_timeout().is_some(),
+        }
+    }
+}
+
+impl prompt_line::Screen for TermScreen<'_> {
+    fn cursor(&self) -> (i64, usize) {
+        let grid = self.term.grid();
+        let point = grid.cursor.point;
+        (
+            grid.history_size() as i64 + i64::from(point.line.0),
+            point.column.0,
+        )
+    }
+
+    fn columns(&self) -> usize {
+        self.term.grid().columns()
+    }
+
+    fn rows(&self) -> i64 {
+        let grid = self.term.grid();
+        (grid.history_size() + grid.screen_lines()) as i64
+    }
+
+    fn cell(&self, row: i64, column: usize) -> char {
+        use alacritty_terminal::index::{Column, Line};
+        let grid = self.term.grid();
+        grid[Line((row - grid.history_size() as i64) as i32)][Column(column)].c
+    }
+
+    fn alternate(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn held(&self) -> bool {
+        self.held
+    }
+}
 
 type SharedChildKiller = Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>;
 
@@ -830,6 +999,9 @@ impl std::fmt::Debug for TitleSource {
 #[derive(Clone, Debug)]
 pub struct CommandSpec {
     pub program: String,
+    /// A genuine default shell can establish a Unix prompt by foreground
+    /// ownership. An explicitly named program needs prompt marks.
+    pub default_shell: bool,
     /// Syntax for file arguments at launch, retained across transport wrappers.
     pub paste_shell: PasteShell,
     /// Already resolved literal target. Never repeat PATH/PATHEXT lookup or use
@@ -904,6 +1076,7 @@ impl CommandSpec {
         Self {
             paste_shell: PasteShell::for_program(Some(&program), PasteShell::default()),
             program,
+            default_shell: true,
             literal_argv: false,
             status_program: None,
             allow_shell_fallback: true,
@@ -936,6 +1109,7 @@ impl CommandSpec {
             paste_shell: PasteShell::for_program(Some(&program), PasteShell::default()),
             status_program: Some(program.clone()),
             program,
+            default_shell: false,
             literal_argv: false,
             args,
             allow_shell_fallback: true,
@@ -975,6 +1149,22 @@ impl CommandSpec {
             Ok(self.program.clone())
         } else {
             Ok(resolve_program_for_spawn(&self.program))
+        }
+    }
+
+    fn classify_launch_work(&self, resolved_program: &str) -> LaunchWork {
+        // A packaged launcher may resolve to an executable with a different
+        // name. Status still belongs to the logical agent the pane launched.
+        let logical_program = self.status_program.as_deref().unwrap_or(&self.program);
+        if muxel_core::is_known_agent_program(Some(logical_program)) {
+            return LaunchWork::Agent;
+        }
+        if self.tmux_input.is_some() {
+            return LaunchWork::Client;
+        }
+        match LaunchWork::for_command(Some(resolved_program), &self.args) {
+            LaunchWork::Shell if self.default_shell => LaunchWork::DefaultShell,
+            work => work,
         }
     }
 
@@ -1731,8 +1921,10 @@ pub struct TerminalSession {
     pub id: Uuid,
     launched_at: SystemTime,
     launch_resumed: bool,
+    launch_work: LaunchWork,
     term: Arc<Mutex<Term<MuxelListener>>>,
     processor: Mutex<Processor>,
+    prompt_end: Mutex<PromptEnd>,
     program_status_observer: Mutex<Observer>,
     program_status_generation: AtomicU64,
     /// Lets the throughput benchmark compare the drain with and without the
@@ -1776,6 +1968,7 @@ pub struct TerminalSession {
     title_changed_at: Arc<Mutex<Option<Instant>>>,
     session_id_hint: Arc<Mutex<Option<String>>>,
     bell: Arc<AtomicBool>,
+    bell_after_text: Arc<AtomicBool>,
     /// OSC-52 copies parsed from output, pending pickup by the view (which owns
     /// the gpui context a clipboard write needs).
     clipboard_store: Arc<Mutex<Vec<(ClipboardType, String)>>>,
@@ -2008,6 +2201,10 @@ impl TerminalSession {
         self.launch_resumed
     }
 
+    pub fn launch_work(&self) -> LaunchWork {
+        self.launch_work
+    }
+
     pub fn launched_at(&self) -> SystemTime {
         self.launched_at
     }
@@ -2135,6 +2332,9 @@ impl TerminalSession {
                 0,
             );
         }
+        // Record the effective process before adding Muxel's own PowerShell
+        // command, which only installs the prompt helper.
+        let launch_work = spec.classify_launch_work(&program);
         // Append the helper only to an interactive Windows PowerShell.
         // Exact argv and scripted launches retain their original arguments.
         #[cfg(windows)]
@@ -2335,6 +2535,7 @@ impl TerminalSession {
             },
             &term_config,
         );
+        let bell_after_text = immediate_replies.bell_after_text.clone();
         let output_queue = tx.queue_state();
         let profile_reads =
             tx.carries_timing() && instance_id.is_some() && crate::profile::is_enabled();
@@ -2426,8 +2627,10 @@ impl TerminalSession {
             id: Uuid::new_v4(),
             launched_at,
             launch_resumed: spec.launch_resumed,
+            launch_work,
             term: Arc::new(Mutex::new(term)),
             processor: Mutex::new(Processor::new()),
+            prompt_end: Mutex::new(PromptEnd::new(prompt_token)),
             program_status_observer: Mutex::new(Observer::default()),
             program_status_generation: AtomicU64::new(0),
             #[cfg(test)]
@@ -2456,6 +2659,7 @@ impl TerminalSession {
             title_changed_at,
             session_id_hint,
             bell,
+            bell_after_text,
             clipboard_store,
             suppress_title_events,
             default_cursor_shape: Mutex::new(alacritty_terminal::vte::ansi::CursorShape::Block),
@@ -2566,7 +2770,23 @@ impl TerminalSession {
             self.evidence.lock().begin_read(effective_at)
         };
         self.observe_program_status(bytes, fresh);
-        processor.advance(term, bytes);
+        let progress = self.shell_prompt.progress();
+        let mut prompt_end = self.prompt_end.lock();
+        let mut start = 0;
+        for (end, stop) in prompt_end.stops_in(bytes, progress) {
+            processor.advance(term, &bytes[start..end]);
+            prompt_end.stopped(stop, progress, &TermScreen::new(term, processor));
+            start = end;
+        }
+        processor.advance(term, &bytes[start..]);
+        prompt_end.parsed(bytes.len());
+    }
+
+    fn settle_prompt_end(&self, term: &Term<MuxelListener>, processor: &Processor) {
+        self.prompt_end.lock().settle(
+            self.shell_prompt.progress(),
+            &TermScreen::new(term, processor),
+        );
     }
 
     /// Observe each timed segment before VTE can defer its title callbacks.
@@ -2723,6 +2943,9 @@ impl TerminalSession {
         }
         // Expiry without another read uses the same original frame time.
         parsed |= self.flush_expired_sync_locked(&mut term, &mut processor, &mut clock);
+        if parsed {
+            self.settle_prompt_end(&term, &processor);
+        }
         self.evidence.lock().end_read();
         let mut status_bar_only = false;
         if parsed {
@@ -3175,18 +3398,81 @@ impl TerminalSession {
         self.shell_close_reading_in(&ShellCloseCheck::default())
     }
 
-    pub fn shell_close_probe(&self, check: &ShellCloseCheck) -> (Option<bool>, ShellCloseReading) {
-        read_shell_after_foreground(
-            || self.foreground_idle(),
-            || self.shell_close_reading_in(check),
-        )
+    /// A launch-local view of the marked prompt, its line, and confirmed
+    /// child/foreground activity. Only a direct Unix default shell may use
+    /// its foreground ownership as a substitute for a prompt mark.
+    pub fn shell_close_facts(
+        &self,
+        check: &ShellCloseCheck,
+        prompt_by_foreground: bool,
+    ) -> ShellFacts {
+        let before = self.shell_prompt.reading();
+        let child = self.close_children(check, before);
+        #[cfg(test)]
+        if let Some(after_probe) = check.after_child_probe {
+            after_probe(self, child);
+        }
+        let term = self.term.lock();
+        let processor = self.processor.lock();
+        let (marked, progress, typed) = self.shell_prompt.screen_reading();
+        let prompt_end = self.prompt_end.lock();
+        let screen = TermScreen::new(&term, &processor);
+        let line = prompt_end.line(progress, &screen).unwrap_or_else(|| {
+            if screen.held
+                || term.mode().contains(TermMode::ALT_SCREEN)
+                || !prompt_end.caught_up(progress)
+            {
+                PromptLine::Unchecked
+            } else if typed {
+                PromptLine::Text
+            } else {
+                PromptLine::Empty
+            }
+        });
+        ShellFacts {
+            reading: ShellReading {
+                at_prompt: marked.idle || marked.busy,
+                prompt_expected: marked.prompt_expected,
+                busy: marked.busy,
+                line,
+                marks: marked.marks,
+            },
+            child: if before == marked { child } else { None },
+            command_started: marked.command_started,
+            prompt_by_foreground: cfg!(unix) && prompt_by_foreground && self.tmux_input.is_none(),
+        }
+    }
+
+    fn close_children(
+        &self,
+        check: &ShellCloseCheck,
+        #[cfg_attr(not(windows), allow(unused_variables))] reading: ShellCloseReading,
+    ) -> Option<bool> {
+        if let Some((launch, child)) = check.departure {
+            return (self.id == launch).then_some(child).flatten();
+        }
+        #[cfg(windows)]
+        if let Some(expiry) = &check.expiry {
+            expiry.children(self.id, reading, Instant::now())
+        } else {
+            check.windows_children(self, reading)
+        }
+        #[cfg(unix)]
+        {
+            self.unix_shell_children()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
     }
 
     /// Whether expiry can need a Windows process read for this session.
     pub fn needs_expiry_snapshot(&self) -> bool {
         #[cfg(windows)]
         {
-            self.shell_prompt.reading().idle
+            !matches!(self.launch_work, LaunchWork::Agent | LaunchWork::Job)
+                && self.child_pid.zip(self.child_started).is_some()
         }
         #[cfg(not(windows))]
         {
@@ -3201,33 +3487,7 @@ impl TerminalSession {
         #[cfg(windows)]
         {
             let mut reading = self.shell_prompt.reading();
-            if let Some(expiry) = &check.expiry {
-                reading.idle = expiry.certifies(self.id, reading, Instant::now());
-                return reading;
-            }
-            if reading.idle {
-                let childless = self
-                    .child_pid
-                    .zip(self.child_started)
-                    .zip(reading.observed)
-                    .is_some_and(|((pid, at), observed)| {
-                        check
-                            .processes
-                            .get_or_init(crate::shell_process::Snapshot::read)
-                            .as_ref()
-                            .is_some_and(|snapshot| {
-                                snapshot.has_no_children(
-                                    pid,
-                                    at,
-                                    observed,
-                                    self.selected_git_image.as_deref(),
-                                )
-                            })
-                    });
-                if !childless || self.shell_prompt.reading() != reading {
-                    reading.idle = false;
-                }
-            }
+            reading.idle = reading.idle && self.close_children(check, reading) == Some(false);
             reading
         }
         #[cfg(not(windows))]
@@ -3425,8 +3685,11 @@ impl TerminalSession {
         }
         if !data.is_empty() {
             self.advance_input(None, affects_prompt);
+            let _ = self.shell_prompt.write_pointer(|| {
+                writer.write_all(data)?;
+                writer.flush()
+            });
         }
-        let _ = writer.write_all(data).and_then(|_| writer.flush());
     }
 
     /// Write bytes to the PTY without touching the scroll position (used for
@@ -3576,9 +3839,10 @@ impl TerminalSession {
                 pixel_height: 0,
             });
         }
-        self.term
-            .lock()
-            .resize(TermSize::new(cols as usize, rows as usize));
+        let mut term = self.term.lock();
+        term.resize(TermSize::new(cols as usize, rows as usize));
+        self.settle_prompt_end(&term, &self.processor.lock());
+        drop(term);
         st.applied = (cols, rows);
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
@@ -3592,6 +3856,7 @@ impl TerminalSession {
         let mut term = self.term.lock();
         term.grid_mut().clear_history();
         term.scroll_display(Scroll::Bottom);
+        self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
         self.bump_content();
     }
@@ -4105,6 +4370,7 @@ impl TerminalSession {
         let mut processor = self.processor.lock();
         let mut clock = self.read_clock.lock();
         if self.flush_expired_sync_locked(&mut term, &mut processor, &mut clock) {
+            self.settle_prompt_end(&term, &processor);
             self.bump_content();
             self.trigger_runtime();
         }
@@ -4235,6 +4501,12 @@ impl TerminalSession {
         self.bell.load(Ordering::Relaxed)
     }
 
+    /// A latched notification may survive later work. Read the PTY evidence
+    /// even when the pane is hidden and the UI drain is behind.
+    pub fn bell_is_current(&self) -> bool {
+        self.has_bell() && self.bell_after_text.load(Ordering::Acquire)
+    }
+
     /// Clear the bell (e.g. once the user focuses the pane).
     pub fn clear_bell(&self) {
         self.bell.store(false, Ordering::Relaxed);
@@ -4266,24 +4538,7 @@ impl TerminalSession {
     pub fn is_idle_foreground(&self) -> bool {
         #[cfg(unix)]
         {
-            match (
-                self.master
-                    .inner
-                    .lock()
-                    .as_ref()
-                    .and_then(|master| master.process_group_leader()),
-                self.child_pid,
-            ) {
-                (Some(fg), Some(pid)) => {
-                    fg == pid as libc::pid_t
-                        && crate::process_tree_unix::shell_has_no_session_children(pid)
-                        && self
-                            .child_identity
-                            .as_ref()
-                            .is_some_and(|identity| identity.still_matches(pid))
-                }
-                _ => false,
-            }
+            self.unix_shell_children() == Some(false)
         }
         #[cfg(not(unix))]
         {
@@ -4291,11 +4546,24 @@ impl TerminalSession {
         }
     }
 
-    /// [`Self::is_idle_foreground`] where the platform can check it; None on
-    /// Windows, which has no foreground group to ask. The close policy
-    /// (`shell_close_evidence`) decides what each means.
-    pub fn foreground_idle(&self) -> Option<bool> {
-        cfg!(unix).then(|| self.is_idle_foreground())
+    #[cfg(unix)]
+    fn unix_shell_children(&self) -> Option<bool> {
+        let pid = self.child_pid?;
+        let foreground = || {
+            self.master
+                .inner
+                .lock()
+                .as_ref()?
+                .process_group_leader()
+                .filter(|&group| group > 0)
+        };
+        unix_foreground_children(pid as libc::pid_t, foreground, || {
+            if self.child_identity.as_ref()?.is_shell(pid)? {
+                crate::process_tree_unix::shell_has_session_children(pid)
+            } else {
+                Some(true)
+            }
+        })
     }
 
     /// Kill the child process. On Unix this sends SIGHUP, at most once per
@@ -7116,7 +7384,7 @@ mod bounded_output_pty_tests {
 #[cfg(all(test, windows))]
 mod windows_spawn_resolve {
     use super::{
-        CommandSpec, PtyChunk, TerminalSession, literal_program_for_spawn,
+        CommandSpec, LaunchWork, PtyChunk, TerminalSession, literal_program_for_spawn,
         resolve_program_for_spawn_windows,
     };
     use std::io::Write;
@@ -7417,10 +7685,12 @@ mod windows_spawn_resolve {
         std::fs::write(&shim, "@exit /b 0").unwrap();
         std::fs::write(dir.join(".muse-version"), "1.4.8-R6256.1\n").unwrap();
         std::fs::write(&native, []).unwrap();
-        assert_eq!(
-            resolve_program_for_spawn_windows(shim.to_str().unwrap()),
-            native.to_string_lossy()
-        );
+        let spec = CommandSpec::program(shim.to_str().unwrap(), vec![]);
+        let resolved = spec.program_for_spawn().unwrap();
+        assert_eq!(resolved, native.to_string_lossy());
+        assert_eq!(spec.classify_launch_work(&resolved), LaunchWork::Agent);
+        let spec = spec.with_status_program(None);
+        assert_eq!(spec.classify_launch_work(&resolved), LaunchWork::Agent);
         std::fs::write(dir.join(".muse-version"), "../other").unwrap();
         assert_eq!(
             resolve_program_for_spawn_windows(shim.to_str().unwrap()),

@@ -806,7 +806,7 @@ pub fn antigravity_has_conversation_arg(args: &[String]) -> bool {
         })
 }
 
-fn program_stem(program: &str) -> Option<String> {
+pub(super) fn program_stem(program: &str) -> Option<String> {
     let program = program.trim();
     let leaf = program
         .rsplit(['/', '\\'])

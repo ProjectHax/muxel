@@ -1,8 +1,11 @@
 //! App wiring without a real PTY: runs on every desktop test host.
-use super::MuxelApp;
+use super::{MuxelApp, recoverable_close::CloseAdmission};
 use crate::theme;
 use gpui::{TestAppContext, WindowHandle};
-use muxel_core::recoverable_close::{ExpiredCloseSync, LayoutWait, expired_close_sync};
+use muxel_core::control::AgentState;
+use muxel_core::recoverable_close::{
+    CloseEvidence, CloseStage, ExpiredCloseSync, LayoutWait, expired_close_sync,
+};
 use muxel_core::{Instance, PaneNode, Project};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -81,6 +84,169 @@ fn hold_undo_and_departure_preserve_the_durable_layout_without_spawning() {
                 app.finalize_all_closes(cx);
                 assert!(app.workspace.instance(iid).is_some());
                 assert_eq!(app.workspace.project(pid).unwrap().instances(), vec![iid]);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn departure_restores_countdown_members_without_live_quiet_evidence() {
+    with_app(|cx, window, pid, uncertain| {
+        window
+            .update(cx, |app, _, cx| {
+                app.use_tmux = false;
+                app.settings.confirm_close_terminal = true;
+                let quiet = Instance::shell(pid);
+                let quiet_id = quiet.id;
+                app.workspace.add_instance(quiet);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                assert!(muxel_core::add_tab(layout, uncertain, quiet_id));
+                app.admit_close_with_facts(
+                    vec![quiet_id, uncertain],
+                    CloseAdmission::Requested,
+                    cx,
+                    |app, iid, cx| {
+                        let mut facts = app.close_facts(iid, cx);
+                        facts.status = AgentState::Idle;
+                        facts.attributable = true;
+                        facts.evidence = if iid == uncertain {
+                            CloseEvidence::Bell
+                        } else {
+                            CloseEvidence::ShellPrompt
+                        };
+                        facts
+                    },
+                );
+                assert!(app.confirm.is_none());
+                assert_eq!(app.close_groups.len(), 1);
+                assert_eq!(app.close_groups[0].stage(), CloseStage::CountingDown);
+                assert_eq!(app.close_groups[0].members, [quiet_id, uncertain]);
+                assert!(!app.closing[&quiet_id].forced);
+                assert!(!app.closing[&uncertain].forced);
+                assert!(app.finalize_all_closes(cx));
+                assert!(app.close_groups.is_empty());
+                assert!(!app.is_closing(uncertain));
+                assert!(app.workspace.instance(uncertain).is_some());
+                // Admission's quiet read alone cannot finish a member whose
+                // launch is no longer available to read on departure.
+                assert!(app.workspace.instance(quiet_id).is_some());
+                assert_eq!(
+                    app.workspace.project(pid).unwrap().instances(),
+                    [uncertain, quiet_id]
+                );
+                assert!(app.try_persist());
+                let saved = muxel_store::load_workspace_from(
+                    &muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    saved.project(pid).unwrap().instances(),
+                    [uncertain, quiet_id]
+                );
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn confirmed_batch_finishes_every_member_at_expiry_or_departure() {
+    for depart in [false, true] {
+        with_app(|cx, window, pid, uncertain| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.use_tmux = false;
+                    app.settings.confirm_close_terminal = true;
+                    let quiet = Instance::shell(pid);
+                    let working = Instance::shell(pid);
+                    let (quiet_id, working_id) = (quiet.id, working.id);
+                    app.workspace.add_instance(quiet);
+                    app.workspace.add_instance(working);
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    assert!(muxel_core::add_tab(layout, uncertain, quiet_id));
+                    assert!(muxel_core::add_tab(layout, uncertain, working_id));
+                    let read = |app: &MuxelApp, iid, cx: &gpui::App| {
+                        let mut facts = app.close_facts(iid, cx);
+                        facts.status = if iid == working_id {
+                            AgentState::Working
+                        } else {
+                            AgentState::Idle
+                        };
+                        facts.attributable = true;
+                        facts.evidence = if iid == uncertain {
+                            CloseEvidence::UncheckedChild
+                        } else {
+                            CloseEvidence::ShellPrompt
+                        };
+                        facts
+                    };
+                    let members = [quiet_id, uncertain, working_id];
+                    app.admit_close_with_facts(
+                        members.to_vec(),
+                        CloseAdmission::Requested,
+                        cx,
+                        read,
+                    );
+                    assert!(app.confirm.is_some());
+                    assert!(app.close_groups.is_empty());
+                    app.cancel_confirm(cx);
+                    app.admit_close_with_facts(
+                        members.to_vec(),
+                        CloseAdmission::Confirmed,
+                        cx,
+                        read,
+                    );
+                    let group = &app.close_groups[0];
+                    assert_eq!(group.stage(), CloseStage::CountingDown);
+                    assert_eq!(group.members, members);
+                    assert!(members.iter().all(|iid| app.closing[iid].forced));
+                    if depart {
+                        assert!(app.finalize_all_closes(cx));
+                    } else {
+                        app.expire_closes(group.deadline, cx);
+                    }
+                    assert!(app.close_groups.is_empty());
+                    assert!(
+                        members
+                            .iter()
+                            .all(|&iid| app.workspace.instance(iid).is_none())
+                    );
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn uncertain_countdown_asks_when_the_pane_starts_working() {
+    with_app(|cx, window, _, iid| {
+        window
+            .update(cx, |app, _, cx| {
+                app.use_tmux = false;
+                app.settings.confirm_close_terminal = true;
+                app.admit_close_with_facts(
+                    vec![iid],
+                    CloseAdmission::Requested,
+                    cx,
+                    |app, iid, cx| {
+                        let mut facts = app.close_facts(iid, cx);
+                        facts.status = AgentState::Idle;
+                        facts.attributable = true;
+                        facts.evidence = CloseEvidence::Bell;
+                        facts
+                    },
+                );
+                let group = &app.close_groups[0];
+                assert_eq!(group.stage(), CloseStage::CountingDown);
+                assert!(!app.closing[&iid].forced);
+                app.finish_close_expiry_with_facts(group.id, cx, |app, iid, _| {
+                    let mut facts = app.closing[&iid].facts;
+                    facts.status = AgentState::Working;
+                    facts.evidence = CloseEvidence::Hook;
+                    facts
+                });
+                assert!(app.workspace.instance(iid).is_some());
+                assert!(app.is_closing(iid));
+                assert_eq!(app.close_groups[0].stage(), CloseStage::AwaitingDecision);
             })
             .unwrap();
     });

@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// Primary device attributes, as alacritty answers them: a VT102.
@@ -176,6 +176,8 @@ pub(crate) struct ImmediateReplies {
     parser: Processor<Unsynchronized>,
     handler: ReplyHandler,
     program_status_scanner: Scanner,
+    /// Whether the last bell is newer than any text the PTY has printed.
+    pub(crate) bell_after_text: Arc<AtomicBool>,
 }
 
 impl ImmediateReplies {
@@ -198,7 +200,9 @@ impl ImmediateReplies {
                 device_attributes: peer == ReplyPeer::Program,
                 kitty_keyboard: config.kitty_keyboard,
                 clipboard_reads: matches!(config.osc52, Osc52::OnlyPaste | Osc52::CopyPaste),
+                bell_after_text: false,
             },
+            bell_after_text: Arc::default(),
         }
     }
 
@@ -228,6 +232,8 @@ impl ImmediateReplies {
         if start < bytes.len() {
             self.parser.advance(&mut self.handler, &bytes[start..]);
         }
+        self.bell_after_text
+            .store(self.handler.bell_after_text, Ordering::Release);
     }
 }
 
@@ -255,9 +261,18 @@ struct ReplyHandler {
     device_attributes: bool,
     kitty_keyboard: bool,
     clipboard_reads: bool,
+    bell_after_text: bool,
 }
 
 impl Handler for ReplyHandler {
+    fn bell(&mut self) {
+        self.bell_after_text = true;
+    }
+
+    fn input(&mut self, _c: char) {
+        self.bell_after_text = false;
+    }
+
     /// alacritty's own answer is always dropped (see [`answered_by_reader`]),
     /// so skipping it here leaves the query unanswered.
     fn identify_terminal(&mut self, intermediate: Option<char>) {
@@ -344,6 +359,19 @@ mod tests {
     use parking_lot::Mutex;
     use std::io::Write;
     use std::sync::Arc;
+
+    #[test]
+    fn close_bell_follows_printed_text_in_pty_order() {
+        use std::sync::atomic::Ordering;
+        let mut pipe = Pipeline::new();
+        let bell = pipe.reader.bell_after_text.clone();
+        pipe.read(b"done\x07\r\n\x1b[0m");
+        assert!(bell.load(Ordering::Acquire));
+        pipe.read(b"\x07more work\x1b]0;title\x07");
+        assert!(!bell.load(Ordering::Acquire));
+        pipe.read(b"finished again\x07");
+        assert!(bell.load(Ordering::Acquire));
+    }
 
     /// A PTY writer that records everything sent to the child.
     #[derive(Clone, Default)]
