@@ -204,21 +204,22 @@ fn raise_open_file_limit() {
     }
 }
 
-/// What `muxel --version` (`-V`) and `muxel --help` (`-h`) print; `None` for any
-/// other command line.
-fn cli_info(first_arg: Option<&str>) -> Option<String> {
+/// Queries that can be answered without starting the app.
+fn cli_info(first_arg: Option<&str>) -> Option<Cow<'static, str>> {
     let version = env!("CARGO_PKG_VERSION");
     match first_arg? {
-        "--version" | "-V" => Some(format!("muxel {version}")),
-        "--help" | "-h" => Some(format!(
+        "--version" | "-V" => Some(Cow::Owned(format!("muxel {version}"))),
+        "--update-channel" => Some(Cow::Borrowed(update::CHANNEL_LABEL)),
+        "--help" | "-h" => Some(Cow::Owned(format!(
             "muxel {version} — a multi-agent terminal multiplexer\n\
              \n\
              usage: muxel                  open the muxel window\n       \
              muxel --new-window     open another window, on the workspace selector\n       \
              muxel ctl <command>    control the running muxel (`muxel ctl help`)\n       \
              muxel --version        print the version and exit\n       \
+             muxel --update-channel print the compiled update channel and exit\n       \
              muxel --help           print this help and exit"
-        )),
+        ))),
         _ => None,
     }
 }
@@ -567,8 +568,9 @@ mod cli_info_tests {
     #[test]
     fn version_and_help_are_answered_without_the_app() {
         let version = format!("muxel {}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(cli_info(Some("--version")), Some(version.clone()));
-        assert_eq!(cli_info(Some("-V")), Some(version.clone()));
+        for flag in ["--version", "-V"] {
+            assert_eq!(cli_info(Some(flag)).as_deref(), Some(version.as_str()));
+        }
         for help in ["--help", "-h"] {
             let text = cli_info(Some(help)).unwrap();
             assert!(text.starts_with(&version), "{text}");

@@ -2639,7 +2639,11 @@ feature is added or changed, update the matching entry here in the same change**
   worsens the longer the machine is up. On launch muxel reaps such dead
   `/tmp/.mount_muxel-*` leftovers (leaving live mounts from other running
   instances alone), so they can't accumulate.
-- **In-app updates** — check for and apply updates from within the app: it
+- **In-app updates** — official release builds check for updates and show an
+  update button in the title bar. Source builds, including distro packages built
+  with the default settings, omit the button and skip release checks and downloads.
+  `muxel --update-channel` reports the compiled policy without opening a window.
+  On supported installs an official build
   fetches the latest GitHub Release and self-replaces in place (the AppImage, the
   portable binary, the Windows `.exe`, or the macOS `.app`). **Restart now**
   asks for confirmation when work or input could be interrupted. A quiet

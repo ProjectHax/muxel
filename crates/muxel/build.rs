@@ -14,6 +14,13 @@ fn main() {
         println!("cargo:rustc-link-arg=/STACK:8388608");
     }
 
+    // Only the official release workflow opts its binaries into public updates.
+    println!("cargo:rerun-if-env-changed=MUXEL_OFFICIAL_RELEASE");
+    println!("cargo:rustc-check-cfg=cfg(muxel_official_release)");
+    if std::env::var("MUXEL_OFFICIAL_RELEASE").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=muxel_official_release");
+    }
+
     // Embed the app icon into the Windows .exe. Only runs when building on
     // Windows (CI builds the Windows targets on a windows runner); a no-op on
     // Linux/macOS, so it doesn't affect the .deb/.rpm/AppImage/.app builds.

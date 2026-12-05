@@ -30,6 +30,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # ProjectHax/muxel keeps this repository ID across renames and transfers.
+  MUXEL_OFFICIAL_RELEASE: ${{ github.repository_id == '1278711372' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
 
 jobs:
   # ----------------------------------------------------------------------------
@@ -235,7 +237,10 @@ jobs:
           export APPIMAGE_EXTRACT_AND_RUN=1  # no FUSE on the runners
           unset DISPLAY WAYLAND_DISPLAY
           sudo apt-get install -y rpm2cpio cpio
+          channel=source
+          if [[ "$MUXEL_OFFICIAL_RELEASE" == 1 ]]; then channel=official; fi
           check() {
+            test "$("$@" --update-channel)" = "muxel update channel: $channel"
             "$@" ctl help | grep -q '^usage: muxel ctl'
             set +e; out="$("$@" ctl projects)"; code=$?; set -e
             test "$code" -eq 1
@@ -433,11 +438,24 @@ jobs:
             ${{ matrix.name }}-setup.exe
 
   # ----------------------------------------------------------------------------
-  # Collect every package and attach to the GitHub Release (tag pushes only).
+  # Check the finished packages on manual runs as well as tagged releases.
   # The intermediate `linux-build-bin-*` artifacts are excluded via the pattern.
   # ----------------------------------------------------------------------------
-  release:
+  verify-updaters:
     needs: [linux-packages, macos, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: muxel-*
+          merge-multiple: true
+      - name: Verify the updater channel in the packaged binaries
+        run: python3 scripts/check-release-updaters.py artifacts
+
+  release:
+    needs: verify-updaters
     runs-on: ubuntu-22.04
     if: startsWith(github.ref, 'refs/tags/')
     permissions:

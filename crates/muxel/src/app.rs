@@ -9205,21 +9205,25 @@ impl MuxelApp {
             }
         });
 
-        // Check GitHub for a newer release shortly after launch, then once a day.
-        let update_timer = cx.spawn(async move |view: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            loop {
-                if view
-                    .update(cx, |this, cx| this.check_for_updates(cx))
-                    .is_err()
-                {
-                    break;
+        let initial_check = crate::update::initial_check_delay(crate::update::OFFICIAL_RELEASE);
+        let update_timer = if let Some(delay) = initial_check {
+            cx.spawn(async move |view: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(delay).await;
+                loop {
+                    if view
+                        .update(cx, |this, cx| this.check_for_updates(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(24 * 60 * 60))
+                        .await;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_secs(24 * 60 * 60))
-                    .await;
-            }
-        });
+            })
+        } else {
+            Task::ready(())
+        };
 
         // Re-skin terminals whenever the active theme changes. NOTE: this must
         // NOT write `self.theme` or persist — the Theme global is also mutated by
@@ -15432,6 +15436,9 @@ impl MuxelApp {
         ) {
             return;
         }
+        if !crate::update::OFFICIAL_RELEASE {
+            return;
+        }
         self.update_state = UpdateState::Checking;
         cx.notify();
         let notify_enabled = self.notifications_enabled;
@@ -15469,6 +15476,9 @@ impl MuxelApp {
 
     /// Download the matching release asset and apply it (off the UI thread).
     fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if !crate::update::OFFICIAL_RELEASE {
+            return;
+        }
         let kind = self.install_kind;
         let (url, version) = match &self.update_state {
             UpdateState::Available(info) => match crate::update::asset_for(kind, &info.assets) {
@@ -32414,22 +32424,26 @@ impl MuxelApp {
                             })),
                     ))
                     .child(div().flex_1())
-                    .child(nodrag(
-                        Button::new("update")
-                            .ghost()
-                            .icon(IconName::ArrowUp)
-                            .selected(self.update_pending())
-                            .tooltip(if matches!(self.update_state, UpdateState::Checking) {
-                                t("Checking for updates…")
-                            } else if self.update_pending() {
-                                t("Update available")
-                            } else {
-                                t("Check for updates")
-                            })
-                            .on_click(
-                                cx.listener(|this, _ev, _window, cx| this.open_update_modal(cx)),
-                            ),
-                    ))
+                    .children(crate::update::OFFICIAL_RELEASE.then(|| {
+                        nodrag(
+                            Button::new("update")
+                                .ghost()
+                                .icon(IconName::ArrowUp)
+                                .selected(self.update_pending())
+                                .tooltip(if matches!(self.update_state, UpdateState::Checking) {
+                                    t("Checking for updates…")
+                                } else if self.update_pending() {
+                                    t("Update available")
+                                } else {
+                                    t("Check for updates")
+                                })
+                                .on_click(
+                                    cx.listener(|this, _ev, _window, cx| {
+                                        this.open_update_modal(cx)
+                                    }),
+                                ),
+                        )
+                    }))
                     .child(nodrag(
                         Button::new("workspaces")
                             .ghost()
