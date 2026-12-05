@@ -464,9 +464,9 @@ feature is added or changed, update the matching entry here in the same change**
   used you're told as soon as you press the button, rather than after speaking: no
   input device says so plainly, and a *blocked* mic (which macOS otherwise reports
   only as silence) comes with an **Open Settings** button that opens the OS
-  microphone privacy screen. (Local whisper isn't
-  available on Windows-on-ARM — whisper.cpp can't build there — so use a Provider;
-  every other platform has both.)
+  microphone privacy screen. Dictation settings disable **Local** when
+  the build omits the default `local-whisper` Cargo feature or runs on Windows
+  ARM64. Choose **Provider** explicitly to dictate in those builds.
 - **Spoken wake command** — an opt-in toggle in Settings → Dictation: say the wake
   phrase (default *"wake up daddy's home"*) into the mic and muxel walks every
   agent pane of every project in turn, relaunching each one whose process isn't

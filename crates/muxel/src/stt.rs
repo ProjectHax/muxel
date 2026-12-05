@@ -7,6 +7,7 @@
 //! `cx.background_executor().spawn(..)` (see the speech methods on `MuxelApp`).
 
 use anyhow::{Context, Result, anyhow, bail};
+use muxel_core::SttEngine;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -281,27 +282,41 @@ where
         .context("build input stream")
 }
 
+/// Keep the target exclusion in sync with the dependency in Cargo.toml.
+const LOCAL_WHISPER_AVAILABLE: bool = cfg!(all(
+    feature = "local-whisper",
+    not(all(target_os = "windows", target_arch = "aarch64"))
+));
+
+pub fn engine_available(engine: SttEngine) -> bool {
+    engine == SttEngine::Provider || LOCAL_WHISPER_AVAILABLE
+}
+
+fn local_whisper_unavailable() -> anyhow::Error {
+    anyhow!("local dictation is unavailable — choose Provider in Settings → Dictation")
+}
+
 /// Route whisper.cpp's internal C logging through the `log` crate (once), so it
 /// doesn't spam stderr.
-//
-// whisper.cpp can't build for Windows on ARM (ggml's CPU backend rejects MSVC),
-// so `whisper-rs` is excluded on that target — see crates/muxel/Cargo.toml — and
-// the two functions that use it are gated out. The caller (app.rs) bails early
-// with a "use a Provider" message there, so local transcription is never reached.
-#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+#[cfg(all(
+    feature = "local-whisper",
+    not(all(target_os = "windows", target_arch = "aarch64"))
+))]
 fn quiet_whisper_logging() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(whisper_rs::install_logging_hooks);
 }
 
-/// Refuse local transcription on a CPU that lacks an instruction-set extension
-/// the bundled whisper.cpp was compiled to use, instead of dying with SIGILL
-/// inside it. Release builds target a portable baseline (`GGML_NATIVE=OFF` in
-/// .cargo/config.toml: AVX2/FMA/F16C/BMI2 on x86_64), so this fires on pre-AVX2
-/// CPUs, or if a native-built whisper.cpp ever ships again (0.4.1 shipped one
-/// with AVX-512 baked in). Call it before downloading the model.
+/// Check local transcription is built in and the CPU supports the instruction-set
+/// extensions compiled into whisper.cpp. Release builds target a portable baseline
+/// (`GGML_NATIVE=OFF` in .cargo/config.toml: AVX2/FMA/F16C/BMI2 on x86_64), so this
+/// fires on pre-AVX2 CPUs or if a native-built whisper.cpp ships again. Call it
+/// before downloading the model.
 pub fn check_local_transcription_cpu() -> Result<()> {
+    if !engine_available(SttEngine::Local) {
+        return Err(local_whisper_unavailable());
+    }
     match muxel_core::stt::local_transcription_cpu_error(&whisper_cpu_features()) {
         Some(message) => Err(anyhow!(message)),
         None => Ok(()),
@@ -313,7 +328,7 @@ pub fn check_local_transcription_cpu() -> Result<()> {
 /// (`#if defined(__AVX2__)`), not runtime probes, which is what makes the
 /// comparison meaningful. AMX has no stable runtime check, but every build that
 /// enables it also enables AVX-512F, which is checked.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "local-whisper", target_arch = "x86_64"))]
 fn whisper_cpu_features() -> Vec<(&'static str, bool, bool)> {
     use whisper_rs::whisper_rs_sys as sys;
     // SAFETY: each `ggml_cpu_has_*` takes no arguments, touches no state, and
@@ -343,16 +358,18 @@ fn whisper_cpu_features() -> Vec<(&'static str, bool, bool)> {
     ]
 }
 
-/// Non-x86_64: nothing to compare. With native off, aarch64 builds use the
-/// compiler's baseline (armv8-a; apple-m1 on macOS), which every CPU of the
-/// target runs, and Windows on ARM has no whisper.cpp at all.
-#[cfg(not(target_arch = "x86_64"))]
+/// With native off, aarch64 builds use the compiler's baseline (armv8-a;
+/// apple-m1 on macOS). Builds without Whisper also have nothing to compare.
+#[cfg(not(all(feature = "local-whisper", target_arch = "x86_64")))]
 fn whisper_cpu_features() -> Vec<(&'static str, bool, bool)> {
     Vec::new()
 }
 
 /// Transcribe 16 kHz mono f32 `samples` with a local whisper.cpp model file.
-#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+#[cfg(all(
+    feature = "local-whisper",
+    not(all(target_os = "windows", target_arch = "aarch64"))
+))]
 pub fn transcribe_local(samples16k: &[f32], model_path: &Path, language: &str) -> Result<String> {
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
     if samples16k.is_empty() {
@@ -388,19 +405,16 @@ pub fn transcribe_local(samples16k: &[f32], model_path: &Path, language: &str) -
     Ok(text.trim().to_string())
 }
 
-/// Windows-on-ARM stub: whisper.cpp can't build there (ggml rejects MSVC on ARM —
-/// see crates/muxel/Cargo.toml), so local transcription is unavailable. Same
-/// signature as the real one so the caller stays platform-agnostic; it points the
-/// user at a Provider instead.
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+#[cfg(any(
+    not(feature = "local-whisper"),
+    all(target_os = "windows", target_arch = "aarch64")
+))]
 pub fn transcribe_local(
     _samples16k: &[f32],
     _model_path: &Path,
     _language: &str,
 ) -> Result<String> {
-    bail!(
-        "local transcription isn't available on Windows on ARM — pick a Provider in Settings → Dictation"
-    )
+    Err(local_whisper_unavailable())
 }
 
 /// Transcribe a WAV via an OpenAI-compatible `POST {base_url}/audio/transcriptions`.
@@ -462,6 +476,15 @@ fn download_to(url: &str, dest: &Path) -> Result<()> {
 mod tests {
     use super::{MicUnavailable, mic_settings_would_help};
     use anyhow::{Context, anyhow};
+
+    #[cfg(any(
+        not(feature = "local-whisper"),
+        all(target_os = "windows", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn unavailable_local_transcription_fails_the_preflight_before_model_download() {
+        assert!(super::check_local_transcription_cpu().is_err());
+    }
 
     #[test]
     fn a_denied_microphone_offers_the_settings_shortcut() {

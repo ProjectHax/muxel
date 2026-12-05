@@ -6,7 +6,7 @@ use gpui::{Context, TestAppContext, Window};
 use muxel_core::{AgentPreset, Instance, Project, Settings, Workspace};
 use uuid::Uuid;
 
-fn with_app<R>(
+pub(super) fn with_app<R>(
     settings: &Settings,
     run: impl FnOnce(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>) -> R,
 ) -> R {

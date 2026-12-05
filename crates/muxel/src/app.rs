@@ -6389,6 +6389,51 @@ impl SttState {
     }
 }
 
+fn local_whisper_unavailable_message() -> SharedString {
+    t(
+        "Local dictation isn't built in. In Dictation settings, choose Provider to send audio to your endpoint.",
+    )
+}
+
+#[cfg(all(
+    test,
+    any(
+        not(feature = "local-whisper"),
+        all(target_os = "windows", target_arch = "aarch64")
+    )
+))]
+mod dictation_tests {
+    use super::{SttState, default_preset_tests::with_app, local_whisper_unavailable_message};
+    use muxel_core::{Settings, SttEngine};
+
+    #[test]
+    fn unavailable_saved_local_dictation_requires_an_explicit_provider_choice() {
+        let settings = Settings {
+            stt_engine: SttEngine::Local,
+            stt_wake_command: false,
+            ..Settings::default()
+        };
+        with_app(&settings, |app, _, cx| {
+            assert_eq!(app.settings.stt_engine, SttEngine::Local);
+            app.start_recording(cx);
+            let guidance = local_whisper_unavailable_message().to_string();
+            assert!(
+                matches!(&app.stt_state, SttState::Error { message, mic: false } if message == &guidance),
+                "recording should prompt for Provider before checking the target or accessing the microphone"
+            );
+            assert!(app.stt_recording.is_none());
+            assert!(app.pending_inputs.pending().is_empty());
+
+            app.set_stt_engine(SttEngine::Provider, cx);
+            assert!(matches!(app.stt_state, SttState::Idle));
+            app.set_stt_engine(SttEngine::Local, cx);
+            assert_eq!(app.settings.stt_engine, SttEngine::Provider);
+            let saved = muxel_store::try_load_settings().unwrap().unwrap();
+            assert_eq!(saved.stt_engine, SttEngine::Provider);
+        });
+    }
+}
+
 /// Where a pane's read-aloud stands, for its controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadState {
@@ -26014,6 +26059,14 @@ impl MuxelApp {
         if self.pending_inputs.departing() {
             return;
         }
+        if !crate::stt::engine_available(self.settings.stt_engine) {
+            self.stt_state = SttState::Error {
+                message: local_whisper_unavailable_message().to_string(),
+                mic: false,
+            };
+            cx.notify();
+            return;
+        }
         if !self.has_dictation_target() && !self.settings.stt_wake_command {
             self.stt_state = SttState::Error {
                 message: t("Focus an agent pane first").to_string(),
@@ -26064,6 +26117,7 @@ impl MuxelApp {
 
         // "Downloading model…" only when the local model isn't cached yet.
         let downloading = engine == muxel_core::SttEngine::Local
+            && crate::stt::engine_available(engine)
             && models_dir.as_ref().is_none_or(|d| {
                 !d.join(muxel_core::stt::whisper_model_filename(&model))
                     .is_file()
@@ -32750,7 +32804,13 @@ impl MuxelApp {
     }
 
     fn set_stt_engine(&mut self, engine: muxel_core::SttEngine, cx: &mut Context<Self>) {
+        if !crate::stt::engine_available(engine) {
+            return;
+        }
         self.settings.stt_engine = engine;
+        if matches!(self.stt_state, SttState::Error { .. }) {
+            self.stt_state = SttState::Idle;
+        }
         self.persist_settings();
         cx.notify();
     }
