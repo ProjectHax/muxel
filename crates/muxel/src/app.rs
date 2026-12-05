@@ -4064,9 +4064,8 @@ fn window_focus(window: &Window, cx: &mut App) -> Vec<(AnyWindowHandle, Option<F
 }
 
 /// Run `f` in `target`, or in `window` when there is none or it is `window`.
-/// A popped-out editor is drawn only in its own window, and moving its cursor
-/// focuses its input in whichever window the move runs in. Run from another
-/// window, that window would be left focused on a handle it doesn't draw.
+/// Moving an editor's cursor focuses its input in whichever window receives
+/// the update. The owning window draws that input and can route keys to it.
 fn in_window(
     target: Option<AnyWindowHandle>,
     window: &mut Window,
@@ -16440,7 +16439,18 @@ impl MuxelApp {
             }
             for (source, url) in new_windows {
                 if browser_popup_url_allowed(&url) {
-                    self.open_link_from(&url, Some(source), OpenFocus::Focus, window, cx);
+                    let target = self
+                        .workspace
+                        .instance(source)
+                        .and_then(|instance| self.project_window(instance.project_id));
+                    if target.is_some_and(|target| target.window_id() != here) {
+                        // Build the native child in the window that will draw it.
+                        cx.defer(move |cx| {
+                            Self::open_popout_link(&url, source, OpenFocus::Focus, cx)
+                        });
+                    } else {
+                        self.open_link_from(&url, Some(source), OpenFocus::Focus, window, cx);
+                    }
                 }
             }
             if changed {
@@ -18550,13 +18560,11 @@ impl MuxelApp {
     /// macOS/Windows open an embedded browser pane and Linux spawns the separate
     /// muxel browser window.
     ///
-    /// Opening can move focus on its own: going to a link's line, or reloading
-    /// a reused file that changed on disk, focuses the editor in this window,
-    /// whichever window shows it. So every window's focus is noted first. A
-    /// background open puts each one back afterwards. A foreground open puts
-    /// back only this window's, and only when it was left holding a pane that
-    /// [`Self::project_window`] gives to another window. That window focuses
-    /// the pane itself.
+    /// Going to a link's line can move focus in the editor's window, so remember
+    /// every window's focus first. A background open restores each window's
+    /// focus. A foreground open restores the caller's focus if it holds a pane
+    /// that [`Self::project_window`] gives to another window. That window
+    /// focuses the pane itself.
     fn open_link_from(
         &mut self,
         url: &str,
@@ -18643,7 +18651,8 @@ impl MuxelApp {
                     && let Some(editor) = self.open_editor_view(iid)
                 {
                     let column = target.column.unwrap_or(1).saturating_sub(1);
-                    in_window(self.popout_window(iid), window, cx, |window, cx| {
+                    let owner = self.editor_secondary_window(iid).or(self.main_window);
+                    in_window(owner, window, cx, |window, cx| {
                         editor.update(cx, |editor, cx| {
                             editor.goto_position(line.saturating_sub(1), column, window, cx);
                         });
@@ -19032,7 +19041,8 @@ impl MuxelApp {
         });
         if let Some(iid) = open {
             if let Some(editor) = self.open_editor_view(iid) {
-                in_window(self.popout_window(iid), window, cx, |window, cx| {
+                let owner = self.editor_secondary_window(iid).or(self.main_window);
+                in_window(owner, window, cx, |window, cx| {
                     editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                 });
             }
@@ -19377,11 +19387,6 @@ impl MuxelApp {
                 PaneView::Browser(view) => Some(view),
                 _ => None,
             })
-    }
-
-    /// The pop-out window showing pane `iid`, if it is popped out.
-    fn popout_window(&self, iid: Uuid) -> Option<AnyWindowHandle> {
-        self.popouts.get(&iid).map(|popout| popout.window.into())
     }
 
     /// The machine project `pid`'s files are on: its SSH host, or `None` for
@@ -20077,7 +20082,8 @@ impl MuxelApp {
         if let Some(iid) = self.open_editor_at(pid, path, origin, OpenFocus::Focus, window, cx)
             && let Some(ed) = self.open_editor_view(iid)
         {
-            in_window(self.popout_window(iid), window, cx, |window, cx| {
+            let owner = self.editor_secondary_window(iid).or(self.main_window);
+            in_window(owner, window, cx, |window, cx| {
                 ed.update(cx, |e, cx| e.goto_line(hit.line, window, cx));
             });
         }

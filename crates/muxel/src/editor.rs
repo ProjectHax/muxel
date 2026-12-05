@@ -71,6 +71,8 @@ pub struct EditorView {
     external_change: Option<ExternalChange>,
     /// Last observed on-disk revision; polled off the UI thread.
     disk_stamp: Option<DiskStamp>,
+    #[cfg(all(test, windows))]
+    last_input_window: std::cell::Cell<Option<WindowId>>,
 }
 
 #[derive(Clone)]
@@ -245,6 +247,8 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: stamp,
+            #[cfg(all(test, windows))]
+            last_input_window: Default::default(),
         }
     }
 
@@ -284,6 +288,8 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: None,
+            #[cfg(all(test, windows))]
+            last_input_window: Default::default(),
         }
     }
 
@@ -434,6 +440,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(test, windows))]
+        self.last_input_window
+            .set(Some(window.window_handle().window_id()));
         self.input.update(cx, |s, cx| {
             s.set_cursor_position(Position { line, character }, window, cx);
         });
@@ -470,6 +479,9 @@ impl EditorView {
         let Some(content) = read_text_file(&path) else {
             return;
         };
+        #[cfg(all(test, windows))]
+        self.last_input_window
+            .set(Some(window.window_handle().window_id()));
         self.disk_stamp = disk_stamp(&path);
         self.replace_disk_content(content, window, cx);
     }
@@ -550,6 +562,10 @@ impl EditorView {
     #[cfg(all(test, windows))]
     pub(crate) fn input_for_test(&self) -> Entity<InputState> {
         self.input.clone()
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn last_input_window_for_test(&self) -> Option<WindowId> {
+        self.last_input_window.get()
     }
     pub(crate) fn external_change(&self) -> Option<ExternalChange> {
         self.external_change.clone()

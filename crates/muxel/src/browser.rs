@@ -370,6 +370,9 @@ mod imp {
         /// page its first delivery opened, which a test has no webview to see.
         #[cfg(all(test, windows))]
         reloads_for_test: usize,
+        /// The window supplied to the native child builder in a real run.
+        #[cfg(all(test, windows))]
+        host_window_for_test: gpui::WindowId,
         /// What the app last asked of the native child (dedupes plaform calls).
         native_visible: bool,
         #[cfg(target_os = "windows")]
@@ -644,6 +647,8 @@ mod imp {
                 native_for_test,
                 #[cfg(all(test, windows))]
                 reloads_for_test: 0,
+                #[cfg(all(test, windows))]
+                host_window_for_test: Window::window_handle(window).window_id(),
             }
         }
 
@@ -864,6 +869,11 @@ mod imp {
         #[cfg(all(test, windows))]
         pub(crate) fn reloads_for_test(&self) -> usize {
             self.reloads_for_test
+        }
+
+        #[cfg(all(test, windows))]
+        pub(crate) fn host_window_for_test(&self) -> gpui::WindowId {
+            self.host_window_for_test
         }
 
         /// Pull the webview's current URL (the user may have clicked links);
