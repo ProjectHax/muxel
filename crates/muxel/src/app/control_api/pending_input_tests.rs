@@ -59,6 +59,34 @@ fn add_terminal(
         .unwrap()
 }
 
+fn add_idle_workflow_author(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
+    let spec = CommandSpec::program(
+        "cmd.exe",
+        ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+    )
+    .with_status_program(Some("claude".into()));
+    let (pane, session) = add_terminal(cx, window, spec);
+    session.process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[HReady\r\n");
+    session.clear_bell();
+    cx.run_until_parked();
+    // Keep the real PTY but supply the agent metadata the workflow host checks.
+    window
+        .update(cx, |app, _, cx| {
+            let instance = app.workspace.instance_mut(pane).unwrap();
+            instance.program = Some("claude".into());
+            let state = app.control_state(app.workspace.instance(pane).unwrap(), cx);
+            assert!(
+                matches!(state, Some(ctl::AgentState::Idle | ctl::AgentState::Done)),
+                "the workflow fixture did not report an idle prompt: {state:?}"
+            );
+        })
+        .unwrap();
+    (pane, session)
+}
+
 fn send_command(pane: Uuid) -> Command {
     Command::Send {
         agent: pane.to_string(),
@@ -130,6 +158,178 @@ fn ask(
         })
         .unwrap();
     response
+}
+
+fn quit_during_delayed_send(workflow: bool, confirm: bool) {
+    use crate::workflow_engine::{Delivery, Host as _, Ticket};
+    use muxel_core::workflow::run::DeliveryFailure;
+
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (pane, session) = if workflow {
+            add_idle_workflow_author(cx, window)
+        } else {
+            add_shell(cx, window)
+        };
+        let before = session.input_rev();
+        let ticket = Ticket {
+            workflow: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+        };
+        window
+            .update(cx, |app, window, cx| {
+                if workflow {
+                    app.with_workflow_engine(window, cx, |_, host, _| {
+                        host.send_fix(ticket, pane, "echo submitted".into());
+                    })
+                    .unwrap();
+                } else {
+                    app.send_continue(pane, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let typed = session.input_rev();
+        assert_ne!(typed, before, "the sender did not type its text");
+        assert!(!session.has_submitted_turn());
+
+        cx.dispatch_action(window.into(), Quit);
+        let mut visual = VisualTestContext::from_window(window.into(), &*cx);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let label = if workflow {
+            "Workflow fix prompt: Input fixture"
+        } else {
+            "Auto-continue: Input fixture"
+        };
+        let listed = visual.debug_bounds(label).is_some();
+        if confirm {
+            cx.dispatch_action(window.into(), Quit);
+            assert!(window.read_with(cx, |app, _| app.confirm_quit).unwrap());
+        } else {
+            cx.simulate_keystrokes(window.into(), "escape");
+            assert!(
+                !window
+                    .read_with(cx, |app, _| app.main_draws_quit())
+                    .unwrap()
+            );
+        }
+
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        let submitted = session.has_submitted_turn();
+        let wrote_enter = session.input_rev() != typed;
+        let should_submit = !confirm;
+        assert_eq!(
+            (listed, submitted, wrote_enter),
+            (true, should_submit, should_submit),
+            "{label}: listed={listed}, submitted={submitted}, wrote_enter={wrote_enter}, confirmed={confirm}"
+        );
+        if workflow {
+            window
+                .read_with(cx, |app, _| {
+                    use super::super::workflows_host::WorkflowResult;
+                    let [
+                        WorkflowResult::Delivery {
+                            ticket: delivered,
+                            delivery: Delivery::FixSent(result),
+                        },
+                    ] = app.workflow_inbox.as_slice()
+                    else {
+                        panic!("the workflow host did not report the fix delivery");
+                    };
+                    assert_eq!(*delivered, ticket);
+                    if confirm {
+                        assert_eq!(*result, Err(DeliveryFailure::Cancelled));
+                    } else {
+                        assert!(result.is_ok(), "{result:?}");
+                    }
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn quit_lists_workflow_fix_and_withholds_enter_when_confirmed() {
+    quit_during_delayed_send(true, true);
+}
+
+#[test]
+fn confirmed_quit_persists_the_withheld_workflow_fix() {
+    use crate::workflow_engine::workflow_waiting_for_fix_verdict;
+    use muxel_core::workflow::run::{
+        DeliveryFailure, InterruptReason, Phase, RunOutcome, StepKind, TurnEnd,
+    };
+    use muxel_store::workflows::WorkflowStore;
+
+    with_app_drawing(true, |cx, window| {
+        cx.update(register_actions);
+        let (pane, session) = add_idle_workflow_author(cx, window);
+        let store = WorkflowStore::open().unwrap();
+        let (engine, ticket, verdict) = workflow_waiting_for_fix_verdict(store.clone(), pane);
+        let before = session.input_rev();
+        window
+            .update(cx, |app, window, cx| {
+                app.workflow_engine = Some(engine);
+                app.with_workflow_engine(window, cx, |engine, host, _| {
+                    engine.deliver(host, ticket, verdict);
+                    let run = engine.active(ticket.workflow).unwrap();
+                    assert_eq!(run.phase(), Phase::Fixing { step: 0, round: 1 });
+                })
+                .unwrap();
+            })
+            .unwrap();
+        assert_ne!(session.input_rev(), before, "the fix was not pasted");
+        assert!(!session.has_submitted_turn());
+
+        cx.dispatch_action(window.into(), Quit);
+        cx.dispatch_action(window.into(), Quit);
+        assert!(window.read_with(cx, |app, _| app.confirm_quit).unwrap());
+
+        // Read the saved history before the Enter timer can deliver a reply.
+        let saved = store.load_runs(ticket.workflow);
+        assert!(saved.in_flight.is_none());
+        let [record] = saved.history.as_slice() else {
+            panic!("expected one saved run, got {:?}", saved.history);
+        };
+        assert_eq!(record.id, ticket.run);
+        assert_eq!(
+            record.outcome,
+            RunOutcome::Interrupted(InterruptReason::Quit)
+        );
+        let mut fixes = record
+            .steps
+            .iter()
+            .filter(|step| matches!(step.kind, StepKind::Fix { .. }));
+        let fix = fixes.next().expect("the withheld fix was recorded");
+        assert!(
+            fixes.next().is_none(),
+            "the withheld fix was recorded twice"
+        );
+        assert_eq!(fix.kind, StepKind::Fix { round: 1 });
+        assert_eq!(
+            fix.end,
+            Some(TurnEnd::NotDelivered(DeliveryFailure::Cancelled))
+        );
+    });
+}
+
+#[test]
+fn cancelling_quit_lets_the_workflow_fix_submit() {
+    quit_during_delayed_send(true, false);
+}
+
+#[test]
+fn quit_lists_auto_continue_and_withholds_enter_when_confirmed() {
+    quit_during_delayed_send(false, true);
+}
+
+#[test]
+fn cancelling_quit_lets_auto_continue_submit() {
+    quit_during_delayed_send(false, false);
 }
 
 #[test]

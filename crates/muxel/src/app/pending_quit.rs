@@ -28,6 +28,8 @@ impl MuxelApp {
                 let operation = match entry.kind {
                     PendingKind::CtlSend => t("ctl send"),
                     PendingKind::CtlKeys => t("ctl keys or answer"),
+                    PendingKind::AutoContinue => t("Auto-continue"),
+                    PendingKind::WorkflowFix(_) => t("Workflow fix prompt"),
                     PendingKind::Dictation => t("Dictation"),
                     PendingKind::Upload => t("Upload paste"),
                     PendingKind::WakeSweep => t("Wake sweep"),
@@ -72,7 +74,15 @@ impl MuxelApp {
     }
 
     pub(super) fn interrupt_pending_input(&mut self, cx: &mut Context<Self>) {
-        self.pending_inputs.depart();
+        let interrupted = self.pending_inputs.depart();
+        if let Some(engine) = &mut self.workflow_engine {
+            let now = super::unix_now();
+            for entry in interrupted {
+                if let PendingKind::WorkflowFix(ticket) = entry.kind {
+                    engine.note_cancelled_fix(ticket, now);
+                }
+            }
+        }
         for (_, session) in self.live_sessions(cx) {
             session.interrupt_pending_input();
         }
