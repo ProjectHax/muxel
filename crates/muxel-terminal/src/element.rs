@@ -1362,7 +1362,7 @@ fn refresh_hover_after_issue_lookup(
     window_handle: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let Some(lookup) = session.take_pending_issue_repo_wait() else {
+    let Some(lookup) = session.take_issue_hover_lookup() else {
         return;
     };
     let session = session.clone();
