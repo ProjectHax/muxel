@@ -339,10 +339,22 @@ fn task_launch_authentication_cli_sends_the_environment_token_only_for_task_comm
 }
 
 #[test]
-fn version_and_help_exit_without_creating_the_isolated_profile() {
+fn info_flags_exit_without_creating_the_isolated_profile() {
     let root = Root::new();
     let profile = root.0.join("unused-profile");
-    for flag in ["--version", "-V", "--help", "-h"] {
+    let version = format!("muxel {}", env!("CARGO_PKG_VERSION"));
+    let channel = if cfg!(muxel_official_release) {
+        "muxel update channel: official"
+    } else {
+        "muxel update channel: source"
+    };
+    for (flag, expected) in [
+        ("--version", version.as_str()),
+        ("-V", &version),
+        ("--help", &version),
+        ("-h", &version),
+        ("--update-channel", channel),
+    ] {
         let (output, _) = response(
             &[
                 "--user-data-dir".into(),
@@ -353,10 +365,7 @@ fn version_and_help_exit_without_creating_the_isolated_profile() {
             &[],
         );
         assert!(output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .starts_with(&format!("muxel {}", env!("CARGO_PKG_VERSION")))
-        );
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with(expected));
         assert!(!profile.exists(), "{flag} initialized the profile");
     }
 }

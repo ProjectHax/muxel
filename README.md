@@ -43,7 +43,7 @@ embeds a real terminal emulator over a PTY.
 - **Persistence & workspaces** — projects, pane layouts, split sizes, tabs, and
   window geometry are saved and restored; multiple workspaces, each with its own
   workspace.
-- **In-app updates** — check for and apply updates from within the app.
+- **In-app updates** — official release builds can check for and apply updates from within the app.
 
 See [FEATURES.md](FEATURES.md) for the full catalogue.
 
