@@ -1,6 +1,7 @@
 //! Operations that muxel can still type for. The last owner removes the entry.
 //! A confirmed exit closes admission and interrupts each owner at its next write.
 
+use crate::workflow_engine::Ticket;
 use muxel_core::control::Response;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,8 @@ use uuid::Uuid;
 pub(super) enum PendingKind {
     CtlSend,
     CtlKeys,
+    AutoContinue,
+    WorkflowFix(Ticket),
     Dictation,
     Upload,
     WakeSweep,
