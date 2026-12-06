@@ -3,6 +3,8 @@
 //! and never behind a maximized pane. Focus stays with the window that shows
 //! the pane holding it.
 
+mod editor_owner_window_tests;
+
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing};
 use super::{
@@ -1296,6 +1298,58 @@ fn a_popped_out_pages_new_window_opens_in_its_projects_window() {
             Some(main.into()),
             "the new page opened behind the pop-out"
         );
+    });
+}
+
+#[test]
+fn a_docked_pages_new_window_uses_its_secondary_project_window_as_native_host() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        let pid = project(cx, main, "second window");
+        let secondary = secondary_window(cx, main, pid);
+        let app = main.entity(cx).unwrap();
+        let view = secondary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let page = app
+                        .open_browser_in_project(
+                            pid,
+                            "https://example.test/start".into(),
+                            ResourceOrigin::Chrome { near: None },
+                            None,
+                            OpenFocus::Focus,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        let popup = "https://example.test/popup";
+        view.read_with(cx, |view, _| view.request_window_for_test(popup));
+
+        main.update(cx, |app, window, cx| app.tick(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        main.read_with(cx, |app, cx| {
+            let opened = app
+                .workspace
+                .project(pid)
+                .unwrap()
+                .instances()
+                .into_iter()
+                .find(|&iid| {
+                    app.workspace.instance(iid).unwrap().browser_url.as_deref() == Some(popup)
+                })
+                .expect("the popup URL should open in the source page's project");
+            assert_eq!(
+                app.browsers[&opened].read(cx).host_window_for_test(),
+                secondary.window_id()
+            );
+        })
+        .unwrap();
     });
 }
 
