@@ -50,8 +50,9 @@ rustPlatform.buildRustPackage {
     wrapGAppsHook3
   ];
 
-  # `cmake` is here for whisper-rs and tree-sitter, which invoke it from their own
-  # build scripts. Without this the cmake setup hook tries to configure the
+  # Whisper and tree-sitter invoke cmake from their build scripts. Tree-sitter
+  # still needs cmake when building without the `local-whisper` feature.
+  # Without this the cmake setup hook tries to configure the
   # workspace root as a cmake project first, and fails — there is no CMakeLists.txt.
   dontUseCmakeConfigure = true;
 
@@ -59,10 +60,8 @@ rustPlatform.buildRustPackage {
   # built either way; `voice-local` is off by default and stays off — it compiles a
   # neural TTS voice that nothing in a packaged build needs.
   #
-  # Note that offline speech-to-text is *not* optional: `whisper-rs` is a plain
-  # dependency on every target except Windows-on-ARM, so this build does compile
-  # whisper.cpp through cmake. That is why cmake is a build input rather than
-  # something a feature flag could avoid.
+  # The default `local-whisper` feature builds whisper.cpp for offline
+  # speech-to-text in this package.
   cargoBuildFlags = [
     "--package"
     "muxel"

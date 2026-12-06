@@ -101,6 +101,10 @@ symphonia = { version = "0.5.5", default-features = false, features = [
     "aac",
 ] }
 
+[features]
+default = ["local-whisper"]
+local-whisper = ["dep:whisper-rs"]
+
 # --- Local neural voice (opt-in, OFF by default) ---
 # `tts.rs` can speak with Kokoro-82M in-process, fully offline. Nothing in muxel
 # calls it today — it is kept, wired and working, for a future spoken feature — so
@@ -112,7 +116,6 @@ symphonia = { version = "0.5.5", default-features = false, features = [
 # (above) plays the audio, ureq (above) fetches it.
 #
 # Not buildable on Windows-on-ARM, same as whisper-rs below.
-[features]
 voice-local = ["dep:kokoro-en", "dep:tokio"]
 
 [dependencies.kokoro-en]
@@ -136,16 +139,14 @@ version = "1"
 optional = true
 features = ["rt"]
 
-# whisper.cpp (compiled from source via cmake) — every target EXCEPT Windows on
-# ARM, where ggml's CPU backend refuses the MSVC compiler ("MSVC is not supported
-# for ARM, use clang"). There, local STT is unavailable and the Provider
-# (OpenAI-compatible) engine is the fallback. Keep this cfg in sync with the gates
-# in stt.rs and app.rs.
+# whisper.cpp (compiled from source via cmake). The default local-whisper
+# feature enables it everywhere except Windows ARM64, where ggml rejects MSVC.
+# Provider dictation works without it. Keep this cfg in sync with stt.rs.
 #
 # `raw-api` re-exports whisper-rs-sys, for ggml's compile-time `ggml_cpu_has_*`
 # (`stt::check_local_transcription_cpu`); it gates nothing else.
 [target.'cfg(not(all(target_os = "windows", target_arch = "aarch64")))'.dependencies]
-whisper-rs = { version = "0.16", features = ["raw-api"] }
+whisper-rs = { version = "0.16", features = ["raw-api"], optional = true }
 
 # `setrlimit(RLIMIT_NOFILE)` at startup — see `raise_open_file_limit` in main.rs.
 [target.'cfg(unix)'.dependencies]
