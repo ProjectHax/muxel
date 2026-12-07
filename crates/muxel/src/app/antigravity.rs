@@ -3,9 +3,16 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use windows::Wdk::Storage::FileSystem::{
+    FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+mod presence_prefilter;
 
 pub(super) fn saved_conversation_available(instance: &Instance) -> Option<bool> {
     let home = super::home_dir()?;
@@ -46,23 +53,9 @@ pub(super) fn conversation_exists(path: &Path) -> io::Result<bool> {
 const REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const SHARE_READ_WRITE_DELETE: u32 = 0x7;
-const FILE_PROCESS_IDS_USING_FILE_INFORMATION: u32 = 47;
-
-#[repr(C)]
-struct IoStatusBlock {
-    status: usize,
-    information: usize,
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtQueryInformationFile(
-        file: RawHandle,
-        status_block: *mut IoStatusBlock,
-        information: *mut usize,
-        length: u32,
-        class: u32,
-    ) -> i32;
+#[cfg(test)]
+thread_local! {
+    static OWNER_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An empty presence file can remain indefinitely after release. Query its
@@ -74,26 +67,25 @@ fn presence_owners(path: &Path, response: &mut [usize; 128]) -> io::Result<usize
         .share_mode(SHARE_READ_WRITE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let mut status_block = IoStatusBlock {
-        status: 0,
-        information: 0,
-    };
+    #[cfg(test)]
+    OWNER_QUERIES.set(OWNER_QUERIES.get() + 1);
     // ULONG count, pointer-aligned ULONG_PTR array. Oversize/unsupported
     // replies fail closed. This operation requires no elevation.
     // SAFETY: The owned file handle and sized, aligned buffers outlive this
     // synchronous query. Nothing from the buffers is used on an error.
     let status = unsafe {
         NtQueryInformationFile(
-            file.as_raw_handle(),
-            &mut status_block,
-            response.as_mut_ptr(),
+            HANDLE(file.as_raw_handle() as isize),
+            &mut IO_STATUS_BLOCK::default(),
+            response.as_mut_ptr().cast(),
             size_of_val(response) as u32,
-            FILE_PROCESS_IDS_USING_FILE_INFORMATION,
+            FileProcessIdsUsingFileInformation,
         )
     };
-    if status != 0 {
+    if status.0 != 0 {
         return Err(io::Error::other(format!(
-            "presence owner query returned {status:#x}"
+            "presence owner query returned {:#x}",
+            status.0
         )));
     }
     let count = response[0] as u32 as usize;
@@ -122,11 +114,13 @@ pub(super) fn active_conversations(
     if children.is_empty() {
         return Ok(active);
     }
-    let entries = match fs::read_dir(store(home).join("presence")) {
+    let presence = store(home).join("presence");
+    let entries = match fs::read_dir(&presence) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(active),
         Err(error) => return Err(error),
     };
+    let local = presence_prefilter::open_directory(&presence);
     let mut found = HashMap::new();
     let mut response = [0; 128];
     for entry in entries {
@@ -149,6 +143,12 @@ pub(super) fn active_conversations(
         if !metadata.is_file()
             || metadata.len() != 0
             || metadata.file_attributes() & REPARSE_POINT != 0
+        {
+            continue;
+        }
+        if local
+            .as_ref()
+            .is_some_and(|dir| presence_prefilter::unopened(dir, &name))
         {
             continue;
         }
@@ -185,10 +185,20 @@ pub(super) fn active_conversations(
 
 #[cfg(test)]
 mod tests {
-    use super::{active_conversations, conversation_path, holds_conversation, store};
-    use std::collections::HashSet;
-    use std::{fs, path::PathBuf};
+    use super::{
+        OWNER_QUERIES, active_conversations, conversation_path, holds_conversation,
+        presence_prefilter, store,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    use std::{fs, io, thread};
     use uuid::Uuid;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::LockFile;
 
     struct TempHome(PathBuf);
 
@@ -198,8 +208,59 @@ mod tests {
         }
     }
 
+    struct LockChild(Child);
+
+    impl LockChild {
+        fn wait_until_ready(&mut self, marker: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !marker.try_exists().unwrap() {
+                assert_eq!(self.0.try_wait().unwrap(), None, "lock child exited early");
+                assert!(
+                    Instant::now() < deadline,
+                    "lock child did not create {marker:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for LockChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     #[test]
     fn antigravity_presence_tracks_only_the_current_owned_lock() {
+        const CHILD_HOME: &str = "MUXEL_TEST_ANTIGRAVITY_PRESENCE_HOME";
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let lock_path =
+            |home: &Path, id: Uuid| store(home).join("presence").join(format!("{id}.lock"));
+        if let Some(home) = std::env::var_os(CHILD_HOME).map(PathBuf::from) {
+            let open_lock_file = |id| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path(&home, id))
+                    .unwrap()
+            };
+            let locked = open_lock_file(first);
+            // SAFETY: The synchronous file handle stays open until the child exits.
+            unsafe { LockFile(HANDLE(locked.as_raw_handle() as isize), 0, 0, 1, 0) }.unwrap();
+            fs::write(home.join("locked"), []).unwrap();
+            let mut input = io::stdin().lock();
+            let mut command = [0];
+            input.read_exact(&mut command).unwrap();
+            let _open_only = open_lock_file(second);
+            fs::write(home.join("opened"), []).unwrap();
+            assert_eq!(input.read(&mut command).unwrap(), 0);
+            return;
+        }
+
         let path = std::env::temp_dir().join(format!("muxel-antigravity-{}", Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         let root = TempHome(path);
@@ -207,29 +268,63 @@ mod tests {
         let presence = store(home).join("presence");
         fs::create_dir_all(&presence).unwrap();
         fs::create_dir_all(store(home).join("conversations")).unwrap();
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let own = std::process::id();
         for id in [first, second] {
-            fs::write(conversation_path(home, id), b"fixture").unwrap();
+            fs::write(lock_path(home, id), []).unwrap();
         }
-        let first_lock = fs::File::create(presence.join(format!("{first}.lock"))).unwrap();
-        let children = HashSet::from([own]);
-        let observed = active_conversations(home, &children).unwrap();
-        assert_eq!(observed.get(&own).map(|result| result.0), Some(first));
-        assert!(holds_conversation(home, own, first));
+        let database = conversation_path(home, first);
+        fs::write(&database, b"fixture").unwrap();
+        let prefilter_enabled = presence_prefilter::open_directory(&presence).is_some();
+        if !prefilter_enabled {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "Windows CI must exercise the Antigravity presence prefilter on local NTFS"
+            );
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Skipping owner-query counts: the fixture directory does not support the NTFS prefilter"
+            );
+        }
+
+        let mut child = LockChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::antigravity::tests::antigravity_presence_tracks_only_the_current_owned_lock",
+                    "--nocapture",
+                ])
+                .env(CHILD_HOME, home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        child.wait_until_ready(&home.join("locked"));
+        let pid = child.0.id();
+        let children = HashSet::from([pid]);
+        let scan = |expected_queries| {
+            OWNER_QUERIES.set(0);
+            let observed = active_conversations(home, &children).unwrap();
+            if prefilter_enabled {
+                assert_eq!(OWNER_QUERIES.get(), expected_queries);
+            }
+            observed
+        };
+        assert_eq!(scan(2), HashMap::from([(pid, (first, database))]));
+        assert!(holds_conversation(home, pid, first));
         assert!(
-            active_conversations(home, &HashSet::from([u32::MAX]))
+            active_conversations(home, &HashSet::from([std::process::id()]))
                 .unwrap()
                 .is_empty()
         );
-        let second_lock = fs::File::create(presence.join(format!("{second}.lock"))).unwrap();
-        assert!(active_conversations(home, &children).unwrap().is_empty());
-        drop(first_lock);
-        assert!(!holds_conversation(home, own, first));
-        let observed = active_conversations(home, &children).unwrap();
-        assert_eq!(observed.get(&own).map(|result| result.0), Some(second));
-        drop(second_lock);
-        assert!(active_conversations(home, &children).unwrap().is_empty());
+
+        child.0.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+        child.wait_until_ready(&home.join("opened"));
+        assert!(scan(2).is_empty());
+
+        assert!(child.0.wait().unwrap().success());
+        assert!(lock_path(home, first).exists());
+        assert!(lock_path(home, second).exists());
+        assert!(scan(0).is_empty());
+        assert!(!holds_conversation(home, pid, first));
     }
 }
