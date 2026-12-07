@@ -846,25 +846,35 @@ impl MuxelApp {
         use muxel_core::SttEngine;
         let settings = &self.settings;
         let ui = &self.settings_ui;
-        let is_local = settings.stt_engine == SttEngine::Local;
+        let local_available = crate::stt::engine_available(SttEngine::Local);
         let engine_seg = |engine: SttEngine, label: SharedString| {
             Seg::new(
                 label,
                 settings.stt_engine == engine,
                 cx.listener(move |this, _e, _w, cx| this.set_stt_engine(engine, cx)),
             )
+            .disabled(!crate::stt::engine_available(engine))
+        };
+        let description = if local_available {
+            t(
+                "Local runs entirely on this machine. Provider uploads your recorded audio to the endpoint below.",
+            )
+        } else {
+            local_whisper_unavailable_message()
         };
         let mut engine_rows = vec![
-            form.choice_row(t("Dictation engine"), "stt-engine", vec![
-                        engine_seg(SttEngine::Local, t("Local")),
-                        engine_seg(SttEngine::Provider, t("Provider")),
-                    ])
-            .desc(t(
-                "Local runs entirely on this machine. Provider uploads your recorded audio to the endpoint below.",
-            ))
+            form.choice_row(
+                t("Dictation engine"),
+                "stt-engine",
+                vec![
+                    engine_seg(SttEngine::Local, t("Local")),
+                    engine_seg(SttEngine::Provider, t("Provider")),
+                ],
+            )
+            .desc(description)
             .keywords("speech to text stt whisper microphone"),
         ];
-        if is_local {
+        if settings.stt_engine == SttEngine::Local && local_available {
             let models = ["tiny", "base", "small", "medium"]
                 .into_iter()
                 .map(|m| {
@@ -880,7 +890,7 @@ impl MuxelApp {
                     .desc(t("whisper.cpp. Downloaded the first time it is used."))
                     .keywords("whisper"),
             );
-        } else {
+        } else if settings.stt_engine == SttEngine::Provider {
             let key_w = form.inner_w() - form.rem * 13.0;
             let key_controls = div()
                 .flex()
