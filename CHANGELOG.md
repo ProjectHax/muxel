@@ -5,6 +5,100 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.4.4] — 2026-12-11
+
+### Fixed
+- **Auto-continue's message gets sent on Windows** — auto-continue typed its
+  message and pressed Enter in the same instant, and Windows could hand both to
+  the agent as a single paste; pi, for one, then left the message sitting in
+  its prompt, never sent. Auto-continue now types the message and presses Enter
+  a moment later, the way `muxel ctl send` does, and skips the Enter if the
+  pane was closed, restarted or typed into in between, or muxel is quitting.
+- **Antigravity panes on Windows find their conversation in a fraction of a
+  second** — on Windows, muxel learns which conversation each Antigravity pane
+  has open, so it can reopen it after a restart, by asking Windows which
+  program holds each of Antigravity's conversation files. Antigravity leaves a
+  file behind for every conversation it has ever closed, and muxel checked
+  them all, so with a few hundred old conversations one pass took more than a
+  minute. On a local NTFS drive, files nobody has open are now set aside
+  almost instantly, and the same pass takes under a fifth of a second. Thanks
+  to [@railapex](https://github.com/railapex) ([#214](https://github.com/ProjectHax/muxel/pull/214)).
+- **Local dictation on Windows on ARM says it's unavailable before recording**
+  — the Local dictation engine can't run on Windows on ARM, but muxel still
+  recorded your audio and downloaded the speech model before saying it
+  couldn't transcribe it. Settings → Dictation now greys out **Local** there,
+  hides its model controls and explains how to switch to **Provider**, and a
+  saved Local choice stops before the microphone opens or anything downloads.
+  muxel doesn't switch you to Provider by itself, because Provider sends your
+  recording to the endpoint you've set up. Thanks to
+  [@railapex](https://github.com/railapex) ([#216](https://github.com/ProjectHax/muxel/pull/216)).
+- **Browser pop-ups and editor jumps in a second project window stay there**
+  — when a web page in a second project window opened a new window, its page
+  was put in the main window instead of in the new pane. Following a file link
+  to a line, reloading a file that changed on disk, and picking a Find result
+  were also handled through the main window, so they could fail to update an
+  editor in a second project window or in its own pop-out. Each now goes
+  through the window the pane belongs to, and when the page asked for is
+  already open in a pop-out, that pop-out comes to the front with its project
+  window behind it. Thanks to [@railapex](https://github.com/railapex)
+  ([#213](https://github.com/ProjectHax/muxel/pull/213)).
+- **Issue numbers underline without moving the pointer** — the first time you
+  held Ctrl (Cmd on macOS) over `#123` in a project, the number could stay
+  plain until you moved the pointer, if muxel finished looking up the
+  project's GitHub remote at just the wrong moment. It now underlines as soon
+  as the lookup finishes. Thanks to [@railapex](https://github.com/railapex)
+  ([#208](https://github.com/ProjectHax/muxel/pull/208)).
+
+### Changed
+- **Closing a terminal tells you why it's asking** — when muxel couldn't be
+  sure a terminal was idle, its close question only said so, and a line typed
+  at a shell prompt but never run closed after the countdown as if the pane
+  were idle. The question now gives a reason beside each pane, such as "shell
+  is running a command", "waiting for an answer", "program is running" or
+  "muxel can't see the work in this pane". A pane closes straight into the
+  15-second Undo countdown only when muxel has seen it at rest: the agent says
+  it's idle or done, or the shell is at its prompt with nothing typed and
+  nothing running under it. A few cases still count down without asking, with
+  the reason on the Undo chip: a line typed but not run, a prompt muxel
+  couldn't read or a process check that didn't answer, a shell without prompt
+  marks that has nothing running, an agent whose only sign of being done was a
+  bell, and an agent that says it's working while it starts up. Everything
+  else asks. Before a countdown you didn't confirm runs out, muxel reads the
+  pane again and turns the chip into **Close / Keep** if work has started
+  since, and quitting or switching workspaces makes the same check and keeps
+  that pane for next time. **Close only the idle ones** closes just the panes
+  muxel has seen at rest. Thanks to [@railapex](https://github.com/railapex)
+  ([#211](https://github.com/ProjectHax/muxel/pull/211)).
+- **Restart now waits for what muxel is in the middle of** — **Restart now**
+  in the update dialog saved and relaunched at once, dropping input muxel was
+  part-way through typing (a `muxel ctl send` that had pasted but not yet
+  pressed Enter, a startup prompt waiting for its program, input queued for
+  tmux panes) and cutting off a pane that was still starting. It now asks
+  first when a restart would interrupt something, and lists it: pending input
+  and the pane it belongs to, terminals muxel can't vouch for as idle (with
+  the reasons Close gives), a pane still launching, each running workflow by
+  name, and any close still waiting on your answer. In a quiet workspace one
+  click still restarts. Once you confirm, pending input is stopped and a
+  waiting `ctl` command gets a reply, as with Quit; launches already under way
+  get a few seconds to finish, and keys typed meanwhile are refused rather
+  than typed into a pane that's about to go away. If anything doesn't settle,
+  or the new version doesn't start, muxel stays open, and the update dialog
+  says what happened and lists the input it cancelled so you can send it
+  again. Quit and Restart also now list a workflow fix or an auto-continue
+  that has typed its message and is about to press Enter, and confirming
+  holds that Enter back. Thanks to [@railapex](https://github.com/railapex)
+  ([#209](https://github.com/ProjectHax/muxel/pull/209), [#210](https://github.com/ProjectHax/muxel/pull/210)).
+- **muxel you build yourself no longer updates itself from the official
+  releases** — a muxel compiled from source, including a distro package built
+  with the usual `cargo build --release`, checked muxel's public releases
+  after launch and every day, and choosing **Download** could replace it with
+  the published build, dropping your own changes on the next launch. Now only
+  the official builds from muxel's GitHub Releases check for updates. Other
+  builds hide the update button and never contact the release feed, leaving
+  updates to you or your package manager. `muxel --update-channel` says which
+  kind of build you have. Thanks to [@railapex](https://github.com/railapex)
+  ([#212](https://github.com/ProjectHax/muxel/pull/212)).
+
 ## [0.4.3] — 2026-12-02
 
 ### Added
