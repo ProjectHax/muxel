@@ -1716,6 +1716,7 @@ fn task_launch_authentication_serves_only_the_live_task_pane_with_control_off() 
                 app.settings.control_enabled = false;
                 let (send, _) = std::sync::mpsc::channel();
                 let unchanged = app.defer_tmux_task(crate::control::Incoming {
+                    dispatch_claimed: Default::default(),
                     command: Command::TaskList,
                     caller_instance_id: Some(pane),
                     task_launch_hash: None,

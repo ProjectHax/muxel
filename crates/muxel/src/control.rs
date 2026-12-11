@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -62,10 +62,13 @@ const NOT_RUNNING: &str = "muxel isn't running, or outside control is off: open 
 
 /// A request on its way to the app, with where its reply goes.
 pub struct Incoming {
+    /// The app and the worker's timeout each get one attempt to take this
+    /// request. Only the first may act on it.
+    pub dispatch_claimed: Arc<AtomicBool>,
     pub command: Command,
     pub caller_instance_id: Option<Uuid>,
     pub task_launch_hash: Option<control::TaskLaunchHash>,
-    pub reply: std::sync::mpsc::Sender<Response>,
+    pub reply: mpsc::Sender<Response>,
     /// Closes when the connection worker finishes writing the reply.
     pub written: Option<async_channel::Receiver<()>>,
 }
@@ -388,6 +391,18 @@ fn dispatch(
     tx: &async_channel::Sender<Incoming>,
     written: Option<async_channel::Receiver<()>>,
 ) -> Response {
+    dispatch_with_wait(request, token, tx, written, |answer| {
+        answer.recv_timeout(REPLY_TIMEOUT)
+    })
+}
+
+pub(crate) fn dispatch_with_wait(
+    request: Request,
+    token: &str,
+    tx: &async_channel::Sender<Incoming>,
+    written: Option<async_channel::Receiver<()>>,
+    wait: impl FnOnce(mpsc::Receiver<Response>) -> Result<Response, mpsc::RecvTimeoutError>,
+) -> Response {
     if !same_secret(request.token.as_bytes(), token.as_bytes()) {
         return Response::err("wrong token: run `muxel ctl` as the user running muxel");
     }
@@ -400,15 +415,10 @@ fn dispatch(
         ));
     }
     let status_poll = matches!(&request.command, Command::NewStatus { .. });
-    let unavailable = |message: &str| {
-        if status_poll {
-            Response::err(control::Error::new(ErrorCode::HostUnavailable, message))
-        } else {
-            Response::err(message)
-        }
-    };
-    let (reply, answer) = std::sync::mpsc::channel();
+    let (reply, answer) = mpsc::channel();
+    let dispatch_claimed = Arc::new(AtomicBool::new(false));
     let incoming = Incoming {
+        dispatch_claimed: dispatch_claimed.clone(),
         task_launch_hash: request
             .task_launch_token
             .filter(|_| request.command.is_task())
@@ -419,12 +429,64 @@ fn dispatch(
         reply,
         written,
     };
-    if tx.send_blocking(incoming).is_err() {
-        return unavailable("muxel is shutting down");
+    // The app uses an unbounded channel. Never wait for queue space before
+    // starting the reply timeout, even with a bounded sender.
+    if let Err(error) = tx.try_send(incoming) {
+        let message = if error.is_closed() {
+            "muxel is shutting down"
+        } else {
+            "muxel couldn't queue the request"
+        };
+        return Response::err(if status_poll {
+            control::Error::new(ErrorCode::HostUnavailable, message)
+        } else {
+            message.into()
+        });
     }
-    answer
-        .recv_timeout(REPLY_TIMEOUT)
-        .unwrap_or_else(|_| unavailable("muxel didn't answer in time"))
+    match wait(answer) {
+        Ok(response) => response,
+        Err(mpsc::RecvTimeoutError::Timeout) if !dispatch_claimed.swap(true, Ordering::AcqRel) => {
+            let (reason, message) = if status_poll {
+                (
+                    "poll_expired_before_start",
+                    "the status poll expired before it started. Check the same creation \
+                     with `new-status`",
+                )
+            } else {
+                (
+                    "expired_before_start",
+                    "muxel timed out before starting this request. It cannot run later. \
+                     Check the target before trying again",
+                )
+            };
+            Response::err(
+                control::Error::new(ErrorCode::HostUnavailable, message).with_reason(reason),
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Response::err(uncertain_reply(
+            status_poll,
+            "reply_timeout",
+            "muxel took the request but didn't answer in time",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Response::err(uncertain_reply(
+            status_poll,
+            "reply_disconnected",
+            "muxel closed the reply channel without answering",
+        )),
+    }
+}
+
+/// Allow automatic retries of read-only approval polls. A coded refusal on a
+/// mutation would tell older callers that nothing happened.
+fn uncertain_reply(status_poll: bool, reason: &str, message: &str) -> control::Error {
+    if status_poll {
+        control::Error::new(ErrorCode::HostUnavailable, message)
+    } else {
+        control::Error::from(format!(
+            "{message}. The request may still take effect. Inspect the target before repeating it"
+        ))
+    }
+    .with_reason(reason)
 }
 
 /// Compare secrets without leaking, through timing, how much of a guess was right.
@@ -1003,13 +1065,8 @@ fn creation_poll_error(mut error: control::Error, request_id: Uuid) -> control::
 /// [`request`] to the muxel whose endpoint file is `path`.
 fn request_at(path: &Path, command: Command) -> Result<Value, control::Error> {
     let status_poll = matches!(&command, Command::NewStatus { .. });
-    let transport_error = |message: String| {
-        if status_poll {
-            control::Error::new(ErrorCode::HostUnavailable, message)
-        } else {
-            message.into()
-        }
-    };
+    let transport_error =
+        |message: String| uncertain_reply(status_poll, "transport_error", &message);
     let unavailable = |message| control::Error::new(ErrorCode::HostUnavailable, message);
     let endpoint = read_endpoint(path).ok_or_else(|| unavailable(NOT_RUNNING))?;
     if !process_alive(endpoint.pid) {
@@ -1044,7 +1101,9 @@ fn request_at(path: &Path, command: Command) -> Result<Value, control::Error> {
         .read_line(&mut reply)
         .map_err(|e| transport_error(format!("reading muxel's reply: {e}")))?;
     if reply.trim().is_empty() {
-        return Err(transport_error(NOT_RUNNING.into()));
+        return Err(transport_error(
+            "muxel closed the connection without a reply".into(),
+        ));
     }
     let response: Response = serde_json::from_str(&reply)
         .map_err(|e| transport_error(format!("unreadable reply from muxel: {e}")))?;
@@ -1864,6 +1923,71 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_approval_poll_never_expires_the_creation() {
+        let id = uuid::Uuid::new_v4();
+        let mut polls = 0;
+        let failure = run_new(&["--prompt", "hi"], |command| {
+            match command {
+                Command::New { .. } => {
+                    return Ok(serde_json::json!({"pending":true,"request_id":id}));
+                }
+                Command::NewStatus { request_id } => assert_eq!(request_id, id),
+                _ => panic!("unexpected command"),
+            }
+            polls += 1;
+            let (tx, _rx) = async_channel::unbounded();
+            let request = control::Request {
+                version: control::request_version(&command),
+                token: "test".into(),
+                caller_instance_id: None,
+                task_launch_token: None,
+                command,
+            };
+            super::dispatch_with_wait(request, "test", &tx, None, |answer| {
+                answer.recv_timeout(std::time::Duration::ZERO)
+            })
+            .into_result()
+        })
+        .unwrap_err();
+        assert_eq!(polls, 4);
+        assert_eq!(failure["code"], "host_unavailable");
+        assert_eq!(failure["outcome"], "unconfirmed");
+        assert_eq!(failure["reason"], "poll_expired_before_start");
+        let message = failure["error"].as_str().unwrap();
+        assert!(message.contains(&format!("new-status {id}")));
+        assert!(message.contains("do not repeat `new`"));
+    }
+
+    #[test]
+    fn a_dropped_reply_and_a_legacy_timeout_are_uncertain() {
+        let command = Command::New {
+            project: "repo".into(),
+            options: Default::default(),
+        };
+        let request = control::Request {
+            version: control::request_version(&command),
+            token: "test".into(),
+            caller_instance_id: None,
+            task_launch_token: None,
+            command,
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let lost = super::dispatch_with_wait(request, "test", &tx, None, |answer| {
+            drop(rx.try_recv().unwrap());
+            answer.recv_timeout(std::time::Duration::from_secs(1))
+        });
+        assert_eq!(lost.reason.as_deref(), Some("reply_disconnected"));
+        let legacy: Response =
+            serde_json::from_str(r#"{"ok":false,"error":"muxel didn't answer in time"}"#).unwrap();
+        for response in [lost, legacy] {
+            let error = response.into_result().unwrap_err();
+            assert_eq!(error.code, None);
+            let failure = first_request_failure(&["new", "repo", "--prompt", "hi"], error);
+            assert_eq!(failure["outcome"], "unconfirmed");
+        }
+    }
+
+    #[test]
     fn a_lost_status_reply_is_retryable_without_claiming_a_mutation_did_nothing() {
         let dir = scratch("lost-status");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1905,6 +2029,11 @@ mod tests {
         host.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(ambiguous.code, None);
+        assert_eq!(ambiguous.reason.as_deref(), Some("transport_error"));
+        assert_eq!(
+            failure_body(ambiguous, Task::Unsent)["outcome"],
+            "unconfirmed"
+        );
         assert_eq!(status.code, Some(ErrorCode::HostUnavailable));
     }
 
