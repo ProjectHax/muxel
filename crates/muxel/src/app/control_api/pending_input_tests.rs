@@ -147,6 +147,7 @@ fn ask(
         .update(cx, |app, _, cx| {
             app.answer_control(
                 crate::control::Incoming {
+                    dispatch_claimed: Default::default(),
                     command,
                     caller_instance_id: None,
                     task_launch_hash: None,
@@ -526,6 +527,100 @@ fn quit_waits_for_the_connection_worker_to_write_its_cancellation() {
             "Quit did not finish after the write"
         );
     });
+}
+
+#[test]
+fn an_expired_send_cannot_type_when_the_app_resumes() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_idle_workflow_author(cx, window);
+        let before = session.input_rev();
+        let failure = send_at_dispatch_timeout(cx, window, pane, false);
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), before, "the expired send typed late");
+        assert!(!session.has_submitted_turn());
+        assert_eq!(failure["code"], "host_unavailable");
+        assert_eq!(failure["reason"], "expired_before_start");
+        assert_eq!(failure["outcome"], "not_delivered");
+        assert_eq!(failure["next"], "muxel ctl panes");
+    });
+}
+
+#[test]
+fn a_dispatch_timeout_after_paste_leaves_the_send_unconfirmed() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_idle_workflow_author(cx, window);
+        let before = session.input_rev();
+        let failure = send_at_dispatch_timeout(cx, window, pane, true);
+        assert_ne!(session.input_rev(), before, "the paste must have started");
+        assert!(!session.has_submitted_turn());
+        assert_eq!(failure["reason"], "reply_timeout");
+        assert!(failure.get("code").is_none());
+        assert_eq!(failure["outcome"], "unconfirmed");
+        assert_eq!(failure["next"], "muxel ctl panes");
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert!(session.has_submitted_turn());
+    });
+}
+
+/// Run the actual app handoff on either side of the worker's deadline.
+/// GPUI's clock holds the delayed Enter until the test advances it.
+fn send_at_dispatch_timeout(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    admit_first: bool,
+) -> serde_json::Value {
+    let (tx, rx) = async_channel::unbounded();
+    let command = Command::Send {
+        agent: pane.to_string(),
+        text: "echo submitted".into(),
+        force: false,
+        launch_id: None,
+    };
+    let request = Request {
+        version: ctl::request_version(&command),
+        token: "test".into(),
+        caller_instance_id: None,
+        task_launch_token: None,
+        command,
+    };
+    let mut take_request = || {
+        let incoming = rx.try_recv().unwrap();
+        window
+            .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let response = crate::control::dispatch_with_wait(request, "test", &tx, None, |answer| {
+        if admit_first {
+            take_request();
+        }
+        answer.recv_timeout(Duration::ZERO)
+    });
+    if !admit_first {
+        take_request();
+    }
+    // A reader that knows only the original failure fields can still
+    // distinguish a coded refusal from a missing receipt.
+    #[derive(serde::Deserialize)]
+    struct LegacyFailure {
+        ok: bool,
+        code: Option<ErrorCode>,
+        error: String,
+    }
+    let wire = serde_json::to_string(&response).unwrap();
+    let legacy: LegacyFailure = serde_json::from_str(&wire).unwrap();
+    assert!(!legacy.ok && !legacy.error.is_empty());
+    assert_eq!(legacy.code, response.code);
+    let received: Response = serde_json::from_str(&wire).unwrap();
+    crate::control::failure_body(
+        received.into_result().unwrap_err(),
+        crate::control::Task::Unsent,
+    )
 }
 
 #[test]

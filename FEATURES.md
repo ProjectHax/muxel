@@ -1582,8 +1582,9 @@ feature is added or changed, update the matching entry here in the same change**
   sixty seconds (three more after a retry) and report `submission_confirmed` and
   `enter_retries`. Unknown acceptance is reported as false with an
   `unconfirmed_reason` (`timed_out`, `input_changed`, `interrupted`, or
-  `retry_unanswered` when tmux didn't answer for the retry Enter); once
-  Enter is in, the reply is always this receipt, never an error. An OSC 7501
+  `retry_unanswered` when tmux didn't answer for the retry Enter). Once
+  Enter is in, the app produces this receipt even if the connection worker
+  has already timed out. An OSC 7501
   report of a Working turn begun after the Enter counts as a receipt (a turn
   already running at the Enter doesn't, however often it reports), so a Claude
   that reports its turns, whose title then has no status glyph, confirms a
@@ -1623,6 +1624,15 @@ feature is added or changed, update the matching entry here in the same change**
   A send watches for its receipt for ten seconds, a second longer for each
   thousand characters past the first, up to a minute. Agent IDs also accept the
   `pane<ID>` spelling when no agent has that name.
+- **Control request timeouts** — After enqueueing a request, the host waits
+  90 seconds for the app to reply. If the timeout wins before the app starts,
+  `host_unavailable` with `reason: expired_before_start` guarantees that the
+  request did nothing and cannot run later. A failed approval poll concerns
+  only that poll. Use `new-status` with the same ID. Once the app takes the
+  request, `reply_timeout` leaves it free to finish. A lost reply or a shorter
+  client timeout also leaves the outcome uncertain. A missing `pasted` field
+  on these errors tells you nothing about delivery. Inspect the target before
+  repeating any action.
 - **Startup input waits for the provider** — a `new --prompt` task waits for a
   real editable composer and provider acceptance. The reply comes once the pane
   exists, with the task submitted, refused, or `prompt_pending` and a `status`
