@@ -71,6 +71,9 @@ pub struct EditorView {
     external_change: Option<ExternalChange>,
     /// Last observed on-disk revision; polled off the UI thread.
     disk_stamp: Option<DiskStamp>,
+    /// A remote file whose contents haven't arrived over SSH; saving would
+    /// overwrite the file with this placeholder buffer.
+    remote_pending: bool,
     #[cfg(all(test, windows))]
     last_input_window: std::cell::Cell<Option<WindowId>>,
 }
@@ -247,6 +250,7 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: stamp,
+            remote_pending: false,
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -288,6 +292,7 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: None,
+            remote_pending: false,
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -631,9 +636,17 @@ impl EditorView {
         self.input.update(cx, |s, cx| s.set_value(text, window, cx));
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
+        self.remote_pending = false;
         self.external_change = None;
         self.disk_stamp = self.path.as_deref().and_then(disk_stamp);
         cx.notify();
+    }
+
+    pub(crate) fn set_remote_pending(&mut self, pending: bool) {
+        self.remote_pending = pending;
+    }
+    pub(crate) fn remote_pending(&self) -> bool {
+        self.remote_pending
     }
 
     /// Point the editor at a new on-disk path (after Save As), re-detecting the
@@ -1045,6 +1058,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn remote_content_arriving_clears_the_pending_save_guard() {
+        let mut reload = Reload::new("remote-pending");
+        let editor = reload.editor.clone();
+        editor.update(&mut reload.cx, |e, _| e.set_remote_pending(true));
+        reload
+            .window
+            .update(&mut reload.cx, |_, window, cx| {
+                editor.update(cx, |e, cx| e.set_content("remote\n".into(), window, cx))
+            })
+            .unwrap();
+        editor.read_with(&reload.cx, |e, cx| {
+            assert!(!e.remote_pending(), "loaded content still blocks saving");
+            assert!(!e.is_dirty(cx));
+            assert_eq!(e.text(cx), "remote\n");
+        });
     }
 
     #[test]
