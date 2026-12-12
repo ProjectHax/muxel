@@ -13753,7 +13753,8 @@ impl MuxelApp {
                         .and_then(|i| i.editor_path.clone());
                     let config = self.editor_config();
                     let ed = cx.new(|cx| EditorView::open(path, config, window, cx));
-                    self.editors.insert(iid, ed);
+                    self.editors.insert(iid, ed.clone());
+                    self.load_remote_editor(iid, pid, ed, window, cx);
                 }
             }
             InstanceKind::Diff => {
@@ -19097,10 +19098,16 @@ impl MuxelApp {
         });
         if let Some(iid) = open {
             if let Some(editor) = self.open_editor_view(iid) {
-                let owner = self.editor_secondary_window(iid).or(self.main_window);
-                in_window(owner, window, cx, |window, cx| {
-                    editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
-                });
+                if self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
+                    if !editor.read(cx).is_dirty(cx) {
+                        self.load_remote_editor(iid, pid, editor, window, cx);
+                    }
+                } else {
+                    let owner = self.editor_secondary_window(iid).or(self.main_window);
+                    in_window(owner, window, cx, |window, cx| {
+                        editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
+                    });
+                }
             }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
@@ -19113,29 +19120,63 @@ impl MuxelApp {
         let config = self.editor_config();
         let ed = cx.new(|cx| EditorView::open(path.clone(), config, window, cx));
         self.editors.insert(iid, ed.clone());
-        // Remote project: the local read in `EditorView::open` finds nothing, so
-        // fetch the file's contents over SSH (background) and fill the editor.
-        if let Some(p) = &path
-            && self.workspace.project(pid).is_some_and(|pr| pr.is_remote())
-            && let Some(loc) = self.repo_loc(pid)
-        {
-            let abs = p.to_string_lossy().into_owned();
-            let ed = ed.clone();
-            cx.spawn_in(window, async move |_this, cx| {
-                let content = cx
-                    .background_executor()
-                    .spawn(async move { integrations::read_remote_file(&loc, &abs) })
-                    .await;
-                if let Some(text) = content {
-                    let _ = ed.update_in(cx, |e, window, cx| e.set_content(text, window, cx));
-                }
-            })
-            .detach();
-        }
+        self.load_remote_editor(iid, pid, ed, window, cx);
         self.focus_resource(iid, focus, window, cx);
         self.persist();
         cx.notify();
         Some(iid)
+    }
+
+    /// Remote project: `EditorView::open` read the local disk and found nothing,
+    /// so fetch the file over SSH (background) and fill the editor. Until it
+    /// arrives the editor refuses to save, so a blank buffer can't overwrite it.
+    fn load_remote_editor(
+        &self,
+        iid: Uuid,
+        pid: Uuid,
+        ed: Entity<EditorView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
+            return;
+        }
+        let Some(path) = ed.read(cx).path().map(|p| p.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let Some(loc) = self.repo_loc(pid) else {
+            return;
+        };
+        ed.update(cx, |e, _| e.set_remote_pending(true));
+        cx.spawn_in(window, async move |this, cx| {
+            let abs = path.clone();
+            let content = cx
+                .background_executor()
+                .spawn(async move { integrations::read_remote_file(&loc, &abs) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(text) = content else {
+                    this.add_event(
+                        NotifKind::Error,
+                        t("Couldn't open file"),
+                        tf(
+                            "{path} couldn't be read from the remote host.",
+                            &[("path", &path)],
+                        ),
+                    );
+                    return;
+                };
+                // Typing during the fetch wins over the fetched text.
+                if ed.read(cx).is_dirty(cx) {
+                    return;
+                }
+                let owner = this.editor_secondary_window(iid).or(this.main_window);
+                in_window(owner, window, cx, |window, cx| {
+                    ed.update(cx, |e, cx| e.set_content(text, window, cx));
+                });
+            });
+        })
+        .detach();
     }
 
     /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's
@@ -20173,6 +20214,14 @@ impl MuxelApp {
                         .is_some_and(|pr| pr.is_remote())
                 });
                 if let Some(loc) = remote_loc.and_then(|pid| self.repo_loc(pid)) {
+                    if ed.read(cx).remote_pending() {
+                        self.add_event(
+                            NotifKind::Error,
+                            t("Save failed"),
+                            t("This file hasn't loaded from the remote host yet.").to_string(),
+                        );
+                        return;
+                    }
                     let abs = p.to_string_lossy().into_owned();
                     let name = p
                         .file_name()
