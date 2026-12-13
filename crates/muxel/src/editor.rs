@@ -71,6 +71,9 @@ pub struct EditorView {
     external_change: Option<ExternalChange>,
     /// Last observed on-disk revision; polled off the UI thread.
     disk_stamp: Option<DiskStamp>,
+    /// A remote file whose contents haven't arrived over SSH; saving would
+    /// overwrite the file with this placeholder buffer.
+    remote_pending: bool,
     #[cfg(all(test, windows))]
     last_input_window: std::cell::Cell<Option<WindowId>>,
 }
@@ -157,6 +160,37 @@ impl EditorView {
         Self::build(path, content, language, None, false, config, window, cx)
     }
 
+    /// Open a remote `path` as an empty placeholder until SSH supplies its text
+    /// (or a blank Untitled buffer when `None`). Unlike [`Self::open`], this
+    /// never reads a same-named local file and blocks saving until content
+    /// arrives.
+    pub fn open_remote(
+        path: Option<PathBuf>,
+        config: EditorConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let language = path
+            .as_deref()
+            .map(language_for_path)
+            .unwrap_or("text")
+            .to_string();
+        let pending = path.is_some();
+        let mut editor = Self::build(
+            path,
+            String::new(),
+            language,
+            None,
+            false,
+            config,
+            window,
+            cx,
+        );
+        editor.disk_stamp = None;
+        editor.remote_pending = pending;
+        editor
+    }
+
     /// Re-create an editor from captured state (used when popping a pane out to
     /// its own window — gpui-component binds text-input focus to the creating
     /// window, so the view must be rebuilt rather than moved). Undo history is
@@ -171,6 +205,7 @@ impl EditorView {
         external_change: Option<ExternalChange>,
         disk_stamp: Option<DiskStamp>,
         show_rendered: bool,
+        remote_pending: bool,
         config: EditorConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -178,6 +213,7 @@ impl EditorView {
         let mut editor = Self::build(path, text, language, cursor, dirty, config, window, cx);
         editor.external_change = external_change;
         editor.disk_stamp = disk_stamp;
+        editor.remote_pending = remote_pending;
         if editor.is_renderable() {
             editor.show_rendered = show_rendered;
         }
@@ -247,6 +283,7 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: stamp,
+            remote_pending: false,
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -288,6 +325,7 @@ impl EditorView {
             rich_copy_converting: false,
             external_change: None,
             disk_stamp: None,
+            remote_pending: false,
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -559,7 +597,7 @@ impl EditorView {
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.dirty || (self.diff_dir.is_none() && self.input.read(cx).text() != &self.clean_text)
     }
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn input_for_test(&self) -> Entity<InputState> {
         self.input.clone()
     }
@@ -631,9 +669,14 @@ impl EditorView {
         self.input.update(cx, |s, cx| s.set_value(text, window, cx));
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
+        self.remote_pending = false;
         self.external_change = None;
         self.disk_stamp = self.path.as_deref().and_then(disk_stamp);
         cx.notify();
+    }
+
+    pub(crate) fn remote_pending(&self) -> bool {
+        self.remote_pending
     }
 
     /// Point the editor at a new on-disk path (after Save As), re-detecting the
@@ -645,6 +688,7 @@ impl EditorView {
         self.clean_text = self.input.read(cx).text().clone();
         self.path = Some(path);
         self.dirty = false;
+        self.remote_pending = false;
         self.external_change = None;
         self.disk_stamp = stamp;
         cx.notify();
@@ -1045,6 +1089,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn remote_content_arriving_clears_the_pending_save_guard() {
+        let mut reload = Reload::new("remote-pending");
+        let path = reload.path.clone();
+        // A same-named local file exists at `path`; `open_remote` must ignore it
+        // and block saving until SSH delivers the remote copy.
+        let editor = reload
+            .window
+            .update(&mut reload.cx, |_, window, cx| {
+                cx.new(|cx| {
+                    EditorView::open_remote(Some(path), EditorConfig::default(), window, cx)
+                })
+            })
+            .unwrap();
+        editor.read_with(&reload.cx, |e, cx| {
+            assert!(e.remote_pending(), "unloaded remote editor allows saving");
+            assert_eq!(e.text(cx), "", "open_remote read the local file");
+            assert!(e.disk_stamp().is_none());
+        });
+        reload
+            .window
+            .update(&mut reload.cx, |_, window, cx| {
+                editor.update(cx, |e, cx| e.set_content("remote\n".into(), window, cx))
+            })
+            .unwrap();
+        editor.read_with(&reload.cx, |e, cx| {
+            assert!(!e.remote_pending(), "loaded content still blocks saving");
+            assert!(!e.is_dirty(cx));
+            assert_eq!(e.text(cx), "remote\n");
+        });
     }
 
     #[test]

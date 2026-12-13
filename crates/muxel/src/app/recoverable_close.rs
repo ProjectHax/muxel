@@ -1694,6 +1694,21 @@ impl MuxelApp {
         let Some(editor) = self.close_editor(iid).cloned() else {
             return;
         };
+        let is_remote = in_project
+            && self
+                .workspace
+                .instance(iid)
+                .and_then(|inst| self.workspace.project(inst.project_id))
+                .is_some_and(|project| project.is_remote());
+        if is_remote && editor.read(cx).remote_pending() {
+            self.add_event(
+                NotifKind::Error,
+                t("Save failed"),
+                t("This file hasn't loaded from the remote host yet.").to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let text = editor.read(cx).text(cx);
         let was_untitled = editor.read(cx).path().is_none();
         let expected = text.clone();
@@ -1703,6 +1718,15 @@ impl MuxelApp {
             .instance(iid)
             .filter(|_| in_project)
             .and_then(|inst| self.repo_loc(inst.project_id));
+        if is_remote && !matches!(loc, Some(integrations::RepoLoc::Remote(_))) {
+            self.add_event(
+                NotifKind::Error,
+                t("Save failed"),
+                t("The remote host for this project is not configured.").to_string(),
+            );
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()

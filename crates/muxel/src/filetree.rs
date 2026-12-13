@@ -19,11 +19,15 @@ pub struct Row {
     pub expanded: bool,
 }
 
-/// Immediate children of `dir` derived from the flat file list: `name -> is_dir`
-/// (a name is a directory if some file lies deeper under it), directories first
-/// then files, each case-insensitively alphabetical.
-fn children_of(dir: &Path, files: &[PathBuf]) -> Vec<(String, bool)> {
-    let mut map: BTreeMap<String, bool> = BTreeMap::new();
+/// Immediate children of `dir` derived from the flat file list: `(name, is_dir,
+/// path)` (a name is a directory if some file lies deeper under it), directories
+/// first then files, each case-insensitively alphabetical.
+///
+/// The path is cut from a listed path rather than built with `dir.join(name)`:
+/// a remote project lists `/` paths, and on Windows `join` would add a `\` that
+/// the remote host reads as part of the file's name.
+fn children_of(dir: &Path, files: &[PathBuf]) -> Vec<(String, bool, PathBuf)> {
+    let mut map: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
     for f in files {
         let Ok(rel) = f.strip_prefix(dir) else {
             continue;
@@ -35,12 +39,18 @@ fn children_of(dir: &Path, files: &[PathBuf]) -> Vec<(String, bool)> {
         let name = first.as_os_str().to_string_lossy().to_string();
         let is_dir = comps.next().is_some(); // more components below → it's a directory
         map.entry(name)
-            .and_modify(|d| *d = *d || is_dir)
-            .or_insert(is_dir);
+            .and_modify(|(d, _)| *d = *d || is_dir)
+            .or_insert_with(|| {
+                let child = f.ancestors().find(|a| a.parent() == Some(dir));
+                (is_dir, child.unwrap_or(f).to_path_buf())
+            });
     }
-    let mut v: Vec<(String, bool)> = map.into_iter().collect();
+    let mut v: Vec<(String, bool, PathBuf)> = map
+        .into_iter()
+        .map(|(name, (is_dir, path))| (name, is_dir, path))
+        .collect();
     // Directories first (`!is_dir` puts false<true → dirs lead), then name.
-    v.sort_by_key(|(name, is_dir)| (!*is_dir, name.to_lowercase()));
+    v.sort_by_key(|(name, is_dir, _)| (!*is_dir, name.to_lowercase()));
     v
 }
 
@@ -51,8 +61,7 @@ fn emit(
     expanded: &HashSet<PathBuf>,
     out: &mut Vec<Row>,
 ) {
-    for (name, is_dir) in children_of(dir, files) {
-        let abs = dir.join(&name);
+    for (name, is_dir, abs) in children_of(dir, files) {
         let expand = is_dir && expanded.contains(&abs);
         out.push(Row {
             abs_path: abs.clone(),
@@ -204,6 +213,20 @@ mod tests {
                 ("FEATURES.md".into(), 0, false),
             ]
         );
+    }
+
+    #[test]
+    fn rows_keep_the_separators_of_the_listed_paths() {
+        // A remote project's `/` paths on a Windows client, where `Path::join`
+        // would turn them into `/proj\src\main.rs`.
+        let files = vec![
+            PathBuf::from("/proj/src/main.rs"),
+            PathBuf::from("/proj/README.md"),
+        ];
+        let expanded: HashSet<PathBuf> = [PathBuf::from("/proj/src")].into_iter().collect();
+        let rows = visible_rows(&files, Path::new("/proj"), &expanded);
+        let paths: Vec<&str> = rows.iter().filter_map(|r| r.abs_path.to_str()).collect();
+        assert_eq!(paths, ["/proj/src", "/proj/src/main.rs", "/proj/README.md"]);
     }
 
     #[test]
