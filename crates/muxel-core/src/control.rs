@@ -315,7 +315,7 @@ pub struct Response {
         deserialize_with = "known_code"
     )]
     pub code: Option<ErrorCode>,
-    /// A stable detail of a refusal, when its code alone is too broad.
+    /// A stable detail of a refusal or a lost reply, even without a code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present and true once input may have reached the pane: after a paste that
@@ -444,9 +444,8 @@ pub enum ErrorCode {
     KeysPartlyPressed,
     /// The caller selected its own pane without explicitly forcing the action.
     SelfTarget,
-    /// `muxel ctl` found no muxel to ask: it isn't running, outside control is
-    /// off, its `control.json` can't be read or reached, or a read-only creation
-    /// status cannot be answered.
+    /// The client couldn't reach muxel, the host expired this request before
+    /// starting it, or a read-only creation status could not be answered.
     HostUnavailable,
     /// The endpoint's owner process did not pass the liveness check.
     StaleEndpoint,
@@ -2226,9 +2225,9 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   `input_changed` (muxel observed other input and withheld any further Enter),
   `interrupted` (the pane closed, restarted, switched conversation or lost
   permission) or `retry_unanswered` (tmux didn't answer whether it pressed the
-  retry Enter, so it may have arrived). Once Enter is in, the reply is this
-  receipt, never an error.
-  It is null, without waiting, when the pane can't show a receipt: an
+  retry Enter, so it may have arrived). Once Enter is in, the app produces this
+  receipt even if the connection worker has already timed out.
+  `submission_confirmed` is null, without waiting, when the pane can't show a receipt: an
   unsupported provider, or neither a readable idle status title nor OSC 7501
   status reports (tmux hides both) with a Grok, multi-paragraph or repeated
   prompt.
@@ -2411,7 +2410,9 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   typed. Check `screen` before retrying.
 - `self_target` - this command would type into its caller's own pane; select a
   different target or pass `--force` deliberately.
-- `host_unavailable`, `stale_endpoint` - no running muxel to ask.
+- `host_unavailable` - muxel was unreachable, the request expired before it
+  started, or a creation status poll failed. `stale_endpoint` means the
+  recorded host process could not be verified.
 - `busy` - muxel was already serving as many ctl connections as it takes and
   read nothing of this request; nothing was done. Try again shortly.
 - `control_disabled` - outside control was turned off before the mutation.
@@ -2422,10 +2423,19 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 - `prompt_unsupported` - prompts require a configured non-shell terminal preset.
 - `parameter_unsupported` - model/effort require a preset with a Program and a configured flag absent from Extra args. Literal commands cannot use them.
 
-A failure without a code after the request went out (no answer came back) may or
-may not have been carried out: check `status`, `show` or `screen` before typing
-anything again. After a paste, pane closure, restart or a writer failure can
-also withhold Enter and return an error without a code; inspect the input first.
+The host waits 90 seconds for the app to reply. With `host_unavailable` and
+`reason: expired_before_start`, that request did nothing and cannot run later.
+Check the target before trying again. `poll_expired_before_start` applies only
+to a `new-status` poll. Query the same creation ID and never repeat `new` on
+the strength of a failed poll.
+
+With `reason: reply_timeout` the app took the request and may still carry it out.
+`reply_disconnected` means the app's reply channel closed. A client-side
+`transport_error`, including a shorter local timeout, also leaves the result
+unknown, even when `pasted` is absent. An older host may give only an error
+message. Check `status`, `show`
+or `screen` before typing anything again. After a paste, pane closure, restart
+or a writer failure can also withhold Enter and return an error without a code.
 
 ## How to work
 

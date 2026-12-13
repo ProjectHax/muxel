@@ -967,10 +967,15 @@ impl MuxelApp {
     }
 
     fn answer_control(&mut self, incoming: crate::control::Incoming, cx: &mut Context<Self>) {
+        // Win admission before even a deferred task or an approval can start.
+        if incoming.dispatch_claimed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let Some(incoming) = self.defer_tmux_task(incoming, cx) else {
             return;
         };
         let crate::control::Incoming {
+            dispatch_claimed: _,
             command,
             caller_instance_id,
             task_launch_hash,
