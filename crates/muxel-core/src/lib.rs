@@ -23,6 +23,7 @@ pub mod library;
 pub mod locale;
 pub mod memory;
 pub mod muse;
+pub mod omp;
 pub mod outage;
 mod pane;
 pub mod pane_scope;
@@ -3657,7 +3658,8 @@ impl Settings {
 /// v19: refreshed the built-in Review and Security Review runner prompts.
 /// v20: added the Antigravity (agy) preset.
 /// v21: added the Gemini CLI (gemini) preset.
-pub const PRESET_SEED_VERSION: u32 = 21;
+/// v22: added the Oh My Pi (omp) preset.
+pub const PRESET_SEED_VERSION: u32 = 22;
 
 /// Current version of the Terms of Service / Privacy notice. Bump this when the
 /// terms change so users are asked to accept again on next launch (see
@@ -3677,7 +3679,8 @@ impl Settings {
 
     /// Apply pending built-in migrations, matching presets by name. The v18
     /// migration only adds Muse, v19 only refreshes unedited built-in runner
-    /// prompts, v20 only adds Antigravity, and v21 only adds Gemini CLI; older
+    /// prompts, v20 only adds Antigravity, v21 only adds Gemini CLI, and v22
+    /// only adds Oh My Pi; older
     /// catch-up migrations must not replay over choices saved at v17. Returns
     /// whether settings should be persisted.
     pub fn seed_builtin_presets(&mut self) -> bool {
@@ -3688,7 +3691,10 @@ impl Settings {
         // v17. Later additions have their own migration below.
         if self.preset_seed_version < 17 {
             for builtin in AgentPreset::defaults().into_iter().filter(|p| {
-                p.name != "Muse Code" && p.name != "Antigravity" && p.name != "Gemini CLI"
+                p.name != "Muse Code"
+                    && p.name != "Antigravity"
+                    && p.name != "Gemini CLI"
+                    && p.name != "Oh My Pi"
             }) {
                 if !self.presets.iter().any(|p| p.name == builtin.name) {
                     self.presets.push(builtin);
@@ -3798,6 +3804,12 @@ impl Settings {
                 self.presets.push(gemini);
             }
         }
+        if self.preset_seed_version < 22 {
+            let omp = AgentPreset::omp();
+            if !self.presets.iter().any(|preset| preset.name == omp.name) {
+                self.presets.push(omp);
+            }
+        }
         self.preset_seed_version = PRESET_SEED_VERSION;
         true
     }
@@ -3827,6 +3839,7 @@ mod settings_tests {
         assert!(s.presets.iter().any(|p| p.name == "Muse Code"));
         assert!(s.presets.iter().any(|p| p.name == "Antigravity"));
         assert!(s.presets.iter().any(|p| p.name == "Gemini CLI"));
+        assert!(s.presets.iter().any(|p| p.name == "Oh My Pi"));
         // Built-in runners are seeded too.
         assert!(s.runners.iter().any(|r| r.name == "Review"));
         assert!(s.runners.iter().any(|r| r.name == "Security Review"));
@@ -4127,6 +4140,87 @@ mod settings_tests {
                 assert_eq!(added.injection, InjectionMode::None);
             }
             settings.preset_seed_version = 20;
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap(),
+                before,
+                "no old preset/runner resurrection or replay of saved defaults"
+            );
+        }
+    }
+
+    #[test]
+    fn omp_preset_is_seeded_only_once() {
+        let mut settings = Settings {
+            preset_seed_version: 21,
+            presets: vec![AgentPreset::shell()],
+            ..Settings::default()
+        };
+        assert!(settings.seed_builtin_presets());
+        assert_eq!(
+            settings
+                .presets
+                .iter()
+                .map(|preset| preset.name.as_str())
+                .collect::<Vec<_>>(),
+            [AgentPreset::shell().name.as_str(), "Oh My Pi"],
+            "v22 adds only Oh My Pi"
+        );
+        settings.presets.retain(|preset| preset.name != "Oh My Pi");
+        assert!(
+            !settings.seed_builtin_presets(),
+            "a deliberate deletion stays deleted"
+        );
+        assert!(
+            !settings
+                .presets
+                .iter()
+                .any(|preset| preset.name == "Oh My Pi")
+        );
+    }
+
+    #[test]
+    fn omp_upgrade_preserves_v21_settings_except_addition_and_version() {
+        for existing_omp in [false, true] {
+            let mut settings = Settings {
+                preset_seed_version: 21,
+                ..Settings::default()
+            };
+            settings
+                .presets
+                .retain(|preset| preset.name != "Oh My Pi" && preset.name != "Ollama");
+            settings.runners.retain(|runner| runner.name != "Review");
+            settings.runners[0].prompt = "custom review task".to_string();
+            for preset in &mut settings.presets {
+                preset.session_id_flag = None;
+                preset.resume_flag = None;
+                preset.startup_delay_ms = 0;
+                preset.working_markers.clear();
+            }
+            if existing_omp {
+                let mut custom = AgentPreset::omp();
+                custom.program = Some("custom-omp".to_string());
+                custom.model = Some("opus".to_string());
+                custom.injection = InjectionMode::TypeIn;
+                settings.presets.push(custom);
+            }
+            let before = serde_json::to_value(&settings).unwrap();
+            assert!(settings.seed_builtin_presets());
+            assert_eq!(settings.preset_seed_version, PRESET_SEED_VERSION);
+            assert_eq!(
+                settings
+                    .presets
+                    .iter()
+                    .filter(|preset| preset.name == "Oh My Pi")
+                    .count(),
+                1
+            );
+            if !existing_omp {
+                let added = settings.presets.pop().unwrap();
+                assert_eq!(added.name, "Oh My Pi");
+                assert_eq!(added.program.as_deref(), Some("omp"));
+                assert_eq!(added.resume_flag.as_deref(), Some("--resume"));
+            }
+            settings.preset_seed_version = 21;
             assert_eq!(
                 serde_json::to_value(&settings).unwrap(),
                 before,

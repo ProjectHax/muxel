@@ -373,6 +373,39 @@ impl AgentPreset {
         }
     }
 
+    /// Oh My Pi (`omp`), a fork of pi.
+    ///
+    /// Its `--session-id` names a new conversation, and `--resume` reopens it.
+    /// omp writes nothing to disk until the first message, so muxel checks for
+    /// the saved file before resuming (see [`crate::omp`]).
+    pub fn omp() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            kind: PresetKind::Terminal,
+            url: String::new(),
+            name: "Oh My Pi".to_string(),
+            program: Some("omp".to_string()),
+            model: None,
+            model_flag: default_model_flag(),
+            effort: None,
+            effort_flag: Some("--thinking".to_string()),
+            args: Vec::new(),
+            system_prompt: None,
+            injection: InjectionMode::CliFlag {
+                flag: "--append-system-prompt".to_string(),
+            },
+            env: Vec::new(),
+            // omp's spinner animates while it works, it goes silent when idle,
+            // and it rings the bell at the end of a turn. Output activity
+            // reads it reliably, so no screen markers are needed.
+            working_markers: Vec::new(),
+            blocked_markers: Vec::new(),
+            startup_delay_ms: 0,
+            session_id_flag: Some("--session-id".to_string()),
+            resume_flag: Some("--resume".to_string()),
+        }
+    }
+
     /// Sourcegraph's Amp (https://ampcode.com) — the `amp` CLI.
     pub fn amp() -> Self {
         Self {
@@ -576,7 +609,7 @@ impl AgentPreset {
     /// The built-in agent presets: every default terminal preset that runs an
     /// agent rather than a shell. Their programs are the agent providers muxel
     /// knows (see [`is_known_agent_program`]).
-    pub fn builtin_agents() -> [AgentPreset; 12] {
+    pub fn builtin_agents() -> [AgentPreset; 13] {
         [
             Self::claude(),
             Self::opencode(),
@@ -590,6 +623,7 @@ impl AgentPreset {
             Self::ollama(),
             Self::ollama_code(),
             Self::pi(),
+            Self::omp(),
         ]
     }
 
@@ -1833,7 +1867,9 @@ mod tests {
             "hermes",
             "ollama",
             "pi",
+            "omp",
             "/usr/local/bin/codex",
+            "/home/me/.local/bin/omp",
             "/Users/me/.local/bin/agy",
             "/usr/local/bin/gemini",
             r"C:\Users\me\AppData\Roaming\npm\Claude.EXE",
@@ -2200,6 +2236,40 @@ mod tests {
             session_resume_args(&g, &inst),
             Some(vec!["--resume".to_string(), "abc".to_string()])
         );
+    }
+
+    #[test]
+    fn omp_preset_resumes_and_passes_model_thinking_and_instructions() {
+        let mut preset = AgentPreset::omp();
+        assert_eq!(preset.name, "Oh My Pi");
+        let mut inst = instance(&preset, None);
+        inst.session_id = Some("3294a881-6a79-4595-902f-4d26da32b718".to_string());
+        assert_eq!(
+            session_resume_args(&preset, &inst).unwrap(),
+            ["--session-id", "3294a881-6a79-4595-902f-4d26da32b718"]
+        );
+        inst.session_started = true;
+        assert_eq!(
+            session_resume_args(&preset, &inst).unwrap(),
+            ["--resume", "3294a881-6a79-4595-902f-4d26da32b718"]
+        );
+
+        preset.model = Some("sonnet".to_string());
+        preset.effort = Some("high".to_string());
+        let launch = resolve_launch(&instance(&preset, Some("Be terse.\nUse tabs.")));
+        assert_eq!(launch.program.as_deref(), Some("omp"));
+        assert_eq!(
+            launch.args,
+            [
+                "--model",
+                "sonnet",
+                "--thinking",
+                "high",
+                "--append-system-prompt",
+                "Be terse. Use tabs."
+            ]
+        );
+        assert_eq!(launch.startup_input, None);
     }
 
     #[test]

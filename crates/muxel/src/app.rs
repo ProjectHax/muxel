@@ -2658,6 +2658,7 @@ fn agent_icon_path(program: Option<&str>) -> SharedString {
         Some(p) if p.contains("gemini") => "icons/agent-gemini.svg",
         Some(p) if p.contains("hermes") => "icons/agent-hermes.svg",
         Some(p) if p.contains("ollama") => "icons/agent-ollama.svg",
+        Some("omp") => "icons/agent-omp.svg",
         Some(p) if p == "pi" || p.contains("pi.dev") || p.contains("pidev") => "icons/agent-pi.svg",
         Some(_) => "icons/agent-generic.svg",
         None => "icons/agent-shell.svg",
@@ -2692,6 +2693,9 @@ mod page_icon_tests {
             ("muse-bin-1.4.8.exe", "icons/agent-muse.svg"),
             ("gemini", "icons/agent-gemini.svg"),
             ("gemini.cmd", "icons/agent-gemini.svg"),
+            ("omp", "icons/agent-omp.svg"),
+            ("/home/me/.local/bin/omp", "icons/agent-omp.svg"),
+            ("pi", "icons/agent-pi.svg"),
             ("hermes", "icons/agent-hermes.svg"),
         ] {
             assert_eq!(
@@ -3364,6 +3368,25 @@ mod launch_instruction_transport_tests {
         assert_eq!(launch.startup_input, None);
         assert_eq!(launch.session_context, None);
         assert_eq!(launch.auto_mode_presses, 0);
+    }
+
+    #[test]
+    fn omp_launch_assembly_appends_instructions_without_a_turn() {
+        let mut project = Project::new("repo", "/tmp/repo");
+        project.memory_enabled = true;
+        let instance = Instance::from_preset(project.id, &AgentPreset::omp());
+
+        let launch = resolve_agent_launch(&instance, Some(&project), false);
+        assert_eq!(launch.program.as_deref(), Some("omp"));
+        let [flag, instructions] = launch.args.as_slice() else {
+            panic!("one appended instruction bundle: {:?}", launch.args);
+        };
+        assert_eq!(flag, "--append-system-prompt");
+        assert!(instructions.contains("MEMORY.md"), "{instructions}");
+        assert_eq!(launch.startup_input, None);
+
+        let resumed = resolve_agent_launch(&instance, Some(&project), true);
+        assert!(resumed.args.is_empty(), "a resume adds nothing");
     }
 
     #[test]
@@ -4983,6 +5006,31 @@ fn muse_session_gone(env: &[muxel_core::EnvVar], session_id: &str) -> bool {
     })
 }
 
+/// Whether omp never saved conversation `session_id`. omp writes one only once
+/// it has a message, and `omp --resume` of an id it never wrote fails. `false`
+/// when the pane's arguments or environment move omp's store somewhere muxel
+/// doesn't follow, or the store can't be read.
+fn omp_session_gone(env: &[muxel_core::EnvVar], args: &[String], session_id: &str) -> bool {
+    let var = |key: &str| {
+        env.iter()
+            .rev()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.value.clone())
+            .or_else(|| std::env::var(key).ok())
+    };
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| var(key).filter(|home| !home.is_empty()))
+        .map(PathBuf::from)
+        .or_else(home_dir);
+    let Some(root) =
+        home.and_then(|home| muxel_core::omp::sessions_dir(&home, args, var, |path| path.is_dir()))
+    else {
+        return false;
+    };
+    crate::session_binding::omp_session_exists(&root, session_id).is_ok_and(|saved| !saved)
+}
+
 fn resume_missing_message(program: Option<&str>, id: Option<&str>, text: &str) -> bool {
     if is_codex_program(program) {
         return id.is_some_and(|id| text.contains(&format!("No saved session found with ID {id}")));
@@ -5027,12 +5075,46 @@ mod claude_resume_tests {
     use super::{
         AgentPreset, CommandSpec, Instance, SessionTarget, arms_tmux_resume_recovery,
         claude_hook_writer_survives, create_missing_cwd, effective_local_cwd,
-        generated_resume_receipt, resume_missing_message, should_recover_expired_session,
-        tmux_codex_resume_ended,
+        generated_resume_receipt, omp_session_gone, resume_missing_message,
+        should_recover_expired_session, tmux_codex_resume_ended,
     };
     use std::path::Path;
     use std::time::SystemTime;
     use uuid::Uuid;
+
+    #[test]
+    fn an_omp_pane_resumes_only_a_conversation_omp_saved() {
+        let agent = std::env::temp_dir().join(format!("muxel-omp-gone-{}", Uuid::new_v4()));
+        let var = |key: &str, value: &str| muxel_core::EnvVar {
+            key: key.into(),
+            value: value.into(),
+        };
+        // The pane's own variables win; empty ones blank out muxel's.
+        let env = [
+            var("PI_CODING_AGENT_DIR", agent.to_str().unwrap()),
+            var("PI_PROFILE", ""),
+            var("PI_CONFIG_DIR", ""),
+        ];
+        let id = Uuid::new_v4().to_string();
+        assert!(omp_session_gone(&env, &[], &id), "never saved");
+        let folder = agent.join("sessions").join("-repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(format!("2026-12-14T18-59-03-008Z_{id}.jsonl")),
+            "",
+        )
+        .unwrap();
+        assert!(!omp_session_gone(&env, &[], &id));
+        assert!(omp_session_gone(&env, &[], &Uuid::new_v4().to_string()));
+        // A store muxel doesn't follow is never declared gone.
+        let elsewhere = ["--session-dir".to_string(), "/s".to_string()];
+        assert!(!omp_session_gone(
+            &env,
+            &elsewhere,
+            &Uuid::new_v4().to_string()
+        ));
+        std::fs::remove_dir_all(&agent).unwrap();
+    }
 
     #[test]
     fn only_muxel_generated_resume_exempts_the_first_claude_receipt() {
@@ -10704,6 +10786,19 @@ impl MuxelApp {
             if inst.session_id.is_none() {
                 inst.session_id = Some(Uuid::new_v4().to_string());
                 inst.session_path = None;
+            }
+            // A pane that never got a message left omp nothing to resume. Start
+            // it again under the same id: `--session-id` also reopens it, should
+            // omp keep it somewhere muxel didn't look.
+            if local
+                && inst.session_started
+                && muxel_core::omp::is_program(preset.program.as_deref())
+                && inst.session_id.as_deref().is_some_and(|id| {
+                    let _phase = ui_profile::phase("activation", "omp-session-exists", Some(iid));
+                    omp_session_gone(&inst.env, &inst.args, id)
+                })
+            {
+                inst.session_started = false;
             }
             // Claude preflight has already resolved the exact identity off UI.
             // A first launch has a predictable path and needs no provider read.

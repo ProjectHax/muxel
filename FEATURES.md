@@ -264,8 +264,8 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **Built-in agent presets** — Shell, Claude, opencode, Amp (ampcode), Grok
   (x.ai), Muse Code (Meta), Antigravity (Google `agy`), Gemini CLI (`gemini`),
-  Hermes, Ollama, **Ollama Code**, Pi, and a **Browser** preset, each with its
-  own icon. On Windows the default shell is
+  Hermes, Ollama, **Ollama Code**, Pi, Oh My Pi (`omp`), and a **Browser**
+  preset, each with its own icon. On Windows the default shell is
   **PowerShell**, with **Cmd** and
   **Git Bash** offered as additional presets (instead of the single "Shell"). A
   preset is either a terminal agent or a **Browser** (opens a browser pane at its
@@ -326,6 +326,14 @@ feature is added or changed, update the matching entry here in the same change**
   submit an automatic turn. Resume through Gemini CLI's own `/resume` or
   `gemini --resume`; automatic conversation capture on pane restart is not yet
   integrated.
+- **Oh My Pi** — launches the installed `omp` CLI (a pi fork), with optional
+  model (`--model`) and thinking-level (`--thinking`) overrides. muxel's
+  instructions are appended to its system prompt (`--append-system-prompt`),
+  so no turn is typed in. A pane reopens its conversation after a restart
+  (`--session-id`, then `--resume`). omp saves nothing until the first
+  message, so a local pane that never got one starts again under the same id
+  instead of failing to resume. Status comes from its spinner and its bell at
+  the end of a turn.
 - **Configurable launch** — per agent: program, model + model flag, effort +
   effort flag, extra args, environment variables,
   system-prompt injection
@@ -363,8 +371,8 @@ feature is added or changed, update the matching entry here in the same change**
   forwarded values.
 - **Session resume** — resume-capable agents reopen their prior conversation after
   a muxel restart. Two shapes, both configurable per preset:
-  - **Host-minted** (Claude, Grok): `session_id_flag` + `resume_flag` — muxel
-    launches with `--session-id` the first time and `--resume` on restart.
+  - **Host-minted** (Claude, Grok, Oh My Pi): `session_id_flag` + `resume_flag` —
+    muxel launches with `--session-id` the first time and `--resume` on restart.
   - **Agent-minted** (Codex): only `resume_flag` (`resume`) — first launch is bare;
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
     Local tmux panes read their own `pane_title` from the recorded tmux socket on a
@@ -645,11 +653,11 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **One skill manager for every agent** — Settings → Skills lists the Agent
   Skills (`SKILL.md` folders) that each installed agent can use: Claude Code,
-  Codex, opencode, Amp, Grok, Antigravity (`agy`), pi, Hermes, Gemini CLI,
-  Cursor, Copilot CLI and Factory Droid. Agents count as installed when their
-  program is on `PATH` or their config folder exists. Each skill shows the icons
-  of the agents that load it, its description, source, license and every folder
-  it's installed in.
+  Codex, opencode, Amp, Grok, Antigravity (`agy`), pi, Oh My Pi (`omp`), Hermes,
+  Gemini CLI, Cursor, Copilot CLI and Factory Droid. Agents count as installed
+  when their program is on `PATH` or their config folder exists. Each skill
+  shows the icons of the agents that load it, its description, source, license
+  and every folder it's installed in.
 - **This computer, SSH hosts, user or project** — the Machine picker switches to
   any saved SSH host (one connection over its existing ControlMaster; Windows
   hosts included), and the Scope picker switches between user-level skills and
@@ -1386,7 +1394,7 @@ feature is added or changed, update the matching entry here in the same change**
   It defaults to **Off**. **Ask** requires a click for each request; **Allow**
   opens only presets whose program is a known agent provider (the built-in agent
   presets' programs — Claude, Codex, Grok, opencode, Amp, Muse, Antigravity,
-  Gemini CLI, Hermes, Ollama, pi — by executable name, ignoring case and a
+  Gemini CLI, Hermes, Ollama, pi, omp — by executable name, ignoring case and a
   `.exe`, `.cmd` or `.bat` suffix, so npm's `codex.cmd` shim is Codex) without a
   click, when it is given as an absolute
   path or found through absolute `PATH` entries. Any other program, such as

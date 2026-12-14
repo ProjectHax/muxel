@@ -127,6 +127,48 @@ pub(crate) fn muse_session_exists(root: &Path, session_id: &str) -> std::io::Res
     Ok(false)
 }
 
+/// Whether omp saved conversation `session_id` in its sessions folder `root`:
+/// a `<time>_<id>.jsonl` file in one of its per-cwd folders (or in `root`
+/// itself). Reads names only. A missing `root` holds nothing. An id that
+/// isn't a UUID is never one muxel passed to `--session-id`, so it can't be
+/// judged.
+pub(crate) fn omp_session_exists(root: &Path, session_id: &str) -> std::io::Result<bool> {
+    if Uuid::parse_str(session_id).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an omp session id",
+        ));
+    }
+    let names = |dir: &Path| -> std::io::Result<Vec<(String, bool)>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push((name.to_string(), entry.file_type()?.is_dir()));
+            }
+        }
+        Ok(names)
+    };
+    let top = match names(root) {
+        Ok(names) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for (name, is_dir) in top {
+        let found = if is_dir {
+            names(&root.join(&name))?
+                .iter()
+                .any(|(file, _)| muxel_core::omp::is_session_file(file, session_id))
+        } else {
+            muxel_core::omp::is_session_file(&name, session_id)
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A separate managed source leaves native user/project hook loading intact.
 /// Existing managed handlers are copied verbatim before adding our handlers.
 pub(crate) fn prepare_muse_hooks(
@@ -432,6 +474,41 @@ pub(crate) fn read_muse_binding(
         && (current == Some(binding.metadata.session_id.as_str())
             || muse_session_exists(&launch.session_root, &binding.metadata.session_id).ok()?))
     .then_some((binding.metadata, modified))
+}
+
+#[cfg(test)]
+mod omp_tests {
+    use super::omp_session_exists;
+    use uuid::Uuid;
+
+    #[test]
+    fn omp_store_finds_a_conversation_by_its_exact_id_in_any_cwd_folder() {
+        let root = std::env::temp_dir().join(format!("muxel-omp-test-{}", Uuid::new_v4()));
+        let saved = Uuid::new_v4().to_string();
+        let never = Uuid::new_v4().to_string();
+        assert!(
+            !omp_session_exists(&root, &saved).unwrap(),
+            "no store yet means nothing saved"
+        );
+        let project = root.join("-Projects-repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("-Projects-other")).unwrap();
+        std::fs::write(
+            project.join(format!("2026-12-14T18-59-03-008Z_{saved}.jsonl")),
+            "only the name matters",
+        )
+        .unwrap();
+        // A neighbour whose id merely ends the same is a different conversation.
+        std::fs::write(
+            project.join(format!("2026-12-14T18-59-03-008Z_x{never}.jsonl")),
+            "",
+        )
+        .unwrap();
+        assert!(omp_session_exists(&root, &saved).unwrap());
+        assert!(!omp_session_exists(&root, &never).unwrap());
+        assert!(omp_session_exists(&root, "../-Projects-repo").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]

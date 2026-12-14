@@ -1,7 +1,7 @@
 //! Which folders each coding agent reads skills from.
 //!
 //! The table follows each agent's own loader (checked against the installed
-//! claude, opencode, amp, grok, pi and hermes builds) and the `skills` CLI's
+//! claude, opencode, amp, grok, pi, omp and hermes builds) and the `skills` CLI's
 //! agent table for the rest. The shared folder `~/.agents/skills` (and
 //! `<project>/.agents/skills`) is read by most agents; Claude Code and Hermes
 //! read only their own.
@@ -24,6 +24,7 @@ pub enum SkillAgent {
     Grok,
     Antigravity,
     Pi,
+    Omp,
     Hermes,
     Gemini,
     Cursor,
@@ -34,7 +35,7 @@ pub enum SkillAgent {
 impl SkillAgent {
     /// Every agent, in the order the UI lists them (and the planner prefers
     /// their folders).
-    pub const ALL: [SkillAgent; 12] = [
+    pub const ALL: [SkillAgent; 13] = [
         SkillAgent::Claude,
         SkillAgent::Codex,
         SkillAgent::Opencode,
@@ -42,6 +43,7 @@ impl SkillAgent {
         SkillAgent::Grok,
         SkillAgent::Antigravity,
         SkillAgent::Pi,
+        SkillAgent::Omp,
         SkillAgent::Hermes,
         SkillAgent::Gemini,
         SkillAgent::Cursor,
@@ -59,6 +61,7 @@ impl SkillAgent {
             SkillAgent::Grok => "Grok",
             SkillAgent::Antigravity => "Antigravity",
             SkillAgent::Pi => "pi",
+            SkillAgent::Omp => "Oh My Pi",
             SkillAgent::Hermes => "Hermes",
             SkillAgent::Gemini => "Gemini CLI",
             SkillAgent::Cursor => "Cursor",
@@ -77,6 +80,7 @@ impl SkillAgent {
             SkillAgent::Grok => "grok",
             SkillAgent::Antigravity => "agy",
             SkillAgent::Pi => "pi",
+            SkillAgent::Omp => "omp",
             SkillAgent::Hermes => "hermes",
             SkillAgent::Gemini => "gemini",
             SkillAgent::Cursor => "cursor-agent",
@@ -175,6 +179,12 @@ impl SkillHome {
             .unwrap_or_else(|| self.home_join(".pi/agent"))
     }
 
+    /// omp's agent folder. omp, a fork of pi, honors pi's variable too.
+    fn omp_home(&self) -> String {
+        self.var("PI_CODING_AGENT_DIR")
+            .unwrap_or_else(|| self.home_join(".omp/agent"))
+    }
+
     fn hermes_home(&self) -> String {
         self.var("HERMES_HOME")
             .unwrap_or_else(|| self.home_join(".hermes"))
@@ -190,6 +200,7 @@ impl SkillHome {
             SkillAgent::Grok => self.grok_home(),
             SkillAgent::Antigravity => self.home_join(".gemini/antigravity-cli"),
             SkillAgent::Pi => self.pi_home(),
+            SkillAgent::Omp => self.omp_home(),
             SkillAgent::Hermes => self.hermes_home(),
             SkillAgent::Gemini => self.home_join(".gemini"),
             SkillAgent::Cursor => self.home_join(".cursor"),
@@ -243,6 +254,12 @@ impl SkillHome {
                     ],
                     SkillAgent::Antigravity => vec![self.home_join(".gemini/config/skills")],
                     SkillAgent::Pi => vec![join(&self.pi_home(), "skills"), shared],
+                    // At user level omp reads no other agent's folder.
+                    SkillAgent::Omp => vec![
+                        join(&self.omp_home(), "skills"),
+                        shared,
+                        self.home_join(".agent/skills"),
+                    ],
                     SkillAgent::Hermes => vec![join(&self.hermes_home(), "skills")],
                     SkillAgent::Gemini => vec![self.home_join(".gemini/skills"), shared],
                     SkillAgent::Cursor => vec![self.home_join(".cursor/skills"), shared],
@@ -270,6 +287,14 @@ impl SkillHome {
                     ],
                     SkillAgent::Antigravity => vec![shared, p(".agent/skills")],
                     SkillAgent::Pi => vec![p(".pi/skills"), shared],
+                    SkillAgent::Omp => vec![
+                        p(".omp/skills"),
+                        shared,
+                        p(".agent/skills"),
+                        p(".claude/skills"),
+                        p(".codex/skills"),
+                        p(".opencode/skills"),
+                    ],
                     SkillAgent::Hermes => Vec::new(),
                     SkillAgent::Gemini => vec![p(".gemini/skills"), shared],
                     SkillAgent::Cursor => vec![p(".cursor/skills"), shared],
@@ -434,6 +459,7 @@ mod tests {
             SkillAgent::Amp,
             SkillAgent::Grok,
             SkillAgent::Pi,
+            SkillAgent::Omp,
             SkillAgent::Gemini,
             SkillAgent::Cursor,
             SkillAgent::Copilot,
@@ -498,6 +524,44 @@ mod tests {
         assert!(dirs.contains(&"/h/.grok/bundled/skills".to_string()));
         assert!(dirs.contains(&"/h/.codex/skills/.system".to_string()));
         assert!(dirs.contains(&"/h/.gemini/antigravity-cli/builtin/skills".to_string()));
+    }
+
+    #[test]
+    fn omp_reads_its_own_and_shared_folders_and_other_agents_only_in_projects() {
+        let h = home();
+        let p = Scope::Project("/p".into());
+        assert_eq!(h.agent_home(SkillAgent::Omp), "/h/.omp/agent");
+        assert_eq!(
+            h.read_dirs(SkillAgent::Omp, &Scope::User),
+            [
+                "/h/.omp/agent/skills",
+                "/h/.agents/skills",
+                "/h/.agent/skills"
+            ]
+        );
+        assert!(!h.reads(SkillAgent::Omp, &Scope::User, "/h/.claude/skills"));
+        assert_eq!(
+            h.read_dirs(SkillAgent::Omp, &p),
+            [
+                "/p/.omp/skills",
+                "/p/.agents/skills",
+                "/p/.agent/skills",
+                "/p/.claude/skills",
+                "/p/.codex/skills",
+                "/p/.opencode/skills",
+            ]
+        );
+        // pi's variable moves omp's folder too.
+        let moved = home().with_env("PI_CODING_AGENT_DIR", "/agent");
+        assert_eq!(
+            moved.own_dir(SkillAgent::Omp, &Scope::User).unwrap(),
+            "/agent/skills"
+        );
+        assert_eq!(
+            SkillAgent::from_program("/usr/bin/omp"),
+            Some(SkillAgent::Omp)
+        );
+        assert_eq!(SkillAgent::Omp.label(), "Oh My Pi");
     }
 
     #[test]

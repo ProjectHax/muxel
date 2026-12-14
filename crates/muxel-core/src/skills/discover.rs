@@ -30,6 +30,7 @@ const SEARCH_DIRS: &[&str] = &[
     ".opencode/skill",
     ".grok/skills",
     ".pi/skills",
+    ".omp/skills",
     ".gemini/skills",
     ".cursor/skills",
     ".github/skills",

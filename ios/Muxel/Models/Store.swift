@@ -161,6 +161,10 @@ struct Preset: Codable, Identifiable, Equatable, Hashable {
                args: ["launch", "opencode", "--model", "glm-5.2:cloud"],
                injection: .typeIn, startupDelayMs: 6000),
         Preset(name: "Pi", program: "pi", modelFlag: "--model", injection: .typeIn),
+        Preset(name: "Oh My Pi", program: "omp", modelFlag: "--model",
+               effortFlag: "--thinking",
+               injection: .cliFlag(flag: "--append-system-prompt"),
+               sessionIdFlag: "--session-id", resumeFlag: "--resume"),
     ]
 }
 
