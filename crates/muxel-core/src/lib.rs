@@ -1171,6 +1171,59 @@ pub struct Project {
     /// team tasks). Local preference; never part of the synced layout doc.
     #[serde(default, skip_serializing_if = "cloud::ProjectCloud::is_default")]
     pub cloud: cloud::ProjectCloud,
+    /// Optional custom hex text color for this project's name (e.g. `"#38BDF8"`).
+    /// `None` uses the active theme's default foreground color. Local preference;
+    /// never part of the synced layout doc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+}
+
+/// Parse a hex color (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`, with optional leading
+/// `#` and surrounding whitespace) into `(r, g, b, a)` bytes.
+pub fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    let bytes = hex.as_bytes();
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let pair = |hi: u8, lo: u8| -> Option<u8> { Some((nibble(hi)? << 4) | nibble(lo)?) };
+    match bytes.len() {
+        3 => {
+            let r = nibble(bytes[0])? * 17;
+            let g = nibble(bytes[1])? * 17;
+            let b = nibble(bytes[2])? * 17;
+            Some((r, g, b, 255))
+        }
+        6 => Some((
+            pair(bytes[0], bytes[1])?,
+            pair(bytes[2], bytes[3])?,
+            pair(bytes[4], bytes[5])?,
+            255,
+        )),
+        8 => Some((
+            pair(bytes[0], bytes[1])?,
+            pair(bytes[2], bytes[3])?,
+            pair(bytes[4], bytes[5])?,
+            pair(bytes[6], bytes[7])?,
+        )),
+        _ => None,
+    }
+}
+
+/// Normalize a hex color into canonical uppercase `#RRGGBB` (or `#RRGGBBAA`
+/// when semi-transparent). Returns `None` for invalid inputs.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let (r, g, b, a) = parse_hex_color(raw)?;
+    Some(if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    })
 }
 
 /// One agent in a project's saved startup set.
@@ -1202,7 +1255,14 @@ impl Project {
             closed_sessions: Vec::new(),
             layout_synced: None,
             cloud: cloud::ProjectCloud::default(),
+            text_color: None,
         }
+    }
+
+    /// Set or clear this project's custom text color. Invalid hex strings are
+    /// ignored (leaving the color cleared).
+    pub fn set_text_color(&mut self, color: Option<&str>) {
+        self.text_color = color.and_then(normalize_hex_color);
     }
 
     /// Whether this project runs on a remote host over SSH.
@@ -6255,7 +6315,7 @@ mod identity_tests {
 mod build_instance_tests {
     use super::{
         AgentPreset, InjectionMode, Instance, Loop, LoopSchedule, PostRunAction, Project,
-        RemoteRef, Runner,
+        RemoteRef, Runner, normalize_hex_color, parse_hex_color,
     };
     use uuid::Uuid;
 
@@ -6387,5 +6447,37 @@ mod build_instance_tests {
         blank_program.apply_default_shell_command(&local, &["   ".into(), "-l".into()]);
         assert!(blank_program.program.is_none());
         assert!(blank_program.args.is_empty());
+    }
+
+    #[test]
+    fn hex_color_parsing_and_project_text_color_persistence() {
+        assert_eq!(parse_hex_color("#38bdf8"), Some((0x38, 0xbd, 0xf8, 0xff)));
+        assert_eq!(parse_hex_color(" #0f8 "), Some((0x00, 0xff, 0x88, 0xff)));
+        assert_eq!(parse_hex_color("12345680"), Some((0x12, 0x34, 0x56, 0x80)));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("not-a-color"), None);
+
+        assert_eq!(normalize_hex_color(" #38bdf8 "), Some("#38BDF8".into()));
+        assert_eq!(normalize_hex_color("#38bdf8ff"), Some("#38BDF8".into()));
+        assert_eq!(normalize_hex_color("#38bdf880"), Some("#38BDF880".into()));
+        assert_eq!(normalize_hex_color("#0f8"), Some("#00FF88".into()));
+        assert_eq!(normalize_hex_color(""), None);
+
+        let mut p = Project::new("api", "/tmp/api");
+        assert!(p.text_color.is_none());
+        let json_default = serde_json::to_string(&p).unwrap();
+        assert!(!json_default.contains("text_color"));
+        // Back-compat: older workspace.json without text_color still loads.
+        let loaded_default: Project = serde_json::from_str(&json_default).unwrap();
+        assert!(loaded_default.text_color.is_none());
+
+        p.set_text_color(Some("#f97316"));
+        assert_eq!(p.text_color.as_deref(), Some("#F97316"));
+        let json_colored = serde_json::to_string(&p).unwrap();
+        let loaded_colored: Project = serde_json::from_str(&json_colored).unwrap();
+        assert_eq!(loaded_colored.text_color.as_deref(), Some("#F97316"));
+
+        p.set_text_color(Some("invalid"));
+        assert!(p.text_color.is_none());
     }
 }

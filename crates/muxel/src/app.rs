@@ -18,6 +18,7 @@ use anyhow::Context as _;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::checkbox::Checkbox;
+use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis};
@@ -105,6 +106,8 @@ mod placement_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
 mod popout_lifecycle_tests;
+#[cfg(test)]
+mod project_color_tests;
 mod recoverable_close;
 #[cfg(all(test, windows))]
 mod recoverable_close_tests;
@@ -3520,6 +3523,19 @@ const WORKTREE_PALETTE: [fn() -> Hsla; 10] = [
 
 fn worktree_color(idx: u8) -> Hsla {
     WORKTREE_PALETTE[idx as usize % WORKTREE_PALETTE.len()]()
+}
+
+/// Parse a project's persisted hex text color into an `Hsla`, or `None` when
+/// the project uses the theme default.
+pub(super) fn project_text_color(project: &Project) -> Option<Hsla> {
+    let (r, g, b, a) = muxel_core::parse_hex_color(project.text_color.as_deref()?)?;
+    let rgba = gpui::Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: f32::from(a) / 255.0,
+    };
+    Some(rgba.into())
 }
 
 fn status_label(status: Option<AgentStatus>) -> &'static str {
@@ -7354,6 +7370,10 @@ pub struct MuxelApp {
     confirm_quit: bool,
     /// When set, the agent picker is shown: (target, placement, anchor point).
     place_menu: Option<(Uuid, PlacementMode, Point<Pixels>)>,
+    /// When set, the sidebar project text-color picker popup is shown: (project id, anchor point).
+    project_color_picker: Option<(Uuid, Point<Pixels>)>,
+    /// Shared color-picker state for the sidebar project text-color popup.
+    project_color_state: Entity<ColorPickerState>,
     /// While dragging a tab over a pane: (leaf anchor, insertion index) for the
     /// drop indicator. Cleared when no tab drag is in progress.
     tab_drop: Option<(Uuid, usize)>,
@@ -9386,6 +9406,18 @@ impl MuxelApp {
         let settings_ui = SettingsUi::new(window, cx);
         let settings_input_subs =
             settings_shell::settings_input_subscriptions(&settings_ui, window, cx);
+        let project_color_state = cx.new(|cx| ColorPickerState::new(window, cx));
+        cx.subscribe_in(
+            &project_color_state,
+            window,
+            |this, _picker, ev: &ColorPickerEvent, _window, cx| {
+                let ColorPickerEvent::Change(color) = ev;
+                if let Some((pid, _)) = this.project_color_picker {
+                    this.set_project_text_color(pid, color.map(|c| c.to_hex()), cx);
+                }
+            },
+        )
+        .detach();
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let dispose_commit_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Commit message (default: worktree name)"))
@@ -9825,6 +9857,8 @@ impl MuxelApp {
             waking: false,
             confirm_quit: false,
             place_menu: None,
+            project_color_picker: None,
+            project_color_state,
             tab_drop: None,
             pane_drop: None,
             confirm: None,
@@ -18988,6 +19022,7 @@ impl MuxelApp {
             || self.confirm.is_some()
             || self.show_close_list
             || self.place_menu.is_some()
+            || self.project_color_picker.is_some()
             || self.runners_menu.is_some()
             || self.loops_menu.is_some()
             || self.workflow_template_menu.is_some()
@@ -30064,7 +30099,7 @@ impl MuxelApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().foreground)
+                        .text_color(project_text_color(project).unwrap_or(cx.theme().foreground))
                         .child(project.name.clone()),
                 );
             for iid in project.instances() {
@@ -31144,6 +31179,7 @@ impl MuxelApp {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
+                                    .when_some(project_text_color(project), |d, c| d.text_color(c))
                                     .child(project.name.clone()),
                             )
                             .children(self.project_branches.get(&pid).cloned().flatten().map(
@@ -31268,6 +31304,21 @@ impl MuxelApp {
                                             &entity,
                                             move |this, _, window, cx| {
                                                 this.start_rename_project(pid, window, cx)
+                                            },
+                                        )),
+                                )
+                                .item(
+                                    PopupMenuItem::new(t("Text color…"))
+                                        .icon(IconName::Palette)
+                                        .on_click(window.listener_for(
+                                            &entity,
+                                            move |this, _, window, cx| {
+                                                this.open_project_color_picker(
+                                                    pid,
+                                                    window.mouse_position(),
+                                                    window,
+                                                    cx,
+                                                )
                                             },
                                         )),
                                 )
@@ -34100,14 +34151,89 @@ impl MuxelApp {
     }
 
     fn open_project_editor(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.workspace.project(pid).map(|p| p.name.clone()) else {
+        let Some((name, color)) = self
+            .workspace
+            .project(pid)
+            .map(|p| (p.name.clone(), project_text_color(p)))
+        else {
             return;
         };
+        let initial = color.unwrap_or(cx.theme().sidebar_foreground);
         self.settings_ui.selected_project = Some(pid);
         self.settings_ui
             .proj_name
             .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.settings_ui
+            .proj_color
+            .update(cx, |p, cx| p.set_value(initial, window, cx));
         cx.notify();
+    }
+
+    pub(super) fn set_project_text_color(
+        &mut self,
+        pid: Uuid,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.workspace.project_mut(pid) else {
+            return;
+        };
+        let next = color.as_deref().and_then(muxel_core::normalize_hex_color);
+        if project.text_color == next {
+            return;
+        }
+        project.text_color = next;
+        self.persist();
+        cx.notify();
+    }
+
+    pub(super) fn reset_project_text_color(
+        &mut self,
+        pid: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_project_text_color(pid, None, cx);
+        let fallback = cx.theme().sidebar_foreground;
+        if self.settings_ui.selected_project == Some(pid) {
+            self.settings_ui
+                .proj_color
+                .update(cx, |p, cx| p.set_value(fallback, window, cx));
+        }
+        if self
+            .project_color_picker
+            .is_some_and(|(open_pid, _)| open_pid == pid)
+        {
+            self.project_color_state
+                .update(cx, |p, cx| p.set_value(fallback, window, cx));
+        }
+    }
+
+    fn open_project_color_picker(
+        &mut self,
+        pid: Uuid,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(color) = self.workspace.project(pid).map(project_text_color) else {
+            return;
+        };
+        let initial = color.unwrap_or(cx.theme().sidebar_foreground);
+        self.project_color_picker = Some((pid, pos));
+        self.project_color_state.update(cx, |picker, cx| {
+            picker.set_value(initial, window, cx);
+            picker.set_open(true, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_project_color_picker(&mut self, cx: &mut Context<Self>) {
+        if self.project_color_picker.take().is_some() {
+            self.project_color_state
+                .update(cx, |picker, cx| picker.set_open(false, cx));
+            cx.notify();
+        }
     }
 
     fn save_project(&mut self, cx: &mut Context<Self>) {
@@ -34240,6 +34366,12 @@ impl MuxelApp {
         self.workspace.projects.retain(|p| p.id != pid);
         self.main_falls_back(pid, cx);
         self.settings_ui.selected_project = None;
+        if self
+            .project_color_picker
+            .is_some_and(|(open_pid, _)| open_pid == pid)
+        {
+            self.close_project_color_picker(cx);
+        }
         self.persist();
         cx.notify();
     }
@@ -34357,6 +34489,126 @@ impl MuxelApp {
             });
         })
         .detach();
+    }
+
+    fn render_project_color_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((pid, pos)) = self.project_color_picker else {
+            return div().into_any_element();
+        };
+        let Some(project) = self.workspace.project(pid) else {
+            return div().into_any_element();
+        };
+        let custom_color = project_text_color(project);
+        let preview_fg = custom_color.unwrap_or(cx.theme().sidebar_foreground);
+        let name = project.name.clone();
+        let hex_label = project
+            .text_color
+            .clone()
+            .unwrap_or_else(|| t("Default").to_string());
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| this.close_project_color_picker(cx)),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.close_project_color_picker(cx);
+                }
+            }))
+            .child(deferred(
+                anchored()
+                    .position(pos)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .occlude()
+                            .w(px(240.0))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .bg(cx.theme().popover)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .shadow_lg()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t("Text color")),
+                                    )
+                                    .child(
+                                        Button::new("close-project-color-picker")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.close_project_color_picker(cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().sidebar)
+                                    .text_sm()
+                                    .text_color(cx.theme().sidebar_foreground)
+                                    .child(Icon::new(IconName::Folder).small().flex_none())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(preview_fg)
+                                            .child(name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ColorPicker::new(&self.project_color_state).small())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(
+                                                custom_color.unwrap_or(cx.theme().muted_foreground),
+                                            )
+                                            .child(hex_label),
+                                    )
+                                    .children(custom_color.map(|_| {
+                                        Button::new("sidebar-reset-project-color")
+                                            .outline()
+                                            .xsmall()
+                                            .label(t("Reset"))
+                                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                                this.reset_project_text_color(pid, window, cx)
+                                            }))
+                                    })),
+                            ),
+                    ),
+            ))
+            .into_any_element()
     }
 
     fn render_place_menu(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -36853,6 +37105,11 @@ impl Render for MuxelApp {
                 self.place_menu
                     .is_some()
                     .then(|| ov(|| self.render_place_menu(cx))),
+            )
+            .children(
+                self.project_color_picker
+                    .is_some()
+                    .then(|| ov(|| self.render_project_color_picker(cx))),
             )
             .children(
                 self.runners_menu

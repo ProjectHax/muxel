@@ -6,6 +6,7 @@
 
 use crate::i18n::t;
 use gpui::*;
+use gpui_component::color_picker::ColorPickerState;
 use gpui_component::input::InputState;
 use muxel_core::workflow::Workflow;
 use muxel_core::{EnvVar, InjectionMode, PresetKind, SshAuth};
@@ -280,6 +281,7 @@ pub struct SettingsUi {
     // Project editor.
     pub selected_project: Option<Uuid>,
     pub proj_name: Entity<InputState>,
+    pub proj_color: Entity<ColorPickerState>,
 
     // Appearance.
     pub font_family: Entity<InputState>,
@@ -627,6 +629,7 @@ impl SettingsUi {
             }),
             selected_project: None,
             proj_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Project name"))),
+            proj_color: cx.new(|cx| ColorPickerState::new(window, cx)),
             font_family: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("DejaVu Sans Mono"))),
             cloud_api_key: cx.new(|cx| {

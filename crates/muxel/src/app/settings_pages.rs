@@ -1391,6 +1391,14 @@ impl MuxelApp {
             .map(|project| {
                 let pid = project.id;
                 let selected = self.settings_ui.selected_project == Some(pid);
+                let trailing = project_text_color(project).map(|color| {
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(color)
+                        .flex_none()
+                        .into_any_element()
+                });
                 ListItem {
                     id: SharedString::from(format!("proj-item-{pid}")),
                     icon: Some(
@@ -1401,7 +1409,7 @@ impl MuxelApp {
                     ),
                     label: unnamed_or(&project.name).into(),
                     sub: None,
-                    trailing: None,
+                    trailing,
                     selected,
                     dim: false,
                     on_click: Box::new(cx.listener(move |this, _e, window, cx| {
@@ -1465,6 +1473,28 @@ impl MuxelApp {
                         cx.listener(|this, _e, window, cx| this.change_project_folder(window, cx)),
                     ),
             );
+        let custom_color = project_text_color(project);
+        let color_hex = project.text_color.clone();
+        let color_control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(ColorPicker::new(&self.settings_ui.proj_color).small())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(custom_color.unwrap_or(form.pal.dim))
+                    .child(color_hex.unwrap_or_else(|| t("Default").to_string())),
+            )
+            .children(custom_color.map(|_| {
+                Button::new("reset-project-color")
+                    .outline()
+                    .xsmall()
+                    .label(t("Reset"))
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        this.reset_project_text_color(pid, window, cx)
+                    }))
+            }));
         let delete = delete_button("del-project", t("Delete project…")).on_click(cx.listener(
             move |this, _e, _w, cx| {
                 this.request_confirm(
@@ -1489,6 +1519,9 @@ impl MuxelApp {
                     "",
                     vec![
                         Row::new(t("Name"), form.input(&self.settings_ui.proj_name)),
+                        Row::new(t("Text color"), color_control)
+                            .desc(t("Color of this project's name in the sidebar."))
+                            .keywords("color colour text label tint"),
                         Row::stacked(t("Folder"), folder),
                         form.choice_row(t("Default preset"), "project-preset", presets)
                         .desc(t("The agent this project launches when you don't pick one.")),

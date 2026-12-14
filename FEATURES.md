@@ -2070,6 +2070,11 @@ feature is added or changed, update the matching entry here in the same change**
   project (SSH)** shortcut into the wizard, and the keyboard-shortcuts chord) in
   the work area until the first project is added.
 - **Project list** — projects with live per-agent status rows; collapse a project.
+- **Project text color** — customize each project's label text color via a color
+  picker (palette swatches, HSLA sliders, and hex input, with one-click reset to
+  the theme default) from the sidebar context menu (**Text color…**) or
+  Settings → Projects; colors persist per project in the workspace and apply to
+  the sidebar and All Agents dashboard.
 - **Branch label** — each project row shows its git repo's current branch with a
   branch icon (refreshed live), including a new repo's branch before its first
   commit, spelled as the switch-branch menu spells it. A local repo's branch

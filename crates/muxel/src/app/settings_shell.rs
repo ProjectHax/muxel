@@ -1489,6 +1489,16 @@ pub(super) fn settings_input_subscriptions(
             },
         ));
     }
+    subs.push(cx.subscribe_in(
+        &ui.proj_color,
+        window,
+        |this, _picker, ev: &ColorPickerEvent, _window, cx| {
+            let ColorPickerEvent::Change(color) = ev;
+            if let Some(pid) = this.settings_ui.selected_project {
+                this.set_project_text_color(pid, color.map(|c| c.to_hex()), cx);
+            }
+        },
+    ));
     subs
 }
 
