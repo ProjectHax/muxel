@@ -63,17 +63,30 @@ mod tests {
 
     const ID: &str = "3294a881-6a79-4595-902f-4d26da32b718";
 
+    /// `path` made absolute on this platform: Windows needs a drive.
+    fn abs(path: &str) -> String {
+        if cfg!(windows) && path.starts_with('/') {
+            format!("C:{path}")
+        } else {
+            path.to_string()
+        }
+    }
+
+    fn at(path: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(abs(path)))
+    }
+
     fn dir(args: &[&str], vars: &[(&str, &str)], dirs: &[&str]) -> Option<PathBuf> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         sessions_dir(
-            Path::new("/home/me"),
+            Path::new(&abs("/home/me")),
             &args,
             |key| {
                 vars.iter()
                     .find(|(name, _)| *name == key)
-                    .map(|(_, value)| value.to_string())
+                    .map(|(_, value)| abs(value))
             },
-            |path| dirs.iter().any(|dir| Path::new(dir) == path),
+            |path| dirs.iter().any(|dir| Path::new(&abs(dir)) == path),
         )
     }
 
@@ -89,10 +102,7 @@ mod tests {
 
     #[test]
     fn sessions_live_under_the_agent_folder_by_default() {
-        assert_eq!(
-            dir(&[], &[], &[]),
-            Some(PathBuf::from("/home/me/.omp/agent/sessions"))
-        );
+        assert_eq!(dir(&[], &[], &[]), at("/home/me/.omp/agent/sessions"));
         // A model flag, or a positional after `--`, changes nothing. Nor does
         // `--no-session`: omp then saves nothing, which the store shows.
         assert_eq!(
@@ -101,7 +111,7 @@ mod tests {
                 &[],
                 &[]
             ),
-            Some(PathBuf::from("/home/me/.omp/agent/sessions"))
+            at("/home/me/.omp/agent/sessions")
         );
     }
 
@@ -109,20 +119,20 @@ mod tests {
     fn the_agent_folder_variable_and_an_existing_xdg_data_folder_move_them() {
         assert_eq!(
             dir(&[], &[("PI_CODING_AGENT_DIR", "/agent")], &["/data/omp"]),
-            Some(PathBuf::from("/agent/sessions"))
+            at("/agent/sessions")
         );
         assert_eq!(
             dir(&[], &[("XDG_DATA_HOME", "/data")], &["/data/omp"]),
-            Some(PathBuf::from("/data/omp/sessions"))
+            at("/data/omp/sessions")
         );
         assert_eq!(
             dir(&[], &[("XDG_DATA_HOME", "/data")], &[]),
-            Some(PathBuf::from("/home/me/.omp/agent/sessions")),
+            at("/home/me/.omp/agent/sessions"),
             "omp uses XDG_DATA_HOME only once its folder exists"
         );
         assert_eq!(
             dir(&[], &[("PI_CODING_AGENT_DIR", " ")], &[]),
-            Some(PathBuf::from("/home/me/.omp/agent/sessions")),
+            at("/home/me/.omp/agent/sessions"),
             "an empty variable is unset"
         );
     }
