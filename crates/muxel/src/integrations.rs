@@ -317,10 +317,41 @@ const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024;
 pub fn copy_remote_file(loc: &RepoLoc, pid: uuid::Uuid, abs_path: &str) -> Option<PathBuf> {
     let bytes =
         read_remote_bytes(loc, abs_path, MAX_REMOTE_COPY_BYTES).filter(|b| !b.is_empty())?;
-    let local = remote_copy_path(&std::env::temp_dir(), pid, abs_path);
+    let local = remote_copy_dest(pid, abs_path);
     std::fs::create_dir_all(local.parent()?).ok()?;
     std::fs::write(&local, bytes).ok()?;
     Some(local)
+}
+
+/// Where [`copy_remote_file`] puts project `pid`'s remote file on this machine.
+pub fn remote_copy_dest(pid: uuid::Uuid, abs_path: &str) -> PathBuf {
+    remote_copy_path(&std::env::temp_dir(), pid, abs_path)
+}
+
+/// Write `text` as a page beside `copy` (its name plus `.html`), for a pane to
+/// show while the copy is on its way or once it couldn't be fetched. Returns
+/// the page's path.
+pub fn write_copy_notice(copy: &Path, text: &str) -> Option<PathBuf> {
+    let mut page = copy.as_os_str().to_owned();
+    page.push(".html");
+    let page = PathBuf::from(page);
+    std::fs::create_dir_all(page.parent()?).ok()?;
+    std::fs::write(&page, notice_html(text)).ok()?;
+    Some(page)
+}
+
+/// A page showing `text`, escaped, centred in the system's light or dark colours.
+fn notice_html(text: &str) -> String {
+    let text = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <body style=\"font:14px system-ui,sans-serif;display:grid;\
+         place-items:center;height:90vh;opacity:.7\"><p>{text}</p>"
+    )
 }
 
 /// Where [`copy_remote_file`] puts a copy under `base`: a folder per project and
@@ -6120,6 +6151,14 @@ mod tests {
         );
         let odd = remote_copy_path(base, a, "/home/me/what?.pdf");
         assert_eq!(odd.file_name().unwrap(), "what_.pdf");
+    }
+
+    /// A file name in a notice page is text, never markup.
+    #[test]
+    fn a_notice_page_escapes_its_text() {
+        let page = notice_html("<b>a & b</b>.pdf couldn't be read");
+        assert!(page.contains("<p>&lt;b&gt;a &amp; b&lt;/b&gt;.pdf couldn't be read</p>"));
+        assert!(!page.contains("<b>"));
     }
 
     /// A typed command's run carries git's output and exit code whether it
