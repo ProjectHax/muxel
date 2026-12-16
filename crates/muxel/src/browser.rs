@@ -140,7 +140,17 @@ fn should_sample_native_visibility(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_publish_url, should_sample_native_visibility, tab_label};
+    use super::{is_local_pdf_url, should_publish_url, should_sample_native_visibility, tab_label};
+
+    /// A Linux placeholder hands a local PDF to the system viewer, and only that.
+    #[test]
+    fn only_a_local_pdf_url_goes_to_the_pdf_viewer() {
+        assert!(is_local_pdf_url("file:///home/me/copies/1/Report.PDF"));
+        assert!(!is_local_pdf_url(
+            "file:///home/me/copies/1/report.pdf.html"
+        ));
+        assert!(!is_local_pdf_url("https://example.com/report.pdf"));
+    }
 
     #[test]
     fn linux_browser_preset_failure_refuses_isolated_and_preserves_normal_fallback() {
@@ -1125,6 +1135,12 @@ mod imp {
             &self.url
         }
 
+        /// Point the pane at `url`, as a project file's fetched copy does.
+        pub fn navigate(&mut self, url: &str, cx: &mut Context<Self>) {
+            self.url = url.to_string();
+            cx.notify();
+        }
+
         pub fn sync(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
             None
         }
@@ -1178,6 +1194,24 @@ mod imp {
     impl Render for BrowserView {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let url = self.url.clone();
+            // A PDF, such as a copy of a project file a peer opened as a page,
+            // goes to the system's viewer, as opening one on Linux does.
+            if super::is_local_pdf_url(&url) {
+                return v_flex()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t("On Linux, PDFs open in the system's PDF viewer."))
+                    .child(
+                        Button::new("browser-open-pdf")
+                            .primary()
+                            .label(t("Open PDF"))
+                            .on_click(move |_e, _w, cx| cx.open_url(&url)),
+                    );
+            }
             v_flex()
                 .size_full()
                 .track_focus(&self.focus_handle)
@@ -1207,3 +1241,10 @@ mod imp {
 }
 
 pub use imp::BrowserView;
+
+/// Whether `url` names a local PDF (a `file:` URL to a `.pdf`).
+#[cfg(any(target_os = "linux", test))]
+fn is_local_pdf_url(url: &str) -> bool {
+    muxel_terminal::file_target_from_uri(url)
+        .is_some_and(|target| crate::editor::is_pdf_path(&target.path))
+}

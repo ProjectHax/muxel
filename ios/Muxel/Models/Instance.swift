@@ -173,6 +173,10 @@ struct Instance: Codable, Equatable, Identifiable {
     /// For browser panes: the current URL. iOS never renders browser panes, but
     /// preserves this so an iOS layout write-back doesn't strip it from the peer.
     var browserUrl: String?
+    /// For a browser pane showing one of its project's files (a PDF): the file's
+    /// path on the project's host. Desktop peers each show their own copy of it.
+    /// Preserved so an iOS layout write-back doesn't strip it from the peers.
+    var projectFile: String?
     var customName: String?
     /// Last program-supplied title. Preserved across remote-layout write-back;
     /// a manual custom name still wins.
@@ -219,6 +223,7 @@ struct Instance: Codable, Equatable, Identifiable {
         case title, kind
         case editorPath = "editor_path"
         case browserUrl = "browser_url"
+        case projectFile = "project_file"
         case customName = "custom_name"
         case autoName = "auto_name"
         case program, args
@@ -267,6 +272,7 @@ struct Instance: Codable, Equatable, Identifiable {
         kind = (try c.decodeIfPresent(InstanceKind.self, forKey: .kind)) ?? .terminal
         editorPath = try c.decodeIfPresent(String.self, forKey: .editorPath)
         browserUrl = try c.decodeIfPresent(String.self, forKey: .browserUrl)
+        projectFile = try c.decodeIfPresent(String.self, forKey: .projectFile)
         customName = try c.decodeIfPresent(String.self, forKey: .customName)
         autoName = try c.decodeIfPresent(String.self, forKey: .autoName)
         program = try c.decodeIfPresent(String.self, forKey: .program)
@@ -311,6 +317,7 @@ struct Instance: Codable, Equatable, Identifiable {
         try c.encode(kind, forKey: .kind)
         try c.encode(editorPath, forKey: .editorPath)
         try c.encode(browserUrl, forKey: .browserUrl)
+        try c.encodeIfPresent(projectFile, forKey: .projectFile)
         try c.encode(customName, forKey: .customName)
         try c.encode(autoName, forKey: .autoName)
         try c.encode(program, forKey: .program)

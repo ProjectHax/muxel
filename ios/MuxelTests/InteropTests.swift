@@ -423,6 +423,26 @@ final class InteropTests: XCTestCase {
         XCTAssertEqual(bback.browserUrl, "https://example.com")
     }
 
+    func testProjectFilePageRoundTrips() throws {
+        // A desktop's PDF page names the project file, not its local copy; an iOS
+        // write-back must keep that name, or peers can no longer fetch the file.
+        let json = """
+        { "id": "eeeeeeee-0000-0000-0000-000000000000", "project_id": "11110000-0000-0000-0000-000000000000",
+          "title": "report.pdf", "kind": "Browser", "project_file": "/srv/app/docs/report.pdf" }
+        """
+        let page = try MuxelJSON.decoder.decode(Instance.self, from: Data(json.utf8))
+        XCTAssertEqual(page.projectFile, "/srv/app/docs/report.pdf")
+        XCTAssertNil(page.browserUrl)
+        let back = try MuxelJSON.decoder.decode(
+            Instance.self, from: try MuxelJSON.encoder.encode(page))
+        XCTAssertEqual(back.projectFile, "/srv/app/docs/report.pdf")
+
+        // A pane without one doesn't gain the key.
+        let shell = Instance(id: "a", projectId: "p", title: "Shell", program: nil, args: [])
+        let encoded = String(decoding: try MuxelJSON.encoder.encode(shell), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("project_file"))
+    }
+
     func testOrderedPaneInstancesIncludesEditorAndDiff() throws {
         let json = """
         {

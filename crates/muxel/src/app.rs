@@ -468,7 +468,6 @@ const MIN_PANE_HEIGHT: Pixels = px(120.0);
 /// Browser tabs identify web resources by their full URL, but local files by
 /// their decoded path. A source fragment moves within the same file; it must not
 /// create another pane.
-#[cfg(any(not(target_os = "linux"), test))]
 fn same_browser_resource(existing: &str, requested: &str) -> bool {
     match (
         muxel_terminal::path_from_file_uri(existing),
@@ -9197,6 +9196,12 @@ enum OpenFocus {
     Background,
 }
 
+/// The page shown while remote file `copy` is fetched.
+fn fetching_notice(copy: &Path) -> String {
+    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+    tf("Fetching {name} from the remote host…", &[("name", &name)])
+}
+
 fn link_source_project(workspace: &Workspace, source: Option<Uuid>) -> Option<Uuid> {
     source
         .and_then(|iid| workspace.instance(iid))
@@ -13919,11 +13924,18 @@ impl MuxelApp {
             }
             InstanceKind::Browser => {
                 if !self.browsers.contains_key(&iid) {
-                    let url = self
-                        .workspace
-                        .instance(iid)
-                        .and_then(|i| i.browser_url.clone())
-                        .unwrap_or_else(|| "about:blank".to_string());
+                    let instance = self.workspace.instance(iid);
+                    let url = instance.and_then(|i| i.browser_url.clone());
+                    // A project file's local URL is this machine's own, and a
+                    // peer's layout doesn't carry it.
+                    let file = instance
+                        .filter(|i| i.machine_url())
+                        .and_then(|i| i.project_file.clone());
+                    let url = match file {
+                        Some(file) => self.project_file_url(pid, iid, file, cx),
+                        None => url,
+                    }
+                    .unwrap_or_else(|| "about:blank".to_string());
                     let view =
                         cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
                     self.browsers.insert(iid, view);
@@ -16128,6 +16140,17 @@ impl MuxelApp {
             ..
         } = remote;
         let mut instances = muxel_core::merge_peer_instances(&local, instances, pid);
+        // A page this machine shows that a peer pointed at another project file
+        // keeps its view: it is pointed at this machine's copy of that file below.
+        let refiled: Vec<(Uuid, String)> = instances
+            .iter()
+            .filter(|instance| instance.machine_url() && self.browser_view(instance.id).is_some())
+            .filter_map(|instance| {
+                let file = instance.project_file.clone()?;
+                let before = local.iter().find(|l| l.id == instance.id)?;
+                (before.project_file.as_ref() != Some(&file)).then_some((instance.id, file))
+            })
+            .collect();
         self.bind_peer_sessions(pid, &mut instances);
         self.retry_rebound_launches(&local, &instances);
         let keep: HashSet<Uuid> = instances.iter().map(|i| i.id).collect();
@@ -16194,6 +16217,11 @@ impl MuxelApp {
             "layout: adopted peer layout for \"{name}\" (+{added} -{})",
             closed.len()
         ));
+        for (iid, file) in refiled {
+            if let Some(url) = self.project_file_url(pid, iid, file, cx) {
+                self.navigate_browser(iid, url, cx);
+            }
+        }
         // The peer's new panes attach to their sessions (`tmux new-session -A`).
         self.spawn_project_terminals_now(pid, window, cx);
         cx.notify();
@@ -18972,7 +19000,8 @@ impl MuxelApp {
     /// the built-in browser shows PDFs, its page answers the click at once: on
     /// the copy fetched before, or on a notice that the PDF is on its way, which
     /// becomes the PDF, or says why it couldn't be read, when the fetch ends.
-    /// Returns the page when one opened at once.
+    /// The page records the file ([`Instance::project_file`]), so a peer sharing
+    /// the layout shows its own copy. Returns the page when one opened at once.
     fn open_pdf(
         &mut self,
         pid: Uuid,
@@ -18982,58 +19011,189 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
+        let file = path.to_string_lossy().into_owned();
         if !self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
-            return self.show_pdf(pid, &path, origin, focus, window, cx);
+            let page = self.show_pdf(pid, &path, origin, focus, window, cx);
+            self.set_project_file(page, file);
+            return page;
         }
-        let loc = self.repo_loc(pid)?;
-        let remote = path.to_string_lossy().into_owned();
+        self.repo_loc(pid)?;
         // `None` only without a data dir (no home dir), where nothing can be copied.
-        let copy = integrations::remote_copy_dest(pid, &remote)?;
-        let had_copy = copy.is_file();
-        let shown = if had_copy {
+        let copy = integrations::remote_copy_dest(pid, &file)?;
+        let shown = if !self.embeds_pages() {
+            None
+        } else if copy.is_file() {
             Some(copy.clone())
         } else {
-            let name = copy.file_name().unwrap_or_default().to_string_lossy();
-            let fetching = tf("Fetching {name} from the remote host…", &[("name", &name)]);
-            integrations::write_copy_notice(&copy, &fetching)
+            integrations::write_copy_notice(&copy, &fetching_notice(&copy))
         };
-        let page = shown.and_then(|shown| {
-            let url = muxel_terminal::file_uri(&shown);
-            self.browser_page(pid, url, origin, focus, window, cx)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let abs = remote.clone();
+        // The file's page, found by the file: it may be on the copy or on a notice.
+        let page = match self.project_file_page(pid, &file) {
+            Some(page) => {
+                if let Some(url) = shown.map(|shown| muxel_terminal::file_uri(&shown))
+                    && !self.page_shows(page, &url)
+                {
+                    self.navigate_browser(page, url, cx);
+                }
+                self.focus_resource(page, focus, window, cx);
+                Some(page)
+            }
+            None => shown.and_then(|shown| {
+                let url = muxel_terminal::file_uri(&shown);
+                self.browser_page(pid, url, origin, focus, window, cx)
+            }),
+        };
+        self.set_project_file(page, file.clone());
+        self.fetch_project_file(pid, file, page, true, cx);
+        page
+    }
+
+    /// Whether page `page` still awaits project file `file`: it shows that file
+    /// and is on a local file, not somewhere on the web it went meanwhile.
+    fn page_awaits(&self, page: Uuid, file: &str) -> bool {
+        self.workspace.instance(page).is_some_and(|instance| {
+            instance.machine_url() && instance.project_file.as_deref() == Some(file)
+        })
+    }
+
+    /// Whether page `page` is on `url`, by the URL it last recorded.
+    fn page_shows(&self, page: Uuid, url: &str) -> bool {
+        self.workspace
+            .instance(page)
+            .and_then(|i| i.browser_url.as_deref())
+            .is_some_and(|shown| same_browser_resource(shown, url))
+    }
+
+    /// Record on page `page`, if one opened, that it shows project file `file`.
+    fn set_project_file(&mut self, page: Option<Uuid>, file: String) {
+        if let Some(instance) = page.and_then(|page| self.workspace.instance_mut(page)) {
+            instance.project_file = Some(file);
+            self.persist();
+        }
+    }
+
+    /// Whether a page opens embedded in the built-in browser: not on Linux, nor
+    /// with the built-in browser off.
+    fn embeds_pages(&self) -> bool {
+        cfg!(not(target_os = "linux")) && self.settings.browser_enabled
+    }
+
+    /// The page in `pid` showing project file `file`, where pages are embedded.
+    fn project_file_page(&self, pid: Uuid, file: &str) -> Option<Uuid> {
+        if !self.embeds_pages() {
+            return None;
+        }
+        self.workspace
+            .project(pid)?
+            .instances()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.browser_view(*iid).is_some()
+                    && self.workspace.instance(*iid).is_some_and(|instance| {
+                        instance.project_id == pid && instance.project_file.as_deref() == Some(file)
+                    })
+            })
+    }
+
+    /// Fetch remote project `pid`'s file `file` to this machine, off the UI
+    /// thread, then show the copy: on `page` while it still awaits the file, or
+    /// else (no page) in the OS's viewer. A failure is shown on the page, unless
+    /// it is on the copy fetched before, and when `report`, in the notifications
+    /// feed. Returns whether the fetch started: not without a connection.
+    fn fetch_project_file(
+        &mut self,
+        pid: Uuid,
+        file: String,
+        page: Option<Uuid>,
+        report: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(loc), Some(copy)) = (
+            self.repo_loc(pid),
+            integrations::remote_copy_dest(pid, &file),
+        ) else {
+            return false;
+        };
+        cx.spawn(async move |this, cx| {
+            let abs = file.clone();
             let fetched = cx
                 .background_executor()
                 .spawn(async move { integrations::copy_remote_file(&loc, pid, &abs) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match (fetched, page) {
-                (Some(local), Some(page)) => {
-                    this.navigate_browser(page, muxel_terminal::file_uri(&local), cx);
-                }
-                (Some(local), None) => {
-                    this.show_pdf(pid, &local, origin, focus, window, cx);
-                }
-                (None, page) => {
-                    let why = tf(
-                        "{path} couldn't be read from the remote host.",
-                        &[("path", &remote)],
-                    );
-                    // A page on the copy fetched before keeps it: the notice
-                    // would leave the next open on that copy opening a second page.
-                    if let Some(page) = page
-                        && !had_copy
-                        && let Some(notice) = integrations::write_copy_notice(&copy, &why)
-                    {
-                        this.navigate_browser(page, muxel_terminal::file_uri(&notice), cx);
+            let _ = this.update(cx, |this, cx| {
+                // A page that has gone on to the web, or closed, is left be.
+                let awaiting = page.filter(|page| this.page_awaits(*page, &file));
+                match fetched {
+                    Some(local) => match (page, awaiting) {
+                        (_, Some(page)) => {
+                            this.navigate_browser(page, muxel_terminal::file_uri(&local), cx)
+                        }
+                        (None, None) => cx.open_url(&muxel_terminal::file_uri(&local)),
+                        (Some(_), None) => {}
+                    },
+                    None => {
+                        let why = tf(
+                            "{path} couldn't be read from the remote host.",
+                            &[("path", &file)],
+                        );
+                        // A page on the copy fetched before keeps it.
+                        let copy_url = muxel_terminal::file_uri(&copy);
+                        if let Some(page) = awaiting
+                            && !(copy.is_file() && this.page_shows(page, &copy_url))
+                            && let Some(notice) = integrations::write_copy_notice(&copy, &why)
+                        {
+                            this.navigate_browser(page, muxel_terminal::file_uri(&notice), cx);
+                        }
+                        if report {
+                            this.add_event(NotifKind::Error, t("Couldn't open file"), why);
+                        }
+                        cx.notify();
                     }
-                    this.add_event(NotifKind::Error, t("Couldn't open file"), why);
-                    cx.notify();
                 }
             });
         })
         .detach();
-        page
+        true
+    }
+
+    /// The URL to build project file `file`'s page `iid` on, when the page is
+    /// restored or arrives from a peer: the file itself where the project is
+    /// local, else this machine's copy when it has one, or else a notice while
+    /// the copy is fetched.
+    fn project_file_url(
+        &mut self,
+        pid: Uuid,
+        iid: Uuid,
+        file: String,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let url = if !self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
+            muxel_terminal::file_uri(Path::new(&file))
+        } else {
+            let copy = integrations::remote_copy_dest(pid, &file)?;
+            if copy.is_file() {
+                muxel_terminal::file_uri(&copy)
+            } else {
+                // Recorded first, so the fetch finds the page awaiting the file.
+                let notice = integrations::write_copy_notice(&copy, &fetching_notice(&copy))?;
+                if let Some(instance) = self.workspace.instance_mut(iid) {
+                    instance.browser_url = Some(muxel_terminal::file_uri(&notice));
+                }
+                if !self.fetch_project_file(pid, file.clone(), Some(iid), false, cx) {
+                    let why = tf(
+                        "{path} couldn't be read from the remote host.",
+                        &[("path", &file)],
+                    );
+                    integrations::write_copy_notice(&copy, &why)?;
+                }
+                muxel_terminal::file_uri(&notice)
+            }
+        };
+        if let Some(instance) = self.workspace.instance_mut(iid) {
+            instance.browser_url = Some(url.clone());
+        }
+        Some(url)
     }
 
     /// Show a local PDF as a page in the built-in browser, whose system webview
@@ -19078,7 +19238,6 @@ impl MuxelApp {
 
     /// Point browser pane `iid` at `url`, unless it was closed meanwhile.
     fn navigate_browser(&mut self, iid: Uuid, url: String, cx: &mut Context<Self>) {
-        #[cfg(not(target_os = "linux"))]
         if let Some(view) = self.browser_view(iid).cloned() {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
@@ -19086,8 +19245,6 @@ impl MuxelApp {
             view.update(cx, |view, cx| view.navigate(&url, cx));
             self.persist();
         }
-        #[cfg(target_os = "linux")]
-        let _ = (iid, url, cx);
     }
 
     fn profiled_focus_owner(
@@ -19786,7 +19943,6 @@ impl MuxelApp {
     }
 
     /// Browser `iid`'s view, docked or popped out.
-    #[cfg(not(target_os = "linux"))]
     fn browser_view(&self, iid: Uuid) -> Option<&Entity<crate::browser::BrowserView>> {
         self.browsers
             .get(&iid)

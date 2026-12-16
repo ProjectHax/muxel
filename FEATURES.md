@@ -1978,6 +1978,8 @@ feature is added or changed, update the matching entry here in the same change**
   fetched for a week are removed. Its page opens at once, showing the copy fetched
   before or a note that the PDF is on its way. If the PDF can't be read, the page says
   so (or keeps the earlier copy) and the failure is reported in the notifications feed.
+  The page syncs like any pane: another desktop sharing the project shows its own copy
+  (fetching it if needed), and on Linux the pane offers to open it in the PDF viewer.
 - **Copy as rich text** — a rendered Markdown pane's header has a **Copy as rich
   text** button (also in the Ctrl+P palette) that copies the whole document as
   formatted HTML, with the Markdown source as the plain-text fallback. Pasting into

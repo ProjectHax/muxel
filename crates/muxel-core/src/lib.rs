@@ -518,6 +518,13 @@ pub struct Instance {
     /// For browser panes: the current URL (kept fresh so a restart restores it).
     #[serde(default)]
     pub browser_url: Option<String>,
+    /// For a browser pane showing one of its project's files (a PDF): the file's
+    /// path on the machine the project's files are on. Any other machine shows
+    /// its own copy, so while the page is on a local file its `browser_url` is
+    /// this machine's own ([`Self::machine_url`]): the shared layout leaves it
+    /// out and a peer's layout keeps this machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_file: Option<String>,
     /// User-assigned name; when set it fully replaces the agent's own title.
     #[serde(default)]
     pub custom_name: Option<String>,
@@ -778,6 +785,7 @@ impl Instance {
             kind: InstanceKind::Terminal,
             editor_path: None,
             browser_url: None,
+            project_file: None,
             custom_name: None,
             auto_name: None,
             program: preset.program.clone(),
@@ -850,6 +858,18 @@ impl Instance {
         }
     }
 
+    /// Whether this pane's URL belongs to this machine alone: a project file's
+    /// page on a local file (its copy, or a notice), or with no URL yet. A page
+    /// that has moved on to the web shares its URL as any page does, and on
+    /// coming back to a local file it is this machine's again.
+    pub fn machine_url(&self) -> bool {
+        self.project_file.is_some()
+            && self
+                .browser_url
+                .as_deref()
+                .is_none_or(|url| url.starts_with("file:"))
+    }
+
     /// Create an editor instance for an optional file path (None = Untitled).
     pub fn editor(project_id: Uuid, path: Option<PathBuf>) -> Self {
         let title = path
@@ -864,6 +884,7 @@ impl Instance {
             kind: InstanceKind::Editor,
             editor_path: path,
             browser_url: None,
+            project_file: None,
             custom_name: None,
             auto_name: None,
             program: None,
@@ -1687,9 +1708,14 @@ fn serialize_shared_instances<S: serde::Serializer>(
     let mut sequence = serializer.serialize_seq(Some(instances.len()))?;
     for instance in instances {
         let antigravity = is_antigravity_program(instance.program.as_deref());
-        if instance.claude_hook_record.is_some() || antigravity {
+        // A project file's page is on this machine's copy, a path no peer has.
+        let local_page = instance.machine_url() && instance.browser_url.is_some();
+        if instance.claude_hook_record.is_some() || antigravity || local_page {
             let mut shared = instance.clone();
             shared.claude_hook_record = None;
+            if local_page {
+                shared.browser_url = None;
+            }
             if antigravity {
                 shared.session_id = None;
                 shared.session_path = None;
@@ -1818,6 +1844,9 @@ impl RemoteLayout {
                 instance.claude_hook_record = None;
                 instance.grid = None;
                 instance.activity = AgentActivity::default();
+                if instance.machine_url() {
+                    instance.browser_url = None;
+                }
                 if edits_only {
                     instance.tmux_session = None;
                     instance.tmux_socket = None;
@@ -2036,6 +2065,25 @@ pub fn merge_peer_instances(
                     local_antigravity.and_then(|local| local.session_path.clone());
                 instance.session_started =
                     local_antigravity.is_some_and(|local| local.session_started);
+            }
+            // An older peer drops `project_file` when it writes the page back:
+            // with no URL (the shared doc leaves this machine's out) or with the
+            // web URL it was given. Nothing newer clears it, so keep ours.
+            if instance.project_file.is_none()
+                && let Some(mine) = mine.filter(|mine| {
+                    mine.kind == instance.kind
+                        && (instance.browser_url.is_none()
+                            || instance.browser_url == mine.browser_url)
+                })
+            {
+                instance.project_file = mine.project_file.clone();
+            }
+            // A project file's page shows each machine's own copy of it. A web
+            // URL this machine last adopted is the peer's, now left behind.
+            if instance.project_file.is_some() && instance.browser_url.is_none() {
+                instance.browser_url = mine
+                    .filter(|mine| mine.project_file == instance.project_file && mine.machine_url())
+                    .and_then(|mine| mine.browser_url.clone());
             }
             if let Some(mine) = mine {
                 instance.auto_name = mine.auto_name.clone();
@@ -5544,6 +5592,117 @@ mod remote_layout_tests {
 
         let a = merged.iter().find(|i| i.id == added.id).unwrap();
         assert_eq!(a.tmux_session, added.tmux_session);
+    }
+
+    /// A project file's page shows each machine's own copy: the shared doc and its
+    /// key leave that path out, so two machines on different copies agree, and a
+    /// peer's layout keeps this machine's copy (or none, for a new pane).
+    #[test]
+    fn a_project_file_page_keeps_each_machines_copy() {
+        let mut ws = Workspace::default();
+        let mut proj = remote_project("/srv/app");
+        let pid = proj.id;
+        let mut page = Instance::browser(pid, "file:///home/me/copies/1/report.pdf".into());
+        page.project_file = Some("/srv/app/docs/report.pdf".into());
+        let web = Instance::browser(pid, "https://example.com/".into());
+        proj.layout = Some(PaneNode::Leaf(LeafData {
+            pane_id: Uuid::new_v4(),
+            tabs: vec![page.id, web.id],
+            active: 0,
+            split_from: None,
+        }));
+        ws.instances = vec![page.clone(), web.clone()];
+        ws.projects = vec![proj.clone()];
+
+        let doc = RemoteLayout::capture(&proj, &ws, 1);
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(
+            !json.contains("/home/me/copies"),
+            "a local copy's path was shared"
+        );
+        assert!(json.contains("/srv/app/docs/report.pdf"));
+        assert!(
+            json.contains("https://example.com/"),
+            "an ordinary page lost its URL"
+        );
+
+        let mut elsewhere = ws.clone();
+        elsewhere.instances[0].browser_url = Some("file:///Users/me/copies/2/report.pdf".into());
+        assert_eq!(
+            doc.content_key(),
+            RemoteLayout::capture(&proj, &elsewhere, 1).content_key(),
+            "machines on different copies would keep pushing over each other"
+        );
+
+        let mut on_web = ws.clone();
+        on_web.instances[0].browser_url = Some("https://example.org/".into());
+        let web_json = serde_json::to_string(&RemoteLayout::capture(&proj, &on_web, 1)).unwrap();
+        assert!(
+            web_json.contains("https://example.org/"),
+            "a web page's URL wasn't shared"
+        );
+
+        let shared = RemoteLayout::parse(&json, "/srv/app").unwrap().instances;
+        let local_pid = Uuid::new_v4();
+        let merged = merge_peer_instances(std::slice::from_ref(&page), shared.clone(), local_pid);
+        let kept = merged.iter().find(|i| i.id == page.id).unwrap();
+        assert_eq!(
+            kept.browser_url, page.browser_url,
+            "this machine's copy was dropped"
+        );
+        let fresh = merge_peer_instances(&[], shared.clone(), local_pid);
+        let new = fresh.iter().find(|i| i.id == page.id).unwrap();
+        assert_eq!(new.browser_url, None, "a new pane must fetch its own copy");
+        assert_eq!(new.project_file, page.project_file);
+
+        // A peer from before `project_file` writes the page back without it.
+        let mut older = shared;
+        older.iter_mut().for_each(|i| i.project_file = None);
+        let merged = merge_peer_instances(std::slice::from_ref(&page), older, local_pid);
+        let kept = merged.iter().find(|i| i.id == page.id).unwrap();
+        assert_eq!(
+            kept.project_file, page.project_file,
+            "an older peer erased the file"
+        );
+        assert_eq!(kept.browser_url, page.browser_url);
+
+        // ... or while the page is on the web, echoing the URL it was given.
+        let mut on_web = page.clone();
+        on_web.browser_url = Some("https://example.org/".into());
+        let mut echoed = on_web.clone();
+        echoed.project_file = None;
+        let merged = merge_peer_instances(std::slice::from_ref(&on_web), vec![echoed], local_pid);
+        assert_eq!(
+            merged[0].project_file, page.project_file,
+            "an older peer erased the file"
+        );
+
+        // A peer back on its copy from the web: this machine last adopted the web
+        // URL, which must not come back over the peer's return.
+        let mut back = page.clone();
+        back.browser_url = None;
+        let merged = merge_peer_instances(std::slice::from_ref(&on_web), vec![back], local_pid);
+        assert_eq!(
+            merged[0].browser_url, None,
+            "a stale web URL undid the peer's Back"
+        );
+        assert!(merged[0].machine_url());
+    }
+
+    /// A project file's page on the web shares its URL; back on a local file,
+    /// that URL is this machine's own again.
+    #[test]
+    fn only_a_project_file_pages_local_url_is_the_machines() {
+        let mut page = Instance::browser(Uuid::new_v4(), "file:///c/report.pdf".into());
+        assert!(!page.machine_url(), "an ordinary page's file URL is shared");
+        page.project_file = Some("/srv/app/report.pdf".into());
+        assert!(page.machine_url());
+        page.browser_url = Some("https://example.com/".into());
+        assert!(!page.machine_url());
+        page.browser_url = Some("file:///c/report.pdf".into());
+        assert!(page.machine_url());
+        page.browser_url = None;
+        assert!(page.machine_url());
     }
 
     #[test]
