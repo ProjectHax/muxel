@@ -309,23 +309,76 @@ fn read_remote_bytes(loc: &RepoLoc, abs_path: &str, max_bytes: u64) -> Option<Ve
 /// Cap on a remote file copied down to be viewed locally, such as a PDF (64 MiB).
 const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// How long a remote file's copy is kept after its last fetch (a week).
+const REMOTE_COPY_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Copy project `pid`'s remote file to this machine to view it here, returning
 /// the copy's path. `None` when it can't be read, is empty or over
-/// [`MAX_REMOTE_COPY_BYTES`], or can't be written.
-// shortcut: copies live in the OS temp dir, so a restored pane can lose its
-// copy to temp cleanup; reopening the file fetches it again.
+/// [`MAX_REMOTE_COPY_BYTES`], or can't be written. Each fetch also clears out
+/// copies not fetched for [`REMOTE_COPY_KEEP`], so a pane restored after that
+/// needs its file opened again.
 pub fn copy_remote_file(loc: &RepoLoc, pid: uuid::Uuid, abs_path: &str) -> Option<PathBuf> {
     let bytes =
         read_remote_bytes(loc, abs_path, MAX_REMOTE_COPY_BYTES).filter(|b| !b.is_empty())?;
-    let local = remote_copy_dest(pid, abs_path);
-    std::fs::create_dir_all(local.parent()?).ok()?;
-    std::fs::write(&local, bytes).ok()?;
+    let dir = remote_copies_dir()?;
+    let local = remote_copy_path(&dir, pid, abs_path);
+    prune_remote_copies(&dir, local.parent()?, SystemTime::now());
+    replace_file(&local, &bytes).ok()?;
     Some(local)
 }
 
 /// Where [`copy_remote_file`] puts project `pid`'s remote file on this machine.
-pub fn remote_copy_dest(pid: uuid::Uuid, abs_path: &str) -> PathBuf {
-    remote_copy_path(&std::env::temp_dir(), pid, abs_path)
+pub fn remote_copy_dest(pid: uuid::Uuid, abs_path: &str) -> Option<PathBuf> {
+    Some(remote_copy_path(&remote_copies_dir()?, pid, abs_path))
+}
+
+/// The folder remote files are copied into: under muxel's data dir, which is
+/// this user's own (and an isolated `--user-data-dir`'s), not the OS temp dir,
+/// which on Linux every account on the machine can read and write into.
+fn remote_copies_dir() -> Option<PathBuf> {
+    muxel_store::data_dir().map(|dir| dir.join("remote-files"))
+}
+
+/// Write `bytes` to `path` through a temporary file beside it, so a page
+/// showing the copy fetched before never reads a half-written one, and a
+/// failed write (a full disk) leaves that copy whole. Falls back to writing in
+/// place only where the rename is refused, as Windows does while another
+/// process holds the file.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return std::fs::write(path, bytes);
+    }
+    Ok(())
+}
+
+/// Remove each copy folder under `dir` that no fetch has written to within
+/// [`REMOTE_COPY_KEEP`] of `now`, except `keep`, the one being fetched.
+fn prune_remote_copies(dir: &Path, keep: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = entry.metadata().is_ok_and(|meta| {
+            meta.is_dir()
+                && meta.modified().is_ok_and(|written| {
+                    now.duration_since(written)
+                        .is_ok_and(|age| age > REMOTE_COPY_KEEP)
+                })
+        });
+        if stale && path != keep {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Write `text` as a page beside `copy` (its name plus `.html`), for a pane to
@@ -364,9 +417,7 @@ fn remote_copy_path(base: &Path, pid: uuid::Uuid, remote: &str) -> PathBuf {
     (pid, remote).hash(&mut hasher);
     let name = remote.rsplit(['/', '\\']).next().unwrap_or(remote);
     let name = name.replace(|c: char| r#"<>:"|?*"#.contains(c), "_");
-    base.join("muxel-remote-files")
-        .join(format!("{:016x}", hasher.finish()))
-        .join(name)
+    base.join(format!("{:016x}", hasher.finish())).join(name)
 }
 
 /// Every tmux session on a remote host — the input to adopting the ones no instance
@@ -6135,7 +6186,7 @@ mod tests {
         let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
         let doc = remote_copy_path(base, a, "/home/me/proj/docs/report.pdf");
         assert_eq!(doc.file_name().unwrap(), "report.pdf");
-        assert!(doc.starts_with(base.join("muxel-remote-files")));
+        assert!(doc.starts_with(base));
         assert_eq!(
             doc,
             remote_copy_path(base, a, "/home/me/proj/docs/report.pdf"),
@@ -6151,6 +6202,34 @@ mod tests {
         );
         let odd = remote_copy_path(base, a, "/home/me/what?.pdf");
         assert_eq!(odd.file_name().unwrap(), "what_.pdf");
+    }
+
+    /// A fetch replaces the copy a page shows in one step and leaves no
+    /// temporary file behind, and clears out only copy folders no fetch has
+    /// written to within a week, never the one it is writing.
+    #[test]
+    fn a_fetch_replaces_its_copy_and_prunes_stale_ones() {
+        let dir = std::env::temp_dir().join(format!("muxel-copies-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let fresh = remote_copy_path(&dir, a, "/home/me/proj/report.pdf");
+        let old = remote_copy_path(&dir, b, "/home/me/proj/report.pdf");
+        replace_file(&fresh, b"first").unwrap();
+        replace_file(&fresh, b"second").unwrap();
+        replace_file(&old, b"old").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"second");
+        let names: Vec<_> = std::fs::read_dir(fresh.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["report.pdf"], "a temporary file was left behind");
+
+        prune_remote_copies(&dir, fresh.parent().unwrap(), SystemTime::now());
+        assert!(old.is_file(), "a copy fetched just now was pruned");
+        let later = SystemTime::now() + REMOTE_COPY_KEEP + Duration::from_secs(60);
+        prune_remote_copies(&dir, fresh.parent().unwrap(), later);
+        assert!(!old.parent().unwrap().exists(), "a stale copy was kept");
+        assert!(fresh.is_file(), "the copy being fetched was pruned");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file name in a notice page is text, never markup.

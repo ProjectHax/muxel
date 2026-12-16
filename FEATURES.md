@@ -1974,9 +1974,10 @@ feature is added or changed, update the matching entry here in the same change**
   or a terminal link) shows it in the built-in browser, whose system webview renders
   PDFs on macOS and Windows; on Linux, or with the built-in browser off, it opens in
   the system's PDF viewer. A remote project's PDF (up to 64 MB) is first copied over
-  SSH to a local temp folder, and opening it again fetches a fresh copy. Its page opens
-  at once, showing the copy fetched before or a note that the PDF is on its way, and
-  says so in the page if the PDF couldn't be read.
+  SSH into muxel's data folder, and opening it again fetches a fresh copy; copies not
+  fetched for a week are removed. Its page opens at once, showing the copy fetched
+  before or a note that the PDF is on its way. If the PDF can't be read, the page says
+  so (or keeps the earlier copy) and the failure is reported in the notifications feed.
 - **Copy as rich text** — a rendered Markdown pane's header has a **Copy as rich
   text** button (also in the Ctrl+P palette) that copies the whole document as
   formatted HTML, with the Markdown source as the plain-text fallback. Pasting into

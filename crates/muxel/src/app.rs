@@ -18987,8 +18987,10 @@ impl MuxelApp {
         }
         let loc = self.repo_loc(pid)?;
         let remote = path.to_string_lossy().into_owned();
-        let copy = integrations::remote_copy_dest(pid, &remote);
-        let shown = if copy.is_file() {
+        // `None` only without a data dir (no home dir), where nothing can be copied.
+        let copy = integrations::remote_copy_dest(pid, &remote)?;
+        let had_copy = copy.is_file();
+        let shown = if had_copy {
             Some(copy.clone())
         } else {
             let name = copy.file_name().unwrap_or_default().to_string_lossy();
@@ -19017,7 +19019,10 @@ impl MuxelApp {
                         "{path} couldn't be read from the remote host.",
                         &[("path", &remote)],
                     );
+                    // A page on the copy fetched before keeps it: the notice
+                    // would leave the next open on that copy opening a second page.
                     if let Some(page) = page
+                        && !had_copy
                         && let Some(notice) = integrations::write_copy_notice(&copy, &why)
                     {
                         this.navigate_browser(page, muxel_terminal::file_uri(&notice), cx);
