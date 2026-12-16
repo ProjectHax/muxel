@@ -129,6 +129,13 @@ fn is_markdown_path(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
+/// Whether `path` is a PDF by extension: shown as a page, never as text.
+pub(crate) fn is_pdf_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
 /// Whether `path` is a renderable image by extension (`img()` decodes these,
 /// incl. SVG via rasterization).
 fn is_image_path(p: &Path) -> bool {

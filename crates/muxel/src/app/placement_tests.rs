@@ -395,6 +395,30 @@ fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
     });
 }
 
+/// A PDF isn't text: opened as the file browser opens a file, it shows as a
+/// page in the built-in browser, not in a blank editor whose save would write
+/// over it. Opening it again finds that page.
+#[test]
+fn a_pdf_opens_as_a_page_not_in_an_editor() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            let origin = ResourceOrigin::Pane(pane(app, pid, None));
+            let pdf = Some(text_file(app, pid, "report.pdf"));
+            let page = app
+                .open_editor_at(pid, pdf.clone(), origin, OpenFocus::Focus, window, cx)
+                .unwrap();
+            assert!(app.browsers.contains_key(&page), "the PDF isn't a page");
+            assert!(!app.editors.contains_key(&page));
+            assert_eq!(
+                app.open_editor_at(pid, pdf, origin, OpenFocus::Focus, window, cx),
+                Some(page)
+            );
+        })
+        .unwrap();
+    });
+}
+
 /// Two windows, each with its own focus: the main window shows `shown` with
 /// editor A focused (the app's focused pane), and the second window shows
 /// `other`, where editor C sits beside terminal pane B and has that window's

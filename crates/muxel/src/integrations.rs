@@ -290,15 +290,83 @@ pub fn list_remote_files(loc: &RepoLoc) -> Vec<String> {
 /// Read a remote text file's contents (capped at [`MAX_REMOTE_BYTES`]). `None` on
 /// failure, a local loc, or if the file is too large.
 pub fn read_remote_file(loc: &RepoLoc, abs_path: &str) -> Option<String> {
+    read_remote_bytes(loc, abs_path, MAX_REMOTE_BYTES)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A remote file's bytes, exactly as on disk. `None` on failure or a local loc;
+/// a file over `max_bytes` reads as empty, since the host then prints nothing.
+fn read_remote_bytes(loc: &RepoLoc, abs_path: &str, max_bytes: u64) -> Option<Vec<u8>> {
     let RepoLoc::Remote(c) = loc else {
         return None;
     };
     // Only read when it's a regular file within the size cap.
-    let cmd = remote_ops::read_file(c.host.os, abs_path, MAX_REMOTE_BYTES);
+    let cmd = remote_ops::read_file(c.host.os, abs_path, max_bytes);
     let out = remote_ssh_command(c, cmd).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then_some(out.stdout)
+}
+
+/// Cap on a remote file copied down to be viewed locally, such as a PDF (64 MiB).
+const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copy project `pid`'s remote file to this machine to view it here, returning
+/// the copy's path. `None` when it can't be read, is empty or over
+/// [`MAX_REMOTE_COPY_BYTES`], or can't be written.
+// shortcut: copies live in the OS temp dir, so a restored pane can lose its
+// copy to temp cleanup; reopening the file fetches it again.
+pub fn copy_remote_file(loc: &RepoLoc, pid: uuid::Uuid, abs_path: &str) -> Option<PathBuf> {
+    let bytes =
+        read_remote_bytes(loc, abs_path, MAX_REMOTE_COPY_BYTES).filter(|b| !b.is_empty())?;
+    let local = remote_copy_dest(pid, abs_path);
+    std::fs::create_dir_all(local.parent()?).ok()?;
+    std::fs::write(&local, bytes).ok()?;
+    Some(local)
+}
+
+/// Where [`copy_remote_file`] puts project `pid`'s remote file on this machine.
+pub fn remote_copy_dest(pid: uuid::Uuid, abs_path: &str) -> PathBuf {
+    remote_copy_path(&std::env::temp_dir(), pid, abs_path)
+}
+
+/// Write `text` as a page beside `copy` (its name plus `.html`), for a pane to
+/// show while the copy is on its way or once it couldn't be fetched. Returns
+/// the page's path.
+pub fn write_copy_notice(copy: &Path, text: &str) -> Option<PathBuf> {
+    let mut page = copy.as_os_str().to_owned();
+    page.push(".html");
+    let page = PathBuf::from(page);
+    std::fs::create_dir_all(page.parent()?).ok()?;
+    std::fs::write(&page, notice_html(text)).ok()?;
+    Some(page)
+}
+
+/// A page showing `text`, escaped, centred in the system's light or dark colours.
+fn notice_html(text: &str) -> String {
+    let text = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <body style=\"font:14px system-ui,sans-serif;display:grid;\
+         place-items:center;height:90vh;opacity:.7\"><p>{text}</p>"
+    )
+}
+
+/// Where [`copy_remote_file`] puts a copy under `base`: a folder per project and
+/// remote path, so same-named files never collide and a refetch overwrites the
+/// copy a pane already shows, holding the file under its own name for the tab
+/// title. Characters Windows forbids in a name become `_`.
+fn remote_copy_path(base: &Path, pid: uuid::Uuid, remote: &str) -> PathBuf {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (pid, remote).hash(&mut hasher);
+    let name = remote.rsplit(['/', '\\']).next().unwrap_or(remote);
+    let name = name.replace(|c: char| r#"<>:"|?*"#.contains(c), "_");
+    base.join("muxel-remote-files")
+        .join(format!("{:016x}", hasher.finish()))
+        .join(name)
 }
 
 /// Every tmux session on a remote host — the input to adopting the ones no instance
@@ -6058,6 +6126,40 @@ fn clear_read_only(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remote file's local copy keeps its name for the tab title, and only the
+    /// same file of the same project lands on the same path.
+    #[test]
+    fn remote_copies_keep_their_name_and_never_collide() {
+        let base = Path::new("/cache");
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let doc = remote_copy_path(base, a, "/home/me/proj/docs/report.pdf");
+        assert_eq!(doc.file_name().unwrap(), "report.pdf");
+        assert!(doc.starts_with(base.join("muxel-remote-files")));
+        assert_eq!(
+            doc,
+            remote_copy_path(base, a, "/home/me/proj/docs/report.pdf"),
+            "a refetch must overwrite the copy its pane shows"
+        );
+        assert_ne!(
+            doc,
+            remote_copy_path(base, a, "/home/me/proj/old/report.pdf")
+        );
+        assert_ne!(
+            doc,
+            remote_copy_path(base, b, "/home/me/proj/docs/report.pdf")
+        );
+        let odd = remote_copy_path(base, a, "/home/me/what?.pdf");
+        assert_eq!(odd.file_name().unwrap(), "what_.pdf");
+    }
+
+    /// A file name in a notice page is text, never markup.
+    #[test]
+    fn a_notice_page_escapes_its_text() {
+        let page = notice_html("<b>a & b</b>.pdf couldn't be read");
+        assert!(page.contains("<p>&lt;b&gt;a &amp; b&lt;/b&gt;.pdf couldn't be read</p>"));
+        assert!(!page.contains("<b>"));
+    }
 
     /// A typed command's run carries git's output and exit code whether it
     /// succeeded or not, and an editor git opens accepts the prefilled message

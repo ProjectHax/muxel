@@ -1970,6 +1970,13 @@ feature is added or changed, update the matching entry here in the same change**
   images, both by default, with a header **Raw / Rendered** toggle to view the
   source (e.g. an SVG's XML or the markdown text). Paragraphs combining inline
   images and line breaks render without crashing, including linked HTML images.
+- **PDF viewing** — opening a `.pdf` (from the file browser, Ctrl+P, a Changes row
+  or a terminal link) shows it in the built-in browser, whose system webview renders
+  PDFs on macOS and Windows; on Linux, or with the built-in browser off, it opens in
+  the system's PDF viewer. A remote project's PDF (up to 64 MB) is first copied over
+  SSH to a local temp folder, and opening it again fetches a fresh copy. Its page opens
+  at once, showing the copy fetched before or a note that the PDF is on its way, and
+  says so in the page if the PDF couldn't be read.
 - **Copy as rich text** — a rendered Markdown pane's header has a **Copy as rich
   text** button (also in the Ctrl+P palette) that copies the whole document as
   formatted HTML, with the Markdown source as the plain-text fallback. Pasting into

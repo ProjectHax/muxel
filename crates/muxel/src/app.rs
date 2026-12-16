@@ -18816,16 +18816,18 @@ impl MuxelApp {
             if let Ok(canonical) = std::fs::canonicalize(&target.path) {
                 target.path = canonical;
             }
+            let is_pdf = crate::editor::is_pdf_path(&target.path);
             #[cfg(not(target_os = "linux"))]
-            let is_html = target
-                .path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
-                });
+            let is_page = is_pdf
+                || target
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+                    });
             #[cfg(not(target_os = "linux"))]
-            if is_html
+            if is_page
                 && self.settings.browser_enabled
                 && source_project.is_some_and(|pid| {
                     self.open_browser_in_project(
@@ -18842,7 +18844,9 @@ impl MuxelApp {
             {
                 return;
             }
+            // A PDF the browser didn't take goes to the OS below, not to the editor.
             if target.path.is_file()
+                && !is_pdf
                 && let Some(pid) = source_project
                 && let Some(iid) =
                     self.open_editor_at(pid, Some(target.path.clone()), origin, focus, window, cx)
@@ -18961,6 +18965,124 @@ impl MuxelApp {
         self.persist();
         cx.notify();
         Some(iid)
+    }
+
+    /// Show the PDF at `path` in `pid` with [`Self::show_pdf`]. A remote
+    /// project's PDF is copied to this machine first, off the UI thread. Where
+    /// the built-in browser shows PDFs, its page answers the click at once: on
+    /// the copy fetched before, or on a notice that the PDF is on its way, which
+    /// becomes the PDF, or says why it couldn't be read, when the fetch ends.
+    /// Returns the page when one opened at once.
+    fn open_pdf(
+        &mut self,
+        pid: Uuid,
+        path: PathBuf,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        if !self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
+            return self.show_pdf(pid, &path, origin, focus, window, cx);
+        }
+        let loc = self.repo_loc(pid)?;
+        let remote = path.to_string_lossy().into_owned();
+        let copy = integrations::remote_copy_dest(pid, &remote);
+        let shown = if copy.is_file() {
+            Some(copy.clone())
+        } else {
+            let name = copy.file_name().unwrap_or_default().to_string_lossy();
+            let fetching = tf("Fetching {name} from the remote host…", &[("name", &name)]);
+            integrations::write_copy_notice(&copy, &fetching)
+        };
+        let page = shown.and_then(|shown| {
+            let url = muxel_terminal::file_uri(&shown);
+            self.browser_page(pid, url, origin, focus, window, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let abs = remote.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { integrations::copy_remote_file(&loc, pid, &abs) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match (fetched, page) {
+                (Some(local), Some(page)) => {
+                    this.navigate_browser(page, muxel_terminal::file_uri(&local), cx);
+                }
+                (Some(local), None) => {
+                    this.show_pdf(pid, &local, origin, focus, window, cx);
+                }
+                (None, page) => {
+                    let why = tf(
+                        "{path} couldn't be read from the remote host.",
+                        &[("path", &remote)],
+                    );
+                    if let Some(page) = page
+                        && let Some(notice) = integrations::write_copy_notice(&copy, &why)
+                    {
+                        this.navigate_browser(page, muxel_terminal::file_uri(&notice), cx);
+                    }
+                    this.add_event(NotifKind::Error, t("Couldn't open file"), why);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        page
+    }
+
+    /// Show a local PDF as a page in the built-in browser, whose system webview
+    /// renders PDFs on macOS and Windows, or else (Linux, or the built-in browser
+    /// off) in the OS's PDF viewer. Returns the browser pane, if one opened.
+    fn show_pdf(
+        &mut self,
+        pid: Uuid,
+        path: &Path,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let url = muxel_terminal::file_uri(path);
+        let page = self.browser_page(pid, url.clone(), origin, focus, window, cx);
+        if page.is_none() {
+            cx.open_url(&url);
+        }
+        page
+    }
+
+    /// Open `url` in `pid`'s built-in browser, where there is one to embed (not
+    /// on Linux) and it's on, as [`Self::open_browser_in_project`] does.
+    fn browser_page(
+        &mut self,
+        pid: Uuid,
+        url: String,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        #[cfg(not(target_os = "linux"))]
+        if self.settings.browser_enabled {
+            return self.open_browser_in_project(pid, url, origin, None, focus, window, cx);
+        }
+        #[cfg(target_os = "linux")]
+        let _ = (pid, url, origin, focus, window, cx);
+        None
+    }
+
+    /// Point browser pane `iid` at `url`, unless it was closed meanwhile.
+    fn navigate_browser(&mut self, iid: Uuid, url: String, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(view) = self.browser_view(iid).cloned() {
+            if let Some(instance) = self.workspace.instance_mut(iid) {
+                instance.browser_url = Some(url.clone());
+            }
+            view.update(cx, |view, cx| view.navigate(&url, cx));
+            self.persist();
+        }
+        #[cfg(target_os = "linux")]
+        let _ = (iid, url, cx);
     }
 
     fn profiled_focus_owner(
@@ -19216,7 +19338,8 @@ impl MuxelApp {
     /// placed by where `origin` is (or seeding if the project is empty), or
     /// reuse the pane that already has the file open, in whichever project.
     /// Either is then focused or brought forward as `focus` says. Returns the
-    /// instance id.
+    /// instance id. A PDF isn't text and opens as a page instead: see
+    /// [`Self::open_pdf`].
     fn open_editor_at(
         &mut self,
         pid: Uuid,
@@ -19226,6 +19349,10 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
+        // Before canonicalizing: Windows' `\\?\` prefix would break its `file://` URL.
+        if let Some(pdf) = path.as_deref().filter(|p| crate::editor::is_pdf_path(p)) {
+            return self.open_pdf(pid, pdf.to_path_buf(), origin, focus, window, cx);
+        }
         let path = if self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
             path
         } else {
