@@ -1,6 +1,7 @@
-//! Project text-color picker state, overlay gating, and persistence tests.
+//! Settings → Projects editor tests: the text-color picker's state, overlay
+//! gating and persistence, and a remote project's typed folder.
 
-use super::{MuxelApp, Project, project_text_color};
+use super::{MuxelApp, Project, RemoteTestState, project_text_color};
 use crate::theme;
 use gpui::{Point, TestAppContext, WindowHandle, px};
 use gpui_component::Colorize as _;
@@ -69,6 +70,74 @@ fn project_color_picker_updates_color_overlay_flag_and_resets() {
                 app.close_project_color_picker(cx);
                 assert!(!app.any_overlay_open(cx));
                 assert!(!app.project_color_state.read(cx).is_open());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_remote_projects_folder_is_typed_verified_apart_and_moved_on_save() {
+    with_app(|cx, window| {
+        window
+            .update(cx, |app, window, cx| {
+                // No saved host has this id, so Verify can't reach it.
+                let host_id = Uuid::new_v4();
+                let data = muxel_store::data_dir().unwrap();
+                let mut remote = |name: &str, root: &str| {
+                    let mut project = Project::new(name, data.join(name));
+                    project.remote = Some(muxel_core::RemoteRef {
+                        host_id,
+                        remote_root: root.into(),
+                    });
+                    app.workspace.add_project(project)
+                };
+                let a = remote("a", "/srv/a");
+                remote("b", "/srv/b");
+                let local = app
+                    .workspace
+                    .add_project(Project::new("local", data.join("local")));
+                let root_of = |app: &MuxelApp| {
+                    let project = app.workspace.project(a).unwrap();
+                    let remote_root = project.remote.as_ref().unwrap().remote_root.clone();
+                    (remote_root, project.root_path.clone())
+                };
+                app.open_project_editor(a, window, cx);
+                assert_eq!(app.settings_ui.proj_remote_root.read(cx).value(), "/srv/a");
+
+                // Another project's folder, however it's spelled, is refused.
+                app.settings_ui
+                    .proj_remote_root
+                    .update(cx, |s, cx| s.set_value("/srv/b/", window, cx));
+                assert!(app.remote_root_taken(a, "/srv/b/").is_some());
+                app.save_project(cx);
+                assert_eq!(root_of(app).0, "/srv/a");
+
+                // Verify says why a host it can't ask doesn't help, and moves nothing.
+                app.settings_ui
+                    .proj_remote_root
+                    .update(cx, |s, cx| s.set_value("/srv/c", window, cx));
+                app.verify_project_root(cx);
+                assert!(matches!(
+                    app.settings_ui.proj_root_check,
+                    RemoteTestState::Failed(_)
+                ));
+                assert_eq!(root_of(app).0, "/srv/a");
+
+                // Save moves the project, along with the path it shows, and the
+                // row goes back to saying where it runs.
+                app.save_project(cx);
+                assert_eq!(
+                    root_of(app),
+                    ("/srv/c".to_string(), std::path::PathBuf::from("/srv/c"))
+                );
+                assert!(matches!(
+                    app.settings_ui.proj_root_check,
+                    RemoteTestState::Idle
+                ));
+
+                // A local project's folder is picked, so it has nothing typed.
+                app.open_project_editor(local, window, cx);
+                assert_eq!(app.settings_ui.proj_remote_root.read(cx).value(), "");
             })
             .unwrap();
     });

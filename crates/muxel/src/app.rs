@@ -24061,6 +24061,26 @@ impl MuxelApp {
             .into_any_element()
     }
 
+    /// Where a remote project runs: its folder, on its host by name.
+    fn runs_on_host(&self, r: &RemoteRef) -> String {
+        let host = self
+            .remotes
+            .iter()
+            .find(|h| h.id == r.host_id)
+            .map(|h| {
+                if h.name.is_empty() {
+                    h.hostname.clone()
+                } else {
+                    h.name.clone()
+                }
+            })
+            .unwrap_or_default();
+        tf(
+            "Runs in {path} on {host}",
+            &[("path", &r.remote_root), ("host", &host)],
+        )
+    }
+
     /// The Git command dialog: `git` + a typed command, where it runs (the
     /// host, for a remote project), and the latest run's output.
     fn render_git_command_modal(&self, m: &GitModal, cx: &mut Context<Self>) -> AnyElement {
@@ -24068,24 +24088,7 @@ impl MuxelApp {
         let muted = cx.theme().muted_foreground;
         let project = self.workspace.project(m.pid);
         let place = match project.and_then(|p| p.remote.as_ref()) {
-            Some(r) => {
-                let host = self
-                    .remotes
-                    .iter()
-                    .find(|h| h.id == r.host_id)
-                    .map(|h| {
-                        if h.name.is_empty() {
-                            h.hostname.clone()
-                        } else {
-                            h.name.clone()
-                        }
-                    })
-                    .unwrap_or_default();
-                tf(
-                    "Runs in {path} on {host}",
-                    &[("path", &r.remote_root), ("host", &host)],
-                )
-            }
+            Some(r) => self.runs_on_host(r),
             None => tf(
                 "Runs in {path}",
                 &[(
@@ -34534,21 +34537,24 @@ impl MuxelApp {
     }
 
     fn open_project_editor(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((name, color)) = self
-            .workspace
-            .project(pid)
-            .map(|p| (p.name.clone(), project_text_color(p)))
-        else {
+        let Some((name, color, remote_root)) = self.workspace.project(pid).map(|p| {
+            let remote_root = p.remote.as_ref().map(|r| r.remote_root.clone());
+            (p.name.clone(), project_text_color(p), remote_root)
+        }) else {
             return;
         };
         let initial = color.unwrap_or(cx.theme().sidebar_foreground);
         self.settings_ui.selected_project = Some(pid);
+        self.settings_ui.proj_root_check = RemoteTestState::Idle;
         self.settings_ui
             .proj_name
             .update(cx, |s, cx| s.set_value(name, window, cx));
         self.settings_ui
             .proj_color
             .update(cx, |p, cx| p.set_value(initial, window, cx));
+        self.settings_ui.proj_remote_root.update(cx, |s, cx| {
+            s.set_value(remote_root.unwrap_or_default(), window, cx)
+        });
         cx.notify();
     }
 
@@ -34635,8 +34641,119 @@ impl MuxelApp {
         {
             p.name = name;
         }
+        let root = self
+            .settings_ui
+            .proj_remote_root
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        // A remote project's typed folder; one another project has stays refused,
+        // as its row says.
+        if self
+            .workspace
+            .project(pid)
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| !root.is_empty() && r.remote_root != root)
+            && self.remote_root_taken(pid, &root).is_none()
+        {
+            self.session_discoveries
+                .project_directory_changed(&self.workspace, pid);
+            if let Some(p) = self.workspace.project_mut(pid)
+                && let Some(r) = &mut p.remote
+            {
+                // Shown only, as `create_remote_project_at` sets it.
+                p.root_path = PathBuf::from(&root);
+                r.remote_root = root;
+            }
+            if self.file_browser_pid == Some(pid) {
+                self.load_file_browser(pid, cx);
+            }
+        }
+        // The row shows where the project now runs, not an earlier Verify.
+        self.settings_ui.proj_root_check = RemoteTestState::Idle;
         self.persist();
         cx.notify();
+    }
+
+    /// Another project already open at `dir` on remote project `pid`'s host.
+    fn remote_root_taken(&self, pid: Uuid, dir: &str) -> Option<&Project> {
+        let host_id = self.workspace.project(pid)?.remote.as_ref()?.host_id;
+        let os = self
+            .remotes
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.os)
+            .unwrap_or_default();
+        self.workspace
+            .remote_project_at(host_id, dir, os)
+            .filter(|p| p.id != pid)
+    }
+
+    /// Settings → Projects' Verify: whether the folder typed for the remote
+    /// project being edited is on its host, as the new-remote-project wizard's
+    /// Verify checks it. Nothing moves until Save.
+    fn verify_project_root(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.settings_ui.selected_project else {
+            return;
+        };
+        let dir = self
+            .settings_ui
+            .proj_remote_root
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if dir.is_empty() {
+            return;
+        }
+        let Some(host) = self.remote_host_for_project(pid) else {
+            self.settings_ui.proj_root_check = RemoteTestState::Failed(
+                t("The remote host for this project is not configured.").into(),
+            );
+            cx.notify();
+            return;
+        };
+        let password = self.remote_password(&host);
+        if host.auth == SshAuth::Password && password.is_none() {
+            self.settings_ui.proj_root_check = RemoteTestState::Failed(
+                t("Save a password for this host (or connect once) to verify.").into(),
+            );
+            cx.notify();
+            return;
+        }
+        let control_path = Self::commands_control_path(host.id);
+        self.settings_ui.proj_root_check = RemoteTestState::Testing;
+        cx.notify();
+        let host_for_err = host.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    integrations::ssh_test_dir(&host, &control_path, password.as_deref(), &dir)
+                        .map(|()| dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let state = match res {
+                    Ok(dir) => RemoteTestState::Ok(tf("Found {dir}", &[("dir", &dir)])),
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        if this.handle_ssh_error(&msg, Some(&host_for_err), SshRetry::None, cx) {
+                            RemoteTestState::Failed(t("Host key changed — see dialog").into())
+                        } else {
+                            RemoteTestState::Failed(msg)
+                        }
+                    }
+                };
+                // Another project's editor may be open by now.
+                if this.settings_ui.selected_project == Some(pid) {
+                    this.settings_ui.proj_root_check = state;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_project_default_preset(&mut self, id: Uuid, cx: &mut Context<Self>) {
