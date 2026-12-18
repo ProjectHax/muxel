@@ -104,6 +104,22 @@ fn a_remote_projects_folder_is_typed_verified_apart_and_moved_on_save() {
                 app.open_project_editor(a, window, cx);
                 assert_eq!(app.settings_ui.proj_remote_root.read(cx).value(), "/srv/a");
 
+                // As if a's layout was last synced with /srv/a's shared file.
+                app.workspace.project_mut(a).unwrap().layout_synced = Some("f".into());
+                app.layout_synced_keys.insert(a, "key".into());
+                let synced = |app: &MuxelApp| {
+                    let fingerprint = app.workspace.project(a).unwrap().layout_synced.clone();
+                    (fingerprint, app.layout_synced_keys.get(&a).cloned())
+                };
+
+                // Its own folder respelled moves nothing.
+                app.settings_ui
+                    .proj_remote_root
+                    .update(cx, |s, cx| s.set_value("/srv/a/", window, cx));
+                app.save_project(cx);
+                assert_eq!(root_of(app).0, "/srv/a");
+                assert_eq!(synced(app), (Some("f".into()), Some("key".into())));
+
                 // Another project's folder, however it's spelled, is refused.
                 app.settings_ui
                     .proj_remote_root
@@ -111,6 +127,7 @@ fn a_remote_projects_folder_is_typed_verified_apart_and_moved_on_save() {
                 assert!(app.remote_root_taken(a, "/srv/b/").is_some());
                 app.save_project(cx);
                 assert_eq!(root_of(app).0, "/srv/a");
+                assert_eq!(synced(app), (Some("f".into()), Some("key".into())));
 
                 // Verify says why a host it can't ask doesn't help, and moves nothing.
                 app.settings_ui
@@ -124,12 +141,14 @@ fn a_remote_projects_folder_is_typed_verified_apart_and_moved_on_save() {
                 assert_eq!(root_of(app).0, "/srv/a");
 
                 // Save moves the project, along with the path it shows, and the
-                // row goes back to saying where it runs.
+                // row goes back to saying where it runs. The new folder's shared
+                // layout file is not the one last synced.
                 app.save_project(cx);
                 assert_eq!(
                     root_of(app),
                     ("/srv/c".to_string(), std::path::PathBuf::from("/srv/c"))
                 );
+                assert_eq!(synced(app), (None, None));
                 assert!(matches!(
                     app.settings_ui.proj_root_check,
                     RemoteTestState::Idle

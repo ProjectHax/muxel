@@ -22658,6 +22658,7 @@ impl MuxelApp {
         if synced.as_deref() == Some(key.as_str()) {
             return;
         }
+        let pushed_root = doc.remote_root.clone();
         self.remote_push_inflight.insert(pid);
         *self.layout_push_epoch.entry(pid).or_default() += 1;
         cx.spawn_in(window, async move |this, cx| {
@@ -22694,7 +22695,12 @@ impl MuxelApp {
                 this.remote_push_inflight.remove(&pid);
                 match res {
                     Ok(Pushed::Written(key, moved)) => {
-                        this.remember_layout_synced(pid, key);
+                        // Written to a folder the project has since moved from
+                        // (Settings → Projects): the new folder's file is unsynced.
+                        if this.sync_capture(pid, 0).map(|doc| doc.remote_root) == Some(pushed_root)
+                        {
+                            this.remember_layout_synced(pid, key);
+                        }
                         this.layout_push_failing.remove(&pid);
                         this.take_moves_off_default(pid, &moved, window, cx);
                     }
@@ -34648,17 +34654,16 @@ impl MuxelApp {
             .value()
             .trim()
             .to_string();
-        // A remote project's typed folder; one another project has stays refused,
+        // A remote project's typed folder, compared by its host's path rules: its own
+        // folder respelled moves nothing, and one another project has stays refused,
         // as its row says.
-        if self
-            .workspace
-            .project(pid)
-            .and_then(|p| p.remote.as_ref())
-            .is_some_and(|r| !root.is_empty() && r.remote_root != root)
-            && self.remote_root_taken(pid, &root).is_none()
+        if !root.is_empty()
+            && self
+                .workspace
+                .project(pid)
+                .is_some_and(|p| p.remote.is_some())
+            && self.remote_project_at_dir(pid, &root).is_none()
         {
-            self.session_discoveries
-                .project_directory_changed(&self.workspace, pid);
             if let Some(p) = self.workspace.project_mut(pid)
                 && let Some(r) = &mut p.remote
             {
@@ -34666,9 +34671,7 @@ impl MuxelApp {
                 p.root_path = PathBuf::from(&root);
                 r.remote_root = root;
             }
-            if self.file_browser_pid == Some(pid) {
-                self.load_file_browser(pid, cx);
-            }
+            self.project_folder_moved(pid, cx);
         }
         // The row shows where the project now runs, not an earlier Verify.
         self.settings_ui.proj_root_check = RemoteTestState::Idle;
@@ -34676,8 +34679,47 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Another project already open at `dir` on remote project `pid`'s host.
-    fn remote_root_taken(&self, pid: Uuid, dir: &str) -> Option<&Project> {
+    /// After project `pid` moved to another folder (Settings → Projects): drop what
+    /// belonged to the old one.
+    fn project_folder_moved(&mut self, pid: Uuid, cx: &mut Context<Self>) {
+        self.session_discoveries
+            .project_directory_changed(&self.workspace, pid);
+        // The shared layout file there is not the one this machine last synced.
+        // Remembered, an older copy of this project's layout in the new folder would
+        // read as a peer's newer write and be adopted, dropping the panes opened
+        // since. Forgotten, revisions decide, as at a connect with no fingerprint.
+        if let Some(p) = self.workspace.project_mut(pid) {
+            p.layout_synced = None;
+        }
+        self.layout_synced_keys.remove(&pid);
+        if self.remote_synced.contains(&pid) {
+            // Write the layout there now, not at the next edit.
+            self.remote_push_due.insert(pid, Instant::now());
+        }
+        // Set up the memory, accomplishment log and reminders files in the new
+        // folder, as a new project does, and show what's there.
+        self.memory_ensured.remove(&pid);
+        self.accomplishments_ensured.remove(&pid);
+        self.reminders.ensured.remove(&pid);
+        self.start_new_project_logs(pid, cx);
+        if self.memory_pid == Some(pid) {
+            self.maintain_project_memory(pid, cx);
+        }
+        if self
+            .workspace
+            .project(pid)
+            .is_some_and(|p| p.reminders_enabled)
+        {
+            self.reload_reminders(vec![pid], cx);
+        }
+        if self.file_browser_pid == Some(pid) {
+            self.load_file_browser(pid, cx);
+        }
+    }
+
+    /// The project already open at `dir` on remote project `pid`'s host, compared
+    /// by that host's path rules: `pid` itself when `dir` is where it runs.
+    fn remote_project_at_dir(&self, pid: Uuid, dir: &str) -> Option<&Project> {
         let host_id = self.workspace.project(pid)?.remote.as_ref()?.host_id;
         let os = self
             .remotes
@@ -34685,9 +34727,12 @@ impl MuxelApp {
             .find(|h| h.id == host_id)
             .map(|h| h.os)
             .unwrap_or_default();
-        self.workspace
-            .remote_project_at(host_id, dir, os)
-            .filter(|p| p.id != pid)
+        self.workspace.remote_project_at(host_id, dir, os)
+    }
+
+    /// Another project already open at `dir` on remote project `pid`'s host.
+    fn remote_root_taken(&self, pid: Uuid, dir: &str) -> Option<&Project> {
+        self.remote_project_at_dir(pid, dir).filter(|p| p.id != pid)
     }
 
     /// Settings → Projects' Verify: whether the folder typed for the remote
@@ -34726,6 +34771,7 @@ impl MuxelApp {
         self.settings_ui.proj_root_check = RemoteTestState::Testing;
         cx.notify();
         let host_for_err = host.clone();
+        let asked = dir.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -34746,8 +34792,12 @@ impl MuxelApp {
                         }
                     }
                 };
-                // Another project's editor may be open by now.
-                if this.settings_ui.selected_project == Some(pid) {
+                // Another project's editor may be open by now, or another folder
+                // typed or saved since, which the row then shows instead.
+                if this.settings_ui.selected_project == Some(pid)
+                    && this.settings_ui.proj_remote_root.read(cx).value().trim() == asked
+                    && matches!(this.settings_ui.proj_root_check, RemoteTestState::Testing)
+                {
                     this.settings_ui.proj_root_check = state;
                     cx.notify();
                 }
@@ -34786,11 +34836,18 @@ impl MuxelApp {
                 && let Some(dir) = paths.pop()
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
-                    this.session_discoveries
-                        .project_directory_changed(&this.workspace, pid);
+                    // The folder it already has, picked again, moves nothing.
+                    if this
+                        .workspace
+                        .local_project_at(&dir)
+                        .is_some_and(|p| p.id == pid)
+                    {
+                        return;
+                    }
                     if let Some(p) = this.workspace.project_mut(pid) {
                         p.root_path = dir;
                     }
+                    this.project_folder_moved(pid, cx);
                     this.persist();
                     cx.notify();
                 });
