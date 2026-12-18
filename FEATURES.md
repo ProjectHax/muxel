@@ -2167,7 +2167,11 @@ feature is added or changed, update the matching entry here in the same change**
   (the project list's network button → pick a host, enter the remote directory,
   optionally verify it). Shells and agents then run on the remote, in a pane that
   behaves exactly like a local one. Local muxel still owns the UI, layout, and
-  settings.
+  settings. Settings → Projects shows a remote project's directory, and the host it
+  runs on, as a text field with a **Verify** button that checks over SSH that the
+  directory exists; **Save project** moves the project there. New panes start in
+  it, while panes already open stay where they are; a directory another project
+  already uses is refused.
 - **Import an agent you started outside muxel** — a project's right-click menu has
   **Import…**, which scans for agents running, or last run, outside muxel and lists
   what this project can take over. A **tmux session** is the best case: muxel

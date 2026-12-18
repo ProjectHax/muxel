@@ -1473,6 +1473,39 @@ impl MuxelApp {
                         cx.listener(|this, _e, window, cx| this.change_project_folder(window, cx)),
                     ),
             );
+        // A remote project's folder is on its host, so it's typed, not picked.
+        let folder_row = match &project.remote {
+            None => Row::stacked(t("Folder"), folder),
+            Some(r) => {
+                let ui = &self.settings_ui;
+                let typed = ui.proj_remote_root.read(cx).value().trim().to_string();
+                let taken = self.remote_root_taken(pid, &typed).map(|other| {
+                    tf(
+                        "“{name}” is already open in this workspace.",
+                        &[("name", &other.name)],
+                    )
+                    .into()
+                });
+                let row = Row::stacked(
+                    t("Remote directory"),
+                    form.input_w(&ui.proj_remote_root, form.inner_w()),
+                );
+                // Verify's answer stands in for where the project runs.
+                let row = match &ui.proj_root_check {
+                    RemoteTestState::Idle => row.desc(self.runs_on_host(r)).warn(taken),
+                    RemoteTestState::Testing => row.desc(t("Verifying…")).warn(taken),
+                    RemoteTestState::Ok(msg) => row.ok(Some(format!("✓ {msg}").into())).warn(taken),
+                    RemoteTestState::Failed(msg) => row.warn(taken.or(Some(msg.clone().into()))),
+                };
+                row.action(
+                    Button::new("verify-project-root")
+                        .outline()
+                        .small()
+                        .label(t("Verify"))
+                        .on_click(cx.listener(|this, _e, _w, cx| this.verify_project_root(cx))),
+                )
+            }
+        };
         let custom_color = project_text_color(project);
         let color_hex = project.text_color.clone();
         let color_control = div()
@@ -1522,7 +1555,7 @@ impl MuxelApp {
                         Row::new(t("Text color"), color_control)
                             .desc(t("Color of this project's name in the sidebar."))
                             .keywords("color colour text label tint"),
-                        Row::stacked(t("Folder"), folder),
+                        folder_row,
                         form.choice_row(t("Default preset"), "project-preset", presets)
                         .desc(t("The agent this project launches when you don't pick one.")),
                         Row::narrow(

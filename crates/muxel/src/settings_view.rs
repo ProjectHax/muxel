@@ -282,6 +282,10 @@ pub struct SettingsUi {
     pub selected_project: Option<Uuid>,
     pub proj_name: Entity<InputState>,
     pub proj_color: Entity<ColorPickerState>,
+    /// A remote project's folder on its host, moved to on Save.
+    pub proj_remote_root: Entity<InputState>,
+    /// What the folder's Verify found.
+    pub proj_root_check: RemoteTestState,
 
     // Appearance.
     pub font_family: Entity<InputState>,
@@ -630,6 +634,10 @@ impl SettingsUi {
             selected_project: None,
             proj_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Project name"))),
             proj_color: cx.new(|cx| ColorPickerState::new(window, cx)),
+            proj_remote_root: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t("/path/to/project on the remote host"))
+            }),
+            proj_root_check: RemoteTestState::Idle,
             font_family: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("DejaVu Sans Mono"))),
             cloud_api_key: cx.new(|cx| {

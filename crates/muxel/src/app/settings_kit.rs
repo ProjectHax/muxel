@@ -81,12 +81,16 @@ pub(super) enum RowLayout {
 pub(super) struct Row {
     pub label: SharedString,
     pub desc: Option<SharedString>,
+    /// Shown under the description in the theme's success colour.
+    pub ok: Option<SharedString>,
     /// Shown under the description in the theme's warning colour.
     pub warn: Option<SharedString>,
     /// Extra words the search matches that the label and description lack.
     pub keywords: SharedString,
     pub control: AnyElement,
     pub layout: RowLayout,
+    /// A button beside a stacked row's label, over its control.
+    pub action: Option<AnyElement>,
 }
 
 impl Row {
@@ -94,10 +98,12 @@ impl Row {
         Self {
             label: label.into(),
             desc: None,
+            ok: None,
             warn: None,
             keywords: SharedString::default(),
             control: control.into_any_element(),
             layout,
+            action: None,
         }
     }
 
@@ -121,6 +127,11 @@ impl Row {
         self
     }
 
+    pub(super) fn ok(mut self, ok: Option<SharedString>) -> Self {
+        self.ok = ok;
+        self
+    }
+
     pub(super) fn warn(mut self, warn: Option<SharedString>) -> Self {
         self.warn = warn;
         self
@@ -128,6 +139,11 @@ impl Row {
 
     pub(super) fn keywords(mut self, keywords: impl Into<SharedString>) -> Self {
         self.keywords = keywords.into();
+        self
+    }
+
+    pub(super) fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
         self
     }
 
@@ -308,9 +324,10 @@ impl Form {
         let pal = self.pal;
         let gap = self.rem;
         let label_w = match row.layout {
-            RowLayout::Side => self.inner_w() - self.control_w() - gap,
             RowLayout::Narrow => self.inner_w() - self.narrow_w() - gap,
-            RowLayout::Stacked => self.inner_w(),
+            RowLayout::Stacked if row.action.is_none() => self.inner_w(),
+            // A stacked row's action sits where a side control would.
+            RowLayout::Side | RowLayout::Stacked => self.inner_w() - self.control_w() - gap,
         };
         let label_w = if label_w < px(100.0) {
             px(100.0)
@@ -336,6 +353,10 @@ impl Form {
                     .text_color(pal.dim)
                     .child(self.label_text(desc, words))
             }))
+            .children(
+                row.ok
+                    .map(|ok| div().w(label_w).text_xs().text_color(pal.success).child(ok)),
+            )
             .children(row.warn.map(|warn| {
                 div()
                     .w(label_w)
@@ -343,10 +364,29 @@ impl Form {
                     .text_color(pal.warning)
                     .child(warn)
             }));
+        let side = |w: Pixels, control: AnyElement| {
+            div()
+                .w(w)
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(control)
+        };
         let body = match row.layout {
             RowLayout::Stacked => v_flex()
                 .gap_2()
-                .child(label)
+                .child(match row.action {
+                    Some(action) => div()
+                        .flex()
+                        .items_center()
+                        .gap(gap)
+                        .child(label)
+                        .child(side(self.control_w(), action)),
+                    None => label,
+                })
                 // A flex row, so a control narrower than the card keeps its
                 // own width rather than stretching across it.
                 .child(div().w(self.inner_w()).flex().child(row.control)),
@@ -356,17 +396,12 @@ impl Form {
                 } else {
                     self.control_w()
                 };
-                div().flex().items_center().gap(gap).child(label).child(
-                    div()
-                        .w(control_w)
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_1()
-                        .child(row.control),
-                )
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(gap)
+                    .child(label)
+                    .child(side(control_w, row.control))
             }
         };
         let mut body = body.w(self.w - px(2.0)).px(self.pad_x()).py(self.pad_y());
