@@ -42,6 +42,18 @@ fn send(version: u32, command: Value) -> (Value, Option<String>) {
     send_line(&json!({ "version": version, "token": "test", "command": command }).to_string())
 }
 
+/// Whether the app never saw the request and the reply says so, for `reason`.
+fn refused(reply: &Value, admitted: &Option<String>, reason: &str) -> bool {
+    let error = reply["error"].as_str().unwrap_or_default();
+    admitted.is_none()
+        && reply["ok"] == false
+        && reply["code"] == "unsupported_request"
+        && reply["reason"] == reason
+        && reply.get("pasted").is_none()
+        // A version in the refusal would read as one to retry at.
+        && !error.contains(|c: char| c.is_ascii_digit())
+}
+
 /// A field this muxel doesn't know may be the guard that makes the request safe,
 /// so it can't be dropped, whatever version it is sent at and whichever known
 /// option is beside it.
@@ -88,17 +100,34 @@ fn a_request_this_muxel_does_not_know_is_refused_before_the_app() {
         for (version, command) in requests {
             let sent = format!("v{version} {command}");
             let (reply, admitted) = send(version, command);
-            let error = reply["error"].as_str().unwrap_or_default();
-            if admitted.is_some()
-                || reply["ok"] != false
-                || reply["code"] != "unsupported_request"
-                || reply["reason"] != reason
-                || reply.get("pasted").is_some()
-                // A version in the refusal would read as one to retry at.
-                || error.contains(|c: char| c.is_ascii_digit())
-            {
+            if !refused(&reply, &admitted, reason) {
                 wrong.push(format!("{sent}\n  admitted {admitted:?}, answered {reply}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+}
+
+/// The same beside the command, where `caller_instance_id` is itself a guard: it
+/// keeps a pane from typing into itself. One written there by mistake, or under
+/// another name, can't be dropped either.
+#[test]
+fn a_field_this_muxel_does_not_know_beside_the_command_is_refused_too() {
+    let mut wrong = Vec::new();
+    for (field, value) in [
+        ("launch_id", json!(LAUNCH)),
+        ("caller_pane_id", json!(LAUNCH)),
+        ("caller_pane_id", Value::Null),
+    ] {
+        let mut request = json!({
+            "version":1,"token":"test","command":{"cmd":"send","agent":"a","text":"hi"},
+        });
+        request[field] = value;
+        let (reply, admitted) = send_line(&request.to_string());
+        if !refused(&reply, &admitted, "unknown_field") {
+            wrong.push(format!(
+                "{request}\n  admitted {admitted:?}, answered {reply}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
@@ -169,16 +198,25 @@ fn requests_from_every_released_client_reach_the_app() {
         assert_eq!(admitted, Some(name), "{sent}: {reply}");
         assert_eq!(reply["ok"], true, "{sent}: {reply}");
     }
-    // Beside the command, a label from a later client is still ignored, as 0.3.3
-    // ignored the caller's pane that 0.3.4 began to send.
-    let (reply, admitted) = send_line(
-        &json!({
-            "version":1,"token":"test","caller_instance_id":LAUNCH,"later_label":"x",
+    // Beside the command: the caller's pane, from 0.3.4, and in a task pane its
+    // launch proof, from 0.4.2.
+    for request in [
+        json!({
+            "version":1,"token":"test","caller_instance_id":LAUNCH,
             "command":{"cmd":"projects"},
-        })
-        .to_string(),
-    );
-    assert_eq!(admitted.as_deref(), Some("projects"), "{reply}");
+        }),
+        json!({
+            "version":1,"token":"test","caller_instance_id":LAUNCH,"task_launch_token":"proof",
+            "command":{"cmd":"task_list"},
+        }),
+    ] {
+        let (reply, admitted) = send_line(&request.to_string());
+        assert_eq!(
+            admitted.as_deref(),
+            request["command"]["cmd"].as_str(),
+            "{reply}"
+        );
+    }
 }
 
 /// A guard named twice is refused, not read as whichever came last.
@@ -200,13 +238,13 @@ fn a_repeated_guard_is_refused() {
 /// Without the token a caller is told only that, not what this muxel supports.
 #[test]
 fn the_token_is_checked_before_what_is_asked() {
-    for command in [
-        json!({"cmd":"capabilities"}),
-        json!({"cmd":"teleport"}),
-        json!({"cmd":"projects","only":"p"}),
+    for request in [
+        json!({"version":1,"token":"guess","command":{"cmd":"capabilities"}}),
+        json!({"version":1,"token":"guess","command":{"cmd":"teleport"}}),
+        json!({"version":1,"token":"guess","command":{"cmd":"projects","only":"p"}}),
+        json!({"version":1,"token":"guess","only":"p","command":{"cmd":"projects"}}),
     ] {
-        let line = json!({"version":1,"token":"guess","command":command}).to_string();
-        let (reply, admitted) = send_line(&line);
+        let (reply, admitted) = send_line(&request.to_string());
         assert_eq!(admitted, None);
         assert!(reply.get("code").is_none(), "{reply}");
         assert!(

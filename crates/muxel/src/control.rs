@@ -737,12 +737,7 @@ pub(crate) fn failure_body(error: control::Error, task: Task) -> Value {
             // A lost or refused poll says nothing of the creation it was asking after.
             (
                 Task::Admitted,
-                Some(
-                    ErrorCode::HostUnavailable
-                    | ErrorCode::StaleEndpoint
-                    | ErrorCode::Busy
-                    | ErrorCode::UnsupportedRequest,
-                ),
+                Some(ErrorCode::HostUnavailable | ErrorCode::StaleEndpoint | ErrorCode::Busy),
             ) => false,
             (_, Some(_)) => true,
         };
@@ -1050,7 +1045,15 @@ fn wait_prompt_delivery_with(
     }
 }
 
+/// What a failed check on creation `request_id` tells the caller.
 fn creation_poll_error(mut error: control::Error, request_id: Uuid) -> control::Error {
+    // Its own code and words say nothing was done, and here that would read as
+    // the creation being refused.
+    if error.code == Some(ErrorCode::UnsupportedRequest) {
+        error = "the running muxel didn't take the status check, so whether this creation went \
+                 through is unknown"
+            .into();
+    }
     error.message = format!(
         "{}; query this creation with `muxel ctl new-status {request_id}` when the host is available; do not repeat `new` because the original request may still be waiting",
         error.message,
@@ -1355,17 +1358,40 @@ mod tests {
         assert_eq!(lost["code"], "host_unavailable");
         let denied = creation(control::Error::new(ErrorCode::ApprovalDenied, "denied"));
         assert_eq!(denied["outcome"], "not_delivered", "{denied}");
-        // A busy muxel refused the poll, not the creation, and so did one that
-        // replaced the muxel asked and doesn't take this poll.
-        for (code, word) in [
-            (ErrorCode::Busy, "busy"),
-            (ErrorCode::UnsupportedRequest, "unsupported_request"),
+        // A busy muxel refused the poll, not the creation.
+        let busy = creation(control::Error::new(ErrorCode::Busy, "busy"));
+        assert_eq!(busy["outcome"], "unconfirmed", "{busy}");
+        assert_eq!(busy["code"], "busy");
+    }
+
+    /// The host refuses the check, not the creation, which may still be waiting
+    /// or have opened its pane. Its own words, "nothing was done", would tell the
+    /// caller to run `new` again.
+    #[test]
+    fn a_refused_check_on_a_creation_does_not_read_as_a_refused_creation() {
+        let id = uuid::Uuid::new_v4();
+        let poll = serde_json::json!({
+            "version":1,"token":"test","command":{"cmd":"new_status","request_id":id},
+        });
+        let refusal = control::read_request(&poll.to_string(), |_| true).unwrap_err();
+        assert_eq!(refusal.code, Some(ErrorCode::UnsupportedRequest));
+        for (args, outcome) in [
+            (&[][..], None),
+            (&["--prompt", "hi"][..], Some("unconfirmed")),
         ] {
-            let refused = creation(control::Error::new(code, word));
-            assert_eq!(refused["outcome"], "unconfirmed", "{refused}");
-            assert_eq!(refused["code"], word);
-            let message = refused["error"].as_str().unwrap();
-            assert!(message.contains(&format!("new-status {id}")), "{refused}");
+            let reply = run_new(args, |command| match command {
+                Command::New { .. } => Ok(serde_json::json!({"pending":true,"request_id":id})),
+                _ => Err(refusal.clone()),
+            })
+            .unwrap_err();
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply.get("code").is_none(), "{reply}");
+            assert!(reply.get("reason").is_none(), "{reply}");
+            assert_eq!(reply.get("outcome").and_then(|o| o.as_str()), outcome);
+            let message = reply["error"].as_str().unwrap();
+            assert!(!message.contains("nothing was done"), "{reply}");
+            assert!(message.contains(&format!("new-status {id}")), "{reply}");
+            assert!(message.contains("do not repeat `new`"), "{reply}");
         }
     }
 

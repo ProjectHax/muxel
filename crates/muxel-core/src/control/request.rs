@@ -8,7 +8,7 @@ use super::{
     Request,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// One command as it is written in a request.
 struct CommandSpec {
@@ -30,6 +30,16 @@ const fn plain(name: &'static str, fields: &'static [&'static str]) -> CommandSp
         versioned: &[],
     }
 }
+
+/// Every field of a [`Request`]. A new one needs its name here: a host refuses
+/// what isn't named.
+const REQUEST_FIELDS: &[&str] = &[
+    "version",
+    "token",
+    "caller_instance_id",
+    "task_launch_token",
+    "command",
+];
 
 /// A new command or field needs its line here: a host refuses what isn't named.
 /// One that changes what an existing command does goes in `versioned`, under a
@@ -123,19 +133,32 @@ pub fn capabilities() -> Value {
 }
 
 /// Read one request line, or say why it is refused. `authorized` judges its token
-/// first, so a caller without the right one learns nothing about the rest. An
-/// unknown field beside `command` is ignored: those describe the caller, and what
-/// a request asks for goes inside `command`.
+/// first, so a caller without the right one learns nothing about the rest.
 pub fn read_request(line: &str, authorized: impl FnOnce(&str) -> bool) -> Result<Request, Error> {
     #[derive(Deserialize)]
     struct Arrived {
         token: String,
         command: Value,
+        #[serde(flatten)]
+        beside: Map<String, Value>,
     }
     let malformed = |error: serde_json::Error| format!("not a muxel ctl request: {error}");
     let arrived: Arrived = serde_json::from_str(line).map_err(malformed)?;
     if !authorized(&arrived.token) {
         return Err("wrong token: run `muxel ctl` as the user running muxel".into());
+    }
+    if let Some(field) = arrived
+        .beside
+        .keys()
+        .find(|field| !REQUEST_FIELDS.contains(&field.as_str()))
+    {
+        return Err(unsupported(
+            "unknown_field",
+            format!(
+                "this muxel doesn't know the field `{field}` beside `command`, so nothing was \
+                 done: an option of the command goes inside `command`"
+            ),
+        ));
     }
     check_names(&arrived.command)?;
     // Read from the line again: a `Value` keeps only the last of a repeated
@@ -197,8 +220,8 @@ fn unsupported(reason: &str, message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMANDS, Command, request_version};
-    use crate::control::{NewOptions, NewPlacement};
+    use super::{COMMANDS, Command, REQUEST_FIELDS, Request, request_version};
+    use crate::control::{NewOptions, NewPlacement, TaskLaunchToken};
     use std::collections::BTreeSet;
     use uuid::Uuid;
 
@@ -314,6 +337,30 @@ mod tests {
             let sent: BTreeSet<&str> = sent.keys().map(String::as_str).collect();
             assert_eq!(named, sent, "{}", spec.name);
         }
+    }
+
+    /// The same for the fields beside the command. Also written out in full, as the
+    /// optional ones are left out when unset.
+    #[test]
+    fn the_list_names_every_field_beside_the_command() {
+        let sent = serde_json::to_value(Request {
+            version: 1,
+            token: "x".into(),
+            caller_instance_id: Some(Uuid::nil()),
+            task_launch_token: Some(TaskLaunchToken("x".into())),
+            command: Command::Projects,
+        })
+        .unwrap();
+        let sent: BTreeSet<&str> = sent
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            REQUEST_FIELDS.iter().copied().collect::<BTreeSet<_>>(),
+            sent
+        );
     }
 
     /// An option left out, or sent as null, asks for nothing and needs no

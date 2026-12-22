@@ -138,6 +138,10 @@ pub struct Endpoint {
 }
 
 /// One request: one line of JSON on a fresh connection.
+///
+/// A host refuses a field here that it doesn't know. A client that adds one to
+/// every request can't talk to any older host, so leave a new field out unless
+/// it is in use.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub version: u32,
@@ -436,8 +440,8 @@ pub enum ErrorCode {
     /// muxel was already serving as many `muxel ctl` connections as it takes at
     /// once, and read nothing of this one. Try again shortly.
     Busy,
-    /// This muxel doesn't know the request's command or one of its fields, or its
-    /// version isn't the one they need: `reason` is `unknown_command`,
+    /// This muxel doesn't know the request's command, or a field in or beside it,
+    /// or its version isn't the one they need: `reason` is `unknown_command`,
     /// `unknown_field` or `version`. Refused before the app saw it.
     UnsupportedRequest,
 }
@@ -2144,8 +2148,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   against that same UUID; a successful pending reply resets the retry count.
   The CLI never reissues `new`. If retries fail, its error names the UUID to
   query with `new-status`. Uncoded status errors, including an older host's
-  uncoded timeout, also give that advice. Do not repeat `new` while the original
-  may still wait.
+  uncoded timeout, also give that advice, and so does a status check the running
+  muxel doesn't support. Do not repeat `new` while the original may still wait.
   `--no-wait` prints the pending reply for scripts; use `ctl new-status UUID` to
   poll it. Requests expire 120 seconds after admission, including time behind
   another card. Each visible card disables both buttons for 750 ms and ignores
@@ -2159,7 +2163,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   host restart. Plain creation and status requests use protocol v2; creation with
   model or effort uses v3 so older hosts cannot silently discard the choices.
   The host requires the exact command version, including for JSON callers, and
-  refuses a command or a field of one that it doesn't know (`unsupported_request`).
+  refuses a command it doesn't know, or an unknown field in or beside one
+  (`unsupported_request`).
   Turning creation or outside control off refuses all pending requests. With
   outside control off, the server stays up only while a local task pane is live,
   and answers scoped `ctl task` and `new-status`. After the
@@ -2420,11 +2425,12 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 - `busy` - muxel was already serving as many ctl connections as it takes and
   read nothing of this request; nothing was done. Try again shortly.
 - `unsupported_request` - the running muxel doesn't know the command (`reason:
-  unknown_command`) or one of its fields (`unknown_field`), or the request's
+  unknown_command`) or a field in or beside it (`unknown_field`), or the request's
   `version` isn't the one they need (`version`). Nothing was done. Use the muxel
   binary that is running (`exe` in its control file). Never drop the option or
   change the version to get the request through: it would then run without what
-  you asked for.
+  you asked for. From `new-status` it means only that the check wasn't made: the
+  creation may still be waiting or already open, so do not repeat `new`.
 - `control_disabled` - outside control was turned off before the mutation.
 - `creation_disabled` - Outside terminal creation is Off; the user must choose Ask or Allow.
 - `command_permission_required` - literal argv, a shell launch, or typing into a shell or literal-argv pane needs the shell/command grant.
