@@ -4,9 +4,9 @@
 use super::{DragInstance, DragPane, InstanceKind, MuxelApp, PaneNode, ReadState, instance_icon};
 use crate::i18n::tf;
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, DismissEvent, DragMoveEvent, Element, ElementId,
-    Entity, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString,
+    Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, DragMoveEvent, Element,
+    ElementId, Entity, Focusable, GlobalElementId, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window, div, point, px, svg,
 };
 use gpui_component::{
@@ -16,7 +16,7 @@ use gpui_component::{
     popover::{Popover, PopoverState},
 };
 use muxel_core::tab_strip::{TabStripScroll, insertion_index, reveal_tab, tab_visibility};
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -238,7 +238,7 @@ impl HeaderBadge {
 }
 
 #[derive(Default)]
-struct StripState {
+pub(super) struct StripState {
     scroll: ScrollHandle,
     reveal: TabStripScroll,
     // Space left by the pane controls, before and after the worktree badge.
@@ -290,11 +290,12 @@ pub(super) struct TabStrip {
 impl RenderOnce for TabStrip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pane = self.pane;
-        let state = window.use_keyed_state(
-            SharedString::from(format!("tab-scroll-{pane}")),
-            cx,
-            |_, _| StripState::default(),
-        );
+        // GPUI drops its own keyed state when a pane's ancestors change:
+        // another project, a maximize, a neighbor that opens or closes.
+        let state = self
+            .app
+            .update(cx, |app, cx| app.tab_strip_state(pane, cx))
+            .unwrap_or_else(|_| cx.new(|_| StripState::default()));
         let scroll = state.read(cx).scroll.clone();
         let (header, available) = state.read(cx).available.unwrap_or((f32::MAX, f32::MAX));
         let rem = window.rem_size();
@@ -372,7 +373,6 @@ impl RenderOnce for TabStrip {
                     let bounds = state.scroll.bounds();
                     let viewport = f32::from(bounds.size.width).max(0.0);
                     let widths = state.widths();
-                    let total: f32 = widths.iter().sum();
                     // Tabs shrink to their minimums before the row overflows.
                     // Compare those, not the widths just laid out, with the
                     // space *before* reserving the button. The laid-out widths
@@ -380,31 +380,36 @@ impl RenderOnce for TabStrip {
                     // can show and hide it on alternate frames without end.
                     let overflow = count > 1 && required > available - plus_width + 0.5;
                     let current = -f32::from(state.scroll.offset().x);
-                    let max = (total - viewport).max(0.0);
-                    let mut next = current.clamp(0.0, max);
+                    let mut next = state.reveal.shown(&widths, viewport);
                     if !cx.has_active_drag() {
                         state.drag_pointer = None;
                         state.edge_tick = None;
                         state.reveal.set_focused(self.focused);
                         // A background rename focuses its input. Reveal that
                         // field without treating it as a new tab selection.
-                        next = if let Some(index) = rename {
-                            reveal_tab(&widths, index, viewport, next)
+                        if let Some(index) = rename {
+                            let field = reveal_tab(&widths, index, viewport, next);
+                            next = state.reveal.scroll_to(active, &widths, viewport, field);
                         } else {
-                            state
+                            next = state
                                 .reveal
-                                .reveal_if_changed(selected, active, &widths, viewport, next)
-                        };
+                                .reveal_if_changed(selected, active, &widths, viewport);
+                        }
                     } else if let Some(pointer) = state.drag_pointer.filter(|p| bounds.contains(p))
                     {
                         let x = f32::from(pointer.x - bounds.left());
                         let delta = state.edge_scroll(x, viewport, cx.background_executor().now());
-                        next = (next + delta).clamp(0.0, max);
+                        next = state
+                            .reveal
+                            .scroll_to(active, &widths, viewport, next + delta);
                         let slot = insertion_index(&widths, x + next);
                         let _ = slots.update(cx, |app, cx| app.update_tab_drop(anchor, slot, cx));
                     } else {
                         state.edge_tick = None;
                     }
+                    // GPUI rounds its own limit and moves the row back to it.
+                    // Asking for more would redraw without end.
+                    let next = next.min(f32::from(state.scroll.max_offset().x));
                     let visibility = tab_visibility(&widths, viewport, next);
                     let moved = (next - current).abs() > 0.01;
                     if moved {
@@ -473,6 +478,7 @@ impl RenderOnce for TabStrip {
             .children(show_plus.then_some(self.plus));
 
         let has_badge = badge.is_some();
+        let wheeled = state.clone();
         div()
             .size_full()
             .min_w_0()
@@ -511,24 +517,67 @@ impl RenderOnce for TabStrip {
             // GPUI redirects the row's vertical wheel horizontally. Elsewhere
             // on the header do the same, and contain it at either end.
             .on_scroll_wheel(move |event, window, cx| {
-                if scroll.max_offset().x <= px(0.0) {
+                let max = scroll.max_offset().x;
+                if max <= px(0.0) {
                     return;
                 }
+                // Over the row, GPUI has scrolled it by now.
+                let mut offset = scroll.offset().x;
                 if !scroll.bounds().contains(&event.position) {
                     let delta = event.delta.pixel_delta(window.line_height());
-                    let delta = if delta.x != px(0.0) { delta.x } else { delta.y };
-                    let max = scroll.max_offset().x;
-                    let current = scroll.offset().x.clamp(-max, px(0.0));
-                    let next = (current + delta).clamp(-max, px(0.0));
-                    scroll.set_offset(point(next, px(0.0)));
+                    offset += if delta.x != px(0.0) { delta.x } else { delta.y };
                     window.refresh();
                 }
+                scroll.set_offset(point(offset.clamp(-max, px(0.0)), px(0.0)));
+                wheeled.update(cx, |state, _| {
+                    let viewport = f32::from(state.scroll.bounds().size.width);
+                    let widths = state.widths();
+                    state
+                        .reveal
+                        .scroll_to(active, &widths, viewport, -f32::from(offset));
+                });
                 cx.stop_propagation();
             })
     }
 }
 
 impl MuxelApp {
+    fn tab_strip_state(&mut self, pane: Uuid, cx: &mut App) -> Entity<StripState> {
+        self.tab_strips
+            .entry(pane)
+            .or_insert_with(|| cx.new(|_| StripState::default()))
+            .clone()
+    }
+
+    /// Forget the strips of panes that left every layout.
+    pub(super) fn prune_tab_strips(&mut self) {
+        let mut panes = HashSet::new();
+        for project in &self.workspace.projects {
+            if let Some(layout) = &project.layout {
+                layout.visit_leaves(&mut |leaf| {
+                    panes.insert(leaf.pane_id);
+                });
+            }
+        }
+        self.tab_strips.retain(|pane, _| panes.contains(pane));
+    }
+
+    /// Choosing a tab by name brings it into view, even when its pane already
+    /// shows it and its row was scrolled away.
+    pub(super) fn reveal_in_strip(&self, iid: Uuid, cx: &mut App) {
+        let leaf = self
+            .workspace
+            .instance(iid)
+            .and_then(|instance| self.workspace.project(instance.project_id))
+            .and_then(|project| project.layout.as_ref())
+            .and_then(|layout| layout.leaf_containing(iid));
+        if let Some(PaneNode::Leaf(leaf)) = leaf
+            && let Some(strip) = self.tab_strips.get(&leaf.pane_id)
+        {
+            strip.update(cx, |strip, _| strip.reveal.reveal_again());
+        }
+    }
+
     // Called only on a trigger press and after owner release, outside render.
     // A live handle can belong to a hidden field. Require a path from this
     // window's distinct workspace root to the selected pane's actual input.
@@ -573,9 +622,9 @@ impl MuxelApp {
         iid: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let Some(instance) = self.workspace.instance(iid) else {
-            return false;
+            return;
         };
         let pid = instance.project_id;
         let member = self
@@ -590,10 +639,10 @@ impl MuxelApp {
             || (self.is_main_window(window)
                 && (self.workspace.active_project != Some(pid) || self.main_panes_covered()))
         {
-            return false;
+            return;
         }
         self.focus_instance_from_pointer(iid, window, cx);
-        true
+        self.reveal_in_strip(iid, cx);
     }
 
     fn tab_menu_open(&mut self, id: gpui::EntityId, open: bool, cx: &mut Context<Self>) {
@@ -748,7 +797,6 @@ fn overflow_menu(
     let menu_state = owner.clone();
     let visible = strip.read(cx).visibility.clone();
     let hidden = strip.read(cx).hidden_count;
-    let strip = strip.downgrade();
     let id = SharedString::from(format!("tab-overflow-popover-{pane}"));
     let button = Button::new(SharedString::from(format!("tab-overflow-{pane}")));
     let button = if compact {
@@ -819,21 +867,14 @@ fn overflow_menu(
                     let row = tab.clone();
                     let visible = visible.get(index).copied().unwrap_or(false);
                     let app = app.clone();
-                    let strip = strip.clone();
                     let id = tab.id;
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| row.clone().render(visible, cx))
                             .checked(tab.active)
                             .on_click(move |_, window, cx| {
-                                let selected = app.update(cx, |app, cx| {
+                                let _ = app.update(cx, |app, cx| {
                                     app.select_tab_from_menu(pane, id, window, cx)
                                 });
-                                if matches!(selected, Ok(true)) {
-                                    // Choosing even the current tab asks to reveal it.
-                                    let _ = strip.update(cx, |state, _| {
-                                        state.reveal = TabStripScroll::default()
-                                    });
-                                }
                             }),
                     );
                 }

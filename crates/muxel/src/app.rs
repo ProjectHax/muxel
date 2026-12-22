@@ -7460,6 +7460,10 @@ pub struct MuxelApp {
     project_color_state: Entity<ColorPickerState>,
     /// One owner per open tab list, including lists in other windows.
     open_tab_menus: HashSet<gpui::EntityId>,
+    /// Each pane's tab row, by `pane_id`: where it is scrolled to and what fits.
+    /// Kept here so it outlives a project switch, a maximize or a changed split.
+    /// A project is only ever in one window at a time.
+    tab_strips: HashMap<Uuid, Entity<tab_strip::StripState>>,
     /// While dragging a tab over a pane: (leaf anchor, insertion index) for the
     /// drop indicator. Cleared when no tab drag is in progress.
     tab_drop: Option<(Uuid, usize)>,
@@ -9952,6 +9956,7 @@ impl MuxelApp {
             project_color_picker: None,
             project_color_state,
             open_tab_menus: HashSet::new(),
+            tab_strips: HashMap::new(),
             tab_drop: None,
             pane_drop: None,
             confirm: None,
@@ -16558,6 +16563,7 @@ impl MuxelApp {
         }
         let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
         self.pane_grids.borrow_mut().prune(&live);
+        self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
 
         // Keep the program-supplied name for restart/resume UI. A manual name is
@@ -19829,6 +19835,7 @@ impl MuxelApp {
                     self.main_view = hotbar::MainView::Panes;
                 }
                 self.focus_instance(iid, window, cx);
+                self.reveal_in_strip(iid, cx);
             }
         }
     }
@@ -20548,6 +20555,7 @@ impl MuxelApp {
                     self.select_project(pid, window, cx);
                 }
                 self.focus_instance(iid, window, cx);
+                self.reveal_in_strip(iid, cx);
             }
             SearchItem::OpenFile(path) | SearchItem::CreateFile(path) => {
                 if let Some(pid) = self.workspace.active_project {
@@ -27705,6 +27713,7 @@ impl MuxelApp {
             self.select_project_with_attendance(pid, false, window, cx);
         }
         self.focus_instance(iid, window, cx);
+        self.reveal_in_strip(iid, cx);
     }
 
     /// If a desktop notification was clicked since the last tick, raise muxel and
@@ -30511,6 +30520,7 @@ impl MuxelApp {
                                 this.main_view = hotbar::MainView::Panes;
                                 this.select_project(pid, window, cx);
                                 this.focus_instance(iid, window, cx);
+                                this.reveal_in_strip(iid, cx);
                             }),
                         )
                         .child(instance_icon(kind, program.as_deref(), px(15.0), color))

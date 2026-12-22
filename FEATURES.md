@@ -107,6 +107,9 @@ feature is added or changed, update the matching entry here in the same change**
   Narrow panes can show just the number.
   Click it to see every tab in order and choose one to bring it into view.
   The checked tab is the current one. Choosing it again scrolls back to it.
+  The bar comes back to where you scrolled it after you switch projects, restore
+  a maximized pane or change the panes around it. A wider bar shows as much of
+  that place as it can.
 - **New agents open as tabs** — the toolbar's agent button and `Ctrl+Alt+1–9`
   add the new agent as a tab in the focused pane, so starting an agent never adds
   a column. Settings → General → **Open in** switches them to **New pane**
@@ -154,8 +157,9 @@ feature is added or changed, update the matching entry here in the same change**
   button returns it to its original location. Re-docking a working agent clears
   that pane's stale finished or needs-input card.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
-  15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process;
-  a popped-out terminal returns to the main window. With confirmation enabled,
+  15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
+  in the window showing its project, and raises that window when you undo from
+  another one. With confirmation enabled,
   a verified idle terminal gets Undo. The countdown shows a reason for a draft,
   an unreadable line or an inconclusive child check at a marked prompt, an
   interactive local shell with no marks and a completed child check that found

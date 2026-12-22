@@ -740,7 +740,7 @@ impl PaneNode {
         });
     }
 
-    fn visit_leaves(&self, f: &mut impl FnMut(&LeafData)) {
+    pub fn visit_leaves(&self, f: &mut impl FnMut(&LeafData)) {
         match self {
             PaneNode::Leaf(leaf) => f(leaf),
             PaneNode::Split { children, .. } => {
