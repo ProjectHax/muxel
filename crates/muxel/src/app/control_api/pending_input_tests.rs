@@ -850,6 +850,43 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
 }
 
 #[test]
+fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
+    for popped_out in [false, true] {
+        with_app_drawing(true, |cx, window| {
+            let (spec, folder) = trust_question_child();
+            std::fs::write(folder.join("ask"), "").unwrap();
+            let spec = spec.with_startup_input("echo submitted").with_submit(true);
+            let (pane, session) = add_terminal(cx, window, spec);
+            if popped_out {
+                window
+                    .update(cx, |app, window, cx| app.pop_out_instance(pane, window, cx))
+                    .unwrap();
+            }
+            poll_drawn(cx, window, pane, "enter continue");
+            let before = session.prompt_input_rev();
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.prompt_input_rev(), before, "startup answered it");
+            assert!(!session.has_submitted_turn());
+            let told = window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    app.tick(window, cx);
+                    let titles = app.notifications.iter().map(|n| &n.title);
+                    titles
+                        .filter(|title| title.contains("wasn't started"))
+                        .count()
+                })
+                .unwrap();
+            assert_eq!(told, 1, "popped out: {popped_out}");
+        });
+    }
+}
+
+#[test]
 fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
     with_app_drawing(true, |cx, window| {
         cx.update(register_actions);

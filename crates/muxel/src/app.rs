@@ -16772,7 +16772,6 @@ impl MuxelApp {
             restoring: bool,
             runtime: muxel_terminal::TerminalRuntimeSnapshot,
             binding_rev: u64,
-            memory_hits: Vec<muxel_terminal::MemoryLimitHit>,
         }
         let snapshot: Vec<Snap> = self
             .terminals
@@ -16792,7 +16791,6 @@ impl MuxelApp {
                 let exit_code = v.exit_code();
                 let exit_signal = v.exit_signal().map(str::to_string);
                 let read_error = v.exit_read_error().map(str::to_string);
-                let memory_hits = v.session().take_memory_limit_hits();
                 let inst = self.workspace.instance(*iid);
                 // Some providers hang after reporting a missing conversation.
                 // The Codex message names the exact saved ID; a generic failure
@@ -16830,7 +16828,6 @@ impl MuxelApp {
                     restoring,
                     runtime,
                     binding_rev,
-                    memory_hits,
                 }
             })
             .collect();
@@ -16848,7 +16845,7 @@ impl MuxelApp {
         // How long a reattached pane must stay alive before it counts as reconnected
         // (rather than a respawn that's about to fail again on a still-down host).
         const RECONNECT_SETTLE_SECS: u64 = 4;
-        let mut dirty = false;
+        let mut dirty = self.report_pane_notices(cx);
         let mut status_notify_generation = None;
         let mut status_transition_count = 0;
         let mut activity_changed = false;
@@ -16874,13 +16871,8 @@ impl MuxelApp {
             restoring,
             runtime,
             binding_rev,
-            memory_hits,
         } in snapshot
         {
-            for hit in &memory_hits {
-                self.report_memory_limit_hit(hit, &title, &project);
-                dirty = true;
-            }
             // A completion that happens in the pane the user is actively watching
             // is already attended. Record that at the same transition timestamp so
             // it cannot reappear as unseen after restart.
@@ -17913,6 +17905,41 @@ impl MuxelApp {
             reported = true;
         }
         reported
+    }
+
+    /// Report, once each, the memory-limit hits and startup tasks given up in
+    /// docked and popped-out panes. Returns whether there were any.
+    fn report_pane_notices(&mut self, cx: &App) -> bool {
+        let notices: Vec<_> = self
+            .live_sessions(cx)
+            .filter(|(iid, _)| !self.is_closing(*iid))
+            .map(|(iid, session)| {
+                let memory_hits = session.take_memory_limit_hits();
+                (iid, memory_hits, session.take_task_not_started())
+            })
+            .filter(|(_, memory_hits, given_up)| *given_up || !memory_hits.is_empty())
+            .collect();
+        for (iid, memory_hits, given_up) in &notices {
+            let inst = self.workspace.instance(*iid);
+            let title = inst
+                .map(|i| i.display_name().to_string())
+                .unwrap_or_default();
+            let project = inst
+                .and_then(|i| self.workspace.project(i.project_id))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            for hit in memory_hits {
+                self.report_memory_limit_hit(hit, &title, &project);
+            }
+            if *given_up {
+                self.add_event(
+                    NotifKind::Error,
+                    tf("{title}: its task wasn't started", &[("title", &title)]),
+                    t("The agent asked whether to trust the folder. Answer it, then run the task again."),
+                );
+            }
+        }
+        !notices.is_empty()
     }
 
     /// Tell the user a process in pane `title` reached the pane's memory limit:

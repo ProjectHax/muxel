@@ -3092,6 +3092,11 @@ trait QuietStartupTarget {
     fn write_input(&self, data: &[u8]);
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
+    fn output_unparsed(&self) -> bool;
+    /// Whether `provider` is asking to trust the folder.
+    fn asks_trust(&self, provider: TitleProvider) -> bool;
+    /// Have the app say that the task was given up.
+    fn task_not_started(&self);
 }
 
 impl QuietStartupTarget for TerminalSession {
@@ -3113,14 +3118,53 @@ impl QuietStartupTarget for TerminalSession {
     fn mark_turn_submitted(&self) {
         TerminalSession::mark_prompt_submitted(self)
     }
+    fn output_unparsed(&self) -> bool {
+        TerminalSession::output_unparsed(self)
+    }
+    fn asks_trust(&self, provider: TitleProvider) -> bool {
+        folder_trust_card(provider, &self.startup_screen())
+    }
+    fn task_not_started(&self) {
+        self.task_not_started
+            .store(true, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 struct QuietStartup {
+    provider: TitleProvider,
     input: Option<String>,
     auto_mode_presses: u8,
     startup_delay_ms: u32,
     submit: bool,
     pending: Option<crate::startup::PendingInput>,
+}
+
+/// Whether startup automation may send its next key. Not while the agent asks to
+/// trust the folder: the provider saves a yes, so that is for a person, and the
+/// task is given up.
+async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output = ()>>(
+    target: &T,
+    provider: TitleProvider,
+    timer: &mut impl FnMut(u64) -> F,
+    can_write: &impl Fn() -> bool,
+) -> bool {
+    if matches!(provider, TitleProvider::Muse | TitleProvider::Other) {
+        return can_write(); // No question muxel knows.
+    }
+    // Give output that has arrived a moment to reach the screen.
+    let mut waited = 0;
+    while target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
+        timer(STARTUP_POLL_MS).await;
+        waited += STARTUP_POLL_MS;
+    }
+    if !can_write() {
+        return false;
+    }
+    let asked = target.asks_trust(provider);
+    if asked {
+        target.task_not_started();
+    }
+    !asked
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
@@ -3180,14 +3224,17 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     event("automation-settled", 0);
     for _ in 0..plan.auto_mode_presses {
-        target.write_input(SHIFT_TAB);
-        timer(STARTUP_KEY_GAP_MS).await;
-        if !can_write() {
+        if !may_type(target, plan.provider, &mut timer, &can_write).await {
             return;
         }
+        target.write_input(SHIFT_TAB);
+        timer(STARTUP_KEY_GAP_MS).await;
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
+        if !may_type(target, plan.provider, &mut timer, &can_write).await {
+            return;
+        }
         target.write_input(b"\r");
         if plan.input.is_some() {
             timer(STARTUP_KEY_GAP_MS).await;
@@ -3198,7 +3245,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !can_write() {
+        if !may_type(target, plan.provider, &mut timer, &can_write).await {
             return;
         }
         if let Err(error) = target.paste(&input) {
@@ -3210,7 +3257,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !can_write() {
+            if !may_type(target, plan.provider, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -3981,6 +4028,7 @@ impl TerminalView {
             let input_epoch = session.input_epoch();
             let automation_program = startup_program.clone();
             let plan = QuietStartup {
+                provider: title_provider,
                 input: startup_input,
                 auto_mode_presses,
                 startup_delay_ms,
@@ -5563,13 +5611,17 @@ mod startup_readiness_tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeUi {
         clock: std::rc::Rc<std::cell::Cell<u64>>,
         epoch_session: Option<std::sync::Arc<crate::session::TerminalSession>>,
         output_at: Option<u64>,
         never_quiet: bool,
+        /// When the trust question draws, to stay up.
+        trust_asked_at: Option<u64>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
+        given_up: std::cell::Cell<u32>,
     }
 
     impl QuietStartupTarget for FakeUi {
@@ -5601,6 +5653,15 @@ mod startup_readiness_tests {
         fn mark_turn_submitted(&self) {
             self.submitted.set(true);
         }
+        fn output_unparsed(&self) -> bool {
+            false
+        }
+        fn asks_trust(&self, _: TitleProvider) -> bool {
+            self.trust_asked_at.is_some_and(|at| self.clock.get() >= at)
+        }
+        fn task_not_started(&self) {
+            self.given_up.set(self.given_up.get() + 1);
+        }
     }
 
     /// Run a future whose timers are all already elapsed (the fake clock).
@@ -5620,11 +5681,9 @@ mod startup_readiness_tests {
         let clock = std::rc::Rc::new(std::cell::Cell::new(0));
         let ui = FakeUi {
             clock: clock.clone(),
-            epoch_session: None,
             output_at,
             never_quiet,
-            writes: Default::default(),
-            submitted: Default::default(),
+            ..Default::default()
         };
         let mut events = Vec::new();
         run_now(quiet_startup(
@@ -5635,6 +5694,7 @@ mod startup_readiness_tests {
                 std::future::ready(())
             },
             QuietStartup {
+                provider: TitleProvider::Codex,
                 input: Some("review the diff".into()),
                 auto_mode_presses: presses,
                 startup_delay_ms: delay,
@@ -5643,6 +5703,7 @@ mod startup_readiness_tests {
             },
             |phase, _| events.push(phase),
         ));
+        assert_eq!(ui.given_up.get(), 0);
         (ui.writes.into_inner(), ui.submitted.get(), events)
     }
 
@@ -5661,11 +5722,10 @@ mod startup_readiness_tests {
             clock: clock.clone(),
             epoch_session: Some(session.clone()),
             output_at: Some(0),
-            never_quiet: false,
-            writes: Default::default(),
-            submitted: Default::default(),
+            ..Default::default()
         };
         let plan = || QuietStartup {
+            provider: TitleProvider::Codex,
             input: Some("review the diff".into()),
             auto_mode_presses: 0,
             startup_delay_ms: 0,
@@ -5809,9 +5869,7 @@ mod startup_readiness_tests {
                 clock: clock.clone(),
                 epoch_session: Some(session.clone()),
                 output_at: Some(0),
-                never_quiet: false,
-                writes: Default::default(),
-                submitted: Default::default(),
+                ..Default::default()
             };
             let input_epoch = session.input_epoch();
             run_now(quiet_startup(
@@ -5826,6 +5884,7 @@ mod startup_readiness_tests {
                     std::future::ready(())
                 },
                 QuietStartup {
+                    provider: TitleProvider::Codex,
                     input: Some("review the diff".into()),
                     auto_mode_presses: 0,
                     startup_delay_ms: 1,
@@ -5864,6 +5923,15 @@ mod startup_readiness_tests {
             fn mark_turn_submitted(&self) {
                 panic!("a refused paste must not submit a turn");
             }
+            fn output_unparsed(&self) -> bool {
+                false
+            }
+            fn asks_trust(&self, _: TitleProvider) -> bool {
+                false
+            }
+            fn task_not_started(&self) {
+                panic!("nobody asked to trust the folder");
+            }
         }
         let mut phases = Vec::new();
         run_now(quiet_startup(
@@ -5871,6 +5939,7 @@ mod startup_readiness_tests {
             0,
             |_| std::future::ready(()),
             QuietStartup {
+                provider: TitleProvider::Codex,
                 input: Some("task".into()),
                 auto_mode_presses: 0,
                 startup_delay_ms: 0,
@@ -5881,6 +5950,51 @@ mod startup_readiness_tests {
         ));
         assert!(phases.contains(&"automation-paste-refused"));
         assert!(!phases.contains(&"automation-submitted"));
+    }
+
+    #[test]
+    fn a_startup_task_is_given_up_at_a_trust_question() {
+        const TASK: &str = "review the diff";
+        // When the question draws, and what went in before it.
+        for (asked_at, expected) in [
+            (0, vec![]),
+            (2_050, vec!["\x1b[Z"]),
+            (2_200, vec!["\x1b[Z", "\r"]),
+            (2_650, vec!["\x1b[Z", "\r", TASK]),
+        ] {
+            let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+            let ui = FakeUi {
+                clock: clock.clone(),
+                output_at: Some(0),
+                trust_asked_at: Some(asked_at),
+                ..Default::default()
+            };
+            run_now(quiet_startup(
+                &ui,
+                0,
+                |ms| {
+                    clock.set(clock.get() + ms);
+                    std::future::ready(())
+                },
+                QuietStartup {
+                    provider: TitleProvider::Codex,
+                    input: Some(TASK.into()),
+                    auto_mode_presses: 1,
+                    startup_delay_ms: 0,
+                    submit: true,
+                    pending: None,
+                },
+                |_, _| {},
+            ));
+            let writes = ui.writes.borrow();
+            let written: Vec<_> = writes
+                .iter()
+                .map(|(_, bytes)| std::str::from_utf8(bytes).unwrap())
+                .collect();
+            assert_eq!(written, expected, "asked at {asked_at}");
+            assert!(!ui.submitted.get());
+            assert_eq!(ui.given_up.get(), 1);
+        }
     }
 
     #[test]
