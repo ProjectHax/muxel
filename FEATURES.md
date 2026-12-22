@@ -1463,8 +1463,9 @@ feature is added or changed, update the matching entry here in the same change**
   and `new-status` polls. After the server closes, polling callers receive
   `host_unavailable` after connection retries. Connection, host-availability
   and `busy` failures retry up to three times against the same UUID; the CLI never reissues creation.
-  Exhausted retries and uncoded status errors name the UUID to query with
-  `new-status` and advise against repeating `new` while the original may still wait.
+  Exhausted retries, uncoded status errors and a status check muxel doesn't support
+  name the UUID to query with `new-status` and advise against repeating `new`
+  while the original may still wait.
   Finished replies remain available for ten minutes (latest 256); at most 64
   approvals wait, and approvals do not survive a host restart. Creation requests
   use protocol v2, or v3 when selecting model/effort, so older hosts refuse
@@ -1619,6 +1620,24 @@ feature is added or changed, update the matching entry here in the same change**
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
   automatic retry. Text is never pasted again, and an unconfirmed receipt does
   not authorize resending it.
+- **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
+  commands and options that need a request version above 1, each with that
+  version: `new`, `new.model`, `new.effort`, `new_status` and
+  `send.launch_id`. Those at version 1 aren't listed, so a script should use an
+  option it knows to need a later version only when it is. The list says nothing
+  of what the settings allow or whether an agent is ready. It needs outside
+  control on, but no workspace open, and muxel looks at no pane to answer. A
+  muxel from before this command fails it, and the CLI asks nothing else instead.
+- **Requests muxel can't honor in full are refused** — a program may write the
+  JSON itself rather than run `muxel ctl`. A command muxel doesn't know, a field
+  it doesn't know in or beside one it does (`new`'s options included), or a
+  `version` other than the one the command and its fields need is refused as
+  `unsupported_request`, with `reason` `unknown_command`, `unknown_field` or
+  `version`, before the app sees the request. A guard from a newer muxel, or one
+  written in the wrong place, is therefore never dropped while its prompt is
+  typed. The refusal names no version to retry at: sending the request without
+  the guard would do something else.
+  Replies may gain fields and codes, so read past the ones you don't know.
 - **Delivery outcomes and next commands** — `send` and `new --prompt` report
   `submitted`, `pending_in_composer`, `not_delivered`, or `unconfirmed`, with a
   `next` command when more action is needed. Existing receipt fields remain.

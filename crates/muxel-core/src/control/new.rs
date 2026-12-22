@@ -17,6 +17,8 @@ pub enum NewPlacement {
     Down,
 }
 
+/// Give a new field `skip_serializing_if`: a host refuses a field it doesn't
+/// know even when it is null.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewOptions {

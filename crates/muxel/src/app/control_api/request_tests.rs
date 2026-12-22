@@ -1,0 +1,126 @@
+//! Requests written as JSON, sent through the control socket to the real app.
+
+use super::super::MuxelApp;
+use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::pending_input_tests::add_shell;
+use super::{ControlTurn, SUBMIT_DELAY_MS};
+use gpui::{TestAppContext, WindowHandle};
+use serde_json::{Value, json};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Send one request and let the app answer it.
+fn ask(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    version: u32,
+    command: Value,
+) -> Value {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let line = json!({ "version": version, "token": "test", "command": command });
+    writeln!(client, "{line}").unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let worker = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        crate::control::serve(stream, "test", &tx, || {});
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "muxel did not answer {line}");
+        if let Ok(incoming) = rx.try_recv() {
+            window
+                .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(SUBMIT_DELAY_MS));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    let mut reply = String::new();
+    BufReader::new(client).read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+/// A guard this muxel doesn't know, beside one it does, at the version the known
+/// one needs: nothing but the field's name says the send isn't safe.
+#[test]
+fn a_send_with_a_guard_muxel_does_not_know_types_nothing() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let status = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+        let launch = status["result"]["launch_id"].clone();
+        assert!(launch.is_string(), "{status}");
+        let send = |launch: Value| json!({"cmd":"send","agent":pane,"text":"rem typed","force":true,"launch_id":launch});
+        let before = session.input_rev();
+        for version in [2, 3] {
+            let mut guarded = send(launch.clone());
+            guarded["only_if_idle"] = json!(true);
+            let refused = ask(cx, window, version, guarded);
+            assert_eq!(session.input_rev(), before, "typed unguarded: {refused}");
+            assert_eq!(refused["code"], "unsupported_request", "{refused}");
+            assert_eq!(refused["reason"], "unknown_field", "{refused}");
+        }
+        // The guard muxel does know still decides by itself.
+        let replaced = ask(cx, window, 2, send(json!(Uuid::new_v4())));
+        assert_eq!(replaced["code"], "launch_mismatch", "{replaced}");
+        assert_eq!(session.input_rev(), before, "typed into a replaced launch");
+        let sent = ask(cx, window, 2, send(launch));
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert_ne!(session.input_rev(), before);
+    });
+}
+
+#[test]
+fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
+    let supported = json!({"ok":true,"result":{"operations":[
+        {"name":"new","version":2},
+        {"name":"new.model","version":3},
+        {"name":"new.effort","version":3},
+        {"name":"new_status","version":2},
+        {"name":"send.launch_id","version":2},
+    ]}});
+    let capabilities = || json!({"cmd":"capabilities"});
+    with_app_drawing(false, |cx, window| {
+        window
+            .update(cx, |app, _, _| {
+                app.settings.control_enabled = true;
+                app.current_workspace = None;
+            })
+            .unwrap();
+        assert_eq!(ask(cx, window, 1, capabilities()), supported);
+        let status = ask(cx, window, 1, json!({"cmd":"status"}));
+        assert_eq!(status["ok"], false, "a workspace was open: {status}");
+
+        // Every request that goes on to the workspace first compares its panes
+        // with the turns muxel is following, and forgets the turn of a closed one.
+        add_shell(cx, window);
+        let closed = Uuid::new_v4();
+        let followed = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |app, _| app.control_turns.contains_key(&closed))
+                .unwrap()
+        };
+        window
+            .update(cx, |app, _, _| {
+                app.control_turns
+                    .insert(closed, ControlTurn::startup("task".into()));
+            })
+            .unwrap();
+        assert_eq!(ask(cx, window, 1, capabilities()), supported);
+        assert!(followed(cx), "capabilities went through the panes");
+        ask(cx, window, 1, json!({"cmd":"projects"}));
+        assert!(!followed(cx), "projects left the turn, so it shows nothing");
+
+        window
+            .update(cx, |app, _, _| app.settings.control_enabled = false)
+            .unwrap();
+        let off = ask(cx, window, 1, capabilities());
+        assert_eq!(off["code"], "control_disabled", "{off}");
+        assert!(off.get("result").is_none(), "{off}");
+    });
+}
