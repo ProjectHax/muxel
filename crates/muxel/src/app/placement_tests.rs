@@ -8,8 +8,8 @@ mod editor_owner_window_tests;
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing};
 use super::{
-    AgentPreset, Instance, MuxelApp, OpenFocus, PaneNode, PaneView, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
+    ResourceOrigin, SecondaryWindow, WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
@@ -1829,5 +1829,183 @@ fn next_tab_and_next_pane_stay_in_a_project_window() {
             assert_eq!(front_tab(app, other, tab_one), tab_two);
         })
         .unwrap();
+    });
+}
+
+/// An agent in `pid`, right of `beside` or alone, that finished with nobody
+/// looking. Returns its pane and that pane's focus.
+fn waiting_agent(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    pid: Uuid,
+    beside: Option<Uuid>,
+) -> (Uuid, FocusHandle) {
+    main.update(cx, |app, window, cx| {
+        let (iid, view) = live_terminal(app, pid, window, cx);
+        app.workspace
+            .instance_mut(iid)
+            .unwrap()
+            .activity
+            .completed_at = Some(1);
+        let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+        match beside {
+            Some(beside) => assert!(split(layout, beside, SplitDirection::Horizontal, iid)),
+            None => *layout = Some(PaneNode::leaf(iid)),
+        }
+        (iid, view.read(cx).focus_handle(cx))
+    })
+    .unwrap()
+}
+
+/// Run `pick` in `window`, as a shortcut pressed there does.
+fn pick_in(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    window: impl Into<AnyWindowHandle>,
+    pick: impl FnOnce(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>),
+) {
+    let app = main.entity(cx).unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |app, cx| pick(app, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[test]
+fn a_waiting_agent_in_a_project_off_screen_is_shown() {
+    with_app(|cx, main| {
+        project(cx, main, "on screen");
+        let hidden = project(cx, main, "off screen");
+        let (agent, focus) = waiting_agent(cx, main, hidden, None);
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        main.read_with(cx, |app, _| {
+            assert_eq!(app.workspace.active_project, Some(hidden));
+            assert_eq!(app.active_instance, Some(agent));
+        })
+        .unwrap();
+        assert_eq!(focused(cx, main), Some(focus));
+    });
+}
+
+/// Pick an agent in one window that another one shows. What is typed next has to
+/// reach that agent, and not the pane last used beside it.
+fn takes_focus_in_its_own_window(
+    picked_in_main: bool,
+    pick: impl FnOnce(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>),
+) {
+    with_app(|cx, main| {
+        let first = project(cx, main, "main window");
+        let second = project(cx, main, "second window");
+        let secondary = secondary_window(cx, main, second);
+        let (pid, here, picked, shows): (_, _, AnyWindowHandle, AnyWindowHandle) = if picked_in_main
+        {
+            (second, first, main.into(), secondary.into())
+        } else {
+            (first, second, secondary.into(), main.into())
+        };
+        let (agent, focus) = waiting_agent(cx, main, pid, None);
+        // The window the pick is made in is on a pane of its own.
+        let own = main
+            .update(cx, |app, window, cx| {
+                let (iid, view) = live_terminal(app, here, window, cx);
+                app.workspace.project_mut(here).unwrap().layout = Some(PaneNode::leaf(iid));
+                view.read(cx).focus_handle(cx)
+            })
+            .unwrap();
+        cx.update_window(picked, |_, window, cx| window.focus(&own, cx))
+            .unwrap();
+        pick_in(cx, main, picked, |app, window, cx| {
+            pick(app, agent, window, cx)
+        });
+        assert_eq!(focused(cx, shows), Some(focus), "the agent has no focus");
+        assert_eq!(
+            focused(cx, picked),
+            Some(own),
+            "the other window lost its own"
+        );
+        let raised = cx.update_window(shows, |_, window, _| window.is_window_active());
+        assert!(raised.unwrap(), "its window stayed behind");
+    });
+}
+
+#[test]
+fn a_waiting_agent_in_a_second_window_takes_focus_there() {
+    takes_focus_in_its_own_window(true, |app, _, window, cx| app.focus_attention(window, cx));
+}
+
+#[test]
+fn a_waiting_agent_in_the_main_window_takes_focus_there() {
+    takes_focus_in_its_own_window(false, |app, _, window, cx| app.focus_attention(window, cx));
+}
+
+#[test]
+fn an_agent_whose_notification_is_clicked_takes_focus_in_its_second_window() {
+    takes_focus_in_its_own_window(true, |app, agent, window, cx| {
+        *super::PENDING_NOTIFICATION_FOCUS.lock().unwrap() = Some(agent);
+        app.handle_notification_click(window, cx);
+    });
+}
+
+/// A popped-out agent is in no project's layout, only in its own window.
+#[test]
+fn a_popped_out_agent_whose_notification_is_clicked_takes_focus_in_its_window() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (agent, focus) = waiting_agent(cx, main, pid, None);
+        let popout: AnyWindowHandle = main
+            .update(cx, |app, window, cx| {
+                app.pop_out_instance(agent, window, cx);
+                app.add_notification(agent, NotifKind::Done, "agent", "repo");
+                app.popouts[&agent].window.into()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(popout, |_, window, _| window.blur())
+            .unwrap();
+        main.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        pick_in(cx, main, main, |app, window, cx| {
+            *super::PENDING_NOTIFICATION_FOCUS.lock().unwrap() = Some(agent);
+            app.handle_notification_click(window, cx);
+        });
+        assert_eq!(focused(cx, popout), Some(focus));
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+        main.read_with(cx, |app, _| {
+            let mut left = app.notifications.iter().filter_map(|n| n.instance);
+            assert_eq!(left.next(), None, "its notice is still there");
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn a_waiting_agent_behind_the_dashboard_is_shown() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        waiting_agent(cx, main, pid, None);
+        main.update(cx, |app, _, _| app.main_view = MainView::Dashboard)
+            .unwrap();
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        main.read_with(cx, |app, _| assert_eq!(app.main_view, MainView::Panes))
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_waiting_agent_behind_a_maximized_pane_is_maximized_instead() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let covering = main
+            .update(cx, |app, _, _| {
+                let covering = pane(app, pid, None);
+                app.maximized = Some(covering);
+                covering
+            })
+            .unwrap();
+        let (agent, _) = waiting_agent(cx, main, pid, Some(covering));
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        main.read_with(cx, |app, _| assert_eq!(app.maximized, Some(agent)))
+            .unwrap();
     });
 }

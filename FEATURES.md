@@ -90,9 +90,9 @@ feature is added or changed, update the matching entry here in the same change**
   group comes along: every tab stays in the tab bar and switching tabs keeps the
   pane maximized, as does closing or popping out the tab being shown while others
   remain. While a pane is maximized, selecting another agent (sidebar,
-  notification, tray) moves the maximize to it, so that agent comes up full-size
-  instead of hiding behind. A file, diff or page that opens in another pane ends
-  the maximize, so it shows beside the pane that opened it.
+  notification, tray, `Ctrl+Shift+A`) moves the maximize to it, so that agent
+  comes up full-size instead of hiding behind. A file, diff or page that opens in
+  another pane ends the maximize, so it shows beside the pane that opened it.
 - **Pane cards** — rounded "card" panes with an accent ring + glow on the active
   pane, hover highlight, and a configurable border style.
 
@@ -1343,8 +1343,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Desktop notifications** — fired when an agent finishes a turn or needs attention
   (a blocked prompt / the terminal bell), but only while muxel's window isn't
   focused — no toast pops over the app you're already looking at (the in-app feed
-  still records it). Clicking the notification raises muxel and jumps to the pane
-  that fired it.
+  still records it). Clicking the notification raises the window showing the pane
+  that fired it, and focuses that pane, even behind a full view such as the
+  Dashboard.
 - **Sound alerts** (Settings → Notifications) — a chime when an agent finishes, and a
   different one when it's blocked waiting on you, in a pane you aren't looking at
   (even while muxel is focused, so another pane's agent can call you over). Set
@@ -2648,7 +2649,8 @@ feature is added or changed, update the matching entry here in the same change**
   filter narrows the list by action or key. Also: a cheat-sheet overlay
   (`Ctrl+Shift+/`), `Ctrl+Shift+G` to toggle the "new agents get a git worktree"
   switch, `Ctrl+Shift+A` to focus the next agent needing attention (blocked, then
-  done), and `Cmd+Q` (`Ctrl+Q` elsewhere) to quit from any focus.
+  done) in whichever project it's in, even behind a full view such as the
+  Dashboard, and `Cmd+Q` (`Ctrl+Q` elsewhere) to quit from any focus.
 - **Behavior** — immediate-save appearance, confirm destructive actions, quit
   confirmation, "Ask before closing a busy terminal" (on by default; see
   Recoverable terminal close), and auto-close a pane when its process exits

@@ -18431,7 +18431,7 @@ impl MuxelApp {
                     .update(cx, |_, window, _| window.activate_window());
             } else if self.workspace.instance(iid).is_some() {
                 // Switches project if needed, activates the tab, focuses, clears bell.
-                self.select_instance(iid, window, cx);
+                self.show_agent(iid, window, cx);
             }
         }
         cx.notify();
@@ -27944,8 +27944,9 @@ impl MuxelApp {
         }
     }
 
-    /// Focus the next agent that needs attention — blocked panes first (they're
-    /// waiting on the user), then done. Cycles past the currently active one.
+    /// Show the next agent that needs attention, in whichever project — blocked
+    /// panes first (they're waiting on the user), then done. Cycles past the
+    /// currently active one.
     fn focus_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // All instances across projects, in a stable order.
         let order: Vec<Uuid> = self
@@ -27982,7 +27983,7 @@ impl MuxelApp {
             .min_by_key(|(r, _)| *r)
             .map(|(_, i)| i);
         if let Some(iid) = target {
-            self.focus_instance(iid, window, cx);
+            self.show_agent(iid, window, cx);
         }
     }
 
@@ -28186,17 +28187,8 @@ impl MuxelApp {
     /// Focus an instance, switching to its project first if needed. A maximize on
     /// screen moves to it (see [`maximize_after_select`]).
     fn select_instance(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let target_pid = self.workspace.instance(iid).map(|i| i.project_id);
-        let target_in_layout = target_pid
-            .and_then(|pid| self.workspace.project(pid))
-            .is_some_and(|p| p.instances().contains(&iid));
-        self.maximized = maximize_after_select(
-            self.maximized,
-            self.maximize_on_screen(),
-            iid,
-            target_in_layout,
-        );
-        if let Some(pid) = target_pid
+        self.move_maximize_to(iid);
+        if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
             && self.workspace.active_project != Some(pid)
         {
             // The target pane is attended below. Do not consume the first pane's
@@ -28205,6 +28197,29 @@ impl MuxelApp {
         }
         self.focus_instance(iid, window, cx);
         self.reveal_in_strip(iid, cx);
+    }
+
+    /// Move a maximize on screen to `iid`, about to be selected (see
+    /// [`maximize_after_select`]).
+    fn move_maximize_to(&mut self, iid: Uuid) {
+        let in_layout = self
+            .workspace
+            .instance(iid)
+            .and_then(|i| self.workspace.project(i.project_id))
+            .is_some_and(|p| p.instances().contains(&iid));
+        self.maximized =
+            maximize_after_select(self.maximized, self.maximize_on_screen(), iid, in_layout);
+    }
+
+    /// Show an agent picked by the shortcut, a notification or the tray, and focus
+    /// it in the window that shows its project. Focused in another window, it would
+    /// be in view while the next keys went to the pane last used beside it.
+    fn show_agent(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_maximize_to(iid);
+        // Raising a popped-out agent's window doesn't clear them.
+        self.clear_notifications_for(iid);
+        self.focus_resource(iid, OpenFocus::Focus, window, cx);
+        cx.notify();
     }
 
     /// If a desktop notification was clicked since the last tick, raise muxel and
@@ -28218,7 +28233,7 @@ impl MuxelApp {
             // Switch first so Windows reveals the requested pane when it raises
             // the existing window. Linux relies on the desktop-entry hint in
             // `notify`: raising ourselves there trips Wayland focus protection.
-            self.select_instance(iid, window, cx);
+            self.show_agent(iid, window, cx);
             #[cfg(target_os = "windows")]
             window.activate_window();
         }
@@ -28367,7 +28382,7 @@ impl MuxelApp {
             muxel_tray::TrayAction::Focus(iid) => {
                 window.activate_window();
                 if self.workspace.instance(iid).is_some() {
-                    self.select_instance(iid, window, cx);
+                    self.show_agent(iid, window, cx);
                 }
             }
             muxel_tray::TrayAction::Quit => {
