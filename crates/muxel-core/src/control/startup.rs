@@ -4,7 +4,8 @@
 //! grace period. Enter admission is not provider acceptance.
 
 use super::{
-    AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, awaiting_reply,
+    AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
+    awaiting_reply,
 };
 use crate::AgentActivity;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,7 +40,7 @@ impl StartupFailure {
                 "Startup task submission was not confirmed by the provider after at most one Enter retry. Inspect the pane before sending another task."
             }
             Self::ArgumentUnconfirmed => {
-                "Antigravity's startup turn was not confirmed. Inspect the pane before sending another task."
+                "The agent was launched with the startup task, but its turn was not confirmed. Inspect the pane before sending another task."
             }
             Self::WriteFailed => "Startup task could not be written to its terminal.",
             Self::UnsupportedProvider => {
@@ -65,9 +66,24 @@ struct Tracked {
     /// The writer admitted the task's Enter. Kept when the task fails, which
     /// `state` alone forgets.
     entered: bool,
+    /// The task opens with a slash command, so it is typed where any other
+    /// task would be a launch argument.
+    slash_command: bool,
+    /// The task has the words of a startup menu in it, so a menu on the screen
+    /// may only be the task.
+    quotes_a_menu: bool,
     guard: Option<(uuid::Uuid, u64)>,
     blocker: Option<StartupBlocker>,
     write_error: Option<String>,
+}
+
+impl Tracked {
+    fn stopped_at(&self) -> Option<StartupBlockerKind> {
+        if self.argument_dispatched && self.quotes_a_menu {
+            return None;
+        }
+        self.blocker.as_ref().map(|blocker| blocker.kind)
+    }
 }
 
 /// The controller's observation of a single startup task. Never persisted or
@@ -84,6 +100,8 @@ impl Default for StartupTurn {
             argument_dispatching: false,
             argument_dispatched: false,
             entered: false,
+            slash_command: false,
+            quotes_a_menu: false,
             guard: None,
             blocker: None,
             write_error: None,
@@ -154,6 +172,22 @@ impl StartupTurn {
         }
     }
 
+    /// The menu the agent stopped at before taking the task. An agent launched
+    /// with a task that quotes a menu may be showing only the task, so nothing
+    /// that ends its work may rest on what it shows.
+    pub fn stopped_at(&self) -> Option<StartupBlockerKind> {
+        self.lock().stopped_at()
+    }
+
+    /// Whether an agent launched with the task is stopped at a menu and still
+    /// has the task, to run as soon as somebody answers.
+    pub fn held_at_a_menu(&self) -> bool {
+        let tracked = self.lock();
+        tracked.argument_dispatched
+            && tracked.stopped_at().is_some()
+            && !matches!(tracked.state, StartupTurnState::Submitted(_))
+    }
+
     pub fn failure(&self) -> Option<StartupFailure> {
         match self.state() {
             StartupTurnState::Failed(reason) => Some(reason),
@@ -168,6 +202,14 @@ impl StartupTurn {
             (StartupTurnState::Failed(StartupFailure::NotReady), _) if tracked.may_have_pasted => Some(
                 "Startup task input may be in the composer, but submission was not confirmed. Inspect the pane before any more input.".into()
             ),
+            (StartupTurnState::Failed(reason @ StartupFailure::NotReady), _)
+                if tracked.slash_command && tracked.blocker.is_none() =>
+            {
+                Some(format!(
+                    "{} It opens with a slash command, which has to be typed. To send it as an ordinary task, put a word before the slash.",
+                    reason.message()
+                ))
+            }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
             _ => None,
         }
@@ -185,10 +227,18 @@ impl StartupTurn {
 
     pub fn delivery(&self, agent: &str, exact_draft: bool) -> PromptDelivery {
         let tracked = self.lock();
+        let blocked_by = tracked.blocker.as_ref().map(|blocker| blocker.kind);
+        let screen_excerpt = tracked
+            .blocker
+            .as_ref()
+            .map(|blocker| blocker.excerpt.clone());
         let outcome = match tracked.state {
             StartupTurnState::Pending | StartupTurnState::AwaitingAcceptance(_) => {
                 return PromptDelivery {
                     enter_admitted: tracked.entered,
+                    launched_with_task: tracked.argument_dispatched,
+                    blocked_by,
+                    screen_excerpt,
                     ..PromptDelivery::pending(agent)
                 };
             }
@@ -210,13 +260,13 @@ impl StartupTurn {
                 PromptOutcome::NotDelivered
             }
         };
-        let mut delivery = PromptDelivery::new(agent, outcome);
-        delivery.enter_admitted = tracked.entered;
-        if let Some(blocker) = &tracked.blocker {
-            delivery.blocked_by = Some(blocker.kind);
-            delivery.screen_excerpt = Some(blocker.excerpt.clone());
+        PromptDelivery {
+            enter_admitted: tracked.entered,
+            launched_with_task: tracked.argument_dispatched,
+            blocked_by,
+            screen_excerpt,
+            ..PromptDelivery::new(agent, outcome)
         }
-        delivery
     }
 }
 
@@ -256,6 +306,19 @@ impl StartupTurnOwner {
 
     pub fn blocked(&self, blocker: StartupBlocker) {
         self.0.0.lock().blocker = Some(blocker);
+    }
+
+    /// The card an agent was holding its launch argument behind has gone.
+    pub fn unblocked(&self) {
+        self.0.0.lock().blocker = None;
+    }
+
+    pub fn opens_with_slash_command(&self) {
+        self.0.0.lock().slash_command = true;
+    }
+
+    pub fn quotes_a_menu(&self) {
+        self.0.0.lock().quotes_a_menu = true;
     }
 
     pub fn signal(&self) -> StartupTurn {
@@ -341,6 +404,16 @@ impl StartupTurnOwner {
         }
     }
 
+    /// [`Self::submitted`] for a task the agent can hold behind a card for as
+    /// long as nobody answers it. The turn dates from its own evidence at
+    /// `at`, not from the launch, so the reply grace has not already run out.
+    pub fn argument_accepted(&self, at: i64) {
+        let mut tracked = self.0.0.lock();
+        if tracked.state.is_pending() {
+            tracked.state = StartupTurnState::Submitted(at);
+        }
+    }
+
     pub fn fail(&self, reason: StartupFailure) {
         let mut tracked = self.0.0.lock();
         if tracked.state.is_pending() {
@@ -387,6 +460,54 @@ mod tests {
             unconfirmed.delivery("pane", false).outcome,
             Some(PromptOutcome::Unconfirmed)
         );
+    }
+
+    /// A card can stay up far longer than the reply grace. The turn it leads to
+    /// must still get that grace, or a `wait` in its first moment reads the
+    /// idle pane as a finished reply.
+    #[test]
+    fn a_task_held_behind_a_card_is_pending_and_its_turn_dates_from_its_start() {
+        use crate::control::{StartupBlocker, StartupBlockerKind};
+        let turn = StartupTurn::default();
+        let owner = turn.claim().unwrap();
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(10));
+        owner.blocked(StartupBlocker {
+            kind: StartupBlockerKind::FolderTrust,
+            excerpt: "Trust this folder?".into(),
+        });
+        let held = turn.delivery("pane", false);
+        assert!(held.prompt_pending);
+        assert_eq!(held.outcome, None);
+        assert_eq!(held.blocked_by, Some(StartupBlockerKind::FolderTrust));
+        assert_eq!(held.screen_excerpt.as_deref(), Some("Trust this folder?"));
+
+        owner.unblocked();
+        assert_eq!(turn.delivery("pane", false).blocked_by, None);
+        owner.argument_accepted(600_000);
+        let awaiting =
+            |now| turn.awaiting_reply(Some(AgentState::Idle), &AgentActivity::default(), now);
+        assert!(awaiting(600_001));
+    }
+
+    #[test]
+    fn a_refused_slash_command_says_how_to_send_it_as_a_task() {
+        let refused = |blocked: bool| {
+            let turn = StartupTurn::default();
+            let owner = turn.claim().unwrap();
+            owner.opens_with_slash_command();
+            if blocked {
+                owner.blocked(crate::control::StartupBlocker {
+                    kind: crate::control::StartupBlockerKind::Login,
+                    excerpt: "Sign in".into(),
+                });
+            }
+            owner.fail(StartupFailure::NotReady);
+            turn.startup_error().unwrap()
+        };
+        assert!(refused(false).contains("put a word before the slash"));
+        // Another first word would not get it past a card.
+        assert!(!refused(true).contains("slash"));
     }
 
     #[test]

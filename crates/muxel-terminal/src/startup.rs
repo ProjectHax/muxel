@@ -65,6 +65,101 @@ impl Drop for PendingInput {
     }
 }
 
+/// The words a startup menu is known by, in lower case.
+const TRUST_MENU: [&str; 4] = [
+    "trust this folder",
+    "trust this repository",
+    "trust the files in this folder",
+    "folder access",
+];
+const UPDATE_MENU: &str = "update available";
+const SIGN_IN_MENU: &str = "sign in with chatgpt";
+const LOGIN_MENU: &str = "select login method";
+
+/// Whether `task` has the words of a startup menu in it, so that drawing the
+/// task could look like the menu. Line breaks and markup between the words
+/// don't count: the agent may not draw them.
+pub(crate) fn quotes_a_menu(task: &str) -> bool {
+    let words = task
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    TRUST_MENU
+        .into_iter()
+        .chain([UPDATE_MENU, SIGN_IN_MENU, LOGIN_MENU])
+        .any(|menu| words.contains(menu))
+}
+
+/// What an agent launched with its task as an argument shows at one look.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ArgumentLook {
+    /// The agent has begun a turn, by its title or its own report.
+    pub(crate) turn: bool,
+    /// The title says the agent is still starting.
+    pub(crate) starting: bool,
+    /// The card it waits at, which only a person answers.
+    pub(crate) card: Option<muxel_core::control::StartupBlockerKind>,
+    /// Input this terminal has sent, less pointer motion.
+    pub(crate) input_rev: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgumentStep {
+    Wait,
+    /// The agent holds the task behind a card.
+    Held,
+    Started,
+    Unconfirmed,
+}
+
+/// Decides when a task passed as a launch argument has become a turn. muxel
+/// types nothing for it, so all it can do is watch.
+pub(crate) struct ArgumentReceipt {
+    patience: Duration,
+    waiting_since: Duration,
+    trust_card: bool,
+    /// The input revision at the first look after a folder-trust card.
+    trust_answered: Option<u64>,
+}
+
+impl ArgumentReceipt {
+    pub(crate) fn new(patience: Duration) -> Self {
+        Self {
+            patience,
+            waiting_since: Duration::ZERO,
+            trust_card: false,
+            trust_answered: None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, elapsed: Duration, look: ArgumentLook) -> ArgumentStep {
+        if look.starting {
+            self.waiting_since = elapsed;
+        }
+        if let Some(card) = look.card {
+            self.trust_card |= card == muxel_core::control::StartupBlockerKind::FolderTrust;
+            self.trust_answered = None;
+            self.waiting_since = elapsed;
+            return ArgumentStep::Held;
+        }
+        // Codex drops the task when its trust card is declined, and lists its
+        // other sessions instead. Opening one takes more input, and its turn
+        // is not this task's.
+        if self.trust_card && *self.trust_answered.get_or_insert(look.input_rev) != look.input_rev {
+            return ArgumentStep::Unconfirmed;
+        }
+        if look.turn {
+            ArgumentStep::Started
+        } else if elapsed.saturating_sub(self.waiting_since) >= self.patience {
+            ArgumentStep::Unconfirmed
+        } else {
+            ArgumentStep::Wait
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     Interrupted,
@@ -633,29 +728,26 @@ impl Screen {
             return None;
         }
         let lower = self.text.to_ascii_lowercase();
-        let (kind, marker) = if (lower.contains("trust this folder")
-            || lower.contains("trust this repository")
-            || lower.contains("trust the files in this folder")
-            || lower.contains("folder access"))
+        let (kind, marker) = if TRUST_MENU.iter().any(|name| lower.contains(name))
             && (lower.contains("no,")
                 || lower.contains("exit")
                 || lower.contains("quit")
                 || lower.contains("back to agent command center"))
         {
             (StartupBlockerKind::FolderTrust, "trust")
-        } else if lower.contains("update available")
+        } else if lower.contains(UPDATE_MENU)
             && lower.contains("update now")
             && lower.contains("skip")
         {
-            (StartupBlockerKind::CodexUpdate, "update available")
-        } else if (lower.contains("sign in with chatgpt")
+            (StartupBlockerKind::CodexUpdate, UPDATE_MENU)
+        } else if (lower.contains(SIGN_IN_MENU)
             && (lower.contains("api key") || lower.contains("device code")))
-            || (lower.contains("select login method")
+            || (lower.contains(LOGIN_MENU)
                 && (lower.contains("console") || lower.contains("claude account")))
         {
             (
                 StartupBlockerKind::Login,
-                if lower.contains("sign in with chatgpt") {
+                if lower.contains(SIGN_IN_MENU) {
                     "sign in"
                 } else {
                     "select login"
@@ -1402,6 +1494,40 @@ mod tests {
         assert_eq!(unsupported_retry.observe(ms(60_000), false, false), Failed);
         let mut accepted = Acceptance::default();
         assert_eq!(accepted.observe(ms(5000), true, true), Accepted);
+    }
+
+    #[test]
+    fn a_declined_trust_card_never_lets_another_session_confirm_the_task() {
+        use super::{ArgumentLook, ArgumentReceipt, ArgumentStep::*};
+        use muxel_core::control::StartupBlockerKind;
+        let ms = std::time::Duration::from_millis;
+        let card = ArgumentLook {
+            card: Some(StartupBlockerKind::FolderTrust),
+            input_rev: 4,
+            ..ArgumentLook::default()
+        };
+        let answered = ArgumentLook {
+            card: None,
+            input_rev: 5,
+            ..card
+        };
+        let turn = |input_rev| ArgumentLook {
+            turn: true,
+            input_rev,
+            ..answered
+        };
+        // Nobody has to hurry to the card, and the wait starts over after it.
+        let held = || {
+            let mut receipt = ArgumentReceipt::new(ms(1_000));
+            assert_eq!(receipt.observe(ms(0), card), Held);
+            assert_eq!(receipt.observe(ms(60_000), card), Held);
+            assert_eq!(receipt.observe(ms(60_100), answered), Wait);
+            receipt
+        };
+        assert_eq!(held().observe(ms(60_900), turn(5)), Started);
+        assert_eq!(held().observe(ms(61_000), answered), Unconfirmed);
+        // The key that opened the other session came after the card.
+        assert_eq!(held().observe(ms(60_900), turn(6)), Unconfirmed);
     }
 
     #[test]

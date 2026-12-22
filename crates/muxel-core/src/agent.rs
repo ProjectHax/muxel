@@ -1729,7 +1729,7 @@ pub fn resolved_git_bash_program() -> Option<PathBuf> {
     )
 }
 
-fn is_codex_program(program: &str) -> bool {
+pub fn is_codex_program(program: &str) -> bool {
     let leaf = program
         .trim()
         .rsplit(['/', '\\'])
@@ -1740,6 +1740,59 @@ fn is_codex_program(program: &str) -> bool {
         leaf.as_str(),
         "codex" | "codex.exe" | "codex.cmd" | "codex.bat"
     )
+}
+
+/// Whether a Codex launch with `args` can take a task as its last argument. A
+/// preset that names a subcommand, brings its own prompt or ends its options
+/// with `--` has used that place. So has a word after a flag not listed here,
+/// which may be the flag's value or a prompt. Such a flag on its own is taken to
+/// need no value: muxel's own options follow it, so one that did is broken
+/// however the task goes in.
+pub fn codex_prompt_argument_is_free(args: &[String]) -> bool {
+    const TAKES_VALUE: [&str; 21] = [
+        "-c",
+        "--config",
+        "--enable",
+        "--disable",
+        "--remote",
+        "--remote-auth-token-env",
+        "--env",
+        "-i",
+        "--image",
+        "-m",
+        "--model",
+        "--local-provider",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "--add-dir",
+        "-a",
+        "--ask-for-approval",
+    ];
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let free = if TAKES_VALUE.contains(&arg) {
+            args.next().is_some()
+        } else {
+            arg.starts_with('-') && !matches!(arg, "-" | "--")
+        };
+        if !free {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether Codex's composer would read `task` as a slash command. It takes the
+/// first word for one unless the word has another slash, as a path does.
+pub fn opens_with_slash_command(task: &str) -> bool {
+    task.split_whitespace()
+        .next()
+        .and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|name| !name.contains('/'))
 }
 
 /// One-run Codex title contract consumed by Muxel's lifecycle parser.
@@ -1852,6 +1905,52 @@ pub fn memory_header() -> &'static str {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    /// A task put after any of the refused ones would be a syntax error, a
+    /// second prompt or an argument to something else.
+    #[test]
+    fn a_codex_task_follows_only_options_known_to_leave_its_prompt_free() {
+        let free = |args: &[&str]| {
+            codex_prompt_argument_is_free(
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        for args in [
+            &[][..],
+            &["--model", "gpt-6", "-c", "model_reasoning_effort=high"],
+            &["--sandbox=read-only", "-mgpt-6", "--search"],
+            &["--image", "shot.png", "--full-auto"],
+        ] {
+            assert!(free(args), "{args:?}");
+        }
+        for args in [
+            &["review"][..],
+            &["--search", "a prompt of its own"],
+            &["--", "a prompt of its own"],
+            &["--search", "--"],
+            &["-"],
+            &["--model"],
+            &["--flag-from-a-later-codex", "value"],
+        ] {
+            assert!(!free(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_leading_word_with_one_slash_is_a_codex_command() {
+        for task in ["/review the diff", "/compact", "  /plan it\nthen stop"] {
+            assert!(opens_with_slash_command(task), "{task:?}");
+        }
+        for task in [
+            "/etc/hosts is wrong",
+            "run /review",
+            "@src/lib.rs",
+            "",
+            "//",
+        ] {
+            assert!(!opens_with_slash_command(task), "{task:?}");
+        }
+    }
 
     #[test]
     fn known_agents_are_the_builtin_agent_programs_by_basename() {

@@ -1152,8 +1152,8 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
 
 /// What one of `wait`'s status replies (`info`, the pane in `state`) settles,
 /// or `None` to keep waiting. A startup task that failed ends the wait, except
-/// one whose Enter went in without a receipt (`prompt_delivery.outcome`
-/// `unconfirmed` with `enter_admitted`) once this wait has seen the pane
+/// one that went in without a receipt (`prompt_delivery.outcome` `unconfirmed`
+/// with `enter_admitted` or `launched_with_task`) once this wait has seen the pane
 /// working or blocked beside the failure (`seen_turn`): that turn may be the
 /// task, so the wait follows it. A turn seen while the task was pending
 /// doesn't count, since it didn't confirm the task. The client can't date the
@@ -1166,10 +1166,15 @@ fn wait_poll(
     turn: bool,
     seen_turn: &mut bool,
 ) -> Option<WaitOutcome> {
+    let delivery = &info["prompt_delivery"];
+    // The agent holds its task behind a card that only a person answers.
+    if delivery["prompt_pending"] == true && delivery["blocked_by"].is_string() {
+        return Some(WaitOutcome::Blocked);
+    }
     if info["startup_error"].is_string() {
-        let delivery = &info["prompt_delivery"];
-        let entered = delivery["outcome"] == "unconfirmed" && delivery["enter_admitted"] == true;
-        *seen_turn |= entered && matches!(state, AgentState::Working | AgentState::Blocked);
+        let went_in = delivery["outcome"] == "unconfirmed"
+            && (delivery["enter_admitted"] == true || delivery["launched_with_task"] == true);
+        *seen_turn |= went_in && matches!(state, AgentState::Working | AgentState::Blocked);
         if !*seen_turn {
             return Some(WaitOutcome::SubmissionFailed);
         }
@@ -1228,6 +1233,32 @@ mod tests {
         failure_body(error, task_of(&control::parse_cli(&args).unwrap()))
     }
 
+    /// An agent launched with its task waits behind a folder-trust card for as
+    /// long as nobody answers it. `wait` has to say so instead of waiting too,
+    /// whatever state the pane is read as.
+    #[test]
+    fn wait_reports_a_task_held_behind_a_card() {
+        use control::{StartupBlocker, StartupBlockerKind, StartupTurn};
+        let turn = StartupTurn::default();
+        let owner = turn.claim().unwrap();
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(1));
+        let poll = || {
+            let info = serde_json::json!({
+                "awaiting_reply": true,
+                "startup_error": turn.startup_error(),
+                "prompt_delivery": turn.delivery("abcd", false),
+            });
+            wait_poll(&info, control::AgentState::Idle, true, &mut false)
+        };
+        assert_eq!(poll(), None);
+        owner.blocked(StartupBlocker {
+            kind: StartupBlockerKind::FolderTrust,
+            excerpt: "Trust this folder?".into(),
+        });
+        assert_eq!(poll(), Some(control::WaitOutcome::Blocked));
+    }
+
     /// A startup task whose Enter went in without a receipt may be the turn the
     /// pane then runs: once `wait --turn` sees the pane working or blocked
     /// beside the failure, it waits for that turn rather than calling the task
@@ -1246,16 +1277,18 @@ mod tests {
             Pending,
             /// Failed after its Enter went in.
             Entered,
+            /// Passed as a launch argument, and never confirmed.
+            Launched,
             /// Failed after its paste, before an Enter.
             Pasted,
             /// Failed before anything was typed.
             NotTyped,
         }
-        use Stage::{Entered, NotTyped, Pasted, Pending};
+        use Stage::{Entered, Launched, NotTyped, Pasted, Pending};
         let reply = |state: &str, task: Stage| {
             let turn = StartupTurn::default();
             let owner = turn.claim().expect("a new task is unclaimed");
-            if !matches!(task, NotTyped) {
+            if !matches!(task, NotTyped | Launched) {
                 owner.record_paste(true);
             }
             if matches!(task, Pending | Entered) {
@@ -1264,6 +1297,11 @@ mod tests {
             match task {
                 Pending => {}
                 Entered => owner.fail(StartupFailure::NotAccepted),
+                Launched => {
+                    assert!(owner.argument_admitted());
+                    owner.argument_finished(Some(1));
+                    owner.fail(StartupFailure::ArgumentUnconfirmed);
+                }
                 Pasted | NotTyped => owner.fail(StartupFailure::NotReady),
             }
             serde_json::json!({
@@ -1291,6 +1329,8 @@ mod tests {
                 Some(Finished),
             ),
             (&[("working", Entered), ("idle", Entered)], Some(Finished)),
+            (&[("working", Launched), ("idle", Launched)], Some(Finished)),
+            (&[("idle", Launched)], Some(SubmissionFailed)),
             (&[("blocked", Entered)], Some(Blocked)),
             (&[("working", Entered)], None),
             (&[("idle", Entered)], Some(SubmissionFailed)),

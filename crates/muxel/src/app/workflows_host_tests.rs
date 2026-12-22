@@ -7657,3 +7657,197 @@ mod team_tests {
         }
     }
 }
+
+/// Steps whose agent is a real process stopped at a trust menu.
+#[cfg(windows)]
+mod held_prompt_tests {
+    use super::*;
+    use crate::app::workflows_host::WorkflowResult;
+    use crate::workflow_engine::{Delivery, RunWorkspace, Ticket};
+    use muxel_core::workflow::Isolation;
+    use muxel_core::workflow::run::{DeliveryFailure, TurnEnd};
+    use muxel_core::{EnvVar, InjectionMode, TerminalLaunchReason};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// Run a workflow whose author does `prompt` with the preset `agent` makes
+    /// in the project's folder. Returns the workflow and the author's pane.
+    fn start(
+        cx: &mut TestAppContext,
+        main: WindowHandle<MuxelApp>,
+        prompt: &str,
+        agent: impl FnOnce(&Path) -> AgentPreset,
+    ) -> (Uuid, Uuid) {
+        main.update(cx, |app, window, cx| {
+            let mut workflow = set_up(app, CreationPolicy::Allow);
+            let project = app.workspace.project(workflow.project_id).unwrap();
+            let dir = project.root_path.clone();
+            let preset = agent(&dir);
+            workflow.isolation = Isolation::InPlace;
+            workflow.prompt = prompt.into();
+            workflow.author.preset_id = Some(preset.id);
+            app.presets = vec![preset];
+            app.workflows = vec![workflow.clone()];
+            app.run_workflow_now(workflow.id, window, cx);
+            let engine = app.workflow_engine.as_ref().unwrap();
+            let ticket = Ticket {
+                workflow: workflow.id,
+                run: engine.active(workflow.id).unwrap().run_id(),
+            };
+            app.workflow_inbox.push(WorkflowResult::Delivery {
+                ticket,
+                delivery: Delivery::Prepared(Ok(RunWorkspace {
+                    dir,
+                    base_sha: "1234567".into(),
+                    worktree: None,
+                })),
+            });
+            app.observe_workflows(window, cx);
+            (workflow.id, app.workspace.instances[0].id)
+        })
+        .unwrap()
+    }
+
+    /// Look at the run as the app's timer does until `done` says so.
+    fn watch(
+        cx: &mut TestAppContext,
+        main: WindowHandle<MuxelApp>,
+        pane: Uuid,
+        done: impl Fn(&mut MuxelApp, &mut Context<MuxelApp>) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            // The PTY is real and the app's timers are not: both have to move.
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+            let (done, seen) = main
+                .update(cx, |app, window, cx| {
+                    app.observe_workflows(window, cx);
+                    let done = done(app, cx);
+                    let screen = app
+                        .terminal_view(pane)
+                        .map(|view| view.read(cx).visible_text());
+                    (done, (screen, app.failed_launches.clone()))
+                })
+                .unwrap();
+            if done {
+                return;
+            }
+            assert!(Instant::now() < deadline, "it never happened: {seen:?}");
+        }
+    }
+
+    fn step_ended_at_the_menu(app: &MuxelApp, workflow: Uuid) -> bool {
+        let runs = app.workflow_engine.as_ref().unwrap().store();
+        runs.load_runs(workflow).last_run().is_some_and(|run| {
+            let trust = TurnEnd::NotDelivered(DeliveryFailure::FolderTrust);
+            assert_eq!(run.steps[0].end, Some(trust));
+            true
+        })
+    }
+
+    fn exited(app: &MuxelApp, pane: Uuid, cx: &gpui::App) -> bool {
+        let view = app.terminal_view(pane).expect("the step's pane stays");
+        view.read(cx).exited()
+    }
+
+    fn codex_at(program: &Path) -> AgentPreset {
+        let mut preset = AgentPreset::codex();
+        let program = program.to_string_lossy();
+        preset.program = Some(program.strip_prefix(r"\\?\").unwrap_or(&program).into());
+        preset
+    }
+
+    /// A shell under Codex's name takes the same launch, and its own prompt can
+    /// look like the menu.
+    fn codex_at_a_trust_menu(dir: &Path) -> AgentPreset {
+        let program = dir.join("codex.exe");
+        std::fs::copy(std::env::var_os("ComSpec").unwrap(), &program).unwrap();
+        let mut preset = codex_at(&program);
+        // The shell would run what follows the `/c` in the example path.
+        preset.injection = InjectionMode::None;
+        preset.env.push(EnvVar {
+            key: "PROMPT".into(),
+            value: "Trust this folder?$_1. Trust and continue$_2. Quit$_".into(),
+        });
+        preset
+    }
+
+    #[test]
+    fn a_step_that_ends_at_a_menu_ends_the_agent_launched_with_its_prompt() {
+        const PROMPT: &str = "Fix the flaky test.";
+        with_app(|cx, main| {
+            let (workflow, pane) = start(cx, main, PROMPT, codex_at_a_trust_menu);
+            watch(cx, main, pane, |app, _| {
+                step_ended_at_the_menu(app, workflow)
+            });
+            watch(cx, main, pane, |app, cx| exited(app, pane, cx));
+            // Long enough for the app to notice the exit.
+            cx.executor().advance_clock(Duration::from_secs(3));
+            cx.run_until_parked();
+            main.update(cx, |app, window, cx| {
+                let alerts: Vec<_> = app.notifications.iter().map(|n| &n.title).collect();
+                assert!(
+                    !alerts.iter().any(|title| title.contains("unexpectedly")),
+                    "{alerts:?}"
+                );
+                // Restarting the pane opens a plain Codex.
+                let reason = TerminalLaunchReason::Restart;
+                app.terminals.remove(&pane);
+                let token = app
+                    .reserve_admitted_spawn(pane, reason, window, cx)
+                    .unwrap();
+                let (_, spec, _) = app
+                    .prepare_resolved_terminal_spawn(pane, token, reason, None, cx)
+                    .unwrap();
+                assert!(spec.startup_argument.is_none() && spec.startup_input.is_none());
+                assert!(!spec.args.iter().any(|arg| arg.contains(PROMPT)));
+            })
+            .unwrap();
+        });
+    }
+
+    /// The prompt drawn on the screen looks the same as the menu it quotes, and
+    /// that agent may be working.
+    #[test]
+    fn a_step_whose_prompt_quotes_a_menu_is_not_ended_by_one() {
+        with_app(|cx, main| {
+            let prompt = "Reword the 'Trust this folder?' menu.";
+            let (workflow, pane) = start(cx, main, prompt, codex_at_a_trust_menu);
+            watch(cx, main, pane, |app, cx| {
+                let agent = Some(short_id(pane));
+                let status = ask(app, Command::Status { agent }, cx).unwrap();
+                status["prompt_delivery"]["blocked_by"] == "folder_trust"
+            });
+            let looks = std::cell::Cell::new(0);
+            watch(cx, main, pane, |app, cx| {
+                looks.set(looks.get() + 1);
+                let engine = app.workflow_engine.as_ref().unwrap();
+                assert!(engine.is_running(workflow) && !exited(app, pane, cx));
+                looks.get() == 20
+            });
+        });
+    }
+
+    #[test]
+    fn a_step_that_ends_at_a_menu_leaves_an_agent_its_prompt_was_never_given_to() {
+        with_app(|cx, main| {
+            let (workflow, pane) = start(cx, main, "Fix the flaky test.", |dir| {
+                let program = dir.join("codex.cmd");
+                let menu = "@echo Trust this folder?\r\n@echo 1. Trust and continue\r\n@echo 2. Quit\r\n@more\r\n";
+                std::fs::write(&program, menu).unwrap();
+                codex_at(&program)
+            });
+            watch(cx, main, pane, |app, _| {
+                step_ended_at_the_menu(app, workflow)
+            });
+            let looks = std::cell::Cell::new(0);
+            watch(cx, main, pane, |app, cx| {
+                looks.set(looks.get() + 1);
+                assert!(!exited(app, pane, cx));
+                looks.get() == 20
+            });
+        });
+    }
+}

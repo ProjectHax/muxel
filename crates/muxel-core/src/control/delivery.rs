@@ -41,6 +41,10 @@ pub struct PromptDelivery {
     /// not the provider accepting the task. Only a startup task reports it.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub enter_admitted: bool,
+    /// The agent was launched with the startup task, so it may be running it
+    /// whether or not muxel could confirm that.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub launched_with_task: bool,
 }
 
 impl PromptDelivery {
@@ -83,6 +87,9 @@ impl PromptDelivery {
         }
         if self.enter_admitted {
             reply["enter_admitted"] = json!(true);
+        }
+        if self.launched_with_task {
+            reply["launched_with_task"] = json!(true);
         }
     }
 }

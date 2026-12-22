@@ -112,9 +112,15 @@ impl ControlTurn {
 
     /// What the agent stopped at before taking the startup task, when it did.
     pub(super) fn startup_blocker(&self) -> Option<ctl::StartupBlockerKind> {
+        self.startup.as_ref().and_then(ctl::StartupTurn::stopped_at)
+    }
+
+    /// Whether the agent was launched with the startup task and still holds it
+    /// at a menu.
+    pub(super) fn holds_task_at_a_menu(&self) -> bool {
         self.startup
             .as_ref()
-            .and_then(|startup| startup.delivery("", false).blocked_by)
+            .is_some_and(ctl::StartupTurn::held_at_a_menu)
     }
 
     pub(super) fn awaiting_reply(
@@ -241,6 +247,26 @@ pub(super) fn control_launch_spec(
                 });
         if preset_has_prompt {
             owner.fail(ctl::StartupFailure::UnsupportedProvider);
+        } else {
+            spec.startup_argument = Some(task);
+        }
+    }
+    // Codex takes the same task as its prompt argument, wherever its own
+    // arguments leave that place free. The keys that pick a permission mode have
+    // to be typed first, and only its composer runs a slash command, so those
+    // launches keep typing.
+    if let Some(owner) = owner.as_ref()
+        && instance.is_some_and(|instance| instance.control_prompt)
+        && !spec.literal_argv
+        && spec.submit
+        && spec.auto_mode_presses == 0
+        && muxel_core::is_codex_program(&spec.program)
+        && muxel_core::codex_prompt_argument_is_free(&spec.args)
+        && let Some(task) = spec.startup_input.take()
+    {
+        if muxel_core::opens_with_slash_command(&task) {
+            owner.opens_with_slash_command();
+            spec.startup_input = Some(task);
         } else {
             spec.startup_argument = Some(task);
         }

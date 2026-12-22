@@ -61,14 +61,15 @@ pub use agent::{
     accomplishments_header, accomplishments_instruction, antigravity_has_conversation_arg,
     append_agent_instruction, claude_session_cwd, claude_session_cwd_with_len, claude_session_path,
     codex_developer_instructions_override, codex_latest_session_id, codex_latest_sessions,
-    codex_resume_path, codex_rollout_by_walk, codex_session_from_hint,
-    codex_session_hint_from_title, codex_session_id_from_hint, codex_session_names,
-    codex_terminal_title_override, discover_claude_sessions, file_link_instruction,
-    find_claude_session_path, git_bash_program, has_verified_startup, is_antigravity_program,
-    is_known_agent_program, launch_value_ok, launches_known_agent, memory_header,
-    memory_instruction, memory_reference, muxel_file_reference, prepend_codex_pane_env,
-    reminders_header, reminders_instruction, resolve_launch, resolve_launch_for_session,
-    resolved_git_bash_program, session_resume_args, stored_claude_session_path,
+    codex_prompt_argument_is_free, codex_resume_path, codex_rollout_by_walk,
+    codex_session_from_hint, codex_session_hint_from_title, codex_session_id_from_hint,
+    codex_session_names, codex_terminal_title_override, discover_claude_sessions,
+    file_link_instruction, find_claude_session_path, git_bash_program, has_verified_startup,
+    is_antigravity_program, is_codex_program, is_known_agent_program, launch_value_ok,
+    launches_known_agent, memory_header, memory_instruction, memory_reference,
+    muxel_file_reference, opens_with_slash_command, prepend_codex_pane_env, reminders_header,
+    reminders_instruction, resolve_launch, resolve_launch_for_session, resolved_git_bash_program,
+    session_resume_args, stored_claude_session_path,
 };
 pub use appimage::{foreign_muxel_appimage_mounts, own_appimage};
 pub use diff::{SplitRow, split_diff};

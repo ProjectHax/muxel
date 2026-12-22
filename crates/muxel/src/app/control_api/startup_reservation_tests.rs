@@ -254,9 +254,9 @@ fn tmux_preparation_failure_cancels_a_task_before_or_after_claiming_it() {
 }
 
 /// A ctl task's Codex launch skips the update check exactly when that launch
-/// will type the task: through `command_for`, the final spec, where the
+/// carries the task: through `command_for`, the final spec, where the
 /// owner decides. One whose owner a restart lost, a cancelled one and one
-/// another launch already claimed type nothing and keep the check.
+/// another launch already claimed carry nothing and keep the check.
 #[test]
 fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
     with_app(|cx, main| {
@@ -309,14 +309,15 @@ fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
                 ("claimed by another launch", taken, None, &[]),
                 ("owned by its reservation", reserved, Some(TASK), SKIP),
             ];
-            for (case, iid, typed, settings) in cases {
+            for (case, iid, task, settings) in cases {
                 let (spec, _) = app.command_for(iid, None).unwrap();
                 assert_eq!(
-                    spec.startup_input.as_deref(),
-                    typed,
-                    "{case}: the task typed"
+                    spec.startup_argument.as_deref(),
+                    task,
+                    "{case}: the task in argv"
                 );
-                assert_eq!(spec.submit, typed.is_some(), "{case}: its Enter");
+                assert_eq!(spec.startup_input, None, "{case}: a task typed as well");
+                assert_eq!(spec.submit, task.is_some(), "{case}: its owner");
                 let set: Vec<&str> = spec
                     .args
                     .iter()

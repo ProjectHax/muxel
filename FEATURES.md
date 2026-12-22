@@ -951,7 +951,27 @@ feature is added or changed, update the matching entry here in the same change**
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
-  A `ctl new --prompt` task is stricter: it waits for Claude's editable
+  A `ctl new --prompt` task is stricter. A Codex that muxel starts directly on
+  this computer gets it as Codex's own prompt argument, whatever its footer or
+  status line looks like, and the turn it starts confirms it: a working title,
+  or a Working report begun after Codex finished starting. A turn has 90 seconds
+  to begin, not counting the time Codex says it is starting, as it does while it
+  waits for slow MCP servers. Codex holds
+  the task while it asks about folder trust or a login. muxel answers nothing and
+  types nothing, and `prompt_delivery` stays `prompt_pending` with `blocked_by`
+  until someone does. A task that quotes such a menu isn't taken for one once
+  Codex has named its conversation in the title, which it does before it shows the
+  task. Declining trust makes Codex drop the task, which muxel then
+  reports as unconfirmed, as it does when someone types, clicks or scrolls in the
+  pane between trusting the folder and the turn. A task passed this way is part of
+  the command line, which other programs on the computer can read while Codex runs.
+  Codex still has its task typed under tmux or SSH, through a Windows batch
+  wrapper, when muxel can't find its program file on Windows, with a permission
+  mode picked by Shift+Tab, with preset arguments that bring a prompt, a
+  subcommand, or a word after a flag muxel doesn't know, when the task is
+  too long for a command line, and when it opens with a slash command such as
+  `/review`, which Codex runs only from its composer.
+  A typed task waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
   open with a model id or with a display name and its effort, `Daybreak Blue
@@ -963,7 +983,8 @@ feature is added or changed, update the matching entry here in the same change**
   muxel reads the provider's title through tmux (`#{pane_title}`) while that
   task waits; it never changes tmux options. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
-  `startup_error` through `ctl status` and `show`.
+  `startup_error` through `ctl status` and `show`. For a slash command it adds
+  that a word before the slash sends it as an ordinary task.
   Permission text inside Claude's pasted task does not block its submission.
   `ctl wait` keeps a newly created task pending through startup and paste, then
   confirms submission only from a fresh provider turn (a Working title, or an
@@ -974,8 +995,9 @@ feature is added or changed, update the matching entry here in the same change**
   its cursor at the end and no new user row; ambiguous reflow gets no retry. Task text
   is never pasted twice. Grok and Claude do not inherit that retry. After sixty
   seconds without acceptance, `ctl wait` reports `submission_failed`, with an
-  explanation in `startup_error`, unless the task's Enter went in (its
-  `prompt_delivery` says `enter_admitted`) and the wait sees the pane working
+  explanation in `startup_error`, unless the task went in (its
+  `prompt_delivery` says `enter_admitted`, or `launched_with_task` for one passed
+  as a launch argument) and the wait sees the pane working
   or blocked after the failure. That turn may be the task, so the wait follows
   it. It may also be another turn, so `startup_error` stays in the reply. A
   turn seen while the task was still pending doesn't count. Providers without
@@ -1024,7 +1046,11 @@ feature is added or changed, update the matching entry here in the same change**
   Settings → Workflows: a prompt an author agent runs on a project, followed by up
   to five review steps. Each review has its own agent, model, effort and prompt,
   and checks the author's changes. A step can use a Claude, Codex, Grok or
-  Antigravity agent.
+  Antigravity agent. A step whose Codex stops at a folder-trust or login menu ends
+  there. If that Codex was launched with the step's prompt, muxel ends it too, so
+  the work can't start later outside the run. Its pane stays, and Restart opens a
+  Codex without the prompt. A step whose own prompt quotes one of those menus
+  isn't ended by one, because the screen may only be showing the prompt.
 - **Fix rounds** — a run may send the author back to fix what a review found, up
   to a number you set (0 to 5) per workflow.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of
@@ -1442,7 +1468,7 @@ feature is added or changed, update the matching entry here in the same change**
   arguments. `--prompt TEXT` (or `--prompt -` for stdin) submits a user task
   through the existing one-shot runner path for a configured non-shell terminal
   preset. This replaces the preset's configured system prompt with the task;
-  preset arguments are kept. The typed first turn is exactly the task, without
+  preset arguments are kept. The first turn is exactly the task, without
   trailing whitespace (at most 10,000 characters, so the approval card can show
   all of it). Automatic
   file-link and memory instructions use the preset's separate flag/config
@@ -1746,17 +1772,20 @@ feature is added or changed, update the matching entry here in the same change**
   on these errors tells you nothing about delivery. Inspect the target before
   repeating any action.
 - **Startup input waits for the provider** — a `new --prompt` task waits for a
-  real editable composer and provider acceptance. The reply comes once the pane
+  real editable composer and provider acceptance, or goes to a local Codex or
+  Antigravity as a launch argument and waits for its turn. The reply comes once the pane
   exists, with the task submitted, refused, or `prompt_pending` and a `status`
   command to follow; `--wait-delivery` reads until it settles, for up to 90
-  seconds. Known folder trust, update and login menus stop delivery as soon as
-  they appear, with `blocked_by` and a short `screen_excerpt`; trust prompts are
+  seconds. Known folder trust, update and login menus stop typed delivery as soon
+  as they appear, with `blocked_by` and a short `screen_excerpt`. A Codex launched
+  with its task holds it at a trust or login menu, so the reply keeps
+  `prompt_pending` beside them and `ctl wait` ends as `blocked`. Trust prompts are
   never answered automatically. `--no-wait` returns before approval with a
   polling command. Status exposes the same delivery facts.
   A newly started Codex that muxel recognises by its program name and will
-  type a startup task into (this one, a Run task's or a loop's) launches with
+  give a startup task (this one, a Run task's or a loop's) launches with
   its update check off, so its update menu never takes the task. A resumed
-  Codex, one with no task to type and one run through a wrapper such as
+  Codex, one with no task and one run through a wrapper such as
   `wsl.exe -e codex` keep the check; a preset that sets
   `check_for_update_on_startup` keeps its own value; Codex before 0.64.0
   ignores the setting.

@@ -5,6 +5,7 @@
 use crate::colors::TerminalPalette;
 use crate::element::TerminalElement;
 use crate::keymap::{KeyModifiers, key_to_bytes};
+use crate::listener::codex_title_starting;
 use crate::profile;
 use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapshot, RootStatus};
 use crate::session::{
@@ -3298,6 +3299,70 @@ fn startup_now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// How long an agent launched with its task has to begin the turn. Codex gets
+/// what a typed task gets for its composer and its acceptance together, and the
+/// time it says it is starting doesn't count.
+fn argument_patience(provider: TitleProvider) -> Duration {
+    let ready = Duration::from_millis(STARTUP_MAX_WAIT_MS);
+    match provider {
+        TitleProvider::Codex => ready + crate::startup::ACCEPTANCE_WINDOW,
+        _ => ready,
+    }
+}
+
+/// One look at an agent launched with its task as an argument, settling the
+/// task when the look decides it.
+fn observe_startup_argument(
+    provider: TitleProvider,
+    session: &TerminalSession,
+    owner: &muxel_core::control::StartupTurnOwner,
+    receipt: &mut crate::startup::ArgumentReceipt,
+    elapsed: Duration,
+) {
+    use crate::startup::{ArgumentLook, ArgumentStep};
+    let codex = provider == TitleProvider::Codex;
+    let title = session.title();
+    let title = title.as_deref();
+    let reports = session.program_status_snapshot();
+    let turn = if codex {
+        startup_title_working(provider, title)
+            || reports.working_revision > reports.starting_revision
+    } else {
+        reports.working_revision > 0
+    };
+    // Codex asks about trust and login before it has a thread. It names the
+    // thread in its title before it draws the task, so from then on a menu on
+    // the screen is only the task quoting one.
+    let past_menus = turn || session.session_id_hint().is_some();
+    let blocker = (codex && !past_menus)
+        .then(|| session.startup_screen().startup_blocker())
+        .flatten();
+    let step = receipt.observe(
+        elapsed,
+        ArgumentLook {
+            turn,
+            starting: codex && title.is_some_and(codex_title_starting),
+            card: blocker.as_ref().map(|blocker| blocker.kind),
+            input_rev: session.prompt_input_rev(),
+        },
+    );
+    match blocker {
+        Some(blocker) => owner.blocked(blocker),
+        None => owner.unblocked(),
+    }
+    match step {
+        ArgumentStep::Wait | ArgumentStep::Held => {}
+        ArgumentStep::Started if codex => {
+            session.mark_argument_submitted();
+            owner.argument_accepted(startup_now_ms());
+        }
+        ArgumentStep::Started => owner.submitted(startup_now_ms()),
+        ArgumentStep::Unconfirmed => {
+            owner.fail(muxel_core::control::StartupFailure::ArgumentUnconfirmed);
+        }
+    }
+}
+
 async fn wait_startup_composer(
     view: &WeakEntity<TerminalView>,
     session: &Arc<TerminalSession>,
@@ -3558,6 +3623,9 @@ impl TerminalLaunch {
         {
             return Err(crate::session::StartupLaunchCancelled.into());
         }
+        // The view types what the launch doesn't carry, so settle it here, before
+        // the two get their own copies.
+        spec.type_task_unfit_for_argv();
         let spawn = |spec| TerminalSession::spawn_internal(spec, cols, rows, instance_id);
         let result = spawn(spec.clone());
         spec.task_launch_token = None;
@@ -3792,23 +3860,23 @@ impl TerminalView {
             if let Some(owner) = startup_owner.clone() {
                 let session = session.clone();
                 cx.spawn(async move |view: WeakEntity<Self>, cx| {
-                    let deadline = Instant::now() + Duration::from_millis(STARTUP_MAX_WAIT_MS);
+                    let started = Instant::now();
+                    let mut receipt =
+                        crate::startup::ArgumentReceipt::new(argument_patience(title_provider));
                     while owner.is_pending() {
-                        match with_startup_view(&view, &session, cx, |_| {
-                            session.program_status_snapshot().working_revision > 0
-                        }) {
-                            Ok(true) => {
-                                owner.submitted(startup_now_ms());
-                                break;
-                            }
-                            Err(_) => {
-                                owner.cancel();
-                                break;
-                            }
-                            Ok(false) => {}
+                        let step = with_startup_view(&view, &session, cx, |_| {
+                            observe_startup_argument(
+                                title_provider,
+                                &session,
+                                &owner,
+                                &mut receipt,
+                                started.elapsed(),
+                            )
+                        });
+                        if step.is_err() {
+                            owner.cancel();
                         }
-                        if Instant::now() >= deadline {
-                            owner.fail(muxel_core::control::StartupFailure::ArgumentUnconfirmed);
+                        if !owner.is_pending() {
                             break;
                         }
                         cx.background_executor()
@@ -5474,10 +5542,14 @@ sleep 30
 
 #[cfg(test)]
 mod working_report_receipt_tests {
-    use super::{PromptSubmissionState, TerminalLaunch, TerminalView};
+    use super::{
+        AgentStatus, PromptSubmissionState, TerminalLaunch, TerminalView, TitleProvider,
+        observe_startup_argument,
+    };
     use crate::session::CommandSpec;
     use gpui::TestAppContext;
-    use std::time::Instant;
+    use muxel_core::control::{PromptDelivery, PromptOutcome, StartupBlockerKind};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn antigravity_working_report_confirms_the_enter() {
@@ -5529,6 +5601,136 @@ mod working_report_receipt_tests {
                 session.kill();
             })
             .unwrap();
+    }
+
+    /// Feed output to a Codex launched with its task, as `run` says: seconds
+    /// since the launch and what Codex wrote, for the delivery and the status
+    /// muxel then has.
+    fn watch_launched_codex(
+        run: impl FnOnce(&mut dyn FnMut(u64, &str) -> (PromptDelivery, AgentStatus)),
+    ) {
+        use muxel_core::control::StartupTurn;
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch =
+            TerminalLaunch::spawn(spec.with_status_program(Some("codex".into())), (100, 24))
+                .expect("spawn fixture");
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+        });
+        window
+            .update(&mut cx, |view, _, cx| {
+                let session = view.session().clone();
+                let turn = StartupTurn::default();
+                let owner = turn.claim().unwrap();
+                assert!(owner.argument_admitted());
+                owner.argument_finished(Some(1));
+                let mut receipt = crate::startup::ArgumentReceipt::new(Duration::from_secs(90));
+                run(&mut |seconds, output| {
+                    session.process_output(output.as_bytes());
+                    observe_startup_argument(
+                        TitleProvider::Codex,
+                        &session,
+                        &owner,
+                        &mut receipt,
+                        Duration::from_secs(seconds),
+                    );
+                    view.update_runtime(cx);
+                    (turn.delivery("pane", false), view.runtime_snapshot().status)
+                });
+                session.kill();
+            })
+            .unwrap();
+    }
+
+    fn codex_title(state: &str) -> String {
+        format!("\x1b]0;019a0000-0000-7000-8000-000000000001 | {state}\x07")
+    }
+
+    /// The turn of a Codex launched with its task has no Enter behind it. It
+    /// still has to end as Done, or nothing says the task has finished.
+    #[test]
+    fn a_codex_task_passed_at_launch_waits_out_trust_and_finishes_as_done() {
+        watch_launched_codex(|show| {
+            let clear = "\x1b[2J\x1b[H";
+            let (held, _) = show(
+                0,
+                "\x1b[2J\x1b[HFolder access\r\nTrust this folder?\r\n› 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n",
+            );
+            assert!(held.prompt_pending);
+            assert_eq!(held.blocked_by, Some(StartupBlockerKind::FolderTrust));
+            let (starting, status) = show(0, &format!("{clear}{}", codex_title("Starting")));
+            assert!(starting.prompt_pending && starting.blocked_by.is_none());
+            assert_ne!(status, AgentStatus::Done);
+            let (working, status) = show(0, &codex_title("Working"));
+            assert_eq!(working.outcome, Some(PromptOutcome::Submitted));
+            assert_eq!(status, AgentStatus::Working);
+            let (_, status) = show(0, &codex_title("Ready"));
+            assert_eq!(status, AgentStatus::Done);
+        });
+    }
+
+    /// A footer muxel can't read leaves the task's own words as the only thing
+    /// on the screen that could be a menu.
+    #[test]
+    fn a_codex_task_that_quotes_a_menu_is_not_held_at_one() {
+        for task in [
+            "Reword 'Trust this folder?' and its 'No, quit' choice.",
+            "Test the page that offers Sign in with ChatGPT or an API key.",
+        ] {
+            let screen = format!("\x1b[2J\x1b[H› {task}\r\n\r\n  my own footer\r\n");
+            watch_launched_codex(|show| {
+                assert!(show(0, &screen).0.prompt_pending);
+                for state in ["Starting", "Ready"] {
+                    let (waiting, _) = show(1, &codex_title(state));
+                    assert!(waiting.prompt_pending);
+                    assert_eq!(waiting.blocked_by, None, "{state}: {task}");
+                }
+                let (working, _) = show(2, &codex_title("Working"));
+                assert_eq!(working.outcome, Some(PromptOutcome::Submitted));
+            });
+            // A preset can set a title of its own, which names no thread.
+            watch_launched_codex(|show| {
+                let (working, _) = show(1, &format!("{screen}\x1b]7501;state=working\x07"));
+                assert_eq!(working.outcome, Some(PromptOutcome::Submitted), "{task}");
+            });
+        }
+    }
+
+    /// Codex 0.163 to 0.173 reports Working while its MCP servers start, and
+    /// that can begin and end between two looks.
+    #[test]
+    fn a_codex_reporting_its_own_startup_does_not_confirm_its_task() {
+        watch_launched_codex(|show| {
+            let (starting, _) = show(0, &codex_title("Starting"));
+            assert!(starting.prompt_pending);
+            let startup = format!(
+                "\x1b]7501;state=working\x07{}\x1b]7501;state=idle\x07",
+                codex_title("Ready")
+            );
+            assert!(show(1, &startup).0.prompt_pending);
+            let (working, _) = show(2, "\x1b]7501;state=working\x07");
+            assert_eq!(working.outcome, Some(PromptOutcome::Submitted));
+        });
+    }
+
+    /// Its MCP servers can take longer to start than a turn may take to begin.
+    #[test]
+    fn a_codex_slow_to_start_does_not_run_out_of_time() {
+        watch_launched_codex(|show| {
+            assert!(show(0, &codex_title("Starting")).0.prompt_pending);
+            assert!(show(300, "").0.prompt_pending);
+            assert!(show(389, &codex_title("Ready")).0.prompt_pending);
+            let (late, _) = show(390, "");
+            assert_eq!(late.outcome, Some(PromptOutcome::Unconfirmed));
+        });
     }
 
     /// A Claude that reports its turns through OSC 7501 drops its title's

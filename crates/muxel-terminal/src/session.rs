@@ -8,7 +8,8 @@
 
 use crate::colors::TerminalPalette;
 use crate::listener::{
-    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
+    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, codex_title_starting,
+    session_thread_field,
 };
 use crate::profile;
 use crate::program_status::{
@@ -1026,7 +1027,7 @@ pub struct CommandSpec {
     /// Text to type into the terminal shortly after start (system-prompt
     /// "type-in" injection). Handled by the view, not the session.
     pub startup_input: Option<String>,
-    /// An admitted Antigravity task, consumed at native spawn.
+    /// An admitted Codex or Antigravity task, consumed at native spawn.
     pub startup_argument: Option<String>,
     /// Runtime lease for the first task created through outside control.
     pub startup_turn: Option<muxel_core::control::StartupTurnOwner>,
@@ -1204,26 +1205,96 @@ impl CommandSpec {
             owner.fail(muxel_core::control::StartupFailure::UnsupportedProvider);
             return Ok(false);
         }
+        let quotes_a_menu = crate::startup::quotes_a_menu(&task);
         let argv = builder.get_argv_mut();
-        // The native program's original args are the suffix, even when a
-        // launch prefix added a separate delimiter before that program.
-        let first_arg = argv.len() - self.args.len();
-        let position = argv[first_arg..]
-            .iter()
-            .position(|arg| arg == "--")
-            .map_or(argv.len(), |position| first_arg + position);
-        let argument = format!("--prompt-interactive={task}").into();
+        let (position, arguments) = if self.runs_codex() {
+            // After `--`, a task that starts with a dash or names a
+            // subcommand is still Codex's prompt.
+            (argv.len(), vec!["--".into(), task.into()])
+        } else {
+            // The native program's original args are the suffix, even when a
+            // launch prefix added a separate delimiter before that program.
+            let first_arg = argv.len() - self.args.len();
+            let position = argv[first_arg..]
+                .iter()
+                .position(|arg| arg == "--")
+                .map_or(argv.len(), |position| first_arg + position);
+            (
+                position,
+                vec![format!("--prompt-interactive={task}").into()],
+            )
+        };
+        if quotes_a_menu {
+            owner.quotes_a_menu();
+        }
         if !owner.argument_admitted() {
             return Err(StartupLaunchCancelled.into());
         }
-        argv.insert(position, argument);
+        argv.splice(position..position, arguments);
         Ok(true)
+    }
+
+    fn runs_codex(&self) -> bool {
+        muxel_core::is_codex_program(self.status_program.as_deref().unwrap_or(&self.program))
+    }
+
+    /// Codex takes a task typed as well as launched with, so one that this
+    /// launch can't carry in its command line is typed.
+    pub(crate) fn type_task_unfit_for_argv(&mut self) {
+        let Some(task) = self
+            .startup_argument
+            .as_deref()
+            .filter(|_| self.runs_codex())
+        else {
+            return;
+        };
+        if task.contains('\0') || !self.command_line_carries(task) {
+            self.startup_input = self.startup_argument.take();
+        }
+    }
+
+    /// A batch file has its arguments parsed again by cmd.exe, and
+    /// CreateProcessW takes 32,767 UTF-16 units in all. The length is an
+    /// estimate on the high side: quoting can double a quote or a backslash,
+    /// and the rest of the limit is left for what muxel adds as it spawns.
+    #[cfg(windows)]
+    fn command_line_carries(&self, task: &str) -> bool {
+        const MAX_UNITS: usize = 31_000;
+        let Ok(program) = self.program_for_spawn() else {
+            return false;
+        };
+        let units = std::iter::once(program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .chain([task])
+            .map(|arg| {
+                let doubled = arg.bytes().filter(|byte| b"\"\\".contains(byte)).count();
+                arg.encode_utf16().count() + doubled + 3
+            })
+            .sum::<usize>();
+        // A program not found here is looked up again as it spawns, and may turn
+        // out to be a batch file.
+        let path = std::path::Path::new(&program);
+        let found = path.components().count() > 1 && path.is_file();
+        found && !is_windows_batch_program(&program) && units <= MAX_UNITS
+    }
+
+    /// Linux refuses a single argument of 128 KiB, counting its NUL.
+    #[cfg(not(windows))]
+    fn command_line_carries(&self, task: &str) -> bool {
+        task.len() < 128 * 1024
     }
 
     fn spawn_command_error(error: anyhow::Error, task_in_argv: bool) -> anyhow::Error {
         if task_in_argv {
-            // The PTY error can contain the entire command line.
-            anyhow::anyhow!("could not spawn Antigravity with its initial task")
+            // The PTY error can contain the entire command line. On Windows the
+            // system's own reason follows it.
+            let error = error.to_string();
+            let reason = error
+                .starts_with("CreateProcessW `")
+                .then(|| error.rsplit_once("` failed: "))
+                .flatten()
+                .map_or(String::new(), |(_, reason)| format!(": {reason}"));
+            anyhow::anyhow!("could not spawn the agent with its initial task{reason}")
         } else {
             error.context("spawn command")
         }
@@ -2414,7 +2485,11 @@ impl TerminalSession {
 
         let phase = std::time::Instant::now();
         let task_in_argv = spec.materialize_startup_argument(&program, &mut builder)?;
-        let spawned = spawn_on_pty(pair, builder, open_pty);
+        // The retry is for a program that never started, so only one gets the task.
+        let spawned = {
+            let _quiet = task_in_argv.then(TaskSpawn::begin);
+            spawn_on_pty(pair, builder, open_pty)
+        };
         if task_in_argv && let Some(owner) = &spec.startup_turn {
             owner.argument_finished(spawned.as_ref().ok().map(|_| {
                 SystemTime::now()
@@ -2879,7 +2954,10 @@ impl TerminalSession {
                         status.shell_prompt();
                     }
                 }
-                ProgramStatusEvent::Query | ProgramStatusEvent::Title(_) => {}
+                ProgramStatusEvent::Title(title) => {
+                    self.program_status.lock().starting = codex_title_starting(&title);
+                }
+                ProgramStatusEvent::Query => {}
             }
         }
     }
@@ -3607,6 +3685,16 @@ impl TerminalSession {
         evidence.record_prompt_submission(submitted_at);
         self.turn_submitted.store(true, Ordering::Relaxed);
         self.submission_pending.store(true, Ordering::Release);
+    }
+
+    /// The agent began the turn it was launched with. Nothing was typed for it,
+    /// so the input revision and the draft bit stay as they are.
+    pub(crate) fn mark_argument_submitted(&self) {
+        self.evidence
+            .lock()
+            .record_prompt_submission(SystemTime::now());
+        self.turn_submitted.store(true, Ordering::Relaxed);
+        self.trigger_runtime();
     }
 
     /// Whether any turn was submitted in this launch, in any conversation.
@@ -4831,6 +4919,31 @@ pub fn muse_config_supported(program: &str) -> bool {
     {
         let _ = program;
         true
+    }
+}
+
+thread_local! {
+    static SPAWNING_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is starting a program with a task in its command line.
+/// The PTY library logs that whole line when the spawn fails.
+pub fn spawning_task() -> bool {
+    SPAWNING_TASK.get()
+}
+
+struct TaskSpawn;
+
+impl TaskSpawn {
+    fn begin() -> Self {
+        SPAWNING_TASK.set(true);
+        Self
+    }
+}
+
+impl Drop for TaskSpawn {
+    fn drop(&mut self) {
+        SPAWNING_TASK.set(false);
     }
 }
 
@@ -9449,17 +9562,77 @@ mod startup_tests {
     }
 
     #[test]
-    fn antigravity_startup_spawn_failure_hides_the_task() {
+    fn codex_startup_argument_follows_every_option_as_one_literal_prompt() {
+        use muxel_core::control::StartupTurn;
+        for task in ["--first line\nwith \"quotes\" & | ^ %", "resume"] {
+            let mut spec = CommandSpec::program("codex", vec!["--model".into(), "gpt-6".into()]);
+            let turn = StartupTurn::default();
+            spec.startup_turn = turn.claim();
+            spec.startup_argument = Some(task.into());
+            let mut builder = command_builder_for_spawn("codex.exe", &spec.args);
+            assert!(
+                spec.materialize_startup_argument("codex.exe", &mut builder)
+                    .unwrap()
+            );
+            let argv = builder.get_argv();
+            assert_eq!(argv[1..], ["--model", "gpt-6", "--", task]);
+            assert!(spec.startup_argument.is_none());
+        }
+    }
+
+    /// Each of these reaches Codex when it is typed, and could not start it as
+    /// an argument.
+    #[test]
+    fn a_codex_task_its_command_line_cannot_carry_is_typed() {
+        let typed = |program: &str, task: &str| {
+            let mut spec =
+                CommandSpec::program(program, Vec::new()).with_status_program(Some("codex".into()));
+            spec.startup_argument = Some(task.into());
+            spec.type_task_unfit_for_argv();
+            assert!(spec.startup_argument.is_some() != spec.startup_input.is_some());
+            spec.startup_input.is_some()
+        };
+        let codex = std::env::current_exe().unwrap();
+        let codex = codex.to_str().unwrap();
+        assert!(!typed(codex, "explain this repository"));
+        assert!(!typed(codex, &"é".repeat(10_000)));
+        assert!(typed(codex, &"x".repeat(128 * 1024)));
+        assert!(typed(codex, "a\0b"));
+        #[cfg(windows)]
+        {
+            assert!(typed(
+                "C:/no such folder/codex.cmd",
+                "explain this repository"
+            ));
+            // The spawn looks further than muxel does, and may find a batch file.
+            assert!(typed("no-such-codex", "explain this repository"));
+            assert!(typed(codex, &"x".repeat(32_767)));
+            assert!(typed(codex, &"\"".repeat(16_384)));
+        }
+    }
+
+    #[test]
+    fn a_spawn_failure_hides_the_task_and_keeps_the_reason() {
         let marker = "fake task marker for launch failure";
-        let error = CommandSpec::spawn_command_error(
-            anyhow::anyhow!("CreateProcessW `--prompt-interactive={marker}` failed"),
-            true,
-        );
-        assert!(format!("{error:#}").contains("spawn"));
-        assert!(
-            !format!("{error:#}").contains(marker),
-            "launch failure exposed the startup argument"
-        );
+        for task in [
+            format!("--prompt-interactive={marker}"),
+            format!("-- \"{marker}` failed: {marker}\""),
+        ] {
+            let error = CommandSpec::spawn_command_error(
+                anyhow::anyhow!(
+                    "CreateProcessW `{task}` in cwd `None` failed: Access is denied. (os error 5)"
+                ),
+                true,
+            );
+            let shown = format!("{error:#}");
+            assert!(shown.contains("spawn") && shown.contains("(os error 5)"));
+            assert!(!shown.contains(marker), "the task is in {shown:?}");
+        }
+        // Another failure can quote the task as well, and the task can look like
+        // the words before the reason.
+        let refused = format!("invalid encoding for \"x` failed: {marker}\"");
+        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), true);
+        assert!(!format!("{refused:#}").contains(marker));
     }
 
     #[test]

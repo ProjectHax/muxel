@@ -1381,6 +1381,54 @@ fn antigravity_startup_task_leaves_the_typed_input_path() {
     assert!(unowned.startup_input.is_none() && unowned.startup_argument.is_none());
 }
 
+/// A direct local Codex takes the task as an argument, so a footer muxel can't
+/// read no longer decides whether it arrives. Every other launch types it.
+#[test]
+fn codex_startup_task_leaves_the_typed_input_path_only_for_a_direct_launch() {
+    let launch = |program: &str, args: &[&str], task: &str, mode_keys: u8| {
+        let mut instance = Instance::from_preset(Uuid::new_v4(), &AgentPreset::codex());
+        instance.control_created = true;
+        instance.control_prompt = true;
+        instance.system_prompt = Some(task.into());
+        let turn = ControlTurn::startup(task.into());
+        let owner = turn.startup.as_ref().unwrap().claim().unwrap();
+        let args = args.iter().map(|arg| arg.to_string()).collect();
+        let spec = CommandSpec::program(program, args)
+            .with_auto_mode(mode_keys)
+            .with_startup_input(task);
+        let spec = control_launch_spec(Some(&instance), Some(&turn), Some(owner), spec);
+        assert_eq!(spec.auto_mode_presses, mode_keys);
+        (spec.startup_argument, spec.startup_input)
+    };
+    let options = ["--model", "gpt-6"];
+    for task in [
+        "--one literal task\nwith \"quotes\" and & | ^ %",
+        "review",
+        "/etc/hosts looks wrong",
+        "@src/lib.rs explain this",
+    ] {
+        assert_eq!(
+            launch("codex", &options, task, 0),
+            (Some(task.to_owned()), None),
+            "{task:?} was not passed as Codex's prompt"
+        );
+    }
+    let task = "explain this repository";
+    for (program, args, task, mode_keys) in [
+        ("codex", &options[..], "/review the diff", 0),
+        ("codex", &options[..], task, 2),
+        ("codex", &["--", "a prompt of its own"][..], task, 0),
+        ("tmux", &["new-session", "codex"][..], task, 0),
+        ("ssh", &["host", "codex"][..], task, 0),
+    ] {
+        assert_eq!(
+            launch(program, args, task, mode_keys),
+            (None, Some(task.to_owned())),
+            "{program} {args:?} {task:?} was not left to be typed"
+        );
+    }
+}
+
 #[test]
 fn control_new_honors_default_shell_command_for_blank_program_presets() {
     let mut app = MuxelApp::fixture();
