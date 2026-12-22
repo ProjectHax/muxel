@@ -181,17 +181,45 @@ mod restart_workflows {
         });
     }
 
+    /// A workflow whose first step is a command, so it starts with no pane.
+    fn starts_with_a_command(app: &mut MuxelApp) -> Workflow {
+        let mut workflow = workflow(app);
+        workflow.commands.push(editor_tests::command(
+            "Check",
+            "echo ready",
+            muxel_core::workflow::CommandSlot::Author,
+        ));
+        app.workflows = vec![workflow.clone()];
+        workflow
+    }
+
+    /// Quitting kills that command. Deleting the open workspace in the picker
+    /// leaves it running with no workspace open.
+    #[test]
+    fn quitting_from_the_picker_asks_while_a_workflow_runs_with_no_pane() {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let workflow = starts_with_a_command(app);
+                app.run_workflow_now(workflow.id, window, cx);
+                ready(app, &workflow);
+                app.observe_workflows(window, cx);
+                assert!(app.workspace.instances.is_empty());
+                app.show_terms = false;
+                app.show_workspace_selector = true;
+                app.current_workspace = None;
+                app.request_quit(cx);
+                assert!(!app.confirm_quit, "it quit without asking");
+                assert!(app.main_draws_quit());
+            })
+            .unwrap();
+        });
+    }
+
     #[test]
     fn restart_names_the_running_workflow_before_it_has_a_pane() {
         with_app(|cx, main| {
             main.update(cx, |app, window, cx| {
-                let mut workflow = workflow(app);
-                workflow.commands.push(editor_tests::command(
-                    "Check",
-                    "echo ready",
-                    muxel_core::workflow::CommandSlot::Author,
-                ));
-                app.workflows = vec![workflow.clone()];
+                let workflow = starts_with_a_command(app);
                 assert!(app.restart_question_rows(cx).is_empty());
                 app.run_workflow_now(workflow.id, window, cx);
                 ready(app, &workflow);

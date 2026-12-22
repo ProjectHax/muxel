@@ -1,6 +1,8 @@
-use super::popout_lifecycle_tests::with_app_drawing;
-use super::{Quit, pending_input::PendingKind, register_actions};
-use gpui::{AppContext as _, VisualTestContext};
+use super::popout_lifecycle_tests::{with_app_drawing, with_visual_app};
+use super::{
+    ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
+};
+use gpui::{AppContext as _, Context, Entity, VisualTestContext};
 use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
@@ -61,6 +63,195 @@ fn tray_quit_exits_when_quiet_and_cannot_confirm_a_pending_input_dialog() {
                 }
             })
             .unwrap();
+    });
+}
+
+/// The X that Windows and macOS draw, and Alt+F4, ask the window to close.
+/// With no workspace open and nothing running, both screens quit at once.
+#[test]
+fn closing_the_window_on_the_terms_or_the_workspace_picker_quits() {
+    for terms in [true, false] {
+        with_app_drawing(false, |cx, window| {
+            window
+                .update(cx, |app, _, _| {
+                    app.show_terms = terms;
+                    app.show_workspace_selector = true;
+                    assert!(!app.minimize_to_tray_active());
+                })
+                .unwrap();
+            let gone = VisualTestContext::from_window(window.into(), cx).simulate_close();
+            assert!(!gone, "muxel ends the app itself");
+            window
+                .read_with(cx, |app, _| {
+                    assert!(app.confirm_quit, "nothing happened, on the terms: {terms}");
+                    assert!(!app.show_quit_confirm, "it asked where nothing shows it");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The tray asks only about input it would interrupt, and the workspace picker
+/// must not hide that question.
+#[test]
+fn tray_quit_over_the_workspace_picker_shows_its_question() {
+    with_visual_app(|app, cx| {
+        let _input = app.update(cx, |app, cx| {
+            app.show_terms = false;
+            app.current_workspace = Some(Uuid::new_v4());
+            app.open_workspace_selector(cx);
+            app.pending_inputs
+                .begin(PendingKind::Dictation, None)
+                .unwrap()
+        });
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.handle_tray_action(muxel_tray::TrayAction::Quit, window, cx);
+                assert!(!app.confirm_quit);
+            });
+        });
+        assert!(shows_the_question(cx));
+    });
+}
+
+/// Open workspace `id` past the first-run screens, with a pane running in it.
+fn run_a_pane(app: &Entity<MuxelApp>, id: Uuid, cx: &mut VisualTestContext) -> Uuid {
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.show_terms = false;
+            app.show_workspace_selector = false;
+            app.current_workspace = Some(id);
+            let project = app
+                .workspace
+                .add_project(Project::new("running", std::env::temp_dir()));
+            app.workspace.active_project = Some(project);
+            let mut instance = Instance::shell(project);
+            instance.program = Some("cmd.exe".into());
+            instance.args = ["/D", "/Q", "/C", "more"].map(String::from).to_vec();
+            let pane = instance.id;
+            let spec = CommandSpec::program("cmd.exe", instance.args.clone());
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+            app.workspace.add_instance(instance);
+            app.workspace.project_mut(project).unwrap().layout = Some(PaneNode::leaf(pane));
+            app.terminals.insert(pane, view);
+            pane
+        })
+    })
+}
+
+/// Draw the window, and say whether it shows the Quit question.
+fn shows_the_question(cx: &mut VisualTestContext) -> bool {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.debug_bounds("Quit muxel?").is_some()
+}
+
+/// The workspace picker also opens over a running workspace, and a launch
+/// straight into one can leave the terms in front of it. Quitting from either
+/// stops every pane, so it asks first, where the question can be seen.
+#[test]
+fn quitting_from_the_picker_or_the_terms_over_a_running_workspace_asks_first() {
+    with_visual_app(|app, cx| {
+        let pane = run_a_pane(&app, Uuid::new_v4(), cx);
+        for (terms, close_window) in [(false, true), (false, false), (true, true), (true, false)] {
+            let from = format!("terms: {terms}, the window's X: {close_window}");
+            app.update(cx, |app, cx| {
+                app.show_terms = terms;
+                if !terms {
+                    app.open_workspace_selector(cx);
+                }
+            });
+            assert!(!shows_the_question(cx), "{from}");
+            // The X only ever asks, however often it is used.
+            for _ in 0..if close_window { 2 } else { 1 } {
+                if close_window {
+                    assert!(!cx.simulate_close(), "{from}");
+                } else {
+                    app.update(cx, |app, cx| app.request_quit(cx));
+                }
+                let shown = shows_the_question(cx);
+                app.read_with(cx, |app, _| {
+                    assert!(!app.confirm_quit, "it quit without asking, {from}");
+                    assert!(app.terminals.contains_key(&pane), "{from}");
+                });
+                assert!(shown, "the question isn't on screen, {from}");
+            }
+            app.update(cx, |app, cx| {
+                app.cancel_quit_dialog();
+                assert_eq!(app.show_terms, terms, "asking doesn't accept the terms");
+                app.show_terms = false;
+                cx.notify();
+            });
+        }
+    });
+}
+
+/// Deleting the open workspace in the picker leaves its panes running, with no
+/// workspace to go back to. The picker shows the question itself then.
+#[test]
+fn closing_the_picker_after_deleting_the_open_workspace_asks_first() {
+    with_visual_app(|app, cx| {
+        let id = Uuid::new_v4();
+        let pane = run_a_pane(&app, id, cx);
+        app.update(cx, |app, cx| {
+            let ids = [id, Uuid::new_v4()];
+            app.update_workspaces_index(|index| {
+                let name = String::from("fixture");
+                let entries = ids.map(|id| WorkspaceMeta {
+                    id,
+                    name: name.clone(),
+                });
+                index.workspaces.extend(entries);
+            });
+            app.open_workspace_selector(cx);
+            app.delete_workspace(id, cx);
+            assert!(app.current_workspace.is_none(), "the fixture deletes it");
+        });
+        assert!(!cx.simulate_close());
+        let shown = shows_the_question(cx);
+        app.read_with(cx, |app, _| {
+            assert!(!app.confirm_quit, "it quit without asking");
+            assert!(app.terminals.contains_key(&pane));
+            assert!(app.show_workspace_selector, "there is nothing behind it");
+        });
+        assert!(shown, "the question isn't on screen");
+    });
+}
+
+/// A confirm and the list of closing terminals draw above the Quit question,
+/// and a window that isn't active may not be on screen. Asking twice used to
+/// answer it unseen there.
+#[test]
+fn quitting_twice_never_answers_a_covered_question() {
+    with_visual_app(|app, cx| {
+        run_a_pane(&app, Uuid::new_v4(), cx);
+        let cover = |app: &mut MuxelApp, cx: &mut Context<MuxelApp>| {
+            let action = ConfirmAction::DeleteWorkspace(Uuid::new_v4());
+            app.request_confirm("Delete workspace?", "", "Delete", action, cx);
+            app.show_close_list = true;
+        };
+        for _ in 0..2 {
+            app.update(cx, |app, cx| {
+                cover(app, cx);
+                app.request_quit(cx);
+                assert!(!app.confirm_quit, "it answered a covered question");
+                assert!(app.confirm.is_none() && !app.show_close_list);
+            });
+            assert!(shows_the_question(cx));
+        }
+        // As when muxel is minimized and Quit comes from the macOS app menu.
+        cx.deactivate_window();
+        app.update(cx, |app, cx| app.request_quit(cx));
+        assert!(
+            !app.read_with(cx, |app, _| app.confirm_quit),
+            "it answered a question in a window that isn't active"
+        );
+        app.update(cx, |app, cx| app.request_quit(cx));
+        assert!(
+            app.read_with(cx, |app, _| app.confirm_quit),
+            "seen, asked again"
+        );
     });
 }
 
@@ -208,6 +399,7 @@ fn quit_lists_startup_prompt_and_stops_it_before_typing() {
                 app.show_terms = false;
                 app.show_workspace_selector = false;
                 app.current_workspace = Some(Uuid::new_v4());
+                window.activate_window();
                 let root = muxel_store::data_dir().unwrap().join("quit-startup");
                 std::fs::create_dir_all(&root).unwrap();
                 let project = app.workspace.add_project(Project::new("startup", root));

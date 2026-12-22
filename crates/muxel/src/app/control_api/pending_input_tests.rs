@@ -37,6 +37,7 @@ fn add_terminal(
             app.show_terms = false;
             app.show_workspace_selector = false;
             app.current_workspace = Some(Uuid::new_v4());
+            window.activate_window();
             let root = muxel_store::data_dir().unwrap().join("quit-control-send");
             std::fs::create_dir_all(&root).unwrap();
             let project = app.workspace.add_project(Project::new("control", root));
