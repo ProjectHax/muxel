@@ -142,6 +142,20 @@ fn painted_current_screen(cx: &mut TestAppContext, view: &Entity<TerminalView>) 
     view.read_with(cx, |view, _| view.session().painted_current_screen())
 }
 
+/// Wait until the latest paint drew the screen as it is now. Settling once isn't
+/// enough: output from the PTY's real thread can come while the clock moves, as
+/// ConPTY's answer to a pane's first resize may, and its repaint then waits for a
+/// clock that has stopped.
+fn wait_for_paint(cx: &mut TestAppContext, view: &Entity<TerminalView>, stale: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !painted_current_screen(cx, view) {
+        assert!(Instant::now() < deadline, "{stale}");
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// How many times `entity` notifies. A terminal dirties a window only that way.
 fn notifies<T: 'static>(cx: &mut TestAppContext, entity: &Entity<T>) -> Rc<Cell<usize>> {
     let count = Rc::<Cell<usize>>::default();
@@ -188,7 +202,7 @@ fn a_streaming_hidden_terminal_leaves_the_main_window_clean() {
 fn a_hidden_tab_shows_its_current_screen_when_selected() {
     with_app_drawing(true, |cx, window| {
         let Panes { shown, hidden, .. } = panes(cx, window);
-        assert!(painted_current_screen(cx, &shown.1));
+        wait_for_paint(cx, &shown.1, "a shown terminal didn't paint its screen");
 
         // Hide the cached tab, then let it print.
         window
@@ -219,14 +233,10 @@ fn a_hidden_tab_shows_its_current_screen_when_selected() {
             .unwrap();
         settle(cx);
         assert!(displayed(cx, &shown.1));
-        assert!(
-            painted_current_screen(cx, &shown.1),
-            "showed a stale screen"
-        );
+        wait_for_paint(cx, &shown.1, "showed a stale screen");
 
         // Shown again, its output repaints.
         print(cx, window, &shown.1, "shown again");
-        settle(cx);
-        assert!(painted_current_screen(cx, &shown.1));
+        wait_for_paint(cx, &shown.1, "its output didn't repaint");
     });
 }
