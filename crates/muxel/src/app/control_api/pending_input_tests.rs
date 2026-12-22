@@ -244,7 +244,11 @@ fn a_pane_reads_starting_until_its_program_draws() {
             cx.executor().advance_clock(Duration::from_millis(250));
             status(cx) != ctl::AgentState::Starting
         });
-        assert!(session.visible_text().contains("ready"));
+        let view = window
+            .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
+            .unwrap();
+        let screen = view.read_with(cx, |view, _| view.visible_text());
+        assert!(screen.contains("ready"), "{screen}");
         let before = session.input_rev();
         let _reply = ask(cx, window, keys(false));
         poll_app(cx, |_| session.input_rev() != before);
