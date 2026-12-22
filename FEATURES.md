@@ -2477,6 +2477,15 @@ feature is added or changed, update the matching entry here in the same change**
   can leave, is only reported. If another program has the file open, or it can't
   be copied, the workspace isn't opened, nothing is changed, and the selector
   says why.
+- **Settings that can't be read are kept** — when `config.toml` has a typo or
+  other damage, muxel starts with default settings, and the terms screen shows
+  the file and the line where reading it stopped, but none of its text, so it can
+  be fixed and loaded by starting muxel again. The first save after that copies
+  the damaged file beside the new one and says in NOTIFICATIONS where the copy is.
+  If a good file is there by then, because it was fixed or put there or another
+  program let go of it, muxel saves nothing over it and asks to be started again.
+  Workflows open in another window stay there. A damaged list of workspaces is
+  copied the same way before it is replaced.
 - **Separate user data dir** — `muxel --user-data-dir DIR` puts settings in
   `DIR/config`, state and the control endpoint in `DIR/data`, and credentials in
   a separate keychain service on Windows, macOS and Linux. This separates Muxel

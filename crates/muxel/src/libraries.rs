@@ -757,7 +757,8 @@ mod tests {
         move |hub: &LibraryHub| {
             let mut settings = Settings::default();
             hub.write_into(&mut settings);
-            save_settings_to(path, &settings)
+            save_settings_to(path, &settings)?;
+            Ok(())
         }
     }
 
