@@ -25,20 +25,20 @@ const DIFF_TICK: Duration = Duration::from_millis(1600);
 const SOON: Duration = MIN_GAP.saturating_add(Duration::from_millis(100));
 const _: () = assert!(SOON.as_millis() < POLL.as_millis());
 
-struct Fixture {
-    pid: Uuid,
-    a: TestRepo,
+pub(super) struct Fixture {
+    pub(super) pid: Uuid,
+    pub(super) a: TestRepo,
     b: TestRepo,
 }
 
 /// The main window as muxel opens it: the app inside a `Root`.
-struct Main {
+pub(super) struct Main {
     window: WindowHandle<Root>,
     app: Entity<MuxelApp>,
 }
 
 impl Main {
-    fn update<R>(
+    pub(super) fn update<R>(
         &self,
         cx: &mut TestAppContext,
         f: impl FnOnce(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>) -> R,
@@ -62,7 +62,7 @@ fn add_line(repo: &TestRepo) {
     std::fs::write(repo.path().join("notes.txt"), "first\nsecond\n").unwrap();
 }
 
-fn with_app(run: impl FnOnce(&mut TestAppContext, &Main, &Fixture)) {
+pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, &Main, &Fixture)) {
     let root = std::env::temp_dir().join(format!("muxel-diff-refresh-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let _storage = muxel_store::test_support::set_root(root.clone());
@@ -1076,21 +1076,24 @@ fn changes_file_returns_none_when_place_is_unknown() {
 }
 
 /// A muxel worktree of A on its own branch, made from `main` and registered
-/// with `base`, holding one commit `main` doesn't have. Removed on drop.
-struct WorktreeOfA {
-    path: PathBuf,
-    wid: Uuid,
+/// with `base`, holding one commit `main` doesn't have. Removed on drop, if the
+/// test left it there.
+pub(super) struct WorktreeOfA {
+    pub(super) path: PathBuf,
+    pub(super) wid: Uuid,
     repo: PathBuf,
 }
 
 impl Drop for WorktreeOfA {
     fn drop(&mut self) {
         let path = self.path.to_string_lossy().into_owned();
-        crate::test_support::git_out(&self.repo, &["worktree", "remove", "--force", &path]);
+        if self.path.exists() {
+            crate::test_support::git_out(&self.repo, &["worktree", "remove", "--force", &path]);
+        }
     }
 }
 
-fn worktree_of_a(
+pub(super) fn worktree_of_a(
     cx: &mut TestAppContext,
     main: &Main,
     fx: &Fixture,

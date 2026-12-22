@@ -1353,11 +1353,11 @@ pub fn repo_head(repo: &Path) -> Option<String> {
     git_line(repo, &["rev-parse", "HEAD"])
 }
 
-/// The repo's current branch, including before its first commit, spelled as
-/// [`list_branches`] spells it so the branch switcher can mark it. `None` when
-/// detached or git fails. Used only for display; works for local and remote
-/// repos. The branch poll reads a local project's branch with its branch list
-/// instead (see [`read_branches`]).
+/// The repo's current branch, including before its first commit, spelled so git
+/// takes it for the branch (`heads/<name>` where a tag shares the name). `None`
+/// when detached or git fails. A new worktree records it as its base; works for
+/// local and remote repos. The branch poll reads a local project's branch with
+/// its branch list instead (see [`read_branches`]).
 pub fn repo_current_branch(loc: &RepoLoc) -> Option<String> {
     // `rev-parse --abbrev-ref` shortens a name as `git branch` does
     // (`heads/<name>` when a remote-tracking ref shares it, where
@@ -1365,7 +1365,9 @@ pub fn repo_current_branch(loc: &RepoLoc) -> Option<String> {
     // commit, where it exits 128. Only then is `symbolic-ref` worth a second
     // launch: ssh failing to connect exits 255.
     let out = git_output(loc, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
-    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let head = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
     if out.status.success() {
         return (!head.is_empty() && head != "HEAD").then_some(head);
     }
@@ -1743,28 +1745,6 @@ pub fn worktree_unmerged_count(worktree_path: &Path, base: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Merge `branch` into whatever is checked out in `repo` (the base). On any
-/// failure (e.g. conflicts) abort the merge so the repo isn't left mid-merge,
-/// and return the error.
-pub fn merge_worktree_branch(repo: &Path, branch: &str) -> Result<()> {
-    let out = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["merge", "--no-edit", branch])
-        .profiled_output()
-        .context("running `git merge`")?;
-    if !out.status.success() {
-        // Leave no half-finished merge behind.
-        let _ = command("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["merge", "--abort"])
-            .profiled_output();
-        bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
-}
-
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
 /// branch a worktree still has checked out.
 pub fn delete_branch(repo: &Path, branch: &str) -> bool {
@@ -1948,10 +1928,21 @@ fn file_diff_display(mut out: String, path: &str) -> String {
 }
 
 /// The commits HEAD made since it left `base`, as git's `base...HEAD` range
-/// names them: a diff over it runs from where the two meet. `None` for a
-/// base starting with `-`, which git would read as an option; no branch does.
+/// names them: a diff over it runs from where the two meet. `None` for a base
+/// [`base_rev`] has none for.
 fn since_base(base: &str) -> Option<String> {
-    (!base.is_empty() && !base.starts_with('-')).then(|| format!("{base}...HEAD"))
+    Some(format!("{}...HEAD", base_rev(base)?))
+}
+
+/// A diff's `base` as git takes it for the branch: a plain name in full, since a
+/// tag may share it. `None` for a base starting with `-`, which git would read as
+/// an option; no branch does.
+fn base_rev(base: &str) -> Option<String> {
+    if base.is_empty() || base.starts_with('-') {
+        return None;
+    }
+    let full = base_branch_ref(base).filter(|_| !base.starts_with("heads/"));
+    Some(full.unwrap_or_else(|| base.to_string()))
 }
 
 /// The files a worktree's commits changed since it left `base` (a
@@ -2075,17 +2066,128 @@ pub fn git_discard_path(loc: &RepoLoc, path: &str) -> Result<String> {
     .or_else(|_| git_run_loc(loc, &["clean", "-fd", "--", &spec]))
 }
 
-/// Merge `branch` into whatever is checked out at `loc` (the base). `RepoLoc`
-/// (local + remote) variant of [`merge_worktree_branch`]; aborts a failed merge
-/// so the repo isn't left mid-merge.
+/// Fail if `loc` is in the middle of a merge: `git merge --abort` would undo it,
+/// with what somebody resolved by hand, and `git checkout` ends it unsaid, even
+/// on the branch that is already checked out.
+fn refuse_mid_merge(loc: &RepoLoc) -> Result<()> {
+    if git_name(loc, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_some() {
+        bail!("the project is in the middle of a merge: commit it or abort it first");
+    }
+    Ok(())
+}
+
+/// Merge local branch `branch` into whatever is checked out at `loc` (the base).
+/// Aborts a failed merge, so the repo isn't left mid-merge.
 pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
+    refuse_mid_merge(loc)?;
+    // Git's own spelling: `heads/<branch>` where a tag shares the name, since
+    // git would merge the tag.
+    let full = branch_ref(branch);
+    let name = git_name(
+        loc,
+        &["rev-parse", "--verify", "--quiet", "--abbrev-ref", &full],
+    )
+    .with_context(|| format!("there is no branch called {branch}"))?;
     let out =
-        git_write_output(loc, &["merge", "--no-edit", branch]).context("running `git merge`")?;
+        git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
     if !out.status.success() {
         let _ = git_write_output(loc, &["merge", "--abort"]);
         bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What a worktree holds that the branch it was merged into doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftBehind {
+    /// Whether its own branch is checked out. With another, or none, as in a
+    /// paused rebase, the commits there aren't counted.
+    pub on_branch: bool,
+    /// Files changed or never added, as `git status` lists them.
+    pub files: usize,
+    pub commits: usize,
+}
+
+/// What [`merge_into`] did.
+pub struct MergedInto {
+    /// Git's summary.
+    pub summary: String,
+    /// Whether the target has anything it didn't have before.
+    pub moved: bool,
+    /// What removing the worktree would still lose, for a local one.
+    pub left: Option<Result<LeftBehind>>,
+}
+
+/// Check out `target` at `loc` and merge `branch` into it. `worktree` is the
+/// folder `branch` is checked out in, when that is on this machine.
+pub fn merge_into(
+    loc: &RepoLoc,
+    branch: &str,
+    target: &str,
+    worktree: Option<&Path>,
+) -> Result<MergedInto> {
+    checkout_branch(loc, target)?;
+    let tip = || git_line_loc(loc, &["rev-parse", &branch_ref(target)]);
+    let before = tip();
+    let summary = merge_branch(loc, branch)?;
+    Ok(MergedInto {
+        summary,
+        moved: tip() != before,
+        left: worktree.map(|path| left_behind(path, branch, target)),
+    })
+}
+
+/// What the worktree at `path`, made for `branch`, holds that `target` doesn't. An
+/// error means git couldn't tell, never that there is nothing.
+pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind> {
+    let loc = RepoLoc::Local(path.to_path_buf());
+    // Both flags override a config that would hide some of them.
+    let status = git_read(
+        &loc,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(LeftBehind {
+        on_branch: checked_out_branch(&loc).as_deref() == Some(branch),
+        files: status.lines().count(),
+        commits: commits_not_in(&loc, branch, target)?,
+    })
+}
+
+/// How many commits local branch `branch` has that `target` doesn't.
+fn commits_not_in(loc: &RepoLoc, branch: &str, target: &str) -> Result<usize> {
+    let (branch, target) = (branch_ref(branch), branch_ref(target));
+    let count = git_read(loc, &["rev-list", "--count", &branch, "--not", &target])?;
+    Ok(count.trim().parse()?)
+}
+
+/// `git <args>` at `loc`, which changes nothing: its stdout, or its error.
+fn git_read(loc: &RepoLoc, args: &[&str]) -> Result<String> {
+    let out = git_output(loc, args)?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Delete `branch` unless it has commits `target` doesn't, and say whether it is
+/// gone.
+pub fn delete_landed_branch(repo: &Path, branch: &str, target: &str) -> bool {
+    let loc = RepoLoc::Local(repo.to_path_buf());
+    commits_not_in(&loc, branch, target).is_ok_and(|n| n == 0) && delete_branch(repo, branch)
+}
+
+/// The full name of local branch `branch`, which git takes for nothing else.
+fn branch_ref(branch: &str) -> String {
+    format!("refs/heads/{branch}")
 }
 
 /// Remove the worktree at `worktree_path` (force) and prune stale entries, at
@@ -2218,10 +2320,26 @@ pub struct WorktreeLeft {
 /// it open), and then nothing can retry the removal through git. It keeps the
 /// registration, and the folder whole, when it refuses the removal outright.
 pub fn remove_worktree(repo: &Path, worktree_path: &Path) -> Result<(), WorktreeLeft> {
+    remove_worktree_with(repo, worktree_path, &["worktree", "remove", "--force"])
+}
+
+/// [`remove_worktree`], unless a file in it was changed or never added: git then
+/// refuses and keeps it whole. With `status.showUntrackedFiles=no` git wouldn't
+/// look for new files, and would delete them.
+pub fn remove_clean_worktree(repo: &Path, worktree_path: &Path) -> Result<(), WorktreeLeft> {
+    let look = "status.showUntrackedFiles=normal";
+    remove_worktree_with(repo, worktree_path, &["-c", look, "worktree", "remove"])
+}
+
+fn remove_worktree_with(
+    repo: &Path,
+    worktree_path: &Path,
+    remove: &[&str],
+) -> Result<(), WorktreeLeft> {
     let removed = command("git")
         .arg("-C")
         .arg(repo)
-        .args(["worktree", "remove", "--force"])
+        .args(remove)
         .arg(worktree_path)
         .profiled_output();
     let _ = command("git")
@@ -2474,9 +2592,9 @@ pub fn diff_plan(dir: &Path, base: Option<&str>) -> Option<DiffPlan> {
     })
 }
 
-/// The ref a diff's `base` names when it's a branch, spelled as
-/// [`list_branches`] spells it (`heads/<name>` where a tag shares the name),
-/// or in full. `None` for a commit id, or a name git wouldn't take, which
+/// The ref a diff's `base` names when it's a branch, spelled plainly, as
+/// [`repo_current_branch`] spells it (`heads/<name>` where a tag shares the
+/// name), or in full. `None` for a commit id, or a name git wouldn't take, which
 /// keeps the ref's path inside the git directory.
 fn base_branch_ref(base: &str) -> Option<String> {
     let commit_id =
@@ -2564,7 +2682,7 @@ pub fn git_diff(dir: &Path, toplevel: Option<&str>, base: Option<&str>) -> Strin
     // An argument starting with `-` would read as an option; no branch does.
     let base = base.filter(|base| !base.is_empty() && !base.starts_with('-'));
     let fork = base.and_then(|base| {
-        let out = git(&["merge-base", base, "HEAD"])
+        let out = git(&["merge-base", &base_rev(base)?, "HEAD"])
             .ok()
             .filter(|out| out.status.success())?;
         let fork = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -5157,20 +5275,12 @@ pub fn open_microphone_settings() {
 /// `for-each-ref`, which lists branches only: `git branch` adds a line for a
 /// detached HEAD, a rebase or a bisect (`(HEAD detached at 1a2b3c4)`).
 pub fn list_branches(loc: &RepoLoc) -> Vec<String> {
-    git_output(
-        loc,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    })
-    .unwrap_or_default()
+    git_read(loc, &["for-each-ref", "--format=%(refname)", "refs/heads/"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("refs/heads/"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What a branch poll read at a repository.
@@ -5192,11 +5302,7 @@ pub enum BranchRead {
 /// ssh for a remote one, where a [`repo_current_branch`] and a
 /// [`list_branches`] were two. A local failure reads as no branches.
 pub fn read_branches(loc: &RepoLoc) -> BranchRead {
-    const LIST: &[&str] = &[
-        "for-each-ref",
-        "--format=%(HEAD)%(refname:short)",
-        "refs/heads/",
-    ];
+    const LIST: &[&str] = &["for-each-ref", "--format=%(HEAD)%(refname)", "refs/heads/"];
     let out = match loc {
         RepoLoc::Remote(c) => {
             return remote_branch_read(
@@ -5211,7 +5317,7 @@ pub fn read_branches(loc: &RepoLoc) -> BranchRead {
                 .split(|byte| *byte == b'\n')
                 .any(|line| line.starts_with(b"*"));
             if out.status.success() && !marked {
-                let head = git_output(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+                let head = git_output(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
                 out.stdout.extend_from_slice(&head.stdout);
                 out.status = head.status;
             }
@@ -5250,30 +5356,60 @@ fn remote_branch_read(out: std::io::Result<std::process::Output>) -> BranchRead 
     }
 }
 
-/// [`read_branches`]' output: `*name` for HEAD's branch and ` name` for the
-/// others, then the branch HEAD names, if any, on a line of its own.
+/// [`read_branches`]' output: `*ref` for HEAD's branch and ` ref` for the others,
+/// then the ref HEAD names, if any, on a line of its own. Names come out without
+/// `refs/heads/`, so a branch reads the same whatever tags there are.
 fn parse_branches(stdout: &[u8]) -> (Option<String>, Vec<String>) {
     let text = String::from_utf8_lossy(stdout);
+    let plain = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
     let (mut marked, mut named, mut branches) = (None, None, Vec::new());
     // A branch's name holds neither `*` nor a space.
     for line in text.lines().map(|line| line.trim_end_matches('\r')) {
         if let Some(name) = line.strip_prefix('*') {
-            marked = Some(name.to_string());
-            branches.push(name.to_string());
+            marked = Some(plain(name));
+            branches.push(plain(name));
         } else if let Some(name) = line.strip_prefix(' ') {
-            branches.push(name.to_string());
+            branches.push(plain(name));
         } else if !line.is_empty() {
-            named = Some(line.to_string());
+            named = Some(plain(line));
         }
     }
-    // The list's spelling (`heads/main` where a tag shares the name), else the
-    // name of a branch with no commit yet.
+    // The second is a branch with no commit yet, which isn't listed.
     (marked.or(named), branches)
 }
 
-/// Check out an existing branch.
+/// Check out local branch `branch`. Fails unless HEAD ends up on it: git also
+/// checks out a tag or a commit, on no branch, and calls that a success, and
+/// then nothing holds on to what is merged or committed there.
 pub fn checkout_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
-    git_run_loc(loc, &["checkout", branch])
+    refuse_mid_merge(loc)?;
+    let full = branch_ref(branch);
+    git_line_loc(loc, &["rev-parse", "--verify", "--quiet", &full])
+        .with_context(|| format!("there is no branch called {branch}"))?;
+    // `--`: a file can share the name too.
+    let out = git_run_loc(loc, &["checkout", branch, "--"])?;
+    let points_at = |name: &str| git_name(loc, &["symbolic-ref", "--quiet", name]);
+    let head = points_at("HEAD").context("the checkout didn't end on a branch")?;
+    // A branch can be another name for one (`master` for `main`), and HEAD
+    // then reads as the other.
+    if head != full && Some(&head) != points_at(&full).as_ref() {
+        bail!("the checkout ended on {head}, not on the branch {branch}");
+    }
+    Ok(out)
+}
+
+/// The local branch checked out at `loc`, or `None` when HEAD is on none.
+pub fn checked_out_branch(loc: &RepoLoc) -> Option<String> {
+    let head = git_name(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
+    Some(head.strip_prefix("refs/heads/")?.to_string())
+}
+
+/// The ref name that `git <args>` prints, or `None` for none. A name can end in
+/// a no-break space, so only the line's end comes off.
+fn git_name(loc: &RepoLoc, args: &[&str]) -> Option<String> {
+    let out = git_read(loc, args).ok()?;
+    let name = out.trim_end_matches(['\r', '\n']);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Create + switch to a new branch.
@@ -6338,6 +6474,42 @@ mod tests {
         assert_eq!(read(), (Some("side".to_string()), both.clone()));
     }
 
+    /// A menu can be older than the repository: once the branch is gone, its
+    /// name may still be a tag's, and checking that out would leave HEAD on no
+    /// branch. The other names here are ones git accepts and lists.
+    #[test]
+    fn a_listed_branch_is_checked_out_or_refused() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("a.txt", "one\n"), ("main", "a file\n")], "one");
+        repo.git(&["tag", "v1"]);
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let refused = checkout_branch(&loc, "v1");
+        assert_eq!(repo.git(&["branch", "--show-current"]), "main");
+        assert!(refused.is_err(), "{refused:?}");
+        repo.git(&["branch", "topic/next"]);
+        let refused = merge_branch(&loc, "topic");
+        assert!(refused.is_err(), "merged topic/next: {refused:?}");
+        repo.git(&["branch", "-D", "topic/next"]);
+
+        repo.git(&["branch", "v1"]);
+        repo.git(&["branch", "heads/topic"]);
+        repo.git(&["branch", "topic"]);
+        repo.git(&["branch", "topic\u{a0}"]);
+        repo.git(&["symbolic-ref", "refs/heads/trunk", "refs/heads/main"]);
+        for (listed, head) in [
+            ("v1", "refs/heads/v1"),
+            ("heads/topic", "refs/heads/heads/topic"),
+            ("main", "refs/heads/main"),
+            ("topic\u{a0}", "refs/heads/topic\u{a0}"),
+            ("trunk", "refs/heads/main"),
+        ] {
+            assert!(list_branches(&loc).contains(&listed.to_string()));
+            checkout_branch(&loc, listed).unwrap();
+            let refs = repo.git(&["for-each-ref", "--format=%(HEAD)%(refname)|", "refs/heads"]);
+            assert!(refs.contains(&format!("*{head}|")), "{listed:?}: {refs}");
+        }
+    }
+
     /// A Unix host's shell, to run its commands here. On Windows that's Git for
     /// Windows' bash, found where the Git Bash preset finds it: a bare `sh` is
     /// on PATH only in a shell that put Git's `bin` there, and without it every
@@ -7350,7 +7522,7 @@ mod tests {
         assert_eq!(worktree_unmerged_count(&worktree, &base), 1);
 
         // Merge it into the repo's base branch → the work lands there.
-        merge_worktree_branch(&repo, "muxel/test").expect("merge");
+        merge_branch(&RepoLoc::Local(repo.clone()), "muxel/test").expect("merge");
         assert!(
             repo.join("feature.txt").exists(),
             "merged file should appear in the base repo"
@@ -7469,6 +7641,8 @@ mod tests {
         std::fs::write(wt.join("notes.txt"), "first\ncommitted\n").unwrap();
         wt_git(&["commit", "-q", "-am", "worktree work"]);
         std::fs::write(wt.join("notes.txt"), "first\ncommitted\nuncommitted\n").unwrap();
+        // A tag can share the base's name.
+        wt_git(&["tag", "main"]);
         // The base moves on after the worktree left it.
         repo.commit(&[("other.txt", "base\nlater on main\n")], "main moves");
 
@@ -7560,6 +7734,8 @@ mod tests {
         wt_git(&["rm", "-q", "gone.txt"]);
         wt_git(&["add", "-A"]);
         wt_git(&["commit", "-q", "-m", "worktree work"]);
+        // A tag can share the base's name.
+        wt_git(&["tag", "main"]);
         std::fs::write(wt.join("notes.txt"), "first\ncommitted\nuncommitted\n").unwrap();
         std::fs::write(wt.join("loose.txt"), "not committed\n").unwrap();
         repo.commit(&[("other.txt", "base\nlater on main\n")], "main moves");
@@ -9798,11 +9974,11 @@ mod tests {
         repo.git(&["branch", "other"]);
         let on_main = BranchRead::Read(main, names(&["main", "other"]));
         assert_eq!(read(), (on_main, 1), "on a branch");
-        // A tag with the branch's name: git calls the branch `heads/v1`.
+        // Git's short name for the branch would be `heads/v1`.
         repo.git(&["switch", "-q", "-c", "v1"]);
         repo.git(&["tag", "v1"]);
-        let listed = names(&["main", "other", "heads/v1"]);
-        let on_v1 = BranchRead::Read(Some("heads/v1".to_string()), listed.clone());
+        let listed = names(&["main", "other", "v1"]);
+        let on_v1 = BranchRead::Read(Some("v1".to_string()), listed.clone());
         assert_eq!(read(), (on_v1, 1), "a tag shares its name");
         repo.git(&["switch", "-q", "--detach"]);
         assert_eq!(read(), (BranchRead::Read(None, listed), 2), "detached");
@@ -9847,7 +10023,7 @@ mod tests {
         let BranchRead::Read(branch, _) = read_branches(&loc) else {
             panic!("a local read is always read");
         };
-        assert_eq!(branch.as_deref(), Some("heads/origin"));
+        assert_eq!(branch.as_deref(), Some("origin"));
     }
 
     /// `rev-parse` exits 128 both before the first commit and where there's no
@@ -10034,8 +10210,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The switcher marks the current branch by finding it in the branch list,
-    /// which trims Unicode whitespace from its lines.
+    /// A branch's name can start or end in a no-break space, which is part of it.
     #[test]
     fn a_name_with_unicode_whitespace_still_matches_the_branch_list() {
         let repo = TestRepo::init();

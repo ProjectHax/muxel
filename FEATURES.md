@@ -855,7 +855,8 @@ feature is added or changed, update the matching entry here in the same change**
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
-  **Merge & close**, **Discard**, or **Keep**.
+  **Merge & close**, **Discard**, or **Keep**. Merge & close needs a branch
+  checked out in the project, and keeps a worktree that still holds other work.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base.
@@ -2077,8 +2078,9 @@ feature is added or changed, update the matching entry here in the same change**
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
     only), then what it hasn't committed. Per worktree: **Merge into…** any branch
-    (checks it out + merges, then offers to remove the worktree), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it).
+    (checks it out + merges, then offers to remove a local worktree when all of its
+    work is in that branch), and **Delete** the worktree + its branch (enabled only
+    when no instance is loaded in it).
   Works for local and remote (SSH) projects; panel width persists per workspace.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
   directory. From a pane's diff button it opens as a tab beside that pane; from
