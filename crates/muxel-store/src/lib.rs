@@ -318,6 +318,90 @@ pub fn load_workspace_from(path: &Path) -> Option<Workspace> {
     }
 }
 
+/// What [`open_workspace_from`] found.
+#[derive(Debug)]
+pub enum OpenedWorkspace {
+    /// No file: a workspace that hasn't been saved yet.
+    New,
+    Saved(Box<Workspace>),
+    /// The file is there with nothing in it, as a power cut can leave it.
+    Blank,
+    /// The file isn't a workspace this muxel can read: damaged, or written by a
+    /// newer one. `kept` is a copy of it, which no save touches.
+    Unreadable {
+        kept: PathBuf,
+    },
+}
+
+/// Read a workspace to open it, which means later saves will replace the file.
+///
+/// `Err` when the file is there but its contents can't be kept safe: it can't be
+/// read, or it can't be parsed and the copy failed. Don't open the workspace
+/// then, because its next save would destroy the only layout there is.
+pub fn open_workspace_from(path: &Path) -> Result<OpenedWorkspace> {
+    let bytes = match read_with_retry(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OpenedWorkspace::New),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
+        return Ok(OpenedWorkspace::Blank);
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(workspace) => Ok(OpenedWorkspace::Saved(workspace)),
+        Err(e) => {
+            log::warn!("unreadable workspace at {}: {e}", path.display());
+            let kept = keep_unreadable(path, &bytes)
+                .with_context(|| format!("copying {}", path.display()))?;
+            Ok(OpenedWorkspace::Unreadable { kept })
+        }
+    }
+}
+
+/// Read a file another program may hold for a moment (on Windows, an antivirus
+/// or a backup), waiting as long as a save does.
+fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut retries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && retries < RENAME_RETRIES => {
+                retries += 1;
+                std::thread::sleep(RENAME_RETRY_DELAY);
+            }
+            res => return res,
+        }
+    }
+}
+
+/// How the copies of an unreadable `workspace.json` beside it are named.
+const UNREADABLE_PREFIX: &str = "workspace.unreadable-";
+
+/// Copy `bytes`, read from `path`, to a new file beside it. Opening the same
+/// file again finds the copy already made.
+fn keep_unreadable(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let made = std::fs::read_dir(dir)?.flatten().find(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(UNREADABLE_PREFIX)
+            && std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes)
+    });
+    if let Some(made) = made {
+        return Ok(made.path());
+    }
+    let kept = dir.join(format!("{UNREADABLE_PREFIX}{}.json", Uuid::new_v4()));
+    // Some volumes refuse the flush after taking every byte (macOS's full sync
+    // on a network drive), so a copy that reads back whole is good.
+    if let Err(e) = write_synced(&kept, bytes, path)
+        && !std::fs::read(&kept).is_ok_and(|copy| copy == bytes)
+    {
+        let _ = std::fs::remove_file(&kept);
+        return Err(e);
+    }
+    Ok(kept)
+}
+
 /// Save a workspace to an explicit path, atomically (temp file + rename).
 pub fn save_workspace_to(path: &Path, workspace: &Workspace) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -692,6 +776,27 @@ mod tests {
         assert_eq!(loaded.instances.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As on a full disk: the file can be read, but no copy can be made.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_workspace_that_cannot_be_copied_is_not_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("muxel-store-uncopied-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("workspace.json");
+        std::fs::write(&path, "{").unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        // Root writes anywhere, so there is nothing to see.
+        let root = std::fs::write(dir.join("probe"), "").is_ok();
+        let opened = open_workspace_from(&path);
+        allow(0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(root || opened.is_err(), "{opened:?}");
     }
 
     #[test]

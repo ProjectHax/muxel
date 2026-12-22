@@ -149,6 +149,8 @@ mod tab_strip_tests;
 mod tasks_ui;
 #[cfg(test)]
 mod transcript_read_tests;
+#[cfg(test)]
+mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 mod tmux_install_modal;
 mod upkeep;
@@ -6397,17 +6399,25 @@ struct SettingsSnapshot {
     notifications: bool,
 }
 
-#[derive(Clone, Copy)]
+/// Why the selector couldn't open a workspace.
 enum BusyWorkspace {
     OpenElsewhere(Uuid),
     RestartTimedOut(Uuid),
+    /// Its saved layout is there but couldn't be read, or couldn't be copied to
+    /// safety. Holds the error, which names the file.
+    Unreadable(Uuid, String),
 }
 
 impl BusyWorkspace {
-    fn id(self) -> Uuid {
+    fn id(&self) -> Uuid {
         match self {
-            Self::OpenElsewhere(id) | Self::RestartTimedOut(id) => id,
+            Self::OpenElsewhere(id) | Self::RestartTimedOut(id) | Self::Unreadable(id, _) => *id,
         }
+    }
+
+    /// Whether another window holds workspace `id`.
+    fn holds(&self, id: Uuid) -> bool {
+        self.id() == id && !matches!(self, Self::Unreadable(..))
     }
 }
 
@@ -7348,6 +7358,10 @@ pub struct MuxelApp {
     /// holds open — surfaced as an inline note in the selector. Cleared on a
     /// successful entry or when the selector is dismissed.
     workspace_busy: Option<BusyWorkspace>,
+    /// The open workspace's file couldn't be read, and nothing has been saved
+    /// over it yet. An empty workspace isn't worth doing that for: looking at a
+    /// newer muxel's workspace and leaving keeps it whole for the newer one.
+    workspace_unread: bool,
     /// Workspaces another muxel window had open when the selector last looked,
     /// marked "in use" there. A snapshot: entering one still checks its lock.
     workspaces_in_use: HashSet<Uuid>,
@@ -9903,6 +9917,7 @@ impl MuxelApp {
             show_workspace_selector: true,
             workspace_lock: None,
             workspace_busy: None,
+            workspace_unread: false,
             workspaces_in_use: HashSet::new(),
             pane_oom_seen: HashMap::new(),
             pane_oom_checked_at: None,
@@ -13971,6 +13986,12 @@ impl MuxelApp {
         let Some(id) = self.current_workspace else {
             return true; // no workspace chosen yet (selector still open)
         };
+        if self.workspace_unread
+            && self.workspace.projects.is_empty()
+            && self.workspace.cloud.is_none()
+        {
+            return true;
+        }
         let Some(path) = muxel_store::workspace_doc_path(id) else {
             return false;
         };
@@ -13981,6 +14002,7 @@ impl MuxelApp {
                 self.auto_name_save_due = None;
                 self.close_persist_pending = false;
                 self.close_flush_warned = false;
+                self.workspace_unread = false;
                 self.clear_save_error(SaveTarget::Workspace);
                 true
             }
@@ -14031,6 +14053,25 @@ impl MuxelApp {
             self.show_workspace_selector = true;
             cx.notify();
             return;
+        };
+        // Read it before leaving the current workspace: one that can't be kept
+        // safe isn't opened, since the next save would replace it.
+        let opened = {
+            let _phase = ui_profile::phase("workspace", "load-document", None);
+            muxel_store::workspace_doc_path(id)
+                .map_or(Ok(muxel_store::OpenedWorkspace::New), |path| {
+                    muxel_store::open_workspace_from(&path)
+                })
+        };
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                log::warn!("not opening workspace {id}: {e:#}");
+                self.workspace_busy = Some(BusyWorkspace::Unreadable(id, format!("{e:#}")));
+                self.show_workspace_selector = true;
+                cx.notify();
+                return;
+            }
         };
         self.workspace_busy = None;
         self.finalize_all_closes(cx);
@@ -14156,14 +14197,43 @@ impl MuxelApp {
         }
         self.workspaces_in_use.remove(&id);
 
-        let loaded = {
-            let _phase = ui_profile::phase("workspace", "load-document", None);
-            muxel_store::workspace_doc_path(id)
-                .and_then(|p| muxel_store::load_workspace_from(&p))
-                .filter(|w| !w.projects.is_empty())
+        self.workspace_unread = false;
+        let unread = match opened {
+            // Even with no projects: it can hold the workspace's team.
+            muxel_store::OpenedWorkspace::Saved(ws) => {
+                self.restore(*ws, window, cx);
+                None
+            }
+            muxel_store::OpenedWorkspace::New => None,
+            muxel_store::OpenedWorkspace::Blank => {
+                let path = muxel_store::workspace_doc_path(id).unwrap_or_default();
+                Some((
+                    t("This workspace's saved layout was blank, so it opened empty"),
+                    tf(
+                        "There was nothing in {path} to keep",
+                        &[("path", &path.display().to_string())],
+                    ),
+                ))
+            }
+            muxel_store::OpenedWorkspace::Unreadable { kept } => {
+                self.workspace_unread = true;
+                muxel_store::append_event_log(&format!(
+                    "workspace {id}: unreadable layout kept in {}",
+                    kept.display()
+                ));
+                Some((
+                    t("Couldn't read this workspace's saved layout, so it opened empty"),
+                    tf(
+                        "A copy is kept in {path}. The original stays as it is until you add something here.",
+                        &[("path", &kept.display().to_string())],
+                    ),
+                ))
+            }
         };
-        if let Some(ws) = loaded {
-            self.restore(ws, window, cx);
+        if let Some((title, detail)) = unread {
+            // The feed is in the sidebar, and this must be seen.
+            self.sidebar_collapsed = false;
+            self.add_event(NotifKind::Error, title, detail);
         }
         // Reopen per-monitor project windows for saved assignments whose display
         // is currently connected (a missing monitor keeps the pin for later).
@@ -25828,7 +25898,7 @@ impl MuxelApp {
             // Release the lock so the now-deleted workspace's id is free.
             self.workspace_lock = None;
         }
-        if self.workspace_busy.map(BusyWorkspace::id) == Some(id) {
+        if self.workspace_busy.as_ref().map(BusyWorkspace::id) == Some(id) {
             self.workspace_busy = None;
         }
         if let Some(path) = muxel_store::workspace_doc_path(id) {
@@ -30245,7 +30315,7 @@ impl MuxelApp {
             let id = meta.id;
             let name = meta.name.clone();
             let selected = current == Some(id);
-            let in_use = self.workspace_busy.map(BusyWorkspace::id) == Some(id)
+            let in_use = self.workspace_busy.as_ref().is_some_and(|b| b.holds(id))
                 || self.workspaces_in_use.contains(&id);
             // From a window that already has a workspace, a free one can open
             // beside it instead of replacing it.
@@ -30361,7 +30431,7 @@ impl MuxelApp {
                         "Each workspace keeps its own projects and terminal layout.",
                     )),
             )
-            .children(self.workspace_busy.map(|busy| {
+            .children(self.workspace_busy.as_ref().map(|busy| {
                 div()
                     .px_3()
                     .py_2()
@@ -30374,6 +30444,11 @@ impl MuxelApp {
                     .child(match busy {
                         BusyWorkspace::OpenElsewhere(_) => t("That workspace is already open in another muxel window. Pick a different one, or close the other window first."),
                         BusyWorkspace::RestartTimedOut(_) => t("The previous workspace is still in use after 30 seconds, so try again when the other window closes."),
+                        BusyWorkspace::Unreadable(_, error) => tf(
+                            "That workspace wasn't opened, because its saved layout can't be read or copied right now and opening it could lose it. Nothing was changed, so try again. If it keeps failing, fix or move the file named here: {error}",
+                            &[("error", error)],
+                        )
+                        .into(),
                     })
             }))
             .child(
