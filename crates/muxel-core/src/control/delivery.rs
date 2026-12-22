@@ -42,7 +42,8 @@ pub struct PromptDelivery {
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub enter_admitted: bool,
     /// The agent was launched with the startup task, so it may be running it
-    /// whether or not muxel could confirm that.
+    /// whether or not muxel could confirm that. False once the task was dropped
+    /// with that agent.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub launched_with_task: bool,
 }

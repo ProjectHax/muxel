@@ -1235,7 +1235,8 @@ impl CommandSpec {
     }
 
     /// Codex takes a task typed as well as launched with, so one that this
-    /// launch can't carry in its command line is typed.
+    /// launch can't carry in its command line is typed. So is one with a control
+    /// character, which the typing checks for.
     pub(crate) fn type_task_unfit_for_argv(&mut self) {
         let Some(task) = self
             .startup_argument
@@ -1244,7 +1245,8 @@ impl CommandSpec {
         else {
             return;
         };
-        if task.contains('\0') || !self.command_line_carries(task) {
+        let unfit = |ch: char| ch.is_control() && !matches!(ch, '\t' | '\n');
+        if task.contains(unfit) || !self.command_line_carries(task) {
             self.startup_input = self.startup_argument.take();
         }
     }
@@ -9595,7 +9597,10 @@ mod startup_tests {
         assert!(!typed(codex, "explain this repository"));
         assert!(!typed(codex, &"é".repeat(10_000)));
         assert!(typed(codex, &"x".repeat(128 * 1024)));
-        assert!(typed(codex, "a\0b"));
+        assert!(!typed(codex, "a\tb\nc"));
+        for task in ["a\0b", "a\x1b[31mb", "a\rb"] {
+            assert!(typed(codex, task), "{task:?}");
+        }
         #[cfg(windows)]
         {
             assert!(typed(

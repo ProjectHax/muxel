@@ -1413,6 +1413,10 @@ fn codex_startup_task_leaves_the_typed_input_path_only_for_a_direct_launch() {
             "{task:?} was not passed as Codex's prompt"
         );
     }
+    assert_eq!(
+        launch("codex", &options, "first line\r\nsecond line", 0),
+        (Some("first line\nsecond line".to_owned()), None)
+    );
     let task = "explain this repository";
     for (program, args, task, mode_keys) in [
         ("codex", &options[..], "/review the diff", 0),

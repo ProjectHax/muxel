@@ -271,7 +271,8 @@ pub(super) fn control_launch_spec(
             owner.opens_with_slash_command();
             spec.startup_input = Some(task);
         } else {
-            spec.startup_argument = Some(task);
+            // One newline for each line break, as typing makes it.
+            spec.startup_argument = Some(task.replace("\r\n", "\n"));
         }
     }
     spec.startup_turn = owner;

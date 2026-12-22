@@ -959,9 +959,12 @@ feature is added or changed, update the matching entry here in the same change**
   waits for slow MCP servers. Codex holds
   the task while it asks about folder trust or a login. muxel answers nothing and
   types nothing, and `prompt_delivery` stays `prompt_pending` with `blocked_by`
-  until someone does. Restarting or closing the pane before then loses the task,
-  and `startup_error` says so. A task that quotes such a menu isn't taken for one once
-  Codex has named its conversation in the title, which it does before it shows the
+  until someone does. Restarting the pane before then loses the task, and
+  `startup_error` says so. Closing the pane loses it too. So does quitting muxel,
+  and the restored pane doesn't mention it: Quit asks first but doesn't name the
+  task, Tray Quit doesn't count it as pending input, and an update's
+  **Restart now** lists the pane. A task that quotes such a menu isn't taken for
+  one once Codex has named its conversation in the title, which it does before it shows the
   task. Declining trust makes Codex drop the task, which muxel then
   reports as unconfirmed, as it does when someone types, clicks or scrolls in the
   pane between trusting the folder and the turn. A task passed this way is part of
@@ -970,7 +973,8 @@ feature is added or changed, update the matching entry here in the same change**
   wrapper, when muxel can't find its program file on Windows, with a permission
   mode picked by Shift+Tab, with preset arguments that bring a prompt, a
   subcommand, or a word after a flag muxel doesn't know, when the task is
-  too long for a command line, and when it opens with a slash command such as
+  too long for a command line, when it holds a control character other than a
+  tab or a line break, and when it opens with a slash command such as
   `/review`, which Codex runs only from its composer. A workflow step's prompt is
   typed too.
   A typed task waits for Claude's editable

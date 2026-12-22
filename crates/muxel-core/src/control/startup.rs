@@ -245,7 +245,10 @@ impl StartupTurn {
         };
         PromptDelivery {
             enter_admitted: tracked.entered,
-            launched_with_task: tracked.argument_dispatched,
+            // The agent that had a cancelled task is gone, so no turn in the
+            // pane from now on can be running it.
+            launched_with_task: tracked.argument_dispatched
+                && tracked.state != StartupTurnState::Cancelled,
             blocked_by,
             screen_excerpt,
             ..PromptDelivery::new(agent, outcome)
@@ -485,7 +488,7 @@ mod tests {
         turn.cancel();
         assert!(turn.startup_error().is_some());
         let dropped = turn.delivery("pane", false);
-        assert!(dropped.launched_with_task && !dropped.prompt_pending);
+        assert!(!dropped.launched_with_task && !dropped.prompt_pending);
         assert_eq!(dropped.outcome, Some(PromptOutcome::Unconfirmed));
 
         // One that never left muxel was withheld, not lost.
