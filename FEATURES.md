@@ -101,6 +101,12 @@ feature is added or changed, update the matching entry here in the same change**
   active pane. A terminal shows its agent's icon and a file, diff or browser
   page a file, diff or globe icon, on its tab, its sidebar row, the All agents
   list and in search.
+- **Crowded tabs** keep enough room to read the start of long names. Scroll
+  the tab bar with the wheel or drag a tab to either edge to scroll. The
+  number beside ⌄ counts tabs partly or fully out of view on either side.
+  Narrow panes can show just the number.
+  Click it to see every tab in order and choose one to bring it into view.
+  The checked tab is the current one. Choosing it again scrolls back to it.
 - **New agents open as tabs** — the toolbar's agent button and `Ctrl+Alt+1–9`
   add the new agent as a tab in the focused pane, so starting an agent never adds
   a column. Settings → General → **Open in** switches them to **New pane**
