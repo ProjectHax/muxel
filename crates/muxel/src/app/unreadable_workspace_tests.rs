@@ -22,12 +22,14 @@ fn write_doc(id: Uuid, contents: &str) -> PathBuf {
     doc
 }
 
-/// The files beside `doc` holding exactly `contents`.
+/// The saved layouts beside `doc` holding exactly `contents`. The workspace's lock
+/// file is there too, and it's empty.
 fn copies(doc: &Path, contents: &str) -> Vec<PathBuf> {
     std::fs::read_dir(doc.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path != doc && std::fs::read(path).is_ok_and(|b| b == contents.as_bytes()))
+        .filter(|path| path != doc && path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| std::fs::read(path).is_ok_and(|b| b == contents.as_bytes()))
         .collect()
 }
 
