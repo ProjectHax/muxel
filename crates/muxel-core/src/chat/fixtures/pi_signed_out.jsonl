@@ -1,0 +1,12 @@
+{"type": "session", "version": 3, "id": "11111111-2222-4333-8444-555555555555", "cwd": "/chat"}
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"type": "message_start", "message": {"role": "system", "content": ""}}
+{"type": "message_end", "message": {"role": "system", "content": ""}}
+{"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}
+{"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}
+{"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "anthropic", "model": "claude-nope-1", "stopReason": "error", "errorMessage": "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=Error: HTTP request failed. status=400; url=https://platform.claude.com/v1/oauth/token; body={\"error_code\": null, \"error\": \"invalid_grant\", \"error_description\": \"Refresh token expired\"}; stack=Error: HTTP request failed.\n    at postJson (/opt/pi/oauth.js:1:1)", "durationMs": 688, "thinkingLevel": "low"}}
+{"type": "message_end", "message": {"role": "assistant", "content": [], "provider": "anthropic", "model": "claude-nope-1", "stopReason": "error", "errorMessage": "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=Error: HTTP request failed. status=400; url=https://platform.claude.com/v1/oauth/token; body={\"error_code\": null, \"error\": \"invalid_grant\", \"error_description\": \"Refresh token expired\"}; stack=Error: HTTP request failed.\n    at postJson (/opt/pi/oauth.js:1:1)", "durationMs": 688, "thinkingLevel": "low"}}
+{"type": "turn_end"}
+{"type": "agent_end", "willRetry": false}
+{"type": "agent_settled", "aborted": false}

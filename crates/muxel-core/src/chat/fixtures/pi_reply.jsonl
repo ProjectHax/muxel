@@ -1,0 +1,21 @@
+{"type": "session", "version": 3, "id": "11111111-2222-4333-8444-555555555555", "cwd": "/chat"}
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"type": "message_start", "message": {"role": "system", "content": ""}}
+{"type": "message_end", "message": {"role": "system", "content": ""}}
+{"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "My favourite number is 41. Create a file called hello.txt here, then reply with one short sentence saying whether you could."}]}}
+{"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "My favourite number is 41. Create a file called hello.txt here, then reply with one short sentence saying whether you could."}]}}
+{"type": "message_start", "message": {"role": "assistant", "content": [], "provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1017", "stopReason": "pending"}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "The"}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": " user wants"}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": " me to create a file."}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": " I have no access to files or a shell. So I should say I couldn't. Answer in one short sentence."}}
+{"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 1}}
+{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "I couldn't create hello.txt because I have no access to files or a shell in this chat."}}
+{"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "The user wants me to create a file. I have no access to files or a shell. So I should say I couldn't. Answer in one short sentence."}}
+{"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 1, "content": "I couldn't create hello.txt because I have no access to files or a shell in this chat."}}
+{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "The user wants me to create a file. I have no access to files or a shell. So I should say I couldn't. Answer in one short sentence."}, {"type": "text", "text": "I couldn't create hello.txt because I have no access to files or a shell in this chat."}], "provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1017", "stopReason": "stop", "rawStopReason": "stop", "durationMs": 847, "thinkingLevel": "low"}}
+{"type": "turn_end"}
+{"type": "agent_end", "willRetry": false}
+{"type": "agent_settled", "aborted": false}

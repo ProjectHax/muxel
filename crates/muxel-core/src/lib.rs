@@ -7,6 +7,7 @@ mod agent;
 mod appimage;
 pub mod audio;
 pub mod autopilot;
+pub mod chat;
 pub mod child_env;
 pub mod chime;
 pub mod cloud;
@@ -3150,6 +3151,10 @@ pub struct Settings {
     /// API key are the Speech section's — one provider, both directions.
     #[serde(default = "default_tts_provider_model")]
     pub tts_provider_model: String,
+    /// What the models in the Chat view are told before the person's messages.
+    /// Blank is `chat::DEFAULT_SYSTEM_PROMPT`.
+    #[serde(default)]
+    pub chat_system_prompt: String,
     // --- Read aloud (accessibility: speak an agent's last reply; see `readaloud`) ---
     /// Show the read-aloud speaker button in the toolbar. The shortcut and the
     /// palette command work either way.
@@ -3631,6 +3636,7 @@ impl Default for Settings {
             tts_local_model: default_kokoro_model(),
             tts_provider_voice: default_tts_voice(),
             tts_provider_model: default_tts_provider_model(),
+            chat_system_prompt: String::new(),
             read_aloud_button: true,
             read_aloud_scope: ReadAloudScope::default(),
             read_aloud_auto: ReadAloudAuto::default(),

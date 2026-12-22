@@ -12,6 +12,7 @@ use muxel_core::{Settings, Uuid, WindowGeom, Workspace, WorkspaceMeta, Workspace
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod chats;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod workflows;

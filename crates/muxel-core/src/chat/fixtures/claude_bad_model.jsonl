@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "session_id": "11111111-2222-4333-8444-555555555555", "tools": [], "mcp_servers": [], "model": "claude-nope-1"}
+{"type": "system", "subtype": "status", "status": "requesting"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "There's an issue with the selected model (claude-nope-1). It may not exist or you may not have access to it."}]}, "parent_tool_use_id": null}
+{"type": "result", "subtype": "success", "is_error": true, "result": "There's an issue with the selected model (claude-nope-1). It may not exist or you may not have access to it.", "api_error_status": 404, "stop_reason": "stop_sequence", "num_turns": 1, "session_id": "11111111-2222-4333-8444-555555555555"}

@@ -134,6 +134,8 @@ pub enum SettingsSection {
     Loops,
     /// Agent runs on a schedule, checked by a second agent.
     Workflows,
+    /// The Chat view: what its models are told.
+    Chat,
     /// Team libraries: shared snippets, runners and loops from git.
     Libraries,
     Remotes,
@@ -314,6 +316,7 @@ pub struct SettingsUi {
     // Read aloud (text-to-speech).
     /// OS voice name, typed — for systems muxel can't list voices on (Linux).
     pub tts_system_voice: Entity<InputState>,
+    pub chat_system_prompt: Entity<InputState>,
     pub tts_provider_voice: Entity<InputState>,
     pub tts_provider_model: Entity<InputState>,
     /// The OS voices, `(name, locale)`, listed once in the background the first
@@ -377,6 +380,7 @@ impl SettingsSection {
                     Snippets,
                     Loops,
                     Workflows,
+                    Chat,
                     Libraries,
                     OutsideControl,
                 ],
@@ -410,6 +414,7 @@ impl SettingsSection {
             Self::Snippets => t("Snippets"),
             Self::Loops => t("Loops"),
             Self::Workflows => t("Workflows"),
+            Self::Chat => t("Chat"),
             Self::Libraries => t("Libraries"),
             Self::Remotes => t("Hosts"),
             Self::Identities => t("Identities"),
@@ -439,6 +444,7 @@ impl SettingsSection {
             Self::Snippets => t("Text you send to the focused pane with one click."),
             Self::Loops => t("Prompts an agent runs on a schedule."),
             Self::Workflows => t("Agent runs on a schedule, checked by a second agent."),
+            Self::Chat => t("Talking to a model, without an agent's tools."),
             Self::Libraries => t("Snippets, runners and loops your team shares from git."),
             Self::Remotes => t("SSH hosts for remote projects."),
             Self::Identities => t("Logins that several hosts can share."),
@@ -466,6 +472,7 @@ impl SettingsSection {
             Self::Snippets => SectionIcon::Named(IconName::SquareTerminal),
             Self::Loops => SectionIcon::Path("icons/refresh.svg"),
             Self::Workflows => SectionIcon::Path("icons/workflow.svg"),
+            Self::Chat => SectionIcon::Path("icons/message-square.svg"),
             Self::Libraries => SectionIcon::Named(IconName::BookOpen),
             Self::Remotes => SectionIcon::Named(IconName::Network),
             Self::Identities => SectionIcon::Named(IconName::CircleUser),
@@ -670,6 +677,11 @@ impl SettingsUi {
                     .placeholder(muxel_core::stt::DEFAULT_WAKE_PHRASE.to_string())
             }),
             stt_has_key: false,
+            chat_system_prompt: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .placeholder(t("Blank uses muxel's own"))
+            }),
             tts_system_voice: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("OS default voice"))),
             tts_provider_voice: cx.new(|cx| {

@@ -1,0 +1,102 @@
+opencode/amazon-ergo-1.0
+{
+  "id": "amazon-ergo-1.0",
+  "providerID": "opencode",
+  "name": "Amazon Ergo 1.0",
+  "capabilities": {
+    "temperature": false,
+    "reasoning": true,
+    "attachment": false,
+    "toolcall": true,
+    "input": {
+      "text": true,
+      "audio": false,
+      "image": false,
+      "video": false,
+      "pdf": false
+    },
+    "output": {
+      "text": true,
+      "audio": false,
+      "image": false,
+      "video": false,
+      "pdf": false
+    },
+    "interleaved": false
+  },
+  "variants": {
+    "low": {
+      "reasoningEffort": "low"
+    },
+    "medium": {
+      "reasoningEffort": "medium"
+    },
+    "high": {
+      "reasoningEffort": "high"
+    },
+    "xhigh": {
+      "reasoningEffort": "xhigh"
+    },
+    "max": {
+      "reasoningEffort": "max"
+    }
+  }
+}
+xai/grok-imagine-image
+{
+  "id": "grok-imagine-image",
+  "providerID": "xai",
+  "name": "Grok Imagine Image",
+  "capabilities": {
+    "temperature": false,
+    "reasoning": false,
+    "attachment": true,
+    "toolcall": false,
+    "input": {
+      "text": true,
+      "audio": false,
+      "image": true,
+      "video": false,
+      "pdf": false
+    },
+    "output": {
+      "text": false,
+      "audio": false,
+      "image": true,
+      "video": false,
+      "pdf": false
+    },
+    "interleaved": false
+  },
+  "variants": {}
+}
+zai/glm-4.5-air
+{
+  "id": "glm-4.5-air",
+  "providerID": "zai",
+  "name": "GLM-4.5-Air",
+  "capabilities": {
+    "temperature": true,
+    "reasoning": true,
+    "attachment": false,
+    "toolcall": true,
+    "input": {
+      "text": true,
+      "audio": false,
+      "image": false,
+      "video": false,
+      "pdf": false
+    },
+    "output": {
+      "text": true,
+      "audio": false,
+      "image": false,
+      "video": false,
+      "pdf": false
+    },
+    "interleaved": {
+      "field": "reasoning_content"
+    }
+  },
+  "variants": {}
+}

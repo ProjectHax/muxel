@@ -1,7 +1,7 @@
 //! The bottom hotbar: one-click, full-size views of things that otherwise live in
 //! side panels or windows — the agent dashboard, the active project's git changes,
-//! shared memory and files, and every project's accomplishments, reminders and
-//! workflows.
+//! shared memory and files, every project's accomplishments, reminders and
+//! workflows, and chats.
 //!
 //! A view fills everything right of the project sidebar (the docked panels and the
 //! git-diff panel step aside while it's up); clicking its button again returns to
@@ -28,11 +28,12 @@ pub(super) enum MainView {
     Accomplishments,
     Reminders,
     Workflows,
+    Chat,
 }
 
 impl MainView {
     /// The hotbar's views, in button order.
-    pub(super) const HOTBAR: [Self; 7] = [
+    pub(super) const HOTBAR: [Self; 8] = [
         Self::Dashboard,
         Self::Changes,
         Self::Memory,
@@ -40,6 +41,7 @@ impl MainView {
         Self::Accomplishments,
         Self::Reminders,
         Self::Workflows,
+        Self::Chat,
     ];
 
     /// The view after clicking `target`'s button: `target`, or back to the panes
@@ -63,6 +65,7 @@ impl MainView {
             Self::Accomplishments => t("Accomplishments"),
             Self::Reminders => t("Reminders"),
             Self::Workflows => t("Workflows"),
+            Self::Chat => t("Chat"),
         }
     }
 
@@ -76,6 +79,7 @@ impl MainView {
             Self::Accomplishments => t("Accomplishments across all projects, full view"),
             Self::Reminders => t("Reminders across all projects, full view"),
             Self::Workflows => t("Workflows across all projects, full view"),
+            Self::Chat => t("Chat with a model, full view"),
         }
     }
 
@@ -89,6 +93,7 @@ impl MainView {
             Self::Accomplishments => IconName::CircleCheck.into(),
             Self::Reminders => IconName::Bell.into(),
             Self::Workflows => Icon::empty().path("icons/workflow.svg"),
+            Self::Chat => Icon::empty().path("icons/message-square.svg"),
         }
     }
 
@@ -102,6 +107,7 @@ impl MainView {
             Self::Accomplishments => "hotbar-accomplishments",
             Self::Reminders => "hotbar-reminders",
             Self::Workflows => "hotbar-workflows",
+            Self::Chat => "hotbar-chat",
         }
     }
 }
@@ -149,6 +155,7 @@ impl MuxelApp {
             }
             MainView::Reminders => self.refresh_all_reminders(cx),
             MainView::Workflows => self.refresh_workflows_view(cx),
+            MainView::Chat => self.show_chat_view(window, cx),
         }
         cx.notify();
     }
@@ -301,9 +308,9 @@ mod tests {
     }
 
     #[test]
-    fn workflows_is_the_last_button_and_needs_no_project() {
-        assert_eq!(MainView::HOTBAR.last(), Some(&MainView::Workflows));
-        assert!(!MainView::Workflows.per_project());
+    fn chat_is_the_last_button_and_needs_no_project() {
+        assert_eq!(MainView::HOTBAR.last(), Some(&MainView::Chat));
+        assert!(!MainView::Chat.per_project());
     }
 
     #[test]

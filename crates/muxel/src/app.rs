@@ -65,6 +65,7 @@ use uuid::Uuid;
 mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
+mod chat_ui;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
 mod claude_launch;
@@ -4691,7 +4692,7 @@ fn resolve_binding_context<'a>(
 }
 
 /// The user's home directory (`HOME` on Unix, `USERPROFILE` on Windows).
-fn home_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(home) = CLAUDE_TEST_HOME.with_borrow(Clone::clone) {
         return Some(home);
@@ -7188,6 +7189,7 @@ pub struct MuxelApp {
     accomplishments_overview: Option<Entity<accomplishments_view::AccomplishmentsOverview>>,
     /// The popped-out overview window, if open.
     accomplishments_window: Option<WindowHandle<gpui_component::Root>>,
+    chat_ui: chat_ui::ChatUi,
     /// Reminders (`.muxel/REMINDERS.md`): the per-project cache, what's ringing,
     /// the popup, and the docked panel (see `reminders_ui`).
     reminders: reminders_ui::ReminderState,
@@ -7670,6 +7672,8 @@ enum PaletteCommand {
     OpenWorkflows,
     NewWorkflow,
     ToggleWorkflowsPaused,
+    OpenChat,
+    PopOutChat,
     /// Run a saved workflow by hand. By id, not by its place in the list: a
     /// sync can reorder the list while the palette is open.
     RunWorkflow(Uuid),
@@ -9909,6 +9913,7 @@ impl MuxelApp {
                 reminder_message_input,
             ),
             accomplishments_window: None,
+            chat_ui: chat_ui::ChatUi::default(),
             show_settings: false,
             settings_ui,
             rename: None,
@@ -10172,6 +10177,11 @@ impl MuxelApp {
                             gpui::AnyWindowHandle::from(h).window_id() == window_id
                         }) {
                             this.accomplishments_window = None;
+                        }
+                        if this.chat_ui.window.is_some_and(|h| {
+                            gpui::AnyWindowHandle::from(h).window_id() == window_id
+                        }) {
+                            this.chat_ui.window = None;
                         }
                     });
                 }
@@ -15630,6 +15640,7 @@ impl MuxelApp {
             }
         }
         self.refresh_settings_dirty();
+        self.update_chat_setup();
     }
 
     /// Save after a library event the user did not trigger: only the library
@@ -20237,6 +20248,7 @@ impl MuxelApp {
         {
             cmds.extend((0..self.snippets.len()).map(SendSnippet));
         }
+        cmds.extend([OpenChat, PopOutChat]);
         cmds.extend([OpenWorkflows, NewWorkflow, ToggleWorkflowsPaused]);
         // As the card's Run now: this window's workflows with nothing running or
         // waiting to start. A refusal is said when it is run.
@@ -20295,6 +20307,8 @@ impl MuxelApp {
                 .get(i)
                 .map(|s| tf("Send snippet: {name}", &[("name", &s.name.to_string())]))
                 .unwrap_or_default(),
+            PaletteCommand::OpenChat => t("Show chat").into(),
+            PaletteCommand::PopOutChat => t("Open chat in its own window").into(),
             PaletteCommand::OpenWorkflows => t("Show workflows (all projects)").into(),
             PaletteCommand::NewWorkflow => t("New workflow…").into(),
             PaletteCommand::ToggleWorkflowsPaused => {
@@ -20369,6 +20383,8 @@ impl MuxelApp {
             PaletteCommand::NewWindow => self.open_new_window(None),
             PaletteCommand::RunRunner(i) => self.run_runner(i, String::new(), window, cx),
             PaletteCommand::SendSnippet(i) => self.send_snippet_to_active(i, window, cx),
+            PaletteCommand::OpenChat => self.set_main_view(hotbar::MainView::Chat, window, cx),
+            PaletteCommand::PopOutChat => self.pop_out_chat(None, cx),
             PaletteCommand::OpenWorkflows => {
                 self.set_main_view(hotbar::MainView::Workflows, window, cx)
             }
@@ -33651,8 +33667,12 @@ impl MuxelApp {
 
     // ===== Read-aloud settings =====
 
-    /// Seed the Read Aloud section's text inputs from the current settings.
+    /// Seed the Read Aloud and Chat sections' text inputs from the current settings.
     fn load_read_aloud_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.settings.chat_system_prompt.clone();
+        self.settings_ui
+            .chat_system_prompt
+            .update(cx, |s, cx| s.set_value(prompt, window, cx));
         let voice = self.settings.tts_system_voice.clone();
         self.settings_ui
             .tts_system_voice
@@ -37474,6 +37494,10 @@ impl Render for MuxelApp {
             self.render_reminders_view(cx)
         } else if self.main_view == hotbar::MainView::Workflows {
             self.render_workflows_view(window, cx)
+        } else if self.main_view == hotbar::MainView::Chat
+            && let Some(view) = &self.chat_ui.view
+        {
+            view.clone().into_any_element()
         } else if let Some((fpid, msg)) = failed_remote {
             self.render_remote_connect_failed(fpid, &msg, cx)
         } else if let Some(leaf) = maximized_here {

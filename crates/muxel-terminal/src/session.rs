@@ -4782,7 +4782,7 @@ fn validate_literal_program(program: &str) -> Result<()> {
 /// (`.exe`/`.cmd`). npm puts a Unix `#!/bin/sh` shim at that name, so agents
 /// like Codex fail with os error 193 ("%1 is not a valid Win32 application").
 /// Prefer PATHEXT matches and skip shebang scripts; leave non-Windows alone.
-fn resolve_program_for_spawn(program: &str) -> String {
+pub fn resolve_program_for_spawn(program: &str) -> String {
     #[cfg(not(windows))]
     {
         program.to_string()

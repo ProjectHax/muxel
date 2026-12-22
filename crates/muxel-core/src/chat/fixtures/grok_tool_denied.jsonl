@@ -1,0 +1,50 @@
+{"type": "available_commands", "tools": ["todo_write", "search_tool", "use_tool"], "commands": []}
+{"type": "available_commands", "tools": ["todo_write", "search_tool", "use_tool"], "commands": []}
+{"type": "thought", "data": "I will call the context7"}
+{"type": "thought", "data": " resolve-library-id "}
+{"type": "thought", "data": "tool for the library 'react' using search_tool and use_tool, then report whether it worked."}
+{"type": "available_commands", "tools": ["todo_write", "search_tool", "use_tool", "context7__resolve-library-id", "context7__query-docs"], "commands": []}
+{"type": "usage", "usage": {"input_tokens": 7770, "output_tokens": 76, "cache_read_input_tokens": 1152, "cache_creation_input_tokens": 0, "reasoning_tokens": 55}, "signature": "sig"}
+{"type": "tool_call", "toolCallId": "call-2fca324f-f99f-4d71-a1ea-66e29bac046f-0", "title": "search_tool", "kind": "search_tool", "status": "pending", "toolName": "search_tool", "rawInput": {"query": "context7 resolve-library-id", "limit": 5}, "content": [], "locations": []}
+{"type": "tool_call_update", "toolCallId": "call-2fca324f-f99f-4d71-a1ea-66e29bac046f-0", "status": null, "content": [], "rawOutput": null, "locations": []}
+{"type": "tool_call_update", "toolCallId": "call-2fca324f-f99f-4d71-a1ea-66e29bac046f-0", "status": "failed", "content": [{"type": "content", "content": {"type": "text", "text": "Tool `search_tool` was not executed: Denied by permission policy: deny rule on read"}}], "rawOutput": null, "locations": []}
+{"type": "thought", "data": "The search_tool was "}
+{"type": "thought", "data": "denied. I will try calling"}
+{"type": "thought", "data": " use_tool instead."}
+{"type": "thought", "data": "\n\nI will call use_tool"}
+{"type": "thought", "data": " directly with the library"}
+{"type": "thought", "data": " name, since the schema"}
+{"type": "thought", "data": " is unavailable."}
+{"type": "available_commands", "tools": ["todo_write", "search_tool", "use_tool", "context7__resolve-library-id", "context7__query-docs"], "commands": []}
+{"type": "usage", "usage": {"input_tokens": 193, "output_tokens": 248, "cache_read_input_tokens": 8832, "cache_creation_input_tokens": 0, "reasoning_tokens": 219}, "signature": "sig"}
+{"type": "tool_call", "toolCallId": "call-9dba2cf0-4891-425e-89ab-bc094e42138b-1", "title": "use_tool", "kind": "use_tool", "status": "pending", "toolName": "use_tool", "rawInput": {"tool_name": "resolve-library-id", "tool_input": {"libraryName": "react"}}, "content": [], "locations": []}
+{"type": "tool_call_update", "toolCallId": "call-9dba2cf0-4891-425e-89ab-bc094e42138b-1", "status": null, "content": [], "rawOutput": null, "locations": []}
+{"type": "tool_call_update", "toolCallId": "call-9dba2cf0-4891-425e-89ab-bc094e42138b-1", "status": "failed", "content": [{"type": "content", "content": {"type": "text", "text": "Tool `use_tool` was not executed: Denied by permission policy: deny rule on mcp"}}], "rawOutput": null, "locations": []}
+{"type": "text", "data": "The"}
+{"type": "text", "data": " Context"}
+{"type": "text", "data": "7"}
+{"type": "text", "data": " resolve"}
+{"type": "text", "data": "-"}
+{"type": "text", "data": "library"}
+{"type": "text", "data": "-"}
+{"type": "text", "data": "id"}
+{"type": "text", "data": " call"}
+{"type": "text", "data": " for"}
+{"type": "text", "data": " React"}
+{"type": "text", "data": " did"}
+{"type": "text", "data": " not"}
+{"type": "text", "data": " work"}
+{"type": "text", "data": " because"}
+{"type": "text", "data": " the"}
+{"type": "text", "data": " tool"}
+{"type": "text", "data": " request"}
+{"type": "text", "data": " was"}
+{"type": "text", "data": " denied"}
+{"type": "text", "data": " by"}
+{"type": "text", "data": " the"}
+{"type": "text", "data": " permission"}
+{"type": "text", "data": " policy"}
+{"type": "text", "data": "."}
+{"type": "available_commands", "tools": ["todo_write", "search_tool", "use_tool", "context7__resolve-library-id", "context7__query-docs"], "commands": []}
+{"type": "usage", "usage": {"input_tokens": 340, "output_tokens": 44, "cache_read_input_tokens": 8960, "cache_creation_input_tokens": 0, "reasoning_tokens": 19}, "signature": "sig"}
+{"type": "end", "stopReason": "end_turn", "sessionId": "11111111-2222-4333-8444-555555555555"}

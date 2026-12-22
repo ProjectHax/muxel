@@ -1290,6 +1290,31 @@ impl MuxelApp {
         ]
     }
 
+    // ===== Chat =====
+
+    pub(super) fn chat_blocks(&self, form: &Form) -> Vec<Block> {
+        let ui = &self.settings_ui;
+        vec![
+            Block::Note(t(
+                "Chat runs the agent CLIs you have signed in, with their tools off. Pick the CLI, the model and how much it thinks under the message box.",
+            )),
+            Block::Group(Group::new(
+                t("Every chat"),
+                vec![
+                    Row::stacked(
+                        t("System prompt"),
+                        form.text_area(&ui.chat_system_prompt, 8.0),
+                    )
+                    .desc(tf(
+                        "What a model is told before your messages. A change counts from a chat's next message on. Blank uses muxel's own: “{prompt}”",
+                        &[("prompt", muxel_core::chat::DEFAULT_SYSTEM_PROMPT)],
+                    ))
+                    .keywords("instructions persona"),
+                ],
+            )),
+        ]
+    }
+
     // ===== Projects =====
 
     /// What applies to every project; the per-project editor follows it.

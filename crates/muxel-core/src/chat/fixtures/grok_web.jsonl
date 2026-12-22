@@ -1,0 +1,18 @@
+{"type": "available_commands", "tools": ["web_search", "web_fetch"], "commands": []}
+{"type": "available_commands", "tools": ["web_search", "web_fetch"], "commands": []}
+{"type": "tool_call", "toolCallId": "ws_ca5bdfc5-8954-9514-ad22-bd354370a7da_call-0ee4b4bd-de28-4237-b6d2-ff902f74bf9e-0", "title": "Web search:", "kind": "search", "status": "in_progress", "toolName": "Web search:", "rawInput": {"variant": "WebSearch", "backend": true}, "content": [], "locations": []}
+{"type": "tool_call_update", "toolCallId": "ws_ca5bdfc5-8954-9514-ad22-bd354370a7da_call-0ee4b4bd-de28-4237-b6d2-ff902f74bf9e-0", "status": "completed", "content": [], "rawOutput": {}, "locations": []}
+{"type": "text", "data": "The"}
+{"type": "text", "data": " page"}
+{"type": "text", "data": " at"}
+{"type": "text", "data": " example"}
+{"type": "text", "data": ".com"}
+{"type": "text", "data": " is"}
+{"type": "text", "data": " titled"}
+{"type": "text", "data": " **"}
+{"type": "text", "data": "Example"}
+{"type": "text", "data": " Domain"}
+{"type": "text", "data": "**."}
+{"type": "available_commands", "tools": ["web_search", "web_fetch", "context7__resolve-library-id", "context7__query-docs"], "commands": []}
+{"type": "usage", "usage": {"input_tokens": 8687, "output_tokens": 96, "cache_read_input_tokens": 9472, "cache_creation_input_tokens": 0, "reasoning_tokens": 65}, "signature": "sig"}
+{"type": "end", "stopReason": "end_turn", "sessionId": "11111111-2222-4333-8444-555555555555"}

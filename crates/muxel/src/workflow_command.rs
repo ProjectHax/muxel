@@ -164,7 +164,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// under the same lock, before or in the same step as the reaping, that a kill
 /// takes. A kill therefore never meets a pid that has been reaped and may belong
 /// to something else by now.
-struct Registry {
+pub(crate) struct Registry {
     pids: Mutex<Vec<u32>>,
 }
 
@@ -226,8 +226,15 @@ fn signal_tree(pid: u32) {
     }
 }
 
+/// Put `child` with the commands in flight, for a runner of its own that promises
+/// the same: it leads a session of its own ([`new_session`]), and is killed with
+/// everything it started when it is let go of or muxel quits.
+pub(crate) fn track(child: Child) -> Tracked<'static> {
+    Tracked::new(&RUNNING, child)
+}
+
 /// A command that has been spawned, on a registry until it has been reaped.
-struct Tracked<'a> {
+pub(crate) struct Tracked<'a> {
     registry: &'a Registry,
     child: Child,
     /// It has left the registry: it was reaped, or killed and about to be.
@@ -246,7 +253,7 @@ impl<'a> Tracked<'a> {
 
     /// `Child::try_wait`. A command that is found over is reaped by it, and
     /// leaves the registry under the same lock.
-    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         let mut pids = lock(&self.registry.pids);
         let status = self.child.try_wait()?;
         if status.is_some() {
@@ -258,7 +265,7 @@ impl<'a> Tracked<'a> {
     /// Kill the command and its tree, and reap it. It leaves the registry
     /// before it is reaped, and the wait for the reaping is outside the lock: a
     /// process that cannot be killed at once must not hold up the others.
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         {
             let mut pids = lock(&self.registry.pids);
             signal_tree(self.child.id());

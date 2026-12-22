@@ -14,8 +14,9 @@ feature is added or changed, update the matching entry here in the same change**
   of the panes: **Dashboard** (every agent's status), **Changes** (the active
   project's git changes, with commit), **Memory** (its shared memory), **Files** (its
   file tree), **Accomplishments** (every project's log), **Reminders** (every
-  project's reminders, with a due count on the button while any are ringing), and
-  **Workflows** (every workflow, with a count on the button while any need you). A view fills everything
+  project's reminders, with a due count on the button while any are ringing),
+  **Workflows** (every workflow, with a count on the button while any need you), and
+  **Chat** (talking to a model, see [Chat](#chat)). A view fills everything
   right of the project sidebar (docked panels and the git-diff panel step aside);
   switching projects in the sidebar retargets Changes, Memory, and Files. The active
   button is drawn filled with an accent bar above it, the bar names what's showing,
@@ -1102,6 +1103,39 @@ feature is added or changed, update the matching entry here in the same change**
   card names the team and says why it is off, with **Review…** in place of Edit and
   **Remove…** in place of delete (it asks first, and is refused during a run);
   its history and kept worktrees stay until you remove it.
+
+## Chat
+
+- **Chat view** — the hotbar's **Chat** button opens a chat with a model, laid out like
+  a web chat: your chats on the left, the conversation and message box on the right. It
+  runs the CLIs you have already signed in to (**Claude**, **Codex**, **opencode**,
+  **Grok** and **Pi**) in their JSON modes. "Show chat" in the command palette opens it
+  too.
+- **For talking only** — a chat's model gets no file, shell or MCP tools, and its CLI
+  runs in an empty folder. If a CLI reports using a tool it wasn't given, muxel ends the
+  reply and names the tool. A chat reads only what you attach.
+- **Pick who answers** — choose the CLI, the model (searchable, or type a name with
+  "Custom model…") and how much it thinks, under the message box. Models and thinking
+  levels come from the CLI itself where it can list them. You can change any of them in
+  the middle of a chat: a CLI that is new to it is told what was said before, up to about
+  200 KB of the latest messages.
+- **Replies** — are shown as they are written, as formatted markdown with highlighted
+  code. Code and messages have copy buttons, and a model's thinking folds away. Codex and
+  opencode send whole paragraphs at a time, so theirs arrive in larger steps. **Stop**
+  ends a reply and keeps what has come. **Retry** answers the last message again, with
+  what is picked now.
+- **Web search** — a switch per chat, off to begin with, lets the model search and read
+  the web, and the reply lists what it looked up. Pi has no web search.
+- **Attachments** — attach text files (up to 400 KB each) and images (up to 5 MB) with
+  the paperclip, by dropping them in, or by pasting. Grok takes no images here, and
+  neither do models that can't see.
+- **History** — chats are saved on this computer, in muxel's data folder, and can be
+  picked up again after a restart. All workspaces and windows share one list. Search it by
+  title or by what was said, and rename or delete a chat from its row. Deleting removes
+  muxel's copy; a CLI may keep its own.
+- **Its own window** — pop Chat out from its header, or with "Open chat in its own window"
+  in the palette, to keep it beside your panes.
+- **System prompt** — Settings → Chat sets what every model is told before your messages.
 
 ## Team libraries
 

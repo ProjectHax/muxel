@@ -13,6 +13,9 @@ mod browser;
 #[cfg(target_os = "linux")]
 mod browser_helper;
 mod browser_storage;
+mod chat_hub;
+mod chat_runner;
+mod chat_view;
 mod control;
 mod editor;
 mod file_watch;

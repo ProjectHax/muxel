@@ -17,12 +17,13 @@ pub(super) enum TextSetting {
     SttProvider,
     SttWakePhrase,
     TtsSystemVoice,
+    ChatSystemPrompt,
     TtsProvider,
     Passthrough,
 }
 
 impl TextSetting {
-    pub(super) const ALL: [TextSetting; 9] = [
+    pub(super) const ALL: [TextSetting; 10] = [
         Self::TerminalFont,
         Self::EditorFont,
         Self::DefaultShellCommand,
@@ -30,6 +31,7 @@ impl TextSetting {
         Self::SttProvider,
         Self::SttWakePhrase,
         Self::TtsSystemVoice,
+        Self::ChatSystemPrompt,
         Self::TtsProvider,
         Self::Passthrough,
     ];
@@ -392,6 +394,14 @@ impl MuxelApp {
                     .is_some_and(|voices| !voices.is_empty());
                 if !listed && typed(&ui.tts_system_voice) != self.settings.tts_system_voice {
                     self.apply_tts_system_voice(cx);
+                }
+            }
+            TextSetting::ChatSystemPrompt => {
+                let prompt = typed(&ui.chat_system_prompt);
+                if prompt != self.settings.chat_system_prompt {
+                    self.settings.chat_system_prompt = prompt;
+                    self.persist_settings();
+                    cx.notify();
                 }
             }
             TextSetting::TtsProvider => {
@@ -1216,6 +1226,7 @@ impl MuxelApp {
             SettingsSection::Sounds => self.notification_blocks(form, cx),
             SettingsSection::Speech => self.dictation_blocks(form, cx),
             SettingsSection::ReadAloud => self.read_aloud_blocks(form, cx),
+            SettingsSection::Chat => self.chat_blocks(form),
             SettingsSection::Projects => self.project_blocks(form, cx),
             _ => Vec::new(),
         }
@@ -1475,6 +1486,7 @@ pub(super) fn settings_input_subscriptions(
         (&ui.stt_language, TextSetting::SttProvider),
         (&ui.stt_wake_phrase, TextSetting::SttWakePhrase),
         (&ui.tts_system_voice, TextSetting::TtsSystemVoice),
+        (&ui.chat_system_prompt, TextSetting::ChatSystemPrompt),
         (&ui.tts_provider_voice, TextSetting::TtsProvider),
         (&ui.tts_provider_model, TextSetting::TtsProvider),
         (&ui.passthrough_keys, TextSetting::Passthrough),

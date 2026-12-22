@@ -1,0 +1,7 @@
+provider     model                                               context  max-out  thinking  images
+anthropic    claude-fable-5                                      1M       128K     yes       yes   
+anthropic    claude-fable-5-1                                    1M       128K     yes       yes   
+huggingface  google/gemma-3-12b-it                               131.1K   131.1K   no        yes   
+huggingface  openai/gpt-oss-20b                                  131.1K   131.1K   yes       no    
+openrouter   deepseek/deepseek-v4.1-flash-1017                   1.0M     943.7K   yes       yes   
+openrouter   deepseek/deepseek-v4.1-flash-1214                   1.0M     943.7K   yes       yes   
