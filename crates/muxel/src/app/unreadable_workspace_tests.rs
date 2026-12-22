@@ -55,7 +55,7 @@ fn block_reads(path: &Path) -> Option<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn block_reads(path: &Path) -> Option<impl Drop> {
+fn block_reads(path: &Path) -> Option<impl Drop + use<>> {
     use std::os::unix::fs::PermissionsExt as _;
     struct Held(PathBuf);
     impl Drop for Held {
