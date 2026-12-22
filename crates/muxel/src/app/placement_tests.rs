@@ -9,7 +9,7 @@ use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
     AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
-    ResourceOrigin, SecondaryWindow, WorkspaceWindow,
+    ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
@@ -1909,17 +1909,20 @@ fn takes_focus_in_its_own_window(
         } else {
             (first, second, secondary.into(), main.into())
         };
-        let (agent, focus) = waiting_agent(cx, main, pid, None);
-        // The window the pick is made in is on a pane of its own.
-        let own = main
-            .update(cx, |app, window, cx| {
-                let (iid, view) = live_terminal(app, here, window, cx);
-                app.workspace.project_mut(here).unwrap().layout = Some(PaneNode::leaf(iid));
-                view.read(cx).focus_handle(cx)
-            })
-            .unwrap();
-        cx.update_window(picked, |_, window, cx| window.focus(&own, cx))
-            .unwrap();
+        // Each window is on a pane of its own.
+        let [(_, own), (beside, _)] = [(picked, here), (shows, pid)].map(|(window, pid)| {
+            let (iid, focus) = main
+                .update(cx, |app, window, cx| {
+                    let (iid, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    (iid, view.read(cx).focus_handle(cx))
+                })
+                .unwrap();
+            cx.update_window(window, |_, window, cx| window.focus(&focus, cx))
+                .unwrap();
+            (iid, focus)
+        });
+        let (agent, focus) = waiting_agent(cx, main, pid, Some(beside));
         pick_in(cx, main, picked, |app, window, cx| {
             pick(app, agent, window, cx)
         });
@@ -1931,6 +1934,24 @@ fn takes_focus_in_its_own_window(
         );
         let raised = cx.update_window(shows, |_, window, _| window.is_window_active());
         assert!(raised.unwrap(), "its window stayed behind");
+        let active = main.read_with(cx, |app, _| app.active_instance).unwrap();
+        assert_eq!(active, Some(agent), "the pane used there last took over");
+    });
+}
+
+#[test]
+fn an_agent_clicked_in_the_sidebar_takes_focus_in_the_window_that_shows_it() {
+    for picked_in_main in [true, false] {
+        takes_focus_in_its_own_window(picked_in_main, |app, agent, window, cx| {
+            app.select_instance(agent, window, cx)
+        });
+    }
+}
+
+#[test]
+fn an_agent_picked_in_the_palette_takes_focus_in_its_second_window() {
+    takes_focus_in_its_own_window(true, |app, agent, window, cx| {
+        app.activate_search_item(super::SearchItem::FocusInstance(agent), window, cx)
     });
 }
 
@@ -2018,6 +2039,9 @@ fn a_waiting_agent_behind_a_maximized_pane_is_maximized_instead() {
 /// A window on a live terminal, which has that window's keyboard.
 struct OnTerminal {
     window: AnyWindowHandle,
+    pid: Uuid,
+    iid: Uuid,
+    keyboard: FocusHandle,
     session: Arc<TerminalSession>,
 }
 
@@ -2041,21 +2065,29 @@ fn two_terminals(
     cx.run_until_parked();
     let second = app.read_with(cx, |app, _| app.secondary_windows[0].handle);
     [(main, shown), (second, other)].map(|(window, pid)| {
-        let view = cx
+        let (iid, view) = cx
             .update_window(window, |_, window, cx| {
                 window.activate_window();
                 app.update(cx, |app, cx| {
                     let (iid, view) = live_terminal(app, pid, window, cx);
                     app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
                     app.focus_instance(iid, window, cx);
-                    view
+                    (iid, view)
                 })
             })
             .unwrap();
         cx.run_until_parked();
-        let session = view.read_with(cx, |view, _| view.session().clone());
+        let (keyboard, session) = view.read_with(cx, |view, cx| {
+            (view.focus_handle(cx), view.session().clone())
+        });
         session.process_probe_output("a line\r\n".repeat(300).as_bytes());
-        OnTerminal { window, session }
+        OnTerminal {
+            window,
+            pid,
+            iid,
+            keyboard,
+            session,
+        }
     })
 }
 
@@ -2149,4 +2181,207 @@ fn the_broadcast_bar_opened_from_a_second_window_gets_what_is_typed() {
         |app| &app.broadcast_input,
         [true, false],
     );
+}
+
+/// Bring `window` to the front without a click in a pane, as Alt+Tab does.
+fn to_front(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// [`two_terminals`], then back to the main one.
+fn back_in_the_main_window(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+) -> [OnTerminal; 2] {
+    cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+    let app = main.entity(cx).unwrap();
+    let windows = two_terminals(cx, &app, main.into());
+    to_front(cx, main.into());
+    assert_eq!(focused(cx, main), Some(windows[0].keyboard.clone()));
+    windows
+}
+
+#[test]
+fn tab_goes_to_the_terminal_with_the_keyboard_not_to_another_windows() {
+    with_app_drawing(true, |cx, main| {
+        let [here, there] = back_in_the_main_window(cx, main).map(|on| on.session);
+        let (typed_here, typed_there) = (here.input_rev(), there.input_rev());
+        cx.simulate_keystrokes(main.into(), "tab shift-tab");
+        assert_eq!(here.input_rev(), typed_here + 2);
+        assert_eq!(there.input_rev(), typed_there);
+    });
+}
+
+#[test]
+fn clear_terminal_and_close_pane_act_on_the_window_they_are_pressed_in() {
+    with_app_drawing(true, |cx, main| {
+        let windows = back_in_the_main_window(cx, main);
+        cx.simulate_keystrokes(main.into(), "ctrl-shift-k");
+        assert_eq!(have_history(&windows), [false, true]);
+
+        cx.simulate_keystrokes(main.into(), "ctrl-shift-w");
+        let closing = main
+            .read_with(cx, |app, _| {
+                windows.each_ref().map(|on| app.is_closing(on.iid))
+            })
+            .unwrap();
+        assert_eq!(closing, [true, false]);
+    });
+}
+
+#[test]
+fn restart_acts_on_the_window_it_is_clicked_in() {
+    with_app_drawing(true, |cx, main| {
+        let windows = back_in_the_main_window(cx, main);
+        let views = |cx: &mut TestAppContext| {
+            main.read_with(cx, |app, _| {
+                windows
+                    .each_ref()
+                    .map(|on| app.terminals.get(&on.iid).map(|view| view.entity_id()))
+            })
+            .unwrap()
+        };
+        let before = views(cx);
+        main.update(cx, |app, window, cx| app.restart_active(window, cx))
+            .unwrap();
+        let after = views(cx);
+        assert_ne!(after[0], before[0], "the agent in front didn't restart");
+        assert_eq!(after[1], before[1], "the other window's agent did");
+    });
+}
+
+#[test]
+fn moving_right_stays_in_the_window_it_is_pressed_in() {
+    with_app_drawing(true, |cx, main| {
+        let [here, there] = back_in_the_main_window(cx, main);
+        let right = main
+            .update(cx, |app, window, cx| {
+                let (right, view) = live_terminal(app, here.pid, window, cx);
+                let layout = &mut app.workspace.project_mut(here.pid).unwrap().layout;
+                assert!(split(layout, here.iid, SplitDirection::Horizontal, right));
+                view.read(cx).focus_handle(cx)
+            })
+            .unwrap();
+        cx.simulate_keystrokes(main.into(), "ctrl-alt-right");
+        assert_eq!(focused(cx, main), Some(right));
+        assert_eq!(focused(cx, there.window), Some(there.keyboard));
+    });
+}
+
+#[test]
+fn only_the_agent_in_the_window_in_front_is_told_it_has_focus() {
+    with_app_drawing(true, |cx, main| {
+        let windows = back_in_the_main_window(cx, main);
+        let told = || windows.each_ref().map(|on| on.session.is_focused());
+        assert_eq!(told(), [true, false]);
+        to_front(cx, windows[1].window);
+        assert_eq!(told(), [false, true]);
+    });
+}
+
+#[test]
+fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
+    with_app_drawing(true, |cx, main| {
+        let windows = back_in_the_main_window(cx, main);
+        main.update(cx, |app, window, cx| app.deselect_pane(window, cx))
+            .unwrap();
+        to_front(cx, windows[1].window);
+        to_front(cx, main.into());
+        cx.simulate_keystrokes(main.into(), "ctrl-shift-k");
+        assert_eq!(have_history(&windows), [false, true]);
+    });
+}
+
+#[test]
+fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+        for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+            to_front(cx, windows[1].window);
+            cx.update_window(windows[1].window, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
+            assert_eq!(active(cx), Some(windows[1].iid));
+            cx.simulate_keystrokes(main, "escape");
+            assert_eq!(active(cx), Some(windows[0].iid));
+        }
+        // Not by its key: closing them leaves the keyboard on nothing.
+        app.update(cx, |app, cx| app.clear_active_terminal(cx));
+        assert_eq!(have_history(&windows), [false, true]);
+    });
+}
+
+#[test]
+fn a_dictation_keeps_its_agent_when_it_brings_the_main_window_to_the_front() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let target = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+        // As the shortcut leaves it, without a microphone.
+        app.update(cx, |app, _| app.stt_state = SttState::Recording);
+        to_front(cx, main);
+        assert_eq!(target(cx), Some(windows[1].iid));
+
+        for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(main, "escape");
+            let open = app.read_with(cx, |app, _| app.show_search_palette || app.show_find_panel);
+            assert!(!open);
+            assert_eq!(target(cx), Some(windows[1].iid));
+        }
+    });
+}
+
+#[test]
+fn an_agent_that_launches_behind_another_window_has_the_keyboard_on_coming_back() {
+    with_app_drawing(true, |cx, main| {
+        let app = main.entity(cx).unwrap();
+        let [_, there] = back_in_the_main_window(cx, main);
+        let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+        main.update(cx, |app, window, cx| app.new_tab(window, cx))
+            .unwrap();
+        let new = active(cx).unwrap();
+        let launched =
+            |cx: &TestAppContext| app.read_with(cx, |app, _| app.terminals.get(&new).cloned());
+
+        cx.update_window(there.window, |_, window, _| window.activate_window())
+            .unwrap();
+        while active(cx) != Some(there.iid) {
+            assert!(cx.executor().tick(), "the second window never took over");
+        }
+        assert!(launched(cx).is_none(), "it launched too soon to tell");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let view = loop {
+            if let Some(view) = launched(cx) {
+                break view;
+            }
+            assert!(Instant::now() < deadline, "the new agent never launched");
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let keyboard = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        assert_eq!(focused(cx, main), Some(keyboard));
+        assert_eq!(
+            active(cx),
+            Some(there.iid),
+            "the window in front lost its pane"
+        );
+
+        to_front(cx, main.into());
+        assert_eq!(active(cx), Some(new));
+    });
 }

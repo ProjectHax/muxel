@@ -2228,7 +2228,12 @@ feature is added or changed, update the matching entry here in the same change**
   exists to show one project, so the project list starts out of the way; its title
   bar's toggle (or Ctrl+Shift+B) brings the sidebar back for that window alone.
   One window per project: selecting a project that's open elsewhere **raises** its
-  window instead of stealing it.
+  window instead of stealing it, and picking one of its agents (sidebar,
+  dashboard, palette) focuses it there. Coming back to a window, by `Alt+Tab` or
+  its title bar, makes its own pane the active one again: the one with its
+  keyboard, or the one used last there if you had clicked the toolbar. So
+  shortcuts and toolbar buttons act on the agent in front of you. A dictation
+  started in another window still goes to the agent it was started for.
   Every project window's monitor + exact position/size is saved **in the
   workspace**, so reopening the workspace restores each window right where it
   was — dragging a window to another monitor updates its pin, and a
