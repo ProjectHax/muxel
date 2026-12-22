@@ -6,7 +6,7 @@
 mod editor_owner_window_tests;
 
 use super::hotbar::MainView;
-use super::popout_lifecycle_tests::{with_app, with_app_drawing};
+use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
     AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
     ResourceOrigin, SecondaryWindow, WorkspaceWindow,
@@ -15,9 +15,11 @@ use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
     WindowHandle,
 };
+use gpui_component::input::InputState;
 use muxel_core::{SplitDirection, add_tab, split};
-use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -26,28 +28,31 @@ const WAIT: [&str; 4] = ["/d", "/q", "/c", "more"];
 
 /// A project with an empty layout. The first one made is the main window's.
 fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) -> Uuid {
-    main.update(cx, |app, _, _| {
-        let root = muxel_store::data_dir()
-            .unwrap()
-            .join(Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&root).unwrap();
-        let pid = app.workspace.add_project(Project::new(name, root));
-        app.workspace.active_project.get_or_insert(pid);
-        app.current_workspace.get_or_insert_with(Uuid::new_v4);
-        app.main_window = Some(main.into());
-        app.show_terms = false;
-        app.show_workspace_selector = false;
-        app.use_tmux = false;
-        app.use_worktree = false;
-        app.presets = vec![AgentPreset {
-            program: Some("cmd.exe".into()),
-            args: WAIT.map(String::from).into(),
-            ..AgentPreset::shell()
-        }];
-        app.current_preset = 0;
-        pid
-    })
-    .unwrap()
+    main.update(cx, |app, _, _| add_project(app, main.into(), name))
+        .unwrap()
+}
+
+/// [`project`], whatever `main` has as its root view.
+fn add_project(app: &mut MuxelApp, main: AnyWindowHandle, name: &str) -> Uuid {
+    let root = muxel_store::data_dir()
+        .unwrap()
+        .join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let pid = app.workspace.add_project(Project::new(name, root));
+    app.workspace.active_project.get_or_insert(pid);
+    app.current_workspace.get_or_insert_with(Uuid::new_v4);
+    app.main_window = Some(main);
+    app.show_terms = false;
+    app.show_workspace_selector = false;
+    app.use_tmux = false;
+    app.use_worktree = false;
+    app.presets = vec![AgentPreset {
+        program: Some("cmd.exe".into()),
+        args: WAIT.map(String::from).into(),
+        ..AgentPreset::shell()
+    }];
+    app.current_preset = 0;
+    pid
 }
 
 /// A terminal pane in `pid` to the right of `beside` (or the layout's first),
@@ -2008,4 +2013,140 @@ fn a_waiting_agent_behind_a_maximized_pane_is_maximized_instead() {
         main.read_with(cx, |app, _| assert_eq!(app.maximized, Some(agent)))
             .unwrap();
     });
+}
+
+/// A window on a live terminal, which has that window's keyboard.
+struct OnTerminal {
+    window: AnyWindowHandle,
+    session: Arc<TerminalSession>,
+}
+
+/// The main window and a second one, each on a terminal of its own that has
+/// some scrollback. The second is in front, and was used last.
+fn two_terminals(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+) -> [OnTerminal; 2] {
+    let [shown, other] = ["main window", "second window"]
+        .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+    cx.update_window(main, |_, window, cx| {
+        let display = cx.displays().into_iter().next().expect("a test display");
+        app.update(cx, |app, cx| {
+            app.settings.confirm_close_terminal = false;
+            app.open_project_on_monitor(other, display.id(), display.uuid().unwrap(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let second = app.read_with(cx, |app, _| app.secondary_windows[0].handle);
+    [(main, shown), (second, other)].map(|(window, pid)| {
+        let view = cx
+            .update_window(window, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    let (iid, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.focus_instance(iid, window, cx);
+                    view
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        session.process_probe_output("a line\r\n".repeat(300).as_bytes());
+        OnTerminal { window, session }
+    })
+}
+
+/// Whether each window's terminal still has the scrollback [`two_terminals`] gave
+/// it. More than what its shell may still print as it starts.
+fn have_history(windows: &[OnTerminal; 2]) -> [bool; 2] {
+    windows
+        .each_ref()
+        .map(|on| on.session.grid_metrics().0 > 100)
+}
+
+/// Open something with a text box by pressing `keys` in the second window, then
+/// type `text` and Enter. The main window draws the box and is in front by then.
+/// All of it has to land in the box, and nothing in an agent but the Enter in
+/// those it is meant to reach. Returns what [`have_history`] says afterwards.
+fn typed_into(
+    keys: &str,
+    from_terminal: bool,
+    text: &str,
+    input: fn(&MuxelApp) -> &Entity<InputState>,
+    enter_reaches: [bool; 2],
+) -> [bool; 2] {
+    let mut history = [false; 2];
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let second = windows[1].window;
+        if !from_terminal {
+            // As after a click beside the panes.
+            let root = app.read_with(cx, |app, cx| {
+                app.secondary_windows[0].view.read(cx).focus_handle.clone()
+            });
+            cx.update_window(second, |_, window, cx| window.focus(&root, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let keyboard = focused(cx, second);
+        let received = || windows.each_ref().map(|on| on.session.input_rev());
+        let before = received();
+
+        cx.simulate_keystrokes(second, keys);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
+        cx.simulate_input(main, text);
+        assert_eq!(received(), before, "an agent got what was typed");
+        let typed = app.read_with(cx, |app, cx| input(app).read(cx).value().to_string());
+        assert_eq!(typed, text);
+        assert_eq!(
+            focused(cx, second),
+            keyboard,
+            "the second window lost its own"
+        );
+
+        cx.simulate_keystrokes(main, "enter");
+        let after = received();
+        assert_eq!([0, 1].map(|i| after[i] != before[i]), enter_reaches);
+        history = have_history(&windows);
+    });
+    history
+}
+
+#[test]
+fn the_palette_opened_from_a_second_window_gets_what_is_typed_and_acts_on_that_windows_pane() {
+    let history = typed_into(
+        "ctrl-shift-p",
+        true,
+        "clear scrollback",
+        |app| &app.search_input,
+        [false; 2],
+    );
+    assert_eq!(history, [true, false]);
+}
+
+#[test]
+fn find_in_project_opened_from_a_second_window_gets_what_is_typed() {
+    typed_into(
+        "ctrl-shift-f",
+        false,
+        "notes",
+        |app| &app.find_input,
+        [false; 2],
+    );
+}
+
+#[test]
+fn the_broadcast_bar_opened_from_a_second_window_gets_what_is_typed() {
+    typed_into(
+        "ctrl-shift-i",
+        true,
+        "hello",
+        |app| &app.broadcast_input,
+        [true, false],
+    );
 }

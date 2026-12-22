@@ -2235,7 +2235,9 @@ feature is added or changed, update the matching entry here in the same change**
   disconnected monitor keeps the pin for when it returns. **Bring back to
   main window** or closing the window returns the project. Heavy chrome
   (settings, command palette, notification feed) stays in the main window, which
-  is raised automatically when needed — but a confirmation about a *pane*
+  is raised automatically when needed, and what you type next goes into the
+  palette, Find in project or the Broadcast bar there. That bar writes to the
+  agents in the main window. But a confirmation about a *pane*
   ("Close terminal?", "Close other tabs?") opens in the window showing that
   pane, and raises it, so the prompt is never stranded on another monitor.
 - **No auto-created project** — start empty; add projects via a folder picker.

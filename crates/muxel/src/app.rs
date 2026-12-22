@@ -20391,6 +20391,9 @@ impl MuxelApp {
     // ===== Ctrl+P search palette =====
 
     fn open_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hand_to_main_window(Self::open_search_palette, window, cx) {
+            return;
+        }
         self.show_search_palette = true;
         self.search_selected = 0;
         self.search_input
@@ -20890,6 +20893,9 @@ impl MuxelApp {
     // ===== Ctrl+Shift+F find in project =====
 
     fn open_find_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hand_to_main_window(Self::open_find_panel, window, cx) {
+            return;
+        }
         self.show_find_panel = true;
         self.find_selected = 0;
         self.find_results.clear();
@@ -24853,6 +24859,30 @@ impl MuxelApp {
         }
     }
 
+    /// Raise the main window and run `open` there, unless `window` is the main
+    /// one. Returns whether it did. For something with a text box that only the
+    /// main window draws: focused in another window, the box gets no keys, and
+    /// what is typed goes to the main window's pane.
+    fn hand_to_main_window(
+        &self,
+        open: fn(&mut Self, &mut Window, &mut Context<Self>),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(main) = self.main_window.filter(|_| !self.is_main_window(window)) else {
+            return false;
+        };
+        // Deferred: it needs the app there, which this update holds.
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            Self::update_in_window(&app, main, cx, |this, window, cx| {
+                window.activate_window();
+                open(this, window, cx);
+            });
+        });
+        true
+    }
+
     /// Per-window activation bookkeeping for a secondary window (notification
     /// "attended" gating + PTY focus reporting for the panes it shows).
     fn set_secondary_active(&mut self, pid: Uuid, active: bool, cx: &mut Context<Self>) {
@@ -25237,13 +25267,11 @@ impl MuxelApp {
                 cx.listener(|this, _: &SendBackTab, _w, cx| this.send_to_active(b"\x1b[Z", cx)),
             )
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
-                this.activate_main_window(window, cx);
                 this.open_search_palette(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &FindInProject, window, cx| {
-                this.activate_main_window(window, cx);
-                this.open_find_panel(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &FindInProject, window, cx| this.open_find_panel(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &SaveFile, window, cx| this.save_active_editor(window, cx)),
             )
@@ -25281,7 +25309,6 @@ impl MuxelApp {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleBroadcast, window, cx| {
-                this.activate_main_window(window, cx);
                 this.toggle_broadcast(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleSpeechToText, window, cx| {
@@ -26948,6 +26975,9 @@ impl MuxelApp {
 
     /// Toggle the broadcast bar; focus its input when opening.
     fn toggle_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hand_to_main_window(Self::toggle_broadcast, window, cx) {
+            return;
+        }
         self.broadcasting = !self.broadcasting;
         if self.broadcasting {
             self.broadcast_input
