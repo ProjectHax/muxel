@@ -132,6 +132,8 @@ mod restart_pending_tests;
 mod restart_question;
 #[cfg(all(test, windows))]
 mod rich_copy_tests;
+#[cfg(all(test, windows))]
+mod search_palette_tests;
 mod session_discovery;
 mod settings_keys;
 mod settings_kit;
@@ -32733,12 +32735,13 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_search_palette(cx)),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            // No "enter" here: the input sends it as `PressEnter` and also lets
+            // the key through, so taking both would run the command twice.
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => this.close_search_palette(cx),
                     "down" => this.move_search_selection(1, cx),
                     "up" => this.move_search_selection(-1, cx),
-                    "enter" => this.confirm_search(window, cx),
                     _ => {}
                 }
             }))
@@ -32841,12 +32844,12 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_find_panel(cx)),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            // No "enter" here either: the input's `PressEnter` opens the match.
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => this.close_find_panel(cx),
                     "down" => this.move_find_selection(1, cx),
                     "up" => this.move_find_selection(-1, cx),
-                    "enter" => this.confirm_find(window, cx),
                     _ => {}
                 }
             }))
