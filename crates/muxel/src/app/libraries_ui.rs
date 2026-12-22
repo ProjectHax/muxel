@@ -40,8 +40,8 @@ use muxel_core::library::{
 use muxel_core::workflow::{OnPass, StepRef, Workflow};
 
 /// Settings read at startup, plus whether `config.toml` existed and parsed:
-/// the only case in which `LIB_DIR` may be cleaned up. A missing or invalid
-/// file falls back to the defaults.
+/// the only case in which `LIB_DIR` may be cleaned up. A missing, blank or
+/// invalid file falls back to the defaults.
 pub(super) fn startup_settings(loaded: anyhow::Result<Option<Settings>>) -> (Settings, bool) {
     match loaded {
         Ok(Some(settings)) => (settings, true),
@@ -2950,7 +2950,7 @@ mod tests {
             let path = dir.0.join("config.toml");
             std::fs::write(&path, content).unwrap();
             // Parsed as is, the blank file is the defaults.
-            let parsed = try_load_settings_from(&path).unwrap().unwrap();
+            let parsed = muxel_store::parse_settings(content).unwrap();
             let merged = settings_for_background_save(Ok(Some(parsed)), base.clone(), &hub);
             assert_ne!(merged.theme, "Ours", "{content:?}");
             assert!(

@@ -264,22 +264,52 @@ fn settings_that_arrive_after_the_start_are_not_saved_over() {
     with_app_started(|| {}, leaves_settings_it_never_loaded);
 }
 
+/// As when a copy or an editor's save is caught before it has written anything.
+#[test]
+fn settings_that_fill_a_blank_file_are_not_saved_over() {
+    let started = || {
+        write_config("\n");
+    };
+    with_app_started(started, leaves_settings_it_never_loaded);
+}
+
+#[test]
+fn a_first_run_goes_on_saving_its_settings() {
+    with_app_started(
+        || {},
+        |cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_terms(cx);
+                    assert!(!app.show_terms);
+                    app.settings.cursor_shape = "underline".into();
+                    app.persist_settings();
+                    let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                    assert_eq!(saved.cursor_shape, "underline");
+                })
+                .unwrap();
+        },
+    );
+}
+
 /// Another open window still has the workflows that were in the file. Defaults
 /// saved as knowing all of them would delete them there.
 #[test]
-fn defaults_saved_over_a_damaged_file_do_not_speak_for_its_workflows() {
-    let started = || {
-        write_config("theme = Dusk\n");
-    };
-    with_app_started(started, |cx, window| {
-        window
-            .update(cx, |app, _, cx| {
-                app.accept_terms(cx);
-                let saved = muxel_store::try_load_settings().unwrap().unwrap();
-                assert!(!saved.workflows_saved);
-                let cloud = CloudDir::new(&muxel_store::data_dir().unwrap());
-                assert!(cloud.workflow_recheck_requested());
-            })
-            .unwrap();
-    });
+fn defaults_saved_over_a_file_that_did_not_load_do_not_speak_for_its_workflows() {
+    for contents in ["theme = Dusk\n", "\n"] {
+        let started = || {
+            write_config(contents);
+        };
+        with_app_started(started, |cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_terms(cx);
+                    let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                    assert!(!saved.workflows_saved, "{contents:?}");
+                    let cloud = CloudDir::new(&muxel_store::data_dir().unwrap());
+                    assert!(cloud.workflow_recheck_requested(), "{contents:?}");
+                })
+                .unwrap();
+        });
+    }
 }

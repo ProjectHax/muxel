@@ -8491,8 +8491,9 @@ enum SettingsProblem {
     Unopened(String),
     /// It couldn't be parsed. The error says where, and nothing of what is there.
     Damaged(String),
-    /// The file at this path can be read now, so nothing was saved over it.
-    ReadableNow(String),
+    /// This window never loaded the file at this path, so nothing was saved over
+    /// it. Somebody fixed it or put it there, or another program let go of it.
+    NeverLoaded(String),
 }
 
 impl SettingsProblem {
@@ -9519,10 +9520,11 @@ impl MuxelApp {
         let settings_problem = loaded_settings.as_ref().err().map(SettingsProblem::new);
         let settings_loaded = matches!(loaded_settings, Ok(Some(_)));
         let (mut settings, library_config_ok) = libraries_ui::startup_settings(loaded_settings);
-        // Defaults standing in for a file that couldn't be loaded don't know its
-        // workflows. The sync is asked to look, as for a file without the mark, but
-        // the mark isn't claimed, so another open window puts its own back.
-        let knows_workflows = settings_problem.is_none();
+        // Defaults standing in for a file that is blank or couldn't be loaded don't
+        // know its workflows. The sync is asked to look, as for a file without the
+        // mark, but the mark isn't claimed, so another open window puts its own back.
+        let no_file = || settings_file().is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
+        let knows_workflows = settings_loaded || no_file();
         settings.workflows_saved &= knows_workflows;
         // Before the seed save below, the first that can write `workflows_saved`.
         let workflows_unsure = cloud_ui::claim_workflows_mark(
@@ -15696,10 +15698,10 @@ impl MuxelApp {
         let path = muxel_store::settings_path().unwrap_or_default();
         let path = path.display().to_string();
         let what_to_do = tf(
-            "Quit and start muxel again to load your settings file. It can be read now, so nothing is saved over it: {path}",
+            "Quit and start muxel again to load your settings file. This window didn't load it, so nothing is saved over it: {path}",
             &[("path", &path)],
         );
-        self.settings_problem = Some(SettingsProblem::ReadableNow(path));
+        self.settings_problem = Some(SettingsProblem::NeverLoaded(path));
         anyhow::anyhow!(what_to_do)
     }
 
@@ -15771,7 +15773,7 @@ impl MuxelApp {
     fn accept_terms(&mut self, cx: &mut Context<Self>) {
         self.settings.accepted_terms_version = muxel_core::CURRENT_TERMS_VERSION;
         self.persist_settings();
-        self.show_terms = matches!(self.settings_problem, Some(SettingsProblem::ReadableNow(_)));
+        self.show_terms = matches!(self.settings_problem, Some(SettingsProblem::NeverLoaded(_)));
         cx.notify();
     }
 
@@ -30336,8 +30338,8 @@ impl MuxelApp {
                         t("muxel couldn't read your settings file, so it started with default settings. Your file hasn't been changed yet. To get your settings back, quit, fix the file, and start muxel again. If you continue, muxel saves new settings and keeps a copy of this file beside them."),
                         error,
                     ),
-                    SettingsProblem::ReadableNow(path) => (
-                        t("Your settings file can be read now, so nothing was saved over it. Quit and start muxel again to load it."),
+                    SettingsProblem::NeverLoaded(path) => (
+                        t("Your settings file has settings that this window didn't load, so nothing was saved over it. Quit and start muxel again to use them."),
                         path,
                     ),
                 };

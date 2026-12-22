@@ -62,9 +62,9 @@ pub fn save_settings(settings: &Settings) -> Result<Option<PathBuf>> {
     save_settings_to(&path, settings)
 }
 
-/// Load settings from the default location: `Ok(None)` if missing (or the
-/// config dir can't be resolved), `Err` if unreadable or invalid. The error is an
-/// [`std::io::Error`] only when the file couldn't be read at all.
+/// Load settings from the default location: `Ok(None)` if missing or blank (or
+/// the config dir can't be resolved), `Err` if unreadable or invalid. The error is
+/// an [`std::io::Error`] only when the file couldn't be read at all.
 pub fn try_load_settings() -> Result<Option<Settings>> {
     match settings_path() {
         Some(path) => try_load_settings_from(&path),
@@ -79,6 +79,9 @@ pub fn try_load_settings_from(path: &Path) -> Result<Option<Settings>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    if is_blank(&bytes) {
+        return Ok(None);
+    }
     let settings =
         parse_settings_bytes(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     Ok(Some(settings))
@@ -143,7 +146,9 @@ pub struct NeverLoaded;
 
 impl std::fmt::Display for NeverLoaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the settings file can be read now: quit and start muxel again to load it")
+        f.write_str(
+            "this window didn't load the settings file: quit and start muxel again to use it",
+        )
     }
 }
 
@@ -412,7 +417,7 @@ fn open_to_replace<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Result<T>) -> Re
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::New),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
+    if is_blank(&bytes) {
         return Ok(Opened::Blank);
     }
     match parse(&bytes) {
@@ -424,6 +429,12 @@ fn open_to_replace<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Result<T>) -> Re
             Ok(Opened::Unreadable { kept })
         }
     }
+}
+
+/// Whether a file has nothing in it: caught before its contents are written, or
+/// as a power cut can leave it.
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace())
 }
 
 /// Read a file another program may hold for a moment (on Windows, an antivirus
@@ -1548,6 +1559,20 @@ minute = 30
         let dir = fresh_dir("muxel-store-test-try-missing");
         let path = dir.join("config.toml");
         assert!(matches!(try_load_settings_from(&path), Ok(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_settings_from_blank_is_ok_none() {
+        let dir = fresh_dir("muxel-store-test-try-blank");
+        let path = dir.join("config.toml");
+        for contents in ["", " \n", "\0\0"] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(
+                matches!(try_load_settings_from(&path), Ok(None)),
+                "{contents:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
