@@ -29522,12 +29522,8 @@ impl MuxelApp {
                             active: tab_active,
                             editing,
                         };
-                        let marker = tab_strip::insertion_marker(
-                            drop_here,
-                            i,
-                            tabs.len(),
-                            cx.theme().primary,
-                        );
+                        let marker = (drop_here == Some(i))
+                            .then(|| tab_strip::drop_marker(cx.theme().primary).left_0());
                         if editing {
                             let pill = div()
                                 .id(SharedString::from(format!("tab-{}", tab.simple())))
@@ -29968,6 +29964,7 @@ impl MuxelApp {
                         badge,
                         controls: controls.into_any_element(),
                         app: entity.downgrade(),
+                        drop_at_end: drop_here == Some(tabs.len()),
                     });
                 drop(strip_scope);
                 let strip = ui_profile::wrap_region(ui_profile::Region::Strip(group), strip);

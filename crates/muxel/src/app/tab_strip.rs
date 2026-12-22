@@ -285,6 +285,8 @@ pub(super) struct TabStrip {
     pub badge: Option<HeaderBadge>,
     pub controls: AnyElement,
     pub app: WeakEntity<MuxelApp>,
+    /// A dragged tab would land after the last one.
+    pub drop_at_end: bool,
 }
 
 impl RenderOnce for TabStrip {
@@ -440,6 +442,17 @@ impl RenderOnce for TabStrip {
             )
         });
         let menu_owner = menu.as_ref().map(|menu| menu.owner.clone());
+        // With the last tab out of view, the end of the row is past the count
+        // that stands for it. Mark it there, so the row can stay still.
+        let end_hidden = state.read(cx).visibility.last() == Some(&false);
+        let end = self.drop_at_end.then(|| {
+            div()
+                .relative()
+                .flex_none()
+                .h_full()
+                .child(drop_marker(cx.theme().primary).right_0())
+        });
+        let (end, hidden_end) = if end_hidden { (None, end) } else { (end, None) };
         let dragging = state.clone();
         let pane_drag = state.clone();
         let area = div()
@@ -474,7 +487,9 @@ impl RenderOnce for TabStrip {
                 pane_drag.update(cx, |state, _| state.drag_pointer = None);
             })
             .child(row)
+            .children(end)
             .children(menu)
+            .children(hidden_end)
             .children(show_plus.then_some(self.plus));
 
         let has_badge = badge.is_some();
@@ -893,22 +908,15 @@ fn overflow_menu(
     MenuPopover { id, owner, popover }
 }
 
-/// Drop markers overlay their pill so dragging does not change tab widths.
-pub(super) fn insertion_marker(
-    slot: Option<usize>,
-    index: usize,
-    count: usize,
-    color: gpui::Hsla,
-) -> Option<impl IntoElement> {
-    let at_end = slot == Some(count) && index + 1 == count;
-    (slot == Some(index) || at_end).then(|| {
-        let marker = div().absolute().top_0().bottom_0().w(px(2.0)).bg(color);
-        if at_end {
-            marker.right_0()
-        } else {
-            marker.left_0()
-        }
-    })
+/// Drop markers overlay their neighbor so dragging does not change tab widths.
+pub(super) fn drop_marker(color: gpui::Hsla) -> gpui::Div {
+    div()
+        .debug_selector(|| "tab-drop".into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(2.0))
+        .bg(color)
 }
 
 #[cfg(all(test, windows))]
@@ -959,6 +967,7 @@ mod tests {
                     .w(px(120.0))
                     .flex_none()
                     .into_any_element(),
+                drop_at_end: false,
             }
         }
     }

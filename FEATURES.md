@@ -125,7 +125,8 @@ feature is added or changed, update the matching entry here in the same change**
   picker and creates the chosen agent in that tab group. Split buttons clone the
   shown pane's agent in one click; right-click opens the alternate-agent picker.
 - **Drag & reorder** — drag tab pills to reorder within a pane, move them to other
-  panes, or drop at a precise insertion point.
+  panes, or drop at a precise insertion point. Drop a tab on ⌄ or + to put it
+  last.
 - **Pinned tabs** — pin a tab to the leftmost block; pins behave fluidly when
   dragged past unpinned tabs.
 - **Tab context menu** — right-click a tab to Rename, Duplicate, Pin/Unpin, Restart

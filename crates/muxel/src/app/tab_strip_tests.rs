@@ -1251,3 +1251,61 @@ fn a_stationary_drag_at_the_left_edge_reaches_earlier_drop_slots() {
         });
     });
 }
+
+/// Drag a tab onto the count or the +, look at the marker, and let go.
+fn check_drop_at_the_end(onto_count: bool, end_in_view: bool) {
+    with_app(|app, cx| {
+        let (pane, tabs) = fixture(cx, &app, 14);
+        cx.simulate_resize(size(px(1000.0), px(800.0)));
+        frames(cx);
+        let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+        wheel(cx, row, px(if end_in_view { -10000.0 } else { 10000.0 }));
+        let last = || format!("tab-{}", tabs[13].simple());
+        let before = bounds(cx, last()).unwrap();
+        assert_eq!(before.right() <= row.right() + px(0.5), end_in_view);
+        let count = bounds(cx, format!("tab-overflow-{pane}")).unwrap();
+        let plus = bounds(cx, format!("newtab-{}", tabs[13].simple())).unwrap();
+
+        let dragged = tabs[if end_in_view { 11 } else { 1 }];
+        let tab = bounds(cx, format!("tab-{}", dragged.simple())).unwrap();
+        let target = if onto_count { count } else { plus }.center();
+        cx.simulate_mouse_down(tab.center(), MouseButton::Left, Modifiers::none());
+        for position in [tab.center() + point(px(30.0), px(0.0)), target] {
+            cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+        }
+        frames(cx);
+        let marker = bounds(cx, "tab-drop".into()).expect("a marker for the drop");
+        if end_in_view {
+            assert!((marker.right() - before.right()).abs() < px(1.5));
+        } else {
+            assert!(
+                marker.left() > count.center().x && marker.right() <= plus.left() + px(0.5),
+                "the marker is at {marker:?}, the row ends at {:?}",
+                row.right()
+            );
+        }
+        assert_eq!(bounds(cx, last()), Some(before), "the row moved");
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.update(|_, cx| {
+            let project = app.read(cx).workspace.active().unwrap();
+            let layout = project.layout.as_ref().unwrap();
+            assert_eq!(layout.tab_group(dragged).unwrap().last(), Some(&dragged));
+        });
+    });
+}
+
+#[test]
+fn a_tab_dragged_onto_the_count_is_marked_past_the_hidden_tabs() {
+    check_drop_at_the_end(true, false);
+}
+
+#[test]
+fn a_tab_dragged_onto_plus_is_marked_past_the_hidden_tabs() {
+    check_drop_at_the_end(false, false);
+}
+
+#[test]
+fn a_tab_dragged_onto_plus_is_marked_on_a_last_tab_in_view() {
+    check_drop_at_the_end(false, true);
+}
