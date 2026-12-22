@@ -509,6 +509,13 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                      press `keys`",
                 ));
             }
+            Some(AgentState::Starting) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::Starting,
+                    "the agent hasn't drawn anything yet: try again in a moment (or pass \
+                     --force to type the prompt anyway)",
+                ));
+            }
             _ => {}
         }
     }
@@ -1157,7 +1164,7 @@ impl MuxelApp {
             ),
             Command::Keys { agent, keys, force } => typed(
                 self.control_resolve_for_typing(&agent, caller_instance_id, force)
-                    .and_then(|iid| self.control_keys(iid, &keys, cx)),
+                    .and_then(|iid| self.control_keys(iid, &keys, force, cx)),
             ),
             command @ (Command::TaskList
             | Command::TaskShow { .. }
@@ -1262,7 +1269,24 @@ impl MuxelApp {
     }
 
     /// What a terminal pane is doing. `None` for editors, diffs and browsers.
+    /// A program that hasn't drawn yet still counts as starting: a fresh Claude
+    /// takes text typed that early but can drop the Enter after it.
     pub(super) fn control_state(&self, inst: &Instance, cx: &App) -> Option<AgentState> {
+        let state = self.control_program_state(inst, cx)?;
+        let undrawn = matches!(
+            state,
+            AgentState::Working | AgentState::Idle | AgentState::Blocked | AgentState::Done
+        ) && self
+            .launch_elapsed(inst.id)
+            .is_some_and(|elapsed| elapsed <= STARTUP_WINDOW)
+            && self
+                .terminal_view(inst.id)
+                .is_some_and(|view| !view.read(cx).has_visible_content());
+        Some(if undrawn { AgentState::Starting } else { state })
+    }
+
+    /// What the pane's program itself is doing, drawn or not.
+    fn control_program_state(&self, inst: &Instance, cx: &App) -> Option<AgentState> {
         if inst.kind != InstanceKind::Terminal {
             return None;
         }
@@ -1345,7 +1369,7 @@ impl MuxelApp {
             status,
             status_since: ctl::status_since(&inst.activity),
             launch_id: ctl::launch_id(
-                status,
+                self.control_program_state(inst, cx),
                 self.terminals
                     .get(&inst.id)
                     .map(|view| view.read(cx).session().id),
@@ -1566,7 +1590,9 @@ impl MuxelApp {
             .is_some_and(|view| view.read(cx).launch_error().is_some());
         control_program_writable(inst, self.settings.control_allow_shells, fallback_shell)?;
         let refuse = |code, message: String| Err(ctl::Error::new(code, message));
-        match self.control_state(inst, cx) {
+        // A program that hasn't drawn yet can be typed into. Unforced writes wait
+        // for it at admission.
+        match self.control_program_state(inst, cx) {
             Some(AgentState::Exited) => {
                 return refuse(ErrorCode::Exited, format!("'{name}' has exited"));
             }
@@ -1740,6 +1766,12 @@ impl MuxelApp {
             .workspace
             .instance(iid)
             .and_then(|inst| self.control_state(inst, cx));
+        if state == Some(AgentState::Starting) {
+            return Err(ctl::Error::new(
+                ErrorCode::Starting,
+                "the agent hasn't drawn a question yet: try again in a moment",
+            ));
+        }
         if state != Some(AgentState::Blocked) {
             return Err(format!(
                 "the agent isn't waiting on a question (it is {}): use `send` for a new prompt",
@@ -1788,6 +1820,7 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         keys: &[String],
+        force: bool,
         cx: &mut Context<Self>,
     ) -> CtlResult<Typing> {
         let session = self.control_writable(iid, cx)?;
@@ -1800,11 +1833,18 @@ impl MuxelApp {
                     .ok_or_else(|| format!("unknown key '{key}'"))
             })
             .collect::<Result<_, _>>()?;
-        let was_blocked = self
+        let state = self
             .workspace
             .instance(iid)
-            .and_then(|inst| self.control_state(inst, cx))
-            == Some(AgentState::Blocked);
+            .and_then(|inst| self.control_state(inst, cx));
+        if !force && state == Some(AgentState::Starting) {
+            return Err(ctl::Error::new(
+                ErrorCode::Starting,
+                "the agent hasn't drawn anything yet: try again in a moment (or pass \
+                 --force to press the keys anyway)",
+            ));
+        }
+        let was_blocked = state == Some(AgentState::Blocked);
         let submits = presses.iter().any(|(_, submit)| *submit);
         let lead_ms = KEY_GAP_MS as i64 * presses.len().saturating_sub(1) as i64;
         // Answering a prompt, or submitting one, starts a turn `wait` should wait
@@ -3842,7 +3882,7 @@ mod prompt_submission_tests {
                     // The pane restarts after the keys are taken in, before
                     // the first is pressed.
                     let typing = app
-                        .control_keys(tmux, &["x".into()], cx)
+                        .control_keys(tmux, &["x".into()], false, cx)
                         .expect("the keys are taken in");
                     let restarted = app.control_press(typing, None, None, cx);
                     let view = cx.new(|cx| {
@@ -3914,7 +3954,7 @@ mod prompt_submission_tests {
                     let session = view.read(cx).session().clone();
                     app.terminals.insert(pane, view);
                     let typing = app
-                        .control_keys(pane, &["x".into(), "enter".into()], cx)
+                        .control_keys(pane, &["x".into(), "enter".into()], false, cx)
                         .unwrap();
                     let pressed = app.control_press(typing, None, None, cx);
                     let (tx, rx) = std::sync::mpsc::channel();
