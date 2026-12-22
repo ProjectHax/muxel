@@ -34,6 +34,8 @@ impl BackgroundWork {
     }
 }
 
+mod request;
+pub use request::{capabilities, read_request, request_version};
 mod new;
 pub use new::{MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane};
 mod startup;
@@ -153,6 +155,8 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
+    /// Which commands and options this muxel supports, whatever is open in it.
+    Capabilities,
     /// Every project, with a count of its agents by status.
     Projects,
     /// The pane layout and every agent, of one project or all of them.
@@ -280,26 +284,6 @@ impl Command {
 
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-/// Require explicit versions so older hosts refuse fields they cannot honor.
-pub fn request_version(command: &Command) -> u32 {
-    if matches!(command, Command::New { options, .. } if options.model.is_some() || options.effort.is_some())
-    {
-        return PARAMETERIZED_NEW_VERSION;
-    }
-    if matches!(
-        command,
-        Command::Send {
-            launch_id: Some(_),
-            ..
-        } | Command::New { .. }
-            | Command::NewStatus { .. }
-    ) {
-        GUARDED_SEND_VERSION
-    } else {
-        PROTOCOL_VERSION
-    }
 }
 
 /// The reply to a [`Request`]: one line of JSON.
@@ -452,6 +436,10 @@ pub enum ErrorCode {
     /// muxel was already serving as many `muxel ctl` connections as it takes at
     /// once, and read nothing of this one. Try again shortly.
     Busy,
+    /// This muxel doesn't know the request's command or one of its fields, or its
+    /// version isn't the one they need: `reason` is `unknown_command`,
+    /// `unknown_field` or `version`. Refused before the app saw it.
+    UnsupportedRequest,
 }
 
 /// A failed request: what to tell the user, and its [`ErrorCode`] when it has one.
@@ -1470,6 +1458,7 @@ pub const WAIT_TIMEOUT_SECS: u64 = 600;
 pub const USAGE: &str = "\
 usage: muxel ctl <command> [args]
 
+  capabilities                   which newer commands and options this muxel supports
   projects                       list projects
   panes [PROJECT]                pane layout and agents (all projects, or one)
   new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down]
@@ -1557,6 +1546,9 @@ script can act on it (see `muxel ctl skill`). Exit status: 0 success,
 
 pub fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
+        "capabilities" => {
+            "usage: muxel ctl capabilities\nList the commands and options that need a request version above 1, as {\"name\": \"command\" or \"command.option\", \"version\": N}. Commands and options at version 1 are not listed. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
+        }
         "projects" => "usage: muxel ctl projects\nList every project and its agent counts.",
         "panes" => {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
@@ -1607,6 +1599,7 @@ fn unknown_command_error(command: &str) -> String {
         Some("panes")
     } else {
         const VERBS: &[&str] = &[
+            "capabilities",
             "projects",
             "panes",
             "new",
@@ -1742,6 +1735,10 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
         }
     };
     let command = match cmd.as_str() {
+        "capabilities" => {
+            at_most(0)?;
+            Command::Capabilities
+        }
         "projects" => {
             at_most(0)?;
             Command::Projects
@@ -2086,6 +2083,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
 
 ## Commands
 
+- `muxel ctl capabilities` - which of the newer commands and options the running
+  muxel supports: `operations`, each a `name` (`new`, or `send.launch_id` for an
+  option of `send`) and the request `version` it needs. It lists only what needs
+  a version above 1; everything else is at version 1 and isn't listed. It says
+  nothing of the user's settings or of whether an agent is ready. If the command
+  fails, support is unknown: don't rely on an option you haven't seen listed.
 - `muxel ctl projects` - every project: id, name, folder, git branch, and how
   many agents are working / blocked / done / idle.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
@@ -2155,7 +2158,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   up to 64 approvals may wait. Approvals are runtime-only and do not survive a
   host restart. Plain creation and status requests use protocol v2; creation with
   model or effort uses v3 so older hosts cannot silently discard the choices.
-  The host requires the exact command version, including for JSON callers.
+  The host requires the exact command version, including for JSON callers, and
+  refuses a command or a field of one that it doesn't know (`unsupported_request`).
   Turning creation or outside control off refuses all pending requests. With
   outside control off, the server stays up only while a local task pane is live,
   and answers scoped `ctl task` and `new-status`. After the
@@ -2415,6 +2419,12 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   recorded host process could not be verified.
 - `busy` - muxel was already serving as many ctl connections as it takes and
   read nothing of this request; nothing was done. Try again shortly.
+- `unsupported_request` - the running muxel doesn't know the command (`reason:
+  unknown_command`) or one of its fields (`unknown_field`), or the request's
+  `version` isn't the one they need (`version`). Nothing was done. Use the muxel
+  binary that is running (`exe` in its control file). Never drop the option or
+  change the version to get the request through: it would then run without what
+  you asked for.
 - `control_disabled` - outside control was turned off before the mutation.
 - `creation_disabled` - Outside terminal creation is Off; the user must choose Ask or Allow.
 - `command_permission_required` - literal argv, a shell launch, or typing into a shell or literal-argv pane needs the shell/command grant.
@@ -2989,6 +2999,7 @@ mod tests {
             (ErrorCode::HostUnavailable, "host_unavailable"),
             (ErrorCode::StaleEndpoint, "stale_endpoint"),
             (ErrorCode::Busy, "busy"),
+            (ErrorCode::UnsupportedRequest, "unsupported_request"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), word);
             let response = Response::err(Error::new(code, "refused"));

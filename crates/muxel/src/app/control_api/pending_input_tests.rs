@@ -14,7 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn add_shell(
+pub(super) fn add_shell(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
 ) -> (Uuid, Arc<TerminalSession>) {
@@ -595,7 +595,7 @@ fn send_at_dispatch_timeout(
             .unwrap();
         cx.run_until_parked();
     };
-    let response = crate::control::dispatch_with_wait(request, "test", &tx, None, |answer| {
+    let response = crate::control::dispatch_with_wait(request, &tx, None, |answer| {
         if admit_first {
             take_request();
         }

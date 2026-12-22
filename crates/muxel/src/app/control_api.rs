@@ -31,6 +31,8 @@ mod new_tests;
 #[cfg(test)]
 mod pending_input_tests;
 #[cfg(all(test, windows))]
+mod request_tests;
+#[cfg(all(test, windows))]
 mod startup_reservation_tests;
 
 /// Shared command permission for typing into an existing terminal. This is
@@ -1089,6 +1091,10 @@ impl MuxelApp {
         if !self.settings.control_enabled && !command.is_task() {
             return Answer::Now(Err(ctl::creation_refusal(ErrorCode::ControlDisabled)));
         }
+        // Known without an open workspace, and without a look at any pane.
+        if matches!(command, Command::Capabilities) {
+            return Answer::Now(Ok(ctl::capabilities()));
+        }
         if self.pending_inputs.departing()
             && matches!(
                 command,
@@ -1112,7 +1118,9 @@ impl MuxelApp {
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
-            Command::NewStatus { .. } => unreachable!("handled before workspace lookup"),
+            Command::Capabilities | Command::NewStatus { .. } => {
+                unreachable!("handled before workspace lookup")
+            }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
             Command::Panes { project } => {
                 Answer::Now(self.control_panes(project.as_deref(), now, cx))

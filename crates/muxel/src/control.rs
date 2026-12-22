@@ -299,7 +299,7 @@ pub(crate) fn serve(
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut finished = None;
-    let response = match read_request(&stream) {
+    let response = match read_request(&stream, token) {
         Ok(request) => {
             let written = matches!(
                 request.command,
@@ -310,7 +310,7 @@ pub(crate) fn serve(
                 finished = Some(completion);
                 written
             });
-            dispatch(request, token, tx, written)
+            dispatch(request, tx, written)
         }
         Err(error) => Response::err(error),
     };
@@ -377,43 +377,33 @@ fn drain_request(stream: &TcpStream, drain: Duration) {
     }
 }
 
-fn read_request(stream: &TcpStream) -> Result<Request, String> {
+/// Read a connection's request. One without `token`, or that asks for anything
+/// this muxel doesn't know, is refused here and never reaches the app.
+fn read_request(stream: &TcpStream, token: &str) -> Result<Request, control::Error> {
     let mut line = String::new();
     BufReader::new(stream.take(MAX_REQUEST_BYTES))
         .read_line(&mut line)
         .map_err(|e| format!("reading the request: {e}"))?;
-    serde_json::from_str(&line).map_err(|e| format!("not a muxel ctl request: {e}"))
+    control::read_request(&line, |sent| same_secret(sent.as_bytes(), token.as_bytes()))
 }
 
 fn dispatch(
     request: Request,
-    token: &str,
     tx: &async_channel::Sender<Incoming>,
     written: Option<async_channel::Receiver<()>>,
 ) -> Response {
-    dispatch_with_wait(request, token, tx, written, |answer| {
+    dispatch_with_wait(request, tx, written, |answer| {
         answer.recv_timeout(REPLY_TIMEOUT)
     })
 }
 
+/// Hand a request [`read_request`] accepted to the app and wait for its answer.
 pub(crate) fn dispatch_with_wait(
     request: Request,
-    token: &str,
     tx: &async_channel::Sender<Incoming>,
     written: Option<async_channel::Receiver<()>>,
     wait: impl FnOnce(mpsc::Receiver<Response>) -> Result<Response, mpsc::RecvTimeoutError>,
 ) -> Response {
-    if !same_secret(request.token.as_bytes(), token.as_bytes()) {
-        return Response::err("wrong token: run `muxel ctl` as the user running muxel");
-    }
-    let version = control::request_version(&request.command);
-    if request.version != version {
-        return Response::err(format!(
-            "this command requires control protocol v{version}, the command sent \
-             v{}: run the muxel binary that is running",
-            request.version
-        ));
-    }
     let status_poll = matches!(&request.command, Command::NewStatus { .. });
     let (reply, answer) = mpsc::channel();
     let dispatch_claimed = Arc::new(AtomicBool::new(false));
@@ -747,7 +737,12 @@ pub(crate) fn failure_body(error: control::Error, task: Task) -> Value {
             // A lost or refused poll says nothing of the creation it was asking after.
             (
                 Task::Admitted,
-                Some(ErrorCode::HostUnavailable | ErrorCode::StaleEndpoint | ErrorCode::Busy),
+                Some(
+                    ErrorCode::HostUnavailable
+                    | ErrorCode::StaleEndpoint
+                    | ErrorCode::Busy
+                    | ErrorCode::UnsupportedRequest,
+                ),
             ) => false,
             (_, Some(_)) => true,
         };
@@ -992,7 +987,8 @@ fn wait_creation_with(
                     return Err(creation_poll_error(error, request_id));
                 }
             }
-            Err(error) if error.code.is_none() => {
+            // A muxel that doesn't take the poll says nothing of the creation.
+            Err(error) if matches!(error.code, None | Some(ErrorCode::UnsupportedRequest)) => {
                 return Err(creation_poll_error(error, request_id));
             }
             Err(error) => return Err(error),
@@ -1185,6 +1181,9 @@ fn wait_poll(
 }
 
 #[cfg(test)]
+mod request_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         BUSY_IO, DELIVERY_WAIT, MAX_CONNECTIONS, Places, Server, Task, accept, choose_endpoint,
@@ -1356,10 +1355,18 @@ mod tests {
         assert_eq!(lost["code"], "host_unavailable");
         let denied = creation(control::Error::new(ErrorCode::ApprovalDenied, "denied"));
         assert_eq!(denied["outcome"], "not_delivered", "{denied}");
-        // A busy muxel refused the poll, not the creation.
-        let busy = creation(control::Error::new(ErrorCode::Busy, "busy"));
-        assert_eq!(busy["outcome"], "unconfirmed", "{busy}");
-        assert_eq!(busy["code"], "busy");
+        // A busy muxel refused the poll, not the creation, and so did one that
+        // replaced the muxel asked and doesn't take this poll.
+        for (code, word) in [
+            (ErrorCode::Busy, "busy"),
+            (ErrorCode::UnsupportedRequest, "unsupported_request"),
+        ] {
+            let refused = creation(control::Error::new(code, word));
+            assert_eq!(refused["outcome"], "unconfirmed", "{refused}");
+            assert_eq!(refused["code"], word);
+            let message = refused["error"].as_str().unwrap();
+            assert!(message.contains(&format!("new-status {id}")), "{refused}");
+        }
     }
 
     #[test]
@@ -1943,7 +1950,7 @@ mod tests {
                 task_launch_token: None,
                 command,
             };
-            super::dispatch_with_wait(request, "test", &tx, None, |answer| {
+            super::dispatch_with_wait(request, &tx, None, |answer| {
                 answer.recv_timeout(std::time::Duration::ZERO)
             })
             .into_result()
@@ -1972,7 +1979,7 @@ mod tests {
             command,
         };
         let (tx, rx) = async_channel::unbounded();
-        let lost = super::dispatch_with_wait(request, "test", &tx, None, |answer| {
+        let lost = super::dispatch_with_wait(request, &tx, None, |answer| {
             drop(rx.try_recv().unwrap());
             answer.recv_timeout(std::time::Duration::from_secs(1))
         });
@@ -2064,10 +2071,7 @@ mod tests {
                 command,
             };
             assert_eq!(
-                dispatch(request, "test", &tx, None)
-                    .into_result()
-                    .unwrap_err()
-                    .code,
+                dispatch(request, &tx, None).into_result().unwrap_err().code,
                 expected
             );
         }
@@ -2123,48 +2127,6 @@ mod tests {
         let gone = request_at(&path, Command::Projects).unwrap_err();
         assert_eq!(gone.code, Some(ErrorCode::HostUnavailable));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn parameterized_creation_requires_exact_version_before_mutation() {
-        let (tx, rx) = async_channel::unbounded();
-        for (version, model, effort, required) in [
-            (2, Some("sonnet"), None, 3),
-            (2, None, Some("high"), 3),
-            (3, None, None, 2),
-        ] {
-            let request: control::Request = serde_json::from_value(serde_json::json!({
-                "version":version, "token":"test", "command": {
-                    "cmd":"new", "project":"repo", "model":model, "effort":effort,
-                }
-            }))
-            .unwrap();
-            let error = dispatch(request, "test", &tx, None)
-                .into_result()
-                .unwrap_err();
-            assert!(
-                error
-                    .message
-                    .contains(&format!("requires control protocol v{required}"))
-            );
-            assert!(rx.is_empty(), "a mismatched request reached app mutation");
-        }
-        drop(rx);
-        for (version, model) in [(2, None), (3, Some("sonnet"))] {
-            let request: control::Request = serde_json::from_value(serde_json::json!({
-                "version":version, "token":"test", "command": {
-                    "cmd":"new", "project":"repo", "model":model,
-                }
-            }))
-            .unwrap();
-            let error = dispatch(request, "test", &tx, None)
-                .into_result()
-                .unwrap_err();
-            assert_eq!(
-                error.message, "muxel is shutting down",
-                "matching version was refused before app dispatch"
-            );
-        }
     }
 
     #[test]
