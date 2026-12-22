@@ -5721,6 +5721,19 @@ mod working_report_receipt_tests {
         });
     }
 
+    /// That report can come just ahead of the title that says so.
+    #[test]
+    fn a_startup_report_ahead_of_the_starting_title_does_not_confirm_a_codex_task() {
+        watch_launched_codex(|show| {
+            let first = format!("\x1b]7501;state=working\x07{}", codex_title("Starting"));
+            assert!(show(0, &first).0.prompt_pending);
+            let ready = format!("\x1b]7501;state=idle\x07{}", codex_title("Ready"));
+            assert!(show(1, &ready).0.prompt_pending);
+            let (working, _) = show(2, "\x1b]7501;state=working\x07");
+            assert_eq!(working.outcome, Some(PromptOutcome::Submitted));
+        });
+    }
+
     /// Its MCP servers can take longer to start than a turn may take to begin.
     #[test]
     fn a_codex_slow_to_start_does_not_run_out_of_time() {

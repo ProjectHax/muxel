@@ -65,33 +65,6 @@ impl Drop for PendingInput {
     }
 }
 
-/// The words a startup menu is known by, in lower case.
-const TRUST_MENU: [&str; 4] = [
-    "trust this folder",
-    "trust this repository",
-    "trust the files in this folder",
-    "folder access",
-];
-const UPDATE_MENU: &str = "update available";
-const SIGN_IN_MENU: &str = "sign in with chatgpt";
-const LOGIN_MENU: &str = "select login method";
-
-/// Whether `task` has the words of a startup menu in it, so that drawing the
-/// task could look like the menu. Line breaks and markup between the words
-/// don't count: the agent may not draw them.
-pub(crate) fn quotes_a_menu(task: &str) -> bool {
-    let words = task
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    TRUST_MENU
-        .into_iter()
-        .chain([UPDATE_MENU, SIGN_IN_MENU, LOGIN_MENU])
-        .any(|menu| words.contains(menu))
-}
-
 /// What an agent launched with its task as an argument shows at one look.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ArgumentLook {
@@ -728,26 +701,29 @@ impl Screen {
             return None;
         }
         let lower = self.text.to_ascii_lowercase();
-        let (kind, marker) = if TRUST_MENU.iter().any(|name| lower.contains(name))
+        let (kind, marker) = if (lower.contains("trust this folder")
+            || lower.contains("trust this repository")
+            || lower.contains("trust the files in this folder")
+            || lower.contains("folder access"))
             && (lower.contains("no,")
                 || lower.contains("exit")
                 || lower.contains("quit")
                 || lower.contains("back to agent command center"))
         {
             (StartupBlockerKind::FolderTrust, "trust")
-        } else if lower.contains(UPDATE_MENU)
+        } else if lower.contains("update available")
             && lower.contains("update now")
             && lower.contains("skip")
         {
-            (StartupBlockerKind::CodexUpdate, UPDATE_MENU)
-        } else if (lower.contains(SIGN_IN_MENU)
+            (StartupBlockerKind::CodexUpdate, "update available")
+        } else if (lower.contains("sign in with chatgpt")
             && (lower.contains("api key") || lower.contains("device code")))
-            || (lower.contains(LOGIN_MENU)
+            || (lower.contains("select login method")
                 && (lower.contains("console") || lower.contains("claude account")))
         {
             (
                 StartupBlockerKind::Login,
-                if lower.contains(SIGN_IN_MENU) {
+                if lower.contains("sign in with chatgpt") {
                     "sign in"
                 } else {
                     "select login"

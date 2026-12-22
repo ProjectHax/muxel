@@ -269,11 +269,6 @@ pub(crate) trait Host {
     /// Start a step's pane. `Ok` is the new pane's id.
     fn spawn_step(&mut self, spawn: StepSpawn) -> Result<Uuid, String>;
     fn sample(&self, pane: Uuid) -> PaneSample;
-    /// A step ended before its prompt was taken. An agent launched with that
-    /// prompt can still hold it at a trust or login menu: end the agent, so that
-    /// answering the menu later can't start the work outside the run. The pane
-    /// stays, and any other agent is left running.
-    fn end_agent_holding_prompt(&mut self, pane: Uuid);
     fn close_pane(&mut self, pane: Uuid);
     /// The run is done with the worktree; keep it for the person.
     fn release_worktree(&mut self, worktree: &RunWorktree);
@@ -1170,9 +1165,6 @@ impl ActiveRun {
                 self.blocked = false;
                 self.watching = None;
                 self.finish_step(kind, end, now.clock.now);
-                if matches!(end, TurnEnd::NotDelivered(_)) {
-                    io.host.end_agent_holding_prompt(pane);
-                }
                 self.apply(io, RunEvent::TurnEnded { pane, end });
             }
         }
@@ -2113,9 +2105,6 @@ mod tests {
                 blocked_at: None,
             })
         }
-
-        /// Only the app knows how a prompt went in: its own tests cover this.
-        fn end_agent_holding_prompt(&mut self, _: Uuid) {}
 
         fn close_pane(&mut self, pane: Uuid) {
             self.calls.push(Call::ClosePane(pane));

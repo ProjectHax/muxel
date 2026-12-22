@@ -4,8 +4,7 @@
 //! grace period. Enter admission is not provider acceptance.
 
 use super::{
-    AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
-    awaiting_reply,
+    AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, awaiting_reply,
 };
 use crate::AgentActivity;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,24 +65,14 @@ struct Tracked {
     /// The writer admitted the task's Enter. Kept when the task fails, which
     /// `state` alone forgets.
     entered: bool,
+    /// Codex gets the task typed, even where it could be launched with it.
+    typed_into_codex: bool,
     /// The task opens with a slash command, so it is typed where any other
     /// task would be a launch argument.
     slash_command: bool,
-    /// The task has the words of a startup menu in it, so a menu on the screen
-    /// may only be the task.
-    quotes_a_menu: bool,
     guard: Option<(uuid::Uuid, u64)>,
     blocker: Option<StartupBlocker>,
     write_error: Option<String>,
-}
-
-impl Tracked {
-    fn stopped_at(&self) -> Option<StartupBlockerKind> {
-        if self.argument_dispatched && self.quotes_a_menu {
-            return None;
-        }
-        self.blocker.as_ref().map(|blocker| blocker.kind)
-    }
 }
 
 /// The controller's observation of a single startup task. Never persisted or
@@ -100,8 +89,8 @@ impl Default for StartupTurn {
             argument_dispatching: false,
             argument_dispatched: false,
             entered: false,
+            typed_into_codex: false,
             slash_command: false,
-            quotes_a_menu: false,
             guard: None,
             blocker: None,
             write_error: None,
@@ -112,6 +101,13 @@ impl Default for StartupTurn {
 impl StartupTurn {
     fn lock(&self) -> MutexGuard<'_, Tracked> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A task Codex gets typed, never as its launch argument.
+    pub fn typed_into_codex() -> Self {
+        let turn = Self::default();
+        turn.lock().typed_into_codex = true;
+        turn
     }
 
     pub fn state(&self) -> StartupTurnState {
@@ -170,22 +166,6 @@ impl StartupTurn {
             }
             StartupTurnState::Cancelled | StartupTurnState::Failed(_) => false,
         }
-    }
-
-    /// The menu the agent stopped at before taking the task. An agent launched
-    /// with a task that quotes a menu may be showing only the task, so nothing
-    /// that ends its work may rest on what it shows.
-    pub fn stopped_at(&self) -> Option<StartupBlockerKind> {
-        self.lock().stopped_at()
-    }
-
-    /// Whether an agent launched with the task is stopped at a menu and still
-    /// has the task, to run as soon as somebody answers.
-    pub fn held_at_a_menu(&self) -> bool {
-        let tracked = self.lock();
-        tracked.argument_dispatched
-            && tracked.stopped_at().is_some()
-            && !matches!(tracked.state, StartupTurnState::Submitted(_))
     }
 
     pub fn failure(&self) -> Option<StartupFailure> {
@@ -313,12 +293,12 @@ impl StartupTurnOwner {
         self.0.0.lock().blocker = None;
     }
 
-    pub fn opens_with_slash_command(&self) {
-        self.0.0.lock().slash_command = true;
+    pub fn typed_into_codex(&self) -> bool {
+        self.0.0.lock().typed_into_codex
     }
 
-    pub fn quotes_a_menu(&self) {
-        self.0.0.lock().quotes_a_menu = true;
+    pub fn opens_with_slash_command(&self) {
+        self.0.0.lock().slash_command = true;
     }
 
     pub fn signal(&self) -> StartupTurn {

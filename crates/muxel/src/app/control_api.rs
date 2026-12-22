@@ -104,6 +104,14 @@ impl ControlTurn {
         }
     }
 
+    /// A workflow step's prompt. A Codex launched with it could hold it at a
+    /// menu and start the work after the run has ended, so it is typed.
+    pub(super) fn step(prompt: String) -> Self {
+        let mut turn = Self::startup(prompt);
+        turn.startup = Some(ctl::StartupTurn::typed_into_codex());
+        turn
+    }
+
     /// Where the startup task stands. `None` once a later prompt or answer has
     /// replaced it, or when this turn never carried one.
     pub(super) fn startup_state(&self) -> Option<ctl::StartupTurnState> {
@@ -112,15 +120,9 @@ impl ControlTurn {
 
     /// What the agent stopped at before taking the startup task, when it did.
     pub(super) fn startup_blocker(&self) -> Option<ctl::StartupBlockerKind> {
-        self.startup.as_ref().and_then(ctl::StartupTurn::stopped_at)
-    }
-
-    /// Whether the agent was launched with the startup task and still holds it
-    /// at a menu.
-    pub(super) fn holds_task_at_a_menu(&self) -> bool {
         self.startup
             .as_ref()
-            .is_some_and(ctl::StartupTurn::held_at_a_menu)
+            .and_then(|startup| startup.delivery("", false).blocked_by)
     }
 
     pub(super) fn awaiting_reply(
@@ -260,6 +262,7 @@ pub(super) fn control_launch_spec(
         && !spec.literal_argv
         && spec.submit
         && spec.auto_mode_presses == 0
+        && !owner.typed_into_codex()
         && muxel_core::is_codex_program(&spec.program)
         && muxel_core::codex_prompt_argument_is_free(&spec.args)
         && let Some(task) = spec.startup_input.take()

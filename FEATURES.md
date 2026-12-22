@@ -970,7 +970,8 @@ feature is added or changed, update the matching entry here in the same change**
   mode picked by Shift+Tab, with preset arguments that bring a prompt, a
   subcommand, or a word after a flag muxel doesn't know, when the task is
   too long for a command line, and when it opens with a slash command such as
-  `/review`, which Codex runs only from its composer.
+  `/review`, which Codex runs only from its composer. A workflow step's prompt is
+  typed too.
   A typed task waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
@@ -1046,11 +1047,7 @@ feature is added or changed, update the matching entry here in the same change**
   Settings → Workflows: a prompt an author agent runs on a project, followed by up
   to five review steps. Each review has its own agent, model, effort and prompt,
   and checks the author's changes. A step can use a Claude, Codex, Grok or
-  Antigravity agent. A step whose Codex stops at a folder-trust or login menu ends
-  there. If that Codex was launched with the step's prompt, muxel ends it too, so
-  the work can't start later outside the run. Its pane stays, and Restart opens a
-  Codex without the prompt. A step whose own prompt quotes one of those menus
-  isn't ended by one, because the screen may only be showing the prompt.
+  Antigravity agent.
 - **Fix rounds** — a run may send the author back to fix what a review found, up
   to a number you set (0 to 5) per workflow.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of

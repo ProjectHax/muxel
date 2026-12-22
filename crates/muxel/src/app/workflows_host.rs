@@ -505,32 +505,24 @@ fn delivery_fact(
     state: Option<StartupTurnState>,
     blocker: Option<StartupBlockerKind>,
 ) -> DeliveryFact {
-    let blocked = blocker.map(|blocker| match blocker {
-        StartupBlockerKind::FolderTrust => DeliveryFailure::FolderTrust,
-        StartupBlockerKind::CodexUpdate => DeliveryFailure::AgentUpdate,
-        StartupBlockerKind::Login => DeliveryFailure::Login,
-    });
-    match (state, blocked) {
-        (None | Some(StartupTurnState::Cancelled), _) => {
+    match state {
+        None | Some(StartupTurnState::Cancelled) => {
             DeliveryFact::Failed(DeliveryFailure::Cancelled)
         }
-        (Some(StartupTurnState::Submitted(at_ms)), _) => DeliveryFact::Submitted { at_ms },
-        // An agent launched with its prompt can hold it behind the card. The
-        // step ends there too: a run doesn't wait for a person to answer.
-        (
-            Some(StartupTurnState::AwaitingAcceptance(_) | StartupTurnState::Failed(_)),
-            Some(failure),
-        ) => DeliveryFact::Failed(failure),
-        (Some(StartupTurnState::Pending | StartupTurnState::AwaitingAcceptance(_)), _) => {
+        Some(StartupTurnState::Pending | StartupTurnState::AwaitingAcceptance(_)) => {
             DeliveryFact::Pending
         }
-        (Some(StartupTurnState::Failed(reason)), None) => DeliveryFact::Failed(match reason {
-            StartupFailure::NotReady => DeliveryFailure::NotReady,
-            StartupFailure::NotAccepted | StartupFailure::ArgumentUnconfirmed => {
+        Some(StartupTurnState::Submitted(at_ms)) => DeliveryFact::Submitted { at_ms },
+        Some(StartupTurnState::Failed(reason)) => DeliveryFact::Failed(match (blocker, reason) {
+            (Some(StartupBlockerKind::FolderTrust), _) => DeliveryFailure::FolderTrust,
+            (Some(StartupBlockerKind::CodexUpdate), _) => DeliveryFailure::AgentUpdate,
+            (Some(StartupBlockerKind::Login), _) => DeliveryFailure::Login,
+            (None, StartupFailure::NotReady) => DeliveryFailure::NotReady,
+            (None, StartupFailure::NotAccepted | StartupFailure::ArgumentUnconfirmed) => {
                 DeliveryFailure::NotAccepted
             }
-            StartupFailure::WriteFailed => DeliveryFailure::WriteFailed,
-            StartupFailure::UnsupportedProvider => DeliveryFailure::UnsupportedProvider,
+            (None, StartupFailure::WriteFailed) => DeliveryFailure::WriteFailed,
+            (None, StartupFailure::UnsupportedProvider) => DeliveryFailure::UnsupportedProvider,
         }),
     }
 }
@@ -972,10 +964,9 @@ impl Host for AppHost<'_, '_> {
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
         self.app.workspace.add_instance(instance);
-        self.app.control_turns.insert(
-            iid,
-            ControlTurn::startup(spawn.prompt.trim_end().to_string()),
-        );
+        self.app
+            .control_turns
+            .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
         self.app.spawn_terminal_deferred(
             iid,
             muxel_core::TerminalLaunchReason::NewPane,
@@ -1024,28 +1015,6 @@ impl Host for AppHost<'_, '_> {
             completed_at: instance.activity.completed_at,
             blocked_at: instance.activity.blocked_at,
         }
-    }
-
-    fn end_agent_holding_prompt(&mut self, pane: Uuid) {
-        if !self
-            .app
-            .control_turns
-            .get(&pane)
-            .is_some_and(ControlTurn::holds_task_at_a_menu)
-        {
-            return;
-        }
-        let Some(view) = self.app.terminal_view(pane).cloned() else {
-            return;
-        };
-        self.app.cancel_control_startup(pane);
-        // The run's own alert says why the step ended. Counting this exit as
-        // logged keeps the pane from also reporting an unexpected one.
-        self.app.exit_logged.insert(pane);
-        muxel_store::append_event_log(&format!(
-            "workflow: ended the agent of [{pane}], stopped at a menu with the step's prompt"
-        ));
-        view.read(&*self.cx).session().kill();
     }
 
     /// Close a step's pane. Its worktree stays, whoever else is using it: the
@@ -2056,8 +2025,13 @@ mod pane_tests {
             Some(StartupBlockerKind::CodexUpdate),
             Some(StartupBlockerKind::Login),
         ] {
+            // A blocker means nothing before the task has failed.
             assert_eq!(
                 delivery_fact(Some(StartupTurnState::Pending), blocker),
+                Pending
+            );
+            assert_eq!(
+                delivery_fact(Some(StartupTurnState::AwaitingAcceptance(5)), blocker),
                 Pending
             );
             assert_eq!(
@@ -2074,18 +2048,6 @@ mod pane_tests {
                 Failed(DeliveryFailure::Cancelled)
             );
         }
-    }
-
-    /// An agent launched with its prompt keeps it while a card is up. The step
-    /// must not wait out its whole timeout there.
-    #[test]
-    fn a_step_ends_when_its_agent_holds_the_prompt_behind_a_card() {
-        let launched = Some(StartupTurnState::AwaitingAcceptance(5));
-        assert_eq!(delivery_fact(launched, None), DeliveryFact::Pending);
-        assert_eq!(
-            delivery_fact(launched, Some(StartupBlockerKind::FolderTrust)),
-            DeliveryFact::Failed(DeliveryFailure::FolderTrust)
-        );
     }
 
     #[test]
