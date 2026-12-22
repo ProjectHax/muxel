@@ -1577,7 +1577,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. --force overrides working, blocked, self_target and starting once the agent has a launch_id, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. --force overrides working, blocked and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -2325,11 +2325,14 @@ hosts ignore this caller ID, so check the target when driving one.
 - `blocked` - waiting on a permission or choice prompt; `show` has the `question`.
 - `done` - finished its turn; the reply is ready to read.
 - `idle` - alive and waiting for a prompt.
-- `starting` - launching, or running with nothing on screen yet, for at most a
-  minute after launch. An agent can drop an Enter that arrives this early, so
-  try again in a moment. Once it has a `launch_id`, `send` and `keys` type into
-  it with `--force`. `exited` - the program ended. `failed` - it couldn't start. `not_running` -
-  the pane hasn't been started this session; the user has to open it in muxel.
+- `starting` - launching or reconnecting, or running with nothing on screen yet.
+  A program that never draws stops being `starting` a minute after it was
+  launched. An agent can lose an Enter that arrives this early, so `wait` for
+  it. Once it has a `launch_id`, `send` and `keys` type into it with `--force`.
+- `exited` - the program ended.
+- `failed` - it couldn't start.
+- `not_running` - the pane hasn't been started this session; the user has to
+  open it in muxel.
 
 Each agent also has a `launch_id`, which changes whenever muxel opens a new
 terminal for it: when its program starts or restarts, when muxel reconnects to

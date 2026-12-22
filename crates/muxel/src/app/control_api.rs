@@ -512,8 +512,8 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
             Some(AgentState::Starting) => {
                 return Err(ctl::Error::new(
                     ErrorCode::Starting,
-                    "the agent hasn't drawn anything yet: try again in a moment (or pass \
-                     --force to type the prompt anyway)",
+                    "the agent hasn't drawn anything yet, and an Enter sent now can be lost: \
+                     `wait` for it, then send (--force types anyway)",
                 ));
             }
             _ => {}
@@ -1769,7 +1769,7 @@ impl MuxelApp {
         if state == Some(AgentState::Starting) {
             return Err(ctl::Error::new(
                 ErrorCode::Starting,
-                "the agent hasn't drawn a question yet: try again in a moment",
+                "the agent hasn't drawn a question yet: `wait` for it",
             ));
         }
         if state != Some(AgentState::Blocked) {
@@ -1840,8 +1840,8 @@ impl MuxelApp {
         if !force && state == Some(AgentState::Starting) {
             return Err(ctl::Error::new(
                 ErrorCode::Starting,
-                "the agent hasn't drawn anything yet: try again in a moment (or pass \
-                 --force to press the keys anyway)",
+                "the agent hasn't drawn anything yet, and an Enter sent now can be lost: \
+                 `wait` for it, then press the keys (--force presses them anyway)",
             ));
         }
         let was_blocked = state == Some(AgentState::Blocked);
@@ -5025,9 +5025,10 @@ mod runtime_control_tests {
         };
         // Another send to the pane that hasn't pressed Enter yet.
         let _in_flight = SendInFlight::begin(pane, false).unwrap();
-        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 5] = [
+        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 6] = [
             &|force| state(Some(AgentState::Working), false, force),
             &|force| state(Some(AgentState::Blocked), false, force),
+            &|force| state(Some(AgentState::Starting), false, force),
             &|force| state(None, true, force),
             &|force| ctl::check_self_target(Some(pane), pane, force),
             &|force| SendInFlight::begin(pane, force).map(drop),
