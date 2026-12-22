@@ -247,7 +247,8 @@ pub(super) struct StripState {
     show_menu: bool,
     visibility: Vec<bool>,
     hidden_count: usize,
-    drag_pointer: Option<Point<Pixels>>,
+    // The tab dragged over the row, and where.
+    drag: Option<(Uuid, Point<Pixels>)>,
     edge_tick: Option<Instant>,
 }
 
@@ -384,7 +385,7 @@ impl RenderOnce for TabStrip {
                     let current = -f32::from(state.scroll.offset().x);
                     let mut next = state.reveal.shown(&widths, viewport);
                     if !cx.has_active_drag() {
-                        state.drag_pointer = None;
+                        state.drag = None;
                         state.edge_tick = None;
                         state.reveal.set_focused(self.focused);
                         // A background rename focuses its input. Reveal that
@@ -397,15 +398,17 @@ impl RenderOnce for TabStrip {
                                 .reveal
                                 .reveal_if_changed(selected, active, &widths, viewport);
                         }
-                    } else if let Some(pointer) = state.drag_pointer.filter(|p| bounds.contains(p))
+                    } else if let Some((dragged, pointer)) =
+                        state.drag.filter(|(_, pointer)| bounds.contains(pointer))
                     {
                         let x = f32::from(pointer.x - bounds.left());
                         let delta = state.edge_scroll(x, viewport, cx.background_executor().now());
                         next = state
                             .reveal
                             .scroll_to(active, &widths, viewport, next + delta);
-                        let slot = insertion_index(&widths, x + next);
-                        let _ = slots.update(cx, |app, cx| app.update_tab_drop(anchor, slot, cx));
+                        let gap = insertion_index(&widths, x + next);
+                        let _ = slots
+                            .update(cx, |app, cx| app.update_tab_drop(dragged, anchor, gap, cx));
                     } else {
                         state.edge_tick = None;
                     }
@@ -464,27 +467,28 @@ impl RenderOnce for TabStrip {
             .flex()
             .items_center()
             .on_drag_move::<DragInstance>(move |ev: &DragMoveEvent<DragInstance>, _, cx| {
-                // A drop can precede the next frame. Set its slot immediately,
+                // A drop can precede the next frame. Set its gap immediately,
                 // then update it as content moves under a stationary pointer.
                 let pointer = ev.event.position;
-                let slot = dragging.update(cx, |state, _| {
+                let dragged = ev.drag(cx).iid;
+                let gap = dragging.update(cx, |state, _| {
                     let bounds = state.scroll.bounds();
-                    state.drag_pointer = bounds.contains(&pointer).then_some(pointer);
-                    if state.drag_pointer.is_some() {
+                    state.drag = bounds.contains(&pointer).then_some((dragged, pointer));
+                    if state.drag.is_some() {
                         let x = f32::from(pointer.x - bounds.left() - state.scroll.offset().x);
                         Some(insertion_index(&state.widths(), x))
                     } else {
                         ev.bounds.contains(&pointer).then_some(count)
                     }
                 });
-                if let Some(slot) = slot {
+                if let Some(gap) = gap {
                     let _ = self
                         .app
-                        .update(cx, |app, cx| app.update_tab_drop(anchor, slot, cx));
+                        .update(cx, |app, cx| app.update_tab_drop(dragged, anchor, gap, cx));
                 }
             })
             .on_drag_move::<DragPane>(move |_, _, cx| {
-                pane_drag.update(cx, |state, _| state.drag_pointer = None);
+                pane_drag.update(cx, |state, _| state.drag = None);
             })
             .child(row)
             .children(end)

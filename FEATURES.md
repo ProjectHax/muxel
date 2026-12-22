@@ -125,10 +125,12 @@ feature is added or changed, update the matching entry here in the same change**
   picker and creates the chosen agent in that tab group. Split buttons clone the
   shown pane's agent in one click; right-click opens the alternate-agent picker.
 - **Drag & reorder** — drag tab pills to reorder within a pane, move them to other
-  panes, or drop at a precise insertion point. Drop a tab on ⌄ or + to put it
-  last.
+  panes, or drop at a precise insertion point. The marker shows the gap the tab
+  will land in. For an unpinned tab that is never ahead of a pinned one. Drop a
+  tab on ⌄ or + to put it last.
 - **Pinned tabs** — pin a tab to the leftmost block; pins behave fluidly when
-  dragged past unpinned tabs.
+  dragged past unpinned tabs. The copy of a pinned tab isn't pinned, and starts
+  right after the block.
 - **Tab context menu** — right-click a tab to Rename, Duplicate, Pin/Unpin, Restart
   agent, Close tabs to the left / right, Close others, or Close. Duplicate clears
   copied conversation state so a harness can mint a new session instead of

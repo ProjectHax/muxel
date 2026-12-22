@@ -46,7 +46,7 @@ use muxel_core::{
     WorkspaceMeta, WorkspacesIndex, Worktree, accomplishments_instruction, add_tab, add_tab_at,
     agent_activity_label, append_agent_instruction, codex_developer_instructions_override,
     file_link_instruction, focus_in_direction, memory_instruction, memory_reference,
-    migrate_worktrees, move_into_split, move_into_tabs, move_pane_beside, move_tab_to,
+    migrate_worktrees, move_into_split, move_into_tabs, move_pane_beside, move_tab_to_gap,
     muxel_file_reference, reminders_instruction, remove, repair_legacy_shell_args,
     resolve_launch_for_session, saved_agent, set_active_tab, set_split_sizes, set_tab_order, split,
     split_beside, ssh, swap_instances, swap_panes, sync_agent_injection_modes,
@@ -7464,8 +7464,9 @@ pub struct MuxelApp {
     /// Kept here so it outlives a project switch, a maximize or a changed split.
     /// A project is only ever in one window at a time.
     tab_strips: HashMap<Uuid, Entity<tab_strip::StripState>>,
-    /// While dragging a tab over a pane: (leaf anchor, insertion index) for the
-    /// drop indicator. Cleared when no tab drag is in progress.
+    /// While dragging a tab over a pane: (leaf anchor, gap between its tabs) where
+    /// the tab would land and the marker is drawn. Cleared when no tab drag is in
+    /// progress.
     tab_drop: Option<(Uuid, usize)>,
     /// While dragging a tab/pane over a pane body: (leaf anchor, zone) for the
     /// edge-split highlight. Mutually exclusive with `tab_drop` (strip vs body).
@@ -26285,6 +26286,8 @@ impl MuxelApp {
             return;
         }
         self.workspace.add_instance(inst);
+        // A copy isn't pinned, so it can't stay among the pinned tabs.
+        self.reflow_pins(new_iid);
         self.spawn_terminal(new_iid, window, cx);
         self.focus_instance(new_iid, window, cx);
         self.persist();
@@ -27985,11 +27988,17 @@ impl MuxelApp {
         }
     }
 
-    /// Set the live drop-indicator slot while dragging a tab (guarded so we only
-    /// re-render when it actually changes).
-    fn update_tab_drop(&mut self, anchor: Uuid, index: usize, cx: &mut Context<Self>) {
-        if self.tab_drop != Some((anchor, index)) {
-            self.tab_drop = Some((anchor, index));
+    /// Set the gap `dragged` would land in, for both the marker and the drop
+    /// (guarded so we only re-render when it actually changes). An unpinned tab
+    /// can't go in front of the pinned block.
+    fn update_tab_drop(&mut self, dragged: Uuid, anchor: Uuid, gap: usize, cx: &mut Context<Self>) {
+        let gap = if self.tab_is_pinned(dragged) {
+            gap
+        } else {
+            gap.max(self.pinned_count_in_pane(anchor))
+        };
+        if self.tab_drop != Some((anchor, gap)) {
+            self.tab_drop = Some((anchor, gap));
             cx.notify();
         }
     }
@@ -28072,9 +28081,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The strip insertion index (if over the tab bar) takes priority; else the
+        // The gap in the strip (if over the tab bar) takes priority; else the
         // body zone (center = tabify, edge = split out).
-        let drop_index = self.tab_drop.filter(|(a, _)| *a == anchor).map(|(_, i)| i);
+        let drop_gap = self.tab_drop.filter(|(a, _)| *a == anchor).map(|(_, g)| g);
         let zone = self.pane_drop.filter(|(a, _)| *a == anchor).map(|(_, z)| z);
         self.tab_drop = None;
         self.pane_drop = None;
@@ -28085,14 +28094,10 @@ impl MuxelApp {
             return;
         }
         let dragged_pinned = self.tab_is_pinned(dragged);
-        let moved = if let Some(mut index) = drop_index {
-            // An unpinned tab can't jump in front of the pinned block.
-            if !dragged_pinned {
-                index = index.max(self.pinned_count_in_pane(anchor));
-            }
+        let moved = if let Some(gap) = drop_gap {
             self.workspace
                 .project_mut(pid)
-                .is_some_and(|p| move_tab_to(&mut p.layout, dragged, anchor, index))
+                .is_some_and(|p| move_tab_to_gap(&mut p.layout, dragged, anchor, gap))
         } else if let Some((dir, before)) = zone.and_then(|z| z.to_split()) {
             // Dropped on a pane edge → pull the tab out into a new split.
             self.workspace

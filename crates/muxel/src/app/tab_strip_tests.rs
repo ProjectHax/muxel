@@ -10,7 +10,7 @@ use gpui::{
     VisualTestContext, Window, div, point, px, size,
 };
 use gpui_component::input::{Input, InputState};
-use muxel_core::{SplitDirection, add_tab, remove, split};
+use muxel_core::{SplitDirection, add_tab, remove, set_tab_order, split};
 use std::{cell::Cell, rc::Rc};
 use uuid::Uuid;
 
@@ -1308,4 +1308,122 @@ fn a_tab_dragged_onto_plus_is_marked_past_the_hidden_tabs() {
 #[test]
 fn a_tab_dragged_onto_plus_is_marked_on_a_last_tab_in_view() {
     check_drop_at_the_end(false, true);
+}
+
+/// Drag a tab onto the left or right half of another. The marker stands in the
+/// given gap and the drop leaves the given order.
+fn check_landing(
+    cx: &mut VisualTestContext,
+    app: &Entity<MuxelApp>,
+    dragged: Uuid,
+    (target, right_half): (Uuid, bool),
+    gap: usize,
+    expected: &[Uuid],
+) {
+    let of = |tab: Uuid| format!("tab-{}", tab.simple());
+    let row = cx.update(|_, cx| {
+        let project = app.read(cx).workspace.active().unwrap();
+        let layout = project.layout.as_ref().unwrap();
+        layout.tab_group(target).unwrap().to_vec()
+    });
+    let marked = match row.get(gap) {
+        Some(&tab) => bounds(cx, of(tab)).unwrap().left(),
+        None => bounds(cx, of(*row.last().unwrap())).unwrap().right(),
+    };
+    let start = bounds(cx, of(dragged)).unwrap().center();
+    let onto = bounds(cx, of(target)).unwrap();
+    let across = onto.size.width * if right_half { 0.75 } else { 0.25 };
+    let end = point(onto.left() + across, onto.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    for position in [start + point(px(12.0), px(0.0)), end] {
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+    }
+    frames(cx);
+    let marker = bounds(cx, "tab-drop".into()).expect("a marker for the drop");
+    let off = (marker.left() - marked)
+        .abs()
+        .min((marker.right() - marked).abs());
+    assert!(
+        off < px(1.5),
+        "marker at {marker:?}, gap {gap} at {marked:?}"
+    );
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    frames(cx);
+    cx.update(|_, cx| {
+        let project = app.read(cx).workspace.active().unwrap();
+        let layout = project.layout.as_ref().unwrap();
+        assert_eq!(layout.tab_group(target).unwrap(), expected, "gap {gap}");
+    });
+}
+
+#[test]
+fn a_dragged_tab_lands_where_the_marker_is() {
+    with_app(|app, cx| {
+        // The first tab is pinned.
+        let (_, tabs) = fixture(cx, &app, 4);
+        let [a, b, c, d] = tabs[..] else {
+            unreachable!()
+        };
+        frames(cx);
+        for (dragged, onto, gap, expected) in [
+            // To the right, then to the left.
+            (b, (d, false), 3, [a, c, b, d]),
+            (b, (d, true), 4, [a, c, d, b]),
+            (d, (b, false), 1, [a, d, b, c]),
+            (d, (b, true), 2, [a, b, d, c]),
+            // Its own two halves.
+            (c, (c, false), 2, [a, b, c, d]),
+            (c, (c, true), 3, [a, b, c, d]),
+            (a, (a, true), 1, [a, b, c, d]),
+            // Held over the pinned tab.
+            (d, (a, false), 1, [a, d, b, c]),
+        ] {
+            check_landing(cx, &app, dragged, onto, gap, &expected);
+            cx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    assert!(app.tab_is_pinned(a));
+                    let project = app.workspace.active_project.unwrap();
+                    let layout = &mut app.workspace.project_mut(project).unwrap().layout;
+                    set_tab_order(layout, a, &tabs);
+                    cx.notify();
+                })
+            });
+            frames(cx);
+        }
+    });
+}
+
+#[test]
+fn a_tab_from_another_pane_lands_where_the_marker_is() {
+    for (onto, gap) in [((2, false), 2), ((3, true), 4), ((0, false), 1)] {
+        with_app(|app, cx| {
+            let (_, tabs) = fixture(cx, &app, 4);
+            let neighbor = split_off(cx, &app, tabs[3], SplitDirection::Horizontal);
+            frames(cx);
+            let mut expected = tabs.clone();
+            expected.insert(gap, neighbor);
+            let onto = (tabs[onto.0], onto.1);
+            check_landing(cx, &app, neighbor, onto, gap, &expected);
+        });
+    }
+}
+
+#[test]
+fn a_copy_of_a_pinned_tab_goes_after_the_pinned_ones() {
+    with_app(|app, cx| {
+        let (_, tabs) = fixture(cx, &app, 5);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for &tab in &tabs[..3] {
+                    app.workspace.instance_mut(tab).unwrap().pinned = true;
+                }
+                app.duplicate_instance(tabs[0], window, cx);
+                let copy = app.active_instance.unwrap();
+                assert!(!tabs.contains(&copy) && !app.tab_is_pinned(copy));
+                let layout = app.workspace.active().unwrap().layout.as_ref().unwrap();
+                let order = layout.tab_group(copy).unwrap();
+                assert_eq!(order, [tabs[0], tabs[1], tabs[2], copy, tabs[3], tabs[4]]);
+            })
+        });
+    });
 }
