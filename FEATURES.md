@@ -2468,6 +2468,15 @@ feature is added or changed, update the matching entry here in the same change**
   workspaces or on exit (even a crash), so no stale lock blocks the next launch.
 - **Full restore** — pane layout, split sizes, window geometry, and sidebar width
   are persisted and restored on launch.
+- **A layout that can't be read is kept** — when a workspace's saved layout is
+  damaged, or a newer muxel wrote it in a form this one can't read, muxel copies
+  it beside the original, opens the workspace empty and says in NOTIFICATIONS
+  and `muxel.log` where the copy is. The original is only replaced once you add
+  something. A newer muxel's layout that this one can read opens as usual, and
+  the next save drops what this one doesn't know. A blank file, as a power cut
+  can leave, is only reported. If another program has the file open, or it can't
+  be copied, the workspace isn't opened, nothing is changed, and the selector
+  says why.
 - **Separate user data dir** — `muxel --user-data-dir DIR` puts settings in
   `DIR/config`, state and the control endpoint in `DIR/data`, and credentials in
   a separate keychain service on Windows, macOS and Linux. This separates Muxel
