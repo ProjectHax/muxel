@@ -420,6 +420,33 @@ pub(crate) enum AntigravityFooter {
     Ready,
 }
 
+/// Antigravity's screen down to its own footer: a hint, the model or both. A
+/// narrow pane shows the hint alone. A custom status line draws under that
+/// footer, and would otherwise pass for the last row of a card or composer. A
+/// composer between the two is no status line.
+fn antigravity_screen(screen: &str) -> &str {
+    const STATUS_LINE_ROWS: usize = 3;
+    let screen = screen.trim_end();
+    let mut own = screen;
+    for _ in 0..=STATUS_LINE_ROWS {
+        let (above, row) = own.rsplit_once('\n').unwrap_or(("", own));
+        let row = row.trim_end();
+        let after_hint = ["esc to cancel", "? for shortcuts"]
+            .iter()
+            .find_map(|hint| row.trim_start().strip_prefix(hint));
+        if after_hint.is_some_and(str::is_empty)
+            || antigravity_model_footer(after_hint.unwrap_or(row))
+        {
+            return own;
+        }
+        if antigravity_rule(row) || row == ">" {
+            break;
+        }
+        own = above;
+    }
+    screen
+}
+
 fn antigravity_rule(row: &str) -> bool {
     let row = row.trim();
     !row.is_empty() && row.chars().all(|c| c == '─')
@@ -434,7 +461,7 @@ fn antigravity_option(row: &str) -> Option<(u8, bool, &str)> {
 }
 
 fn antigravity_numbered_card(screen: &str) -> Option<()> {
-    let mut rows = screen.trim_end().lines().rev().map(str::trim_end);
+    let mut rows = antigravity_screen(screen).lines().rev().map(str::trim_end);
     let footer = rows.next()?.trim_start().strip_prefix("esc to cancel")?;
     (footer.is_empty() || antigravity_model_footer(footer)).then_some(())?;
     let edit = (Some("Accept this file edit?"), "No, reject this change");
@@ -486,7 +513,10 @@ impl Screen {
     /// menu puts its navigation controls there instead, over the same
     /// `esc to cancel`, so neither reads as a turn.
     pub(crate) fn antigravity_footer(&self) -> Option<AntigravityFooter> {
-        let mut rows = self.text.trim_end().lines().rev().map(str::trim_end);
+        let mut rows = antigravity_screen(&self.text)
+            .lines()
+            .rev()
+            .map(str::trim_end);
         let footer = rows.next()?;
         antigravity_rule(rows.next()?).then_some(())?;
         let content = footer.trim_start();
@@ -504,24 +534,69 @@ impl Screen {
         }
     }
 
-    pub(crate) fn antigravity_trust_card(&self) -> bool {
-        let mut rows = self.text.trim_end().lines().rev().map(str::trim_end);
-        let footer = rows.next().unwrap_or_default();
-        let controls = if antigravity_model_footer(footer) {
-            rows.next().unwrap_or_default()
-        } else {
-            footer
+    /// A folder-trust question drawn as the last thing on screen: `closing` is
+    /// its last row, both `answers` sit right above, and `question` opens a row
+    /// over them. One quoted in a transcript has the composer under it.
+    pub(crate) fn trust_card(&self, question: &str, answers: [&str; 2], closing: &str) -> bool {
+        let last_on = |screen: &str| {
+            let mut rows = screen
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|row| !row.is_empty())
+                // An empty composer is a row too, though only its marker shows.
+                .map(|row| row.trim_start_matches(['❯', '›']).trim_start());
+            if !rows.next().is_some_and(|row| row.starts_with(closing)) {
+                return false;
+            }
+            let drawn = [rows.next(), rows.next()].map(Option::unwrap_or_default);
+            answers
+                .iter()
+                .all(|answer| drawn.iter().any(|row| row.starts_with(answer)))
+                && rows.take(12).any(|row| row.starts_with(question))
         };
-        let mut rows = rows.map(str::trim_start).filter(|row| !row.is_empty());
-        controls.trim_start() == "↑/↓ Navigate · enter Confirm"
+        // tmux keeps the bottom row for its status bar, under all the program drew.
+        // A marker alone there is an empty composer.
+        let screen = self.text.strip_suffix('\n').unwrap_or(&self.text);
+        let above_bar = screen
+            .rsplit_once('\n')
+            .filter(|(_, bar)| !matches!(bar.trim(), "❯" | "›"));
+        last_on(&self.text) || above_bar.is_some_and(|(above, _)| last_on(above))
+    }
+
+    /// Antigravity's folder-trust question, found by its controls. Its footer is
+    /// no guide: a custom status line can replace it, and a narrow pane moves it.
+    pub(crate) fn antigravity_trust_card(&self) -> bool {
+        // The model, a custom status line and tmux's bar can draw below them.
+        // Antigravity's shortest other card has five rows, so none fits there.
+        const ROWS_BELOW: usize = 4;
+        let mut rows = self
+            .text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|row| !row.is_empty());
+        let controls = rows
+            .by_ref()
+            .take(ROWS_BELOW + 1)
+            // A composer below them means the question was answered. Its hint
+            // doesn't show that, as a status line can start the same way.
+            .take_while(|row| *row != ">" && !antigravity_rule(row))
+            .find(|row| matches!(*row, "↑/↓ Navigate · enter Confirm" | "enter Confirm"));
+        // A narrow pane splits the controls, and wraps the question by words.
+        let waiting = controls
+            .is_some_and(|row| row != "enter Confirm" || rows.next() == Some("↑/↓ Navigate"))
             && matches!(
                 (rows.next(), rows.next()),
                 (Some("No, exit"), Some("> Yes, I trust this folder"))
                     | (Some("> No, exit"), Some("Yes, I trust this folder"))
-            )
-            && rows
-                .take(6)
-                .any(|row| row == "Do you trust the contents of this project?")
+            );
+        let mut question: Vec<_> = rows.take(6).collect();
+        question.reverse();
+        waiting
+            && question
+                .join(" ")
+                .contains("Do you trust the contents of this project?")
     }
 
     pub(crate) fn startup_blocker(&self) -> Option<muxel_core::control::StartupBlocker> {

@@ -554,8 +554,11 @@ impl RuntimeStatusState {
         if title_provider == TitleProvider::Antigravity && program_status.reported {
             self.provider_screen = None;
         }
+        // Codex's own title covers its turns. Only its folder-trust question is
+        // read from the screen, and none can be up while a turn runs.
         let needs_provider_screen_scan = antigravity_cards
-            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok);
+            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok)
+            || (title_provider == TitleProvider::Codex && title != Some(AgentStatus::Working));
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
             || !blocked_markers.is_empty()
@@ -577,6 +580,13 @@ impl RuntimeStatusState {
                 self.blocked_marker = blocked_markers.iter().any(|marker| screen.contains(marker));
                 (self.provider_screen, self.provider_background) =
                     provider_screen_read(title_provider, &screen);
+                // Codex and Grok report nothing while they ask this, so an
+                // unread question would leave the pane reading Idle.
+                if matches!(title_provider, TitleProvider::Codex | TitleProvider::Grok)
+                    && folder_trust_card(title_provider, &captured)
+                {
+                    self.provider_screen = Some(AgentStatus::Blocked);
+                }
                 if antigravity_cards {
                     let footer = captured.antigravity_footer();
                     if captured.antigravity_waiting_for_answer() {
@@ -1325,6 +1335,30 @@ fn status_screen_context(provider: TitleProvider, screen: &crate::startup::Scree
         _ => None,
     };
     context.map_or(Cow::Borrowed(screen.text.as_str()), Cow::Owned)
+}
+
+/// Whether `provider` is asking to trust its folder, from its recorded question.
+/// Muse's isn't recorded, so muxel can't tell.
+fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -> bool {
+    match provider {
+        TitleProvider::Claude => screen.trust_card(
+            "Accessing workspace",
+            ["No, exit", "Yes, I trust this folder"],
+            "Enter to confirm",
+        ),
+        TitleProvider::Codex => screen.trust_card(
+            "Trust this folder?",
+            ["1. Trust and continue", "2. "],
+            "enter continue · esc ",
+        ),
+        TitleProvider::Grok => screen.trust_card(
+            "Do you trust the contents of this directory?",
+            ["Yes, proceed", "No, quit"],
+            "Grok Build ",
+        ),
+        TitleProvider::Antigravity => screen.antigravity_trust_card(),
+        TitleProvider::Muse | TitleProvider::Other => false,
+    }
 }
 
 /// Provider-owned visible UI that adds state not carried by the terminal title.
@@ -4031,6 +4065,7 @@ impl TerminalView {
                         None
                     };
                     if let Some(d) = wait {
+                        transport.session.hold_output();
                         cx.background_executor().timer(d).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
@@ -4363,6 +4398,12 @@ impl TerminalView {
     /// their first text; those bytes must not dismiss loading UI.
     pub fn has_visible_content(&self) -> bool {
         self.has_visible_content
+    }
+
+    /// Whether the program is asking to trust its folder. That is a person's
+    /// call: a yes is saved in the provider's own settings.
+    pub fn folder_trust_card(&self) -> bool {
+        folder_trust_card(self.title_provider, &self.session.startup_screen())
     }
 
     /// Record that the window behind `epoch` displays this terminal in the
@@ -8176,6 +8217,13 @@ mod provider_switch_tests {
     use std::time::{Duration, Instant, SystemTime};
 
     fn fixture() -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
+        fixture_sized(80, 24)
+    }
+
+    fn fixture_sized(
+        columns: u16,
+        rows: u16,
+    ) -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
         #[cfg(windows)]
         let spec = CommandSpec::program(
             "cmd.exe",
@@ -8183,7 +8231,7 @@ mod provider_switch_tests {
         );
         #[cfg(unix)]
         let spec = CommandSpec::program("/bin/cat", vec![]);
-        TerminalSession::spawn(spec, 80, 24).expect("spawn fixture")
+        TerminalSession::spawn(spec, columns, rows).expect("spawn fixture")
     }
 
     #[test]
@@ -8350,6 +8398,12 @@ mod provider_switch_tests {
                 AgentStatus::Blocked
             );
         }
+        // A narrow pane drops the model from the footer, over a status line too.
+        let narrow = super::antigravity_card_fixture("wrapped_edit_option");
+        assert_eq!(
+            antigravity_card_status(&format!("{narrow}\n[>_>] · demo")),
+            AgentStatus::Blocked
+        );
     }
 
     #[test]
@@ -8385,7 +8439,6 @@ mod provider_switch_tests {
         let wrapped = super::antigravity_card_fixture("wrapped_question_heading");
         let edit = super::antigravity_card_fixture("wrapped_edit_option");
         let inactive = [
-            format!("{trust}\nPriority · high"),
             format!(
                 "{}\nesc to cancel Priority · high",
                 question.rsplit_once('\n').unwrap().0
@@ -8403,6 +8456,148 @@ mod provider_switch_tests {
                 AgentStatus::Idle,
                 "{screen}"
             );
+        }
+        // Under the trust question, a row like this can be a custom status line.
+        let trust = format!("{trust}\nPriority · high");
+        assert_eq!(antigravity_card_status(&trust), AgentStatus::Blocked);
+    }
+
+    fn trust_question(provider: &str) -> String {
+        serde_json::from_str::<std::collections::HashMap<String, String>>(include_str!(
+            "fixtures/folder-trust-screens.json"
+        ))
+        .unwrap()
+        .remove(provider)
+        .unwrap()
+    }
+
+    /// tmux's default status bar, on the screen's bottom row.
+    const TMUX_BAR: &str = "[muxel_demo0:node*            \"user@host: ~/demo\" 14:50 22-Dec-26";
+
+    /// Codex and Grok report nothing at their question. Antigravity's reports
+    /// don't cross tmux, and a custom status line sits under its card there.
+    #[test]
+    fn a_recorded_trust_question_reads_blocked_without_a_report() {
+        let blocked = ["codex", "grok", "claude", "antigravity"].map(|name| {
+            let question = trust_question(name);
+            // The question draws at the top, far above tmux's bar. Grok's fills the
+            // screen, so its pane has one more row for the bar.
+            let rows = 40.max(question.lines().count() as u16 + 1);
+            let (session, _receiver) = fixture_sized(120, rows);
+            let provider = TitleProvider::from_program(name);
+            let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
+            // The question, the same over tmux's bar, and the screen once answered.
+            let under_tmux = format!("{question}\x1b[{rows};1H{TMUX_BAR}");
+            let statuses = [question, under_tmux, "Ready".to_owned()].map(|screen| {
+                super::paint_antigravity_card(&session, &screen);
+                // Past the pause between two screen reads.
+                std::thread::sleep(Duration::from_millis(60));
+                runtime.reconcile(&session, provider, &[], &[], false, Instant::now());
+                runtime.snapshot(&session).status == AgentStatus::Blocked
+            });
+            session.kill();
+            (name, statuses)
+        });
+        assert_eq!(
+            blocked,
+            ["codex", "grok", "claude", "antigravity"].map(|name| (name, [true, true, false]))
+        );
+    }
+
+    fn asks_trust(provider: TitleProvider, text: String) -> bool {
+        super::folder_trust_card(
+            provider,
+            &crate::startup::Screen {
+                text,
+                cursor_column: 0,
+                cursor_row: 0,
+                cursor_visible: true,
+                bracketed_paste: true,
+            },
+        )
+    }
+
+    /// Recorded from agy 1.6.2, or a recording with one row changed.
+    #[test]
+    fn antigravity_trust_question_is_live_in_every_layout() {
+        let question = trust_question("antigravity");
+        let agy = TitleProvider::from_program("agy");
+        let mut missed = vec![];
+        for (layout, screen) in [
+            (
+                "a status line in place of the footer",
+                trust_question("antigravity_status_line_only"),
+            ),
+            (
+                "a status line that starts like a hint",
+                trust_question("antigravity_status_line_only").replace("[>_>]", "? for shortcuts"),
+            ),
+            (
+                "the model near the left edge",
+                question.replace(&" ".repeat(53), "   "),
+            ),
+            (
+                "the controls on two rows",
+                question.replace("Navigate · enter", "Navigate\n  enter"),
+            ),
+            ("40 columns", trust_question("antigravity_40_columns")),
+            ("26 columns", trust_question("antigravity_26_columns")),
+        ] {
+            if !asks_trust(agy, screen) {
+                missed.push(layout);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn a_trust_question_quoted_above_a_composer_is_not_live() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/provider-state-screens.json")).unwrap();
+        let idle = |provider: &str| {
+            recorded["providers"][provider]["idle"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let codex = "› Ask Codex to do anything\n\n  Daybreak Blue low · Context 100% left · C:\\work\\demo-app · ← for agents\n";
+        let status_line = "[>_>] · demo";
+        for (name, composer) in [
+            ("claude", idle("claude")),
+            ("grok", idle("grok")),
+            ("codex", codex.to_owned()),
+            ("codex", "› \n\n  gpt-5.4 high · scratch".to_owned()),
+            // On the last row, with nothing under it.
+            ("codex", "› ".to_owned()),
+            ("claude", "❯ ".to_owned()),
+            (
+                "antigravity",
+                format!(
+                    "{}\n{status_line}",
+                    super::antigravity_screen_fixture("idle")
+                ),
+            ),
+        ] {
+            let provider = TitleProvider::from_program(name);
+            let live = trust_question(name);
+            for bar in ["", TMUX_BAR] {
+                assert!(
+                    asks_trust(provider, format!("{live}\n{bar}")),
+                    "{name} {bar}"
+                );
+                let quoted = format!("{live}\n\n{composer}\n{bar}");
+                assert!(!asks_trust(provider, quoted), "{name} {bar}");
+            }
+        }
+        // Answered, with only its model row left between it and the composer.
+        let question = trust_question("antigravity");
+        let (card, _status_line) = question.rsplit_once('\n').unwrap();
+        let agy = TitleProvider::from_program("agy");
+        for composer in [">\n? for shortcuts", ">\n[>_>] · demo"] {
+            for bar in ["", TMUX_BAR] {
+                let quoted = format!("{card}\n{composer}\n{bar}");
+                assert!(!asks_trust(agy, quoted), "{composer} {bar}");
+            }
         }
     }
 

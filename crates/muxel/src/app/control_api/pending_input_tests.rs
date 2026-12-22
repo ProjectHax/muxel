@@ -559,10 +559,12 @@ fn a_dispatch_timeout_after_paste_leaves_the_send_unconfirmed() {
         assert!(failure.get("code").is_none());
         assert_eq!(failure["outcome"], "unconfirmed");
         assert_eq!(failure["next"], "muxel ctl panes");
-        cx.executor()
-            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
-        assert!(session.has_submitted_turn());
+        // The echoed prompt may be waiting to be parsed, which holds the Enter.
+        poll_app(cx, |cx| {
+            cx.executor()
+                .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+            session.has_submitted_turn()
+        });
     });
 }
 
@@ -686,6 +688,164 @@ fn quit_reports_how_many_keys_reached_the_pane() {
             "the second key reached the pane"
         );
         assert!(!session.has_submitted_turn());
+    });
+}
+
+/// Codex asks to trust a folder and reports nothing meanwhile. Enter says yes.
+const CODEX_TRUST: &str = "  Folder access\r\n  C:\\work\\demo\r\n\r\n  \
+    Trust this folder? Codex can read, edit, and run files here.\r\n\r\n› 1. Trust and \
+    continue\r\n  2. Quit\r\n\r\n  enter continue · esc quit";
+
+/// A Codex that asks to trust its folder once the returned folder has `ask`.
+fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
+    let folder = muxel_store::data_dir()
+        .unwrap()
+        .join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("card.txt"), CODEX_TRUST).unwrap();
+    let script = folder.join("codex.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\nchcp 65001 >nul\r\necho ready\r\n\
+         :ask\r\nif not exist \"%~dp0ask\" (ping -n 1 127.0.0.1 >nul & goto ask)\r\n\
+         type \"%~dp0card.txt\"\r\nping -n 60 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+    // cmd.exe can't run a script by the `\\?\` path the test root has.
+    let script = script.to_string_lossy().replace(r"\\?\", "");
+    let spec = CommandSpec::program(
+        "cmd.exe",
+        ["/D", "/Q", "/C", &script].map(String::from).to_vec(),
+    )
+    .with_status_program(Some("codex".into()));
+    (spec, folder)
+}
+
+/// Run the app until `pane` has drawn `text`. The clock moves only while output
+/// waits to be parsed, so a slow child can't run other timers out.
+fn poll_drawn(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid, text: &str) {
+    let view = window
+        .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
+        .unwrap();
+    poll_app(cx, |cx| {
+        if view.read_with(cx, |view, _| view.session().output_unparsed()) {
+            cx.executor().advance_clock(Duration::from_millis(250));
+        }
+        view.read_with(cx, |view, _| view.visible_text().contains(text))
+    });
+}
+
+/// Send to `pane` and stop 50 ms before its Enter. Returns the pending reply and
+/// the input count after the paste.
+fn send_almost_due(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    session: &TerminalSession,
+) -> (mpsc::Receiver<Response>, u64) {
+    let command = Command::Send {
+        agent: pane.to_string(),
+        text: "echo submitted".into(),
+        force: false,
+        launch_id: None,
+    };
+    let before = session.input_rev();
+    let reply = ask(cx, window, command);
+    poll_app(cx, |_| session.input_rev() != before);
+    let pasted = session.input_rev();
+    cx.executor()
+        .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS - 50));
+    (reply, pasted)
+}
+
+/// The send's Enter is due, and must be withheld for the trust question.
+fn assert_enter_withheld(
+    cx: &mut TestAppContext,
+    session: &TerminalSession,
+    reply: mpsc::Receiver<Response>,
+    pasted: u64,
+) {
+    let mut late = None;
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        late = reply.try_recv().ok();
+        late.is_some()
+    });
+    assert_eq!(session.input_rev(), pasted, "Enter answered the question");
+    let late = late.unwrap();
+    assert_eq!(late.pasted, Some(true), "{late:?}");
+    assert_eq!(late.reason.as_deref(), Some("folder_trust"), "{late:?}");
+}
+
+#[test]
+fn enter_waits_for_a_trust_question_in_an_unfinished_synchronized_update() {
+    with_app_drawing(true, |cx, window| {
+        let (spec, _) = trust_question_child();
+        let (pane, session) = add_terminal(cx, window, spec);
+        poll_drawn(cx, window, pane, "ready");
+        let (reply, pasted) = send_almost_due(cx, window, pane, &session);
+        let question = format!("\x1b[?2026h\x1b[2J\x1b[H{CODEX_TRUST}");
+        session.process_probe_output(question.as_bytes());
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), pasted, "Enter answered the question");
+        session.process_probe_output(b"\x1b[?2026l");
+        assert_enter_withheld(cx, &session, reply, pasted);
+    });
+}
+
+#[test]
+fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
+    with_app_drawing(true, |cx, window| {
+        let (spec, folder) = trust_question_child();
+        let (pane, session) = add_terminal(cx, window, spec);
+        let send = |force| Command::Send {
+            agent: pane.to_string(),
+            text: "echo submitted".into(),
+            force,
+            launch_id: None,
+        };
+        let answer = |force| Command::Answer {
+            agent: pane.to_string(),
+            option: "1".into(),
+            force,
+        };
+        poll_drawn(cx, window, pane, "ready");
+
+        // The question arrives just before the Enter, and the unfocused pane
+        // hasn't parsed it when the Enter is due.
+        let (reply, pasted) = send_almost_due(cx, window, pane, &session);
+        std::fs::write(folder.join("ask"), "").unwrap();
+        poll_app(cx, |_| session.output_unparsed());
+        std::thread::sleep(Duration::from_millis(200));
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), pasted, "Enter answered the question");
+        assert_enter_withheld(cx, &session, reply, pasted);
+
+        // Status names it, and what isn't forced types nothing.
+        std::thread::sleep(Duration::from_millis(60));
+        session.clear_bell();
+        cx.run_until_parked();
+        let info = window
+            .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
+            .unwrap();
+        assert_eq!(info.status, Some(ctl::AgentState::Blocked));
+        assert_eq!(info.blocked_by, Some(ctl::StartupBlockerKind::FolderTrust));
+        for command in [send(false), answer(false)] {
+            let refused = ask(cx, window, command).try_recv().unwrap();
+            assert_eq!(refused.code, Some(ErrorCode::Blocked), "{refused:?}");
+            assert_eq!(refused.reason.as_deref(), Some("folder_trust"));
+            assert_eq!(refused.pasted, None, "{refused:?}");
+        }
+        assert_eq!(session.input_rev(), pasted);
+
+        // Forcing it is the caller's call.
+        for command in [answer(true), send(true)] {
+            let before = session.input_rev();
+            let _reply = ask(cx, window, command);
+            poll_app(cx, |_| session.input_rev() != before);
+        }
     });
 }
 

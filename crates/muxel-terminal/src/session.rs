@@ -2033,6 +2033,8 @@ pub struct TerminalSession {
     last_output: Mutex<Instant>,
     /// Whether the child has produced any output yet (vs. still starting up).
     output_seen: AtomicBool,
+    /// Whether the view holds a batch back before parsing it.
+    output_held: AtomicBool,
     /// Whether this terminal currently has keyboard focus (UI thread + drain).
     focused: AtomicBool,
     /// Set once Muxel deliberately submits a turn with Enter, for this whole
@@ -2690,6 +2692,7 @@ impl TerminalSession {
             pointer_hit: Mutex::new(None),
             last_output: Mutex::new(Instant::now()),
             output_seen: AtomicBool::new(false),
+            output_held: AtomicBool::new(false),
             focused: AtomicBool::new(false),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
@@ -2741,6 +2744,19 @@ impl TerminalSession {
     /// time can fall after a provider switch its bytes preceded.
     pub(crate) fn process_drained(&self, output: &PtyOutput) {
         self.parse(output.chunks());
+        self.output_held.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hold_output(&self) {
+        self.output_held.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether output has arrived that the screen doesn't show yet: not parsed,
+    /// or in a synchronized update that hasn't ended.
+    pub fn output_unparsed(&self) -> bool {
+        self.output_held.load(Ordering::Relaxed)
+            || self.output_queue.stats().queued_chunks > 0
+            || self.program_status_sync_deadline().is_some()
     }
 
     fn advance_timed_segment(

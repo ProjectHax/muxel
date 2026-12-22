@@ -1153,7 +1153,7 @@ impl MuxelApp {
                 force,
             } => typed(
                 self.control_resolve_for_typing(&agent, caller_instance_id, force)
-                    .and_then(|iid| self.control_answer(iid, &option, cx)),
+                    .and_then(|iid| self.control_answer(iid, &option, force, cx)),
             ),
             Command::Keys { agent, keys, force } => typed(
                 self.control_resolve_for_typing(&agent, caller_instance_id, force)
@@ -1343,6 +1343,11 @@ impl MuxelApp {
             is_agent: inst.kind == InstanceKind::Terminal
                 && readaloud::is_agent_program(inst.program.as_deref()),
             status,
+            blocked_by: (status == Some(AgentState::Blocked)
+                && self
+                    .terminal_view(inst.id)
+                    .is_some_and(|view| view.read(cx).folder_trust_card()))
+            .then_some(ctl::StartupBlockerKind::FolderTrust),
             status_since: ctl::status_since(&inst.activity),
             launch_id: ctl::launch_id(
                 status,
@@ -1697,6 +1702,24 @@ impl MuxelApp {
         }
     }
 
+    /// A folder-trust question is for a person: an unforced `send` or `answer`
+    /// leaves it alone. `--force` is the caller's deliberate way through.
+    fn control_trust_guard(&self, iid: Uuid, force: bool, cx: &App) -> CtlResult<()> {
+        if force
+            || !self
+                .terminal_view(iid)
+                .is_some_and(|view| view.read(cx).folder_trust_card())
+        {
+            return Ok(());
+        }
+        Err(ctl::Error::new(
+            ErrorCode::Blocked,
+            "the agent is asking whether to trust its folder, which is for a person to \
+             answer in the pane (or pass --force to type anyway)",
+        )
+        .with_reason("folder_trust"))
+    }
+
     fn control_send(
         &mut self,
         iid: Uuid,
@@ -1710,6 +1733,7 @@ impl MuxelApp {
         if text.trim().is_empty() {
             return Err("nothing to send".into());
         }
+        self.control_trust_guard(iid, force, cx)?;
         check_send_state(self.control_send_admission(iid, force, cx))?;
         let in_flight = SendInFlight::begin(iid, force)?;
         let turn = Turn {
@@ -1733,9 +1757,11 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         option: &str,
+        force: bool,
         cx: &mut Context<Self>,
     ) -> CtlResult<Typing> {
         self.control_writable(iid, cx)?;
+        self.control_trust_guard(iid, force, cx)?;
         let state = self
             .workspace
             .instance(iid)
@@ -1876,6 +1902,9 @@ impl MuxelApp {
                 // This is the same UI update as local keyboard input and PTY
                 // draining. Re-read after the asynchronous tmux claim settle.
                 let admission = self.control_send_admission(iid, force, cx);
+                if let Err(error) = self.control_trust_guard(iid, force, cx) {
+                    return Task::ready(Err(error));
+                }
                 let mut attempt = self
                     .terminal_view(iid)
                     .and_then(|view| view.read(cx).begin_prompt_submission(&text));
@@ -1910,12 +1939,26 @@ impl MuxelApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
+                    // An unfocused pane parses its output up to 250 ms late, and a
+                    // trust question may be in it. An agent that never stops
+                    // drawing isn't asking one.
+                    for _ in 0..20 {
+                        if force || attempt.is_none() || !session.output_unparsed() {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                    }
                     let enter = this.update(cx, |app, cx| -> CtlResult<ControlWrite> {
                         if pending.interrupted() {
                             return Err(departure_cancelled("this queued Enter").after_paste());
                         }
                         if !session.accepts_input_epoch(input_epoch) { return Err(ctl::Error::new(ErrorCode::InputChanged, "closing cancelled this queued Enter").after_paste()); }
-                        let live = app.control_writable(iid, cx);
+                        // The question can draw after the paste went in.
+                        let live = app.control_writable(iid, cx).and_then(|live| {
+                            app.control_trust_guard(iid, force, cx).map(|()| live)
+                        });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
                         if attempt.as_ref().is_some_and(|attempt| {
                             app.terminal_view(iid).is_none_or(|view| {
@@ -2384,8 +2427,8 @@ fn enter_verdict<T>(
         Ok(live) if Arc::ptr_eq(&live, pasted_into) => {}
         Ok(_) => return Err(ctl::Error::from("the pane restarted after the prompt was pasted, so Enter wasn't pressed: check its `screen`").after_paste()),
         // Refusal codes promise nothing was typed, so a post-paste failure
-        // drops its code; a closing pane's undo deadline still applies.
-        Err(why) => return Err(ctl::Error { undo_until: why.undo_until, ..ctl::Error::from(format!("{why}; the prompt was pasted but Enter wasn't pressed: check its `screen`")) }.after_paste()),
+        // drops its code; the reason and a closing pane's undo deadline still apply.
+        Err(why) => return Err(ctl::Error { undo_until: why.undo_until, reason: why.reason.clone(), ..ctl::Error::from(format!("{why}; the prompt was pasted but Enter wasn't pressed: check its `screen`")) }.after_paste()),
     }
     if now != pasted {
         return Err(ctl::Error::new(
@@ -4063,7 +4106,8 @@ mod prompt_submission_tests {
             7,
         )
         .unwrap_err();
-        assert_eq!((starting.code, starting.reason), (None, None));
+        assert_eq!(starting.code, None);
+        assert_eq!(starting.reason.as_deref(), Some("launching"));
         assert_eq!(starting.pasted, Some(true));
         assert_eq!(starting.undo_until, None);
         let wire = serde_json::to_value(muxel_core::control::Response::err(closing)).unwrap();
