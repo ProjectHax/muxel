@@ -138,6 +138,14 @@ fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
     in_a_test_app(true, open, run);
 }
 
+pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::VisualTestContext)) {
+    with_app_in_root(|cx, main| {
+        cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+        let mut visual = gpui::VisualTestContext::from_window(main.window.into(), cx);
+        run(main.app, &mut visual);
+    });
+}
+
 fn in_a_test_app<W: MainWindow>(
     draw: bool,
     open: impl FnOnce(&mut TestAppContext) -> W,

@@ -83,6 +83,8 @@ impl RenderOnce for StripIconButton {
         // No accessible name, like `Button` without a label. UAT drivers find
         // the title bar's Close by role and name, and a pane's Close named the
         // same would make that lookup ambiguous.
+        #[cfg(test)]
+        let debug_id = self.id.clone();
         let mut button = div()
             .id(self.id)
             .role(Role::Button)
@@ -107,6 +109,10 @@ impl RenderOnce for StripIconButton {
             })
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(self.icon.xsmall());
+        #[cfg(test)]
+        {
+            button = button.debug_selector(move || debug_id.to_string());
+        }
         // Plain `if`s rather than FluentBuilder's `when`, so this file needn't
         // import a trait that `super::*` brings in on some GPUI pins and not
         // on others (a redundant import fails clippy).

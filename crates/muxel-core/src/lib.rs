@@ -44,6 +44,7 @@ pub mod sound_alert;
 pub mod ssh;
 pub mod startup_flags;
 pub mod stt;
+pub mod tab_strip;
 pub mod tmux;
 pub mod tmux_install;
 pub mod tts;

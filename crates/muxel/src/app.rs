@@ -141,6 +141,9 @@ mod settings_shell;
 mod skills_ui;
 mod sound_alerts;
 mod strip_button;
+mod tab_strip;
+#[cfg(all(test, windows))]
+mod tab_strip_tests;
 mod tasks_ui;
 #[cfg(test)]
 mod transcript_read_tests;
@@ -7455,6 +7458,8 @@ pub struct MuxelApp {
     project_color_picker: Option<(Uuid, Point<Pixels>)>,
     /// Shared color-picker state for the sidebar project text-color popup.
     project_color_state: Entity<ColorPickerState>,
+    /// One owner per open tab list, including lists in other windows.
+    open_tab_menus: HashSet<gpui::EntityId>,
     /// While dragging a tab over a pane: (leaf anchor, insertion index) for the
     /// drop indicator. Cleared when no tab drag is in progress.
     tab_drop: Option<(Uuid, usize)>,
@@ -9946,6 +9951,7 @@ impl MuxelApp {
             place_menu: None,
             project_color_picker: None,
             project_color_state,
+            open_tab_menus: HashSet::new(),
             tab_drop: None,
             pane_drop: None,
             confirm: None,
@@ -19402,6 +19408,7 @@ impl MuxelApp {
             || self.show_close_list
             || self.place_menu.is_some()
             || self.project_color_picker.is_some()
+            || !self.open_tab_menus.is_empty()
             || self.runners_menu.is_some()
             || self.loops_menu.is_some()
             || self.workflow_template_menu.is_some()
@@ -29464,7 +29471,8 @@ impl MuxelApp {
                     .has_active_drag()
                     .then(|| self.pane_drop.filter(|(a, _)| *a == anchor).map(|(_, z)| z))
                     .flatten();
-                let pills: Vec<AnyElement> = tabs
+                let drop_here = self.tab_drop.filter(|(a, _)| *a == anchor).map(|(_, i)| i);
+                let pills = tabs
                     .iter()
                     .enumerate()
                     .map(|(i, &tab)| {
@@ -29491,12 +29499,31 @@ impl MuxelApp {
                             header_bg
                         };
 
-                        // Renaming: swap the title for the shared rename input.
-                        if self.rename == Some(RenameTarget::Instance(tab))
-                            && self.rename_origin == Some(RenameOrigin::PaneTab)
-                        {
-                            return div()
+                        let reading = self.readings.state(tab);
+                        let editing = self.rename == Some(RenameTarget::Instance(tab))
+                            && self.rename_origin == Some(RenameOrigin::PaneTab);
+                        let label = tab_strip::MenuTab {
+                            id: tab,
+                            name: tab_title.clone(),
+                            kind: tab_kind,
+                            program: tab_program,
+                            worktree: tab_wt_colors[i],
+                            pinned: tab_pinned,
+                            reading,
+                            active: tab_active,
+                            editing,
+                        };
+                        let marker = tab_strip::insertion_marker(
+                            drop_here,
+                            i,
+                            tabs.len(),
+                            cx.theme().primary,
+                        );
+                        if editing {
+                            let pill = div()
                                 .id(SharedString::from(format!("tab-{}", tab.simple())))
+                                .debug_selector(move || format!("tab-{}", tab.simple()))
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -29514,7 +29541,7 @@ impl MuxelApp {
                                 }))
                                 .child(instance_icon(
                                     tab_kind,
-                                    tab_program.as_deref(),
+                                    label.program.as_deref(),
                                     px(12.0),
                                     cx.theme().muted_foreground,
                                 ))
@@ -29524,18 +29551,20 @@ impl MuxelApp {
                                         .min_w_0()
                                         .child(Input::new(&self.rename_input).w_full().min_w_0()),
                                 )
-                                .into_any_element();
+                                .children(marker);
+                            return tab_strip::TabPill::new(label, pill);
                         }
 
                         let pill_ghost = tab_title.clone();
                         let pill = div()
                             .id(SharedString::from(format!("tab-{}", tab.simple())))
+                            .debug_selector(move || format!("tab-{}", tab.simple()))
+                            .relative()
                             .flex()
                             .items_center()
                             .gap_1()
                             .px_1()
-                            .h_full()
-                            .max_w(px(180.0));
+                            .h_full();
                         // The active tab gets a themed (accent) underline so the
                         // selection is obvious at a glance without an oversized box;
                         // the others keep just the right divider between pills.
@@ -29544,7 +29573,8 @@ impl MuxelApp {
                         } else {
                             pill.border_r_1().border_color(cx.theme().border)
                         };
-                        pill.bg(pill_bg)
+                        let pill = pill
+                            .bg(pill_bg)
                             .text_xs()
                             .text_color(if tab_active {
                                 cx.theme().foreground
@@ -29570,20 +29600,6 @@ impl MuxelApp {
                                 let label = pill_ghost.clone();
                                 cx.new(move |_| DragGhost { label, offset })
                             })
-                            // While a tab is dragged over this pill, mark the
-                            // insertion slot (left half = before, right half =
-                            // after). on_drag_move fires for every listener, so we
-                            // only act when the cursor is actually over this pill.
-                            .on_drag_move::<DragInstance>(cx.listener(
-                                move |this, ev: &DragMoveEvent<DragInstance>, _w, cx| {
-                                    if !ev.bounds.contains(&ev.event.position) {
-                                        return;
-                                    }
-                                    let mid = ev.bounds.origin.x + ev.bounds.size.width / 2.0;
-                                    let slot = if ev.event.position.x < mid { i } else { i + 1 };
-                                    this.update_tab_drop(anchor, slot, cx);
-                                },
-                            ))
                             // Right-click: per-tab menu.
                             .context_menu({
                                 let entity = entity.clone();
@@ -29758,7 +29774,7 @@ impl MuxelApp {
                             })
                             .child(instance_icon(
                                 tab_kind,
-                                tab_program.as_deref(),
+                                label.program.as_deref(),
                                 px(12.0),
                                 cx.theme().muted_foreground,
                             ))
@@ -29780,6 +29796,7 @@ impl MuxelApp {
                                     .flex_1()
                                     .min_w_0()
                                     .pl_1()
+                                    .debug_selector(move || format!("tab-name-{tab}"))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -29788,7 +29805,6 @@ impl MuxelApp {
                             // A tab being read aloud says so — even when another tab
                             // of its pane is showing — and pauses or resumes on click.
                             .children({
-                                let reading = self.readings.state(tab);
                                 (reading != ReadState::Idle).then(|| {
                                     let playing = reading == ReadState::Playing;
                                     // A full `Button`, not `StripIconButton`: its tooltip
@@ -29822,42 +29838,21 @@ impl MuxelApp {
                                         )
                                 })
                             })
-                            .child(
+                            .child(tab_strip::VisibleClose(
                                 StripIconButton::new(
                                     SharedString::from(format!("tabx-{}", tab.simple())),
                                     IconName::Close,
                                     t("Close tab"),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _e, _w, cx| this.request_close_instance(tab, cx),
-                                )),
-                            )
-                            .into_any_element()
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.request_close_instance(tab, cx)
+                                }))
+                                .into_any_element(),
+                            ))
+                            .children(marker);
+                        tab_strip::TabPill::new(label, pill)
                     })
                     .collect();
-
-                // Interleave a thin insertion indicator at the hovered drop slot.
-                let tabs_len = tabs.len();
-                let drop_here = self.tab_drop.filter(|(a, _)| *a == anchor).map(|(_, i)| i);
-                let line_color = cx.theme().primary;
-                let mk_line = move || {
-                    div()
-                        .w(px(2.0))
-                        .h_full()
-                        .flex_none()
-                        .bg(line_color)
-                        .into_any_element()
-                };
-                let mut tab_row: Vec<AnyElement> = Vec::with_capacity(pills.len() + 1);
-                for (i, pill) in pills.into_iter().enumerate() {
-                    if drop_here == Some(i) {
-                        tab_row.push(mk_line());
-                    }
-                    tab_row.push(pill);
-                }
-                if drop_here == Some(tabs_len) {
-                    tab_row.push(mk_line());
-                }
 
                 // Both mouse buttons open the agent picker for a new tab.
                 let plus = StripIconButton::new(
@@ -29875,11 +29870,74 @@ impl MuxelApp {
                     },
                 ));
 
+                // Uniform pane: a worktree badge (dot + name) before controls.
+                // Double-click the name (or the pill menu) to rename it.
+                let badge = strip_wt.map(|(c, name, wid)| {
+                    let renaming = self.rename == Some(RenameTarget::Worktree(wid))
+                        && self.rename_origin == Some(RenameOrigin::PaneWorktree(anchor));
+                    let badge = div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .h_full()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .child(div().size(px(7.0)).rounded_full().flex_none().bg(c));
+                    if renaming {
+                        let badge = badge
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                                if ev.keystroke.key == "escape" {
+                                    this.cancel_rename(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .min_w_0()
+                                    .child(Input::new(&self.rename_input).w_full().min_w_0()),
+                            );
+                        tab_strip::HeaderBadge::new(badge, renaming)
+                    } else {
+                        let badge = badge
+                            .id(SharedString::from(format!("wtbadge-{}", wid.simple())))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count >= 2 {
+                                        this.start_rename_worktree(
+                                            wid,
+                                            RenameOrigin::PaneWorktree(anchor),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .max_w(px(110.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(c)
+                                    .child(name),
+                            );
+                        tab_strip::HeaderBadge::new(badge, renaming)
+                    }
+                });
+
                 // The strip is the pane's title bar: drag it to move/rearrange the
                 // pane (drop on another pane's body swaps; on its strip, tabifies).
                 let strip_ghost = self.instance_title(iid, cx);
+                // GPUI keys the strip's state by its entire ancestor path.
+                // A drop targets a live tab, but the pane outlives its first tab.
+                let pane = ld.pane_id;
                 let strip = div()
-                    .id(SharedString::from(format!("strip-{}", anchor.simple())))
+                    .id(SharedString::from(format!("strip-{}", pane.simple())))
                     .flex_none()
                     .h(rems(1.75))
                     .flex()
@@ -29893,93 +29951,20 @@ impl MuxelApp {
                         let label = strip_ghost.clone();
                         cx.new(move |_| DragGhost { label, offset })
                     })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tabrow-{}", anchor.simple())))
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            // Hovering the empty area past the pills = append.
-                            // (Pills fire after this in capture order and override
-                            // when the cursor is over one.)
-                            .on_drag_move::<DragInstance>(cx.listener(
-                                move |this, ev: &DragMoveEvent<DragInstance>, _w, cx| {
-                                    if !ev.bounds.contains(&ev.event.position) {
-                                        return;
-                                    }
-                                    this.update_tab_drop(anchor, tabs_len, cx);
-                                },
-                            ))
-                            .children(tab_row)
-                            .child(plus),
-                    )
-                    // Uniform pane: a worktree badge (dot + name) before controls.
-                    // Double-click the name (or the pill menu) to rename it.
-                    .children(strip_wt.clone().map(|(c, name, wid)| {
-                        let renaming = self.rename == Some(RenameTarget::Worktree(wid))
-                            && self.rename_origin == Some(RenameOrigin::PaneWorktree(anchor));
-                        let badge = div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .h_full()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .child(div().size(px(7.0)).rounded_full().flex_none().bg(c));
-                        if renaming {
-                            badge
-                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                                    if ev.keystroke.key == "escape" {
-                                        this.cancel_rename(cx);
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(110.0))
-                                        .min_w_0()
-                                        .child(Input::new(&self.rename_input).w_full().min_w_0()),
-                                )
-                                .into_any_element()
-                        } else {
-                            badge
-                                .id(SharedString::from(format!("wtbadge-{}", wid.simple())))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                        if ev.click_count >= 2 {
-                                            this.start_rename_worktree(
-                                                wid,
-                                                RenameOrigin::PaneWorktree(anchor),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .max_w(px(110.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_color(c)
-                                        .child(name),
-                                )
-                                .into_any_element()
-                        }
-                    }))
-                    .child(controls);
+                    .child(tab_strip::TabStrip {
+                        pane,
+                        focused: is_active,
+                        pills,
+                        plus: plus.into_any_element(),
+                        badge,
+                        controls: controls.into_any_element(),
+                        app: entity.downgrade(),
+                    });
                 drop(strip_scope);
                 let strip = ui_profile::wrap_region(ui_profile::Region::Strip(group), strip);
 
                 let mut card = div()
-                    .id(SharedString::from(format!("pane-{}", anchor.simple())))
+                    .id(SharedString::from(format!("pane-{}", pane.simple())))
                     .size_full()
                     .flex()
                     .flex_col()
