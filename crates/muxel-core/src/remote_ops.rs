@@ -134,8 +134,8 @@ fn ps_git(repo: &str, args: &[&str], read_only: bool) -> String {
 /// say whose failure it was.
 pub const BRANCHES_FAILED: &str = "muxel: git could not list the branches";
 
-/// The local branches, one a line, `*` before HEAD's and a space before the
-/// others; then the branch HEAD names on a line of its own, since git's list
+/// The full refs of the local branches, one a line, `*` before HEAD's and a space
+/// before the others; then the one HEAD names on a line of its own, since git's list
 /// has none for it before the first commit (exit 1 where HEAD names none).
 /// One command, so one ssh for both. Where the listing fails in a repository
 /// (a git older than 1.9 doesn't know `%(HEAD)`), git's message goes to
@@ -147,12 +147,8 @@ pub const BRANCHES_FAILED: &str = "muxel: git could not list the branches";
 /// module, which Windows PowerShell 5.1 reports as progress, and ssh's stderr
 /// would get it as XML after git's message; progress is turned off.
 pub fn branches(os: RemoteOs, repo: &str) -> String {
-    const LIST: &[&str] = &[
-        "for-each-ref",
-        "--format=%(HEAD)%(refname:short)",
-        "refs/heads/",
-    ];
-    const HEAD: &[&str] = &["symbolic-ref", "--quiet", "--short", "HEAD"];
+    const LIST: &[&str] = &["for-each-ref", "--format=%(HEAD)%(refname)", "refs/heads/"];
+    const HEAD: &[&str] = &["symbolic-ref", "--quiet", "HEAD"];
     match os {
         RemoteOs::Unix => format!(
             "{} || {{ {{ cd {} && git rev-parse --git-dir; }} >/dev/null 2>&1 || exit 0; \
@@ -778,7 +774,7 @@ mod tests {
         // git dying at a field it doesn't know, as one older than 1.9 dies at
         // `%(HEAD)`; and git with no `-C`, as one older than 1.8.5.
         let old_git = "function git { $a = @($args | ForEach-Object { \
-                       if ($_ -eq '--format=%(HEAD)%(refname:short)') \
+                       if ($_ -eq '--format=%(HEAD)%(refname)') \
                        { '--format=%(no-such-field)' } else { $_ } }); \
                        & git.exe @a; $global:LASTEXITCODE = $LASTEXITCODE }; ";
         let no_c_git = "function git { if ($args -contains '-C') \
@@ -788,7 +784,7 @@ mod tests {
         let (code, out, err) = branches_in_windows_powershell(&repo, "");
         assert_eq!(
             (code, out.lines().collect::<Vec<_>>()),
-            (0, vec!["*main", "main"])
+            (0, vec!["*refs/heads/main", "refs/heads/main"])
         );
         assert_eq!(err, "");
         let (code, out, err) = branches_in_windows_powershell(&repo, old_git);
