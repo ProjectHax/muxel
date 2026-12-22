@@ -959,7 +959,8 @@ feature is added or changed, update the matching entry here in the same change**
   waits for slow MCP servers. Codex holds
   the task while it asks about folder trust or a login. muxel answers nothing and
   types nothing, and `prompt_delivery` stays `prompt_pending` with `blocked_by`
-  until someone does. A task that quotes such a menu isn't taken for one once
+  until someone does. Restarting or closing the pane before then loses the task,
+  and `startup_error` says so. A task that quotes such a menu isn't taken for one once
   Codex has named its conversation in the title, which it does before it shows the
   task. Declining trust makes Codex drop the task, which muxel then
   reports as unconfirmed, as it does when someone types, clicks or scrolls in the

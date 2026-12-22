@@ -191,6 +191,9 @@ impl StartupTurn {
                 ))
             }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
+            (StartupTurnState::Cancelled, _) if tracked.argument_dispatched => Some(
+                "The agent was launched with the startup task, but was restarted or closed before its turn was confirmed. Send the task again if it is still wanted.".into()
+            ),
             _ => None,
         }
     }
@@ -468,6 +471,32 @@ mod tests {
         let awaiting =
             |now| turn.awaiting_reply(Some(AgentState::Idle), &AgentActivity::default(), now);
         assert!(awaiting(600_001));
+    }
+
+    /// Without the error, a wait on the restarted pane reads its empty prompt
+    /// as the task's finished reply.
+    #[test]
+    fn a_task_dropped_with_the_agent_that_had_it_is_an_error() {
+        use crate::control::PromptOutcome;
+        let turn = StartupTurn::default();
+        let owner = turn.claim().unwrap();
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(10));
+        turn.cancel();
+        assert!(turn.startup_error().is_some());
+        let dropped = turn.delivery("pane", false);
+        assert!(dropped.launched_with_task && !dropped.prompt_pending);
+        assert_eq!(dropped.outcome, Some(PromptOutcome::Unconfirmed));
+
+        // One that never left muxel was withheld, not lost.
+        let withheld = StartupTurn::default();
+        let _owner = withheld.claim().unwrap();
+        withheld.cancel();
+        assert_eq!(withheld.startup_error(), None);
+        assert_eq!(
+            withheld.delivery("pane", false).outcome,
+            Some(PromptOutcome::NotDelivered)
+        );
     }
 
     #[test]
