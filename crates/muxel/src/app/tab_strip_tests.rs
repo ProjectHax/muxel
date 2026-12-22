@@ -585,6 +585,56 @@ fn short_tab_names_keep_their_original_intrinsic_width_and_fit() {
 }
 
 #[test]
+fn short_tab_names_are_not_cut_when_the_row_is_crowded() {
+    let names = ["api", "todo", "db", "notes", "ui"];
+    with_app(|app, cx| {
+        let (_, tabs) = fixture(cx, &app, 20);
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                for (index, iid) in tabs.iter().enumerate() {
+                    let instance = app.workspace.instance_mut(*iid).unwrap();
+                    instance.custom_name = Some(names[index % names.len()].into());
+                }
+                cx.notify();
+            })
+        });
+        // Odd sizes put the icon, gaps and buttons between device pixels too.
+        for rem in [13.0, 14.0, 15.4, 17.0] {
+            cx.update(|_, cx| crate::theme::set_ui_font_size(rem, cx));
+            cx.simulate_resize(size(px(900.0), px(800.0)));
+            frames(cx);
+            let (rem, widths) = cx.update(|window, _| {
+                let rem = window.rem_size();
+                let widths = names.map(|name| {
+                    let run = window.text_style().to_run(name.len());
+                    let text = window.text_system();
+                    text.shape_line(name.into(), rem * 0.75, &[run], None).width
+                });
+                (rem, widths)
+            });
+            let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+            let last = bounds(cx, format!("tab-{}", tabs[19].simple())).unwrap();
+            let first = bounds(cx, format!("tab-{}", tabs[0].simple())).unwrap();
+            assert!(
+                last.right() - first.left() > row.size.width,
+                "row not crowded"
+            );
+            for (index, tab) in tabs.iter().enumerate() {
+                let title = bounds(cx, format!("tab-name-{tab}")).unwrap();
+                let inset = cx.update(|window, _| window.pixel_snap(rem * 0.25));
+                let (name, width) = (names[index % names.len()], widths[index % names.len()]);
+                // GPUI swaps in an ellipsis as soon as the text is any wider.
+                assert!(
+                    title.size.width - inset >= width,
+                    "{name:?} needs {width:?} at {rem:?}, got {:?}",
+                    title.size.width - inset
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn close_targets_are_present_only_when_the_whole_button_fits() {
     with_app(|app, cx| {
         let (_, tabs) = fixture(cx, &app, 14);

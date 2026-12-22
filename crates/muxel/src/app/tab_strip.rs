@@ -2,7 +2,7 @@
 //! cap the selected tab and the rename field to the visible row.
 
 use super::{DragInstance, DragPane, InstanceKind, MuxelApp, PaneNode, ReadState, instance_icon};
-use crate::i18n::t;
+use crate::i18n::tf;
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, DismissEvent, DragMoveEvent, Element, ElementId,
     Entity, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
@@ -36,19 +36,26 @@ impl MenuTab {
     // The label can shrink to 3.5 rem, or its natural width for short names.
     // Account for the icon, padding, gaps, title inset and close button first.
     fn minimum(&self, window: &Window) -> f32 {
+        // GPUI rounds each of those to a device pixel by itself, so their sum
+        // has to be built from the rounded parts.
+        let snap = |size: Pixels| f32::from(window.pixel_snap(size));
         if self.editing {
-            return 180.0;
+            return snap(px(180.0));
         }
         let rem = window.rem_size();
-        let mut chrome = 12.0 + 2.5 * f32::from(rem) + if self.active { 0.0 } else { 1.0 };
+        let (gap, button) = (snap(rem * 0.25), snap(rem * 1.25));
+        let mut chrome = snap(px(12.0)) + 5.0 * gap + button;
+        if !self.active {
+            chrome += snap(px(1.0));
+        }
         if self.worktree.is_some() {
-            chrome += 6.0 + 0.25 * f32::from(rem);
+            chrome += snap(px(6.0)) + gap;
         }
         if self.pinned {
-            chrome += 10.0 + 0.25 * f32::from(rem);
+            chrome += snap(px(10.0)) + gap;
         }
         if self.reading != ReadState::Idle {
-            chrome += 1.5 * f32::from(rem);
+            chrome += button + gap;
         }
         // File names can contain line breaks. Shape only the displayed line.
         let name = if self.name.contains('\n') {
@@ -60,7 +67,10 @@ impl MenuTab {
         let line = window
             .text_system()
             .shape_line(name, rem * 0.75, &[run], None);
-        chrome + f32::from(line.width.min(rem * 3.5))
+        // Round the name up, never to nearest: a fraction of a pixel too
+        // little and GPUI cuts a name that should fit to an ellipsis.
+        let scale = window.scale_factor();
+        chrome + (f32::from(line.width.min(rem * 3.5)) * scale).ceil() / scale
     }
 
     fn render(self, visible: bool, cx: &App) -> AnyElement {
@@ -291,10 +301,12 @@ impl RenderOnce for TabStrip {
         let count = self.pills.len();
         let anchor = self.pills[0].tab.id;
         // Reserve for the widest count so scrolling never changes the viewport.
+        // These are the widths GPUI lays out, rounded to device pixels.
+        let snap = |rems: f32| f32::from(window.pixel_snap(rem * rems));
         let digits = count.to_string().len() as f32 * 0.5;
-        let menu_width = (1.75 + digits) * f32::from(rem);
-        let plus_width = 1.25 * f32::from(rem);
-        let compact = (0.5 + digits).max(1.25) * f32::from(rem);
+        let menu_width = snap(1.75 + digits);
+        let plus_width = snap(1.25);
+        let compact = snap((0.5 + digits).max(1.25));
         // The fixed controls already have their space. Keep both tab buttons
         // when possible, dropping the chevron before giving up the +.
         let button_width = if !state.read(cx).show_menu {
@@ -312,12 +324,14 @@ impl RenderOnce for TabStrip {
         let mut selected = anchor;
         let mut active = 0;
         let mut active_required = 0.0;
+        let mut required = 0.0;
         let mut rename = None;
         let mut pills = Vec::with_capacity(count);
         for (index, pill) in self.pills.into_iter().enumerate() {
             let minimum = pill.tab.minimum(window);
+            required += minimum;
             if pill.tab.editing {
-                rename = Some((index, minimum));
+                rename = Some(index);
             }
             if pill.tab.active {
                 active = index;
@@ -359,15 +373,11 @@ impl RenderOnce for TabStrip {
                     let viewport = f32::from(bounds.size.width).max(0.0);
                     let widths = state.widths();
                     let total: f32 = widths.iter().sum();
-                    // Compare with the space *before* reserving the button.
-                    // Restore both capped widths for this comparison so a
-                    // narrow rename cannot make the menu oscillate.
-                    let mut required = total + (active_required - widths[active]).max(0.0);
-                    if let Some((index, minimum)) = rename
-                        && index != active
-                    {
-                        required += (minimum - widths[index]).max(0.0);
-                    }
+                    // Tabs shrink to their minimums before the row overflows.
+                    // Compare those, not the widths just laid out, with the
+                    // space *before* reserving the button. The laid-out widths
+                    // depend on whether the button shows, so deciding from them
+                    // can show and hide it on alternate frames without end.
                     let overflow = count > 1 && required > available - plus_width + 0.5;
                     let current = -f32::from(state.scroll.offset().x);
                     let max = (total - viewport).max(0.0);
@@ -378,7 +388,7 @@ impl RenderOnce for TabStrip {
                         state.reveal.set_focused(self.focused);
                         // A background rename focuses its input. Reveal that
                         // field without treating it as a new tab selection.
-                        next = if let Some((index, _)) = rename {
+                        next = if let Some(index) = rename {
                             reveal_tab(&widths, index, viewport, next)
                         } else {
                             state
@@ -753,10 +763,9 @@ fn overflow_menu(
         .trigger(
             button
                 .debug_selector(move || format!("tab-overflow-{pane}"))
-                .tooltip(format!(
-                    "{} ({hidden} {})",
-                    t("Show all tabs"),
-                    t("out of view")
+                .tooltip(tf(
+                    "Show all tabs ({count} out of view)",
+                    &[("count", &hidden.to_string())],
                 ))
                 .ghost()
                 .xsmall()
