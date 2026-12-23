@@ -864,22 +864,30 @@ impl MuxelApp {
     }
 
     pub(super) fn undo_close(&mut self, gid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_main_window(window) {
-            if let Some(main) = self.main_window {
-                let weak = cx.weak_entity();
-                cx.defer(move |cx| {
-                    let _ = main.update(cx, |_, window, cx| {
-                        if let Some(app) = weak.upgrade() {
-                            app.update(cx, |app, cx| app.undo_close(gid, window, cx));
-                        }
-                    });
-                });
-            }
-            return;
-        }
         let Some(index) = self.close_groups.iter().position(|group| group.id == gid) else {
             return;
         };
+        // The pane goes back to the window showing its project, else to the main
+        // window. A project shows in one window at a time.
+        let pid = self
+            .close_group_focus(&self.close_groups[index])
+            .and_then(|iid| self.workspace.instance(iid))
+            .map(|instance| instance.project_id);
+        let owner = pid
+            .and_then(|pid| self.project_window(pid))
+            .or(self.main_window);
+        if let Some(owner) = owner
+            && owner.window_id() != window.window_handle().window_id()
+        {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, owner, cx, |app, window, cx| {
+                    app.undo_close(gid, window, cx);
+                    window.activate_window();
+                });
+            });
+            return;
+        }
         if self.close_groups[index].undoing {
             return;
         }
@@ -896,7 +904,7 @@ impl MuxelApp {
             .collect();
         if !leases.is_empty() {
             self.close_groups[index].undoing = true;
-            cx.spawn_in(window, async move |this, cx| {
+            cx.spawn(async move |this, cx| {
                 while leases.iter().any(RestartLease::is_in_flight) {
                     if !this
                         .read_with(cx, |app, _| {
@@ -912,16 +920,22 @@ impl MuxelApp {
                         .timer(Duration::from_millis(20))
                         .await;
                 }
-                let _ = this.update_in(cx, |app, window, cx| {
-                    if let Some(group) = app
-                        .close_groups
-                        .iter_mut()
-                        .find(|group| group.id == gid && group.undoing)
-                    {
-                        group.undoing = false;
-                        app.undo_close(gid, window, cx);
-                    }
+                let waited = this.update(cx, |app, cx| {
+                    let mut groups = app.close_groups.iter_mut();
+                    let Some(group) = groups.find(|group| group.id == gid && group.undoing) else {
+                        return false;
+                    };
+                    group.undoing = false;
+                    cx.notify();
+                    true
                 });
+                // The window that asked may have closed. The wait is over even
+                // if no other one takes the pane, so Undo can be tried again.
+                if waited.unwrap_or(false) {
+                    Self::in_project_or_main(&this, pid, cx, |app, window, cx| {
+                        app.undo_close(gid, window, cx);
+                    });
+                }
             })
             .detach();
             cx.notify();
@@ -930,8 +944,10 @@ impl MuxelApp {
         let (focus, restored) = self.release_close_group(index, cx);
         self.show_close_list = false;
         if let Some(iid) = focus {
-            if let Some(inst) = self.workspace.instance(iid) {
-                self.workspace.active_project = Some(inst.project_id);
+            if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
+                && !self.in_own_window(pid)
+            {
+                self.workspace.active_project = Some(pid);
             }
             self.focus_instance(iid, window, cx);
         }
@@ -957,6 +973,17 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// The pane Undo focuses: the one that had focus, else the first it brings
+    /// back.
+    fn close_group_focus(&self, group: &CloseGroup) -> Option<Uuid> {
+        let returns =
+            |iid: &Uuid| group.members.contains(iid) && self.workspace.instance(*iid).is_some();
+        group
+            .focus
+            .filter(returns)
+            .or_else(|| group.members.iter().copied().find(returns))
+    }
+
     /// End a group's hold: its panes go back where they were, take input again,
     /// and are no longer closing. Returns the pane to focus and what each held.
     fn release_close_group(
@@ -971,10 +998,7 @@ impl MuxelApp {
             .filter(|iid| self.workspace.instance(**iid).is_some())
             .copied()
             .collect();
-        let focus = group
-            .focus
-            .filter(|iid| ids.contains(iid))
-            .or_else(|| group.members.iter().copied().find(|iid| ids.contains(iid)));
+        let focus = self.close_group_focus(&group);
         for (&pid, original) in &group.layouts {
             if let Some(project) = self.workspace.project_mut(pid) {
                 recoverable_layout::restore_hidden(

@@ -740,7 +740,7 @@ impl PaneNode {
         });
     }
 
-    fn visit_leaves(&self, f: &mut impl FnMut(&LeafData)) {
+    pub fn visit_leaves(&self, f: &mut impl FnMut(&LeafData)) {
         match self {
             PaneNode::Leaf(leaf) => f(leaf),
             PaneNode::Split { children, .. } => {
@@ -1287,6 +1287,28 @@ pub fn move_tab_to(
         return false;
     }
     add_tab_at(tree, target_anchor, dragged, index)
+}
+
+/// [`move_tab_to`] for a gap between the tabs of `target_anchor`'s pane as they
+/// are drawn, with `dragged` still among them. A tab moving right leaves its own
+/// place first, so it ends up one index before the gap.
+pub fn move_tab_to_gap(
+    tree: &mut Option<PaneNode>,
+    dragged: Uuid,
+    target_anchor: Uuid,
+    gap: usize,
+) -> bool {
+    let passes_itself = tree
+        .as_ref()
+        .and_then(|root| root.tab_group(target_anchor))
+        .and_then(|tabs| tabs.iter().position(|&id| id == dragged))
+        .is_some_and(|from| from < gap);
+    move_tab_to(
+        tree,
+        dragged,
+        target_anchor,
+        gap - usize::from(passes_itself),
+    )
 }
 
 /// Remove `target` from the tree. If it's one of several tabs in its pane, only
@@ -2376,6 +2398,38 @@ mod tests {
         let mut tree = Some(tabs_leaf(vec![a, b, c], 1));
         assert!(!move_tab_to(&mut tree, b, b, 1)); // same slot
         assert_eq!(tree.as_ref().unwrap().tabs(), Some((&[a, b, c][..], 1)));
+    }
+
+    // ---- move_tab_to_gap ----
+
+    #[test]
+    fn a_tab_lands_in_the_gap_it_was_dropped_on() {
+        let (a, b, c, d) = (id(), id(), id(), id());
+        for (dragged, gap, expected) in [
+            // To the right.
+            (a, 2, [b, a, c, d]),
+            (a, 3, [b, c, a, d]),
+            (b, 4, [a, c, d, b]),
+            // To the left.
+            (c, 1, [a, c, b, d]),
+            (d, 0, [d, a, b, c]),
+            // Either side of itself.
+            (b, 1, [a, b, c, d]),
+            (b, 2, [a, b, c, d]),
+        ] {
+            let mut tree = Some(tabs_leaf(vec![a, b, c, d], 0));
+            let moved = move_tab_to_gap(&mut tree, dragged, a, gap);
+            assert_eq!(tree.unwrap().collect_instances(), expected, "gap {gap}");
+            assert_eq!(moved, expected != [a, b, c, d]);
+        }
+        // In another pane every gap is still where it was.
+        let mut tree = Some(PaneNode::Split {
+            direction: SplitDirection::Horizontal,
+            sizes: vec![1.0, 1.0],
+            children: vec![PaneNode::leaf(a), tabs_leaf(vec![b, c, d], 0)],
+        });
+        assert!(move_tab_to_gap(&mut tree, a, b, 2));
+        assert_eq!(tree.unwrap().collect_instances(), [b, c, a, d]);
     }
 
     // ---- move_tab_to: cross-leaf precise insert ----

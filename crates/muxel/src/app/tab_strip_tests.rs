@@ -10,7 +10,7 @@ use gpui::{
     VisualTestContext, Window, div, point, px, size,
 };
 use gpui_component::input::{Input, InputState};
-use muxel_core::{SplitDirection, add_tab, remove, split};
+use muxel_core::{SplitDirection, add_tab, remove, set_tab_order, split};
 use std::{cell::Cell, rc::Rc};
 use uuid::Uuid;
 
@@ -208,6 +208,148 @@ fn closing_the_first_tab_keeps_the_menu_and_the_offset_on_every_frame() {
             Some(tabs[1])
         );
         right_click_input(cx);
+    });
+}
+
+/// Open an empty editor in a pane of its own without selecting it.
+fn split_off(
+    cx: &mut VisualTestContext,
+    app: &Entity<MuxelApp>,
+    target: Uuid,
+    direction: SplitDirection,
+) -> Uuid {
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let pid = app.workspace.instance(target).unwrap().project_id;
+            let instance = Instance::editor(pid, None);
+            let iid = instance.id;
+            app.workspace.add_instance(instance);
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(split(layout, target, direction, iid));
+            cx.notify();
+            iid
+        })
+    })
+}
+
+/// How far the row is scrolled.
+fn place(cx: &mut VisualTestContext, first: Uuid) -> Pixels {
+    let row = bounds(cx, format!("tabrow-{}", first.simple())).unwrap();
+    let tab = bounds(cx, format!("tab-{}", first.simple())).unwrap();
+    row.left() - tab.left()
+}
+
+/// Scroll a crowded pane away from its selected last tab, change what is around
+/// it, and expect the same place and a count that never went away.
+fn keeps_its_place(change: impl FnOnce(&mut VisualTestContext, &Entity<MuxelApp>, Uuid, Uuid)) {
+    with_app(|app, cx| {
+        let (pane, tabs) = fixture(cx, &app, 14);
+        let neighbor = split_off(cx, &app, tabs[13], SplitDirection::Horizontal);
+        frames(cx);
+        let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+        wheel(cx, row, px(250.0));
+        let before = place(cx, tabs[0]);
+        let last = bounds(cx, format!("tab-{}", tabs[13].simple())).unwrap();
+        assert!(before > px(0.0) && last.left() > row.right());
+        change(cx, &app, tabs[13], neighbor);
+        let mut blinked = false;
+        for _ in 0..8 {
+            frame(cx);
+            blinked |= bounds(cx, format!("tab-overflow-{pane}")).is_none();
+        }
+        let after = place(cx, tabs[0]);
+        assert!(
+            (after - before).abs() < px(0.5),
+            "scrolled to {before:?}, came back at {after:?}"
+        );
+        assert!(!blinked, "the count went away");
+    });
+}
+
+#[test]
+fn switching_projects_keeps_the_scrolled_place() {
+    keeps_its_place(|cx, app, _, _| {
+        for back in [false, true] {
+            cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    let pid = if back {
+                        app.workspace.projects[0].id
+                    } else {
+                        let root = muxel_store::data_dir().unwrap();
+                        app.workspace.add_project(Project::new("Other", root))
+                    };
+                    app.select_project(pid, window, cx);
+                })
+            });
+            if !back {
+                frames(cx);
+            }
+        }
+    });
+}
+
+#[test]
+fn maximizing_and_restoring_keeps_the_scrolled_place() {
+    keeps_its_place(|cx, app, tab, _| {
+        let narrow = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
+        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
+        frames(cx);
+        // The wide row can't scroll as far, so its end is in view.
+        let wide = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
+        assert!(wide.left() != narrow.left());
+        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
+    });
+}
+
+#[test]
+fn splitting_a_neighbor_keeps_the_scrolled_place() {
+    keeps_its_place(|cx, app, _, neighbor| {
+        split_off(cx, app, neighbor, SplitDirection::Vertical);
+    });
+}
+
+#[test]
+fn closing_a_neighbor_keeps_the_scrolled_place() {
+    // Three panes, so the crowded one keeps its width when one closes.
+    with_app(|app, cx| {
+        let (pane, tabs) = fixture(cx, &app, 14);
+        let neighbor = split_off(cx, &app, tabs[13], SplitDirection::Horizontal);
+        let below = split_off(cx, &app, neighbor, SplitDirection::Vertical);
+        frames(cx);
+        let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+        wheel(cx, row, px(250.0));
+        let before = place(cx, tabs[0]);
+        cx.update(|_, cx| app.update(cx, |app, cx| app.request_close_instance(below, cx)));
+        frame(cx);
+        assert!(cx.update(|_, cx| app.read(cx).workspace.instance(below).is_none()));
+        let blinked = bounds(cx, format!("tab-overflow-{pane}")).is_none();
+        frames(cx);
+        let after = place(cx, tabs[0]);
+        assert!(
+            (after - before).abs() < px(0.5),
+            "scrolled to {before:?}, came back at {after:?}"
+        );
+        assert!(!blinked, "the count went away");
+    });
+}
+
+#[test]
+fn choosing_a_tab_from_another_project_brings_it_into_view() {
+    with_app(|app, cx| {
+        let (tabs, row) = scroll_away_from_first(cx, &app);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let root = muxel_store::data_dir().unwrap();
+                let other = app.workspace.add_project(Project::new("Other", root));
+                app.select_project(other, window, cx);
+            })
+        });
+        frames(cx);
+        // The sidebar row of the tab its pane already shows.
+        cx.update(|window, cx| app.update(cx, |app, cx| app.select_instance(tabs[0], window, cx)));
+        frames(cx);
+        let first = bounds(cx, format!("tab-{}", tabs[0].simple())).unwrap();
+        assert!(first.left() >= row.left() && first.right() <= row.right());
     });
 }
 
@@ -416,7 +558,16 @@ fn tab_menu_releases_its_overlay_on_project_switch() {
 fn secondary(cx: &mut VisualTestContext, app: &Entity<MuxelApp>) -> (Uuid, VisualTestContext) {
     let original = cx.update(|_, cx| app.read(cx).workspace.active_project);
     let (pane, tabs) = fixture(cx, app, 14);
-    let pid = cx.update(|_, cx| app.read(cx).workspace.instance(tabs[0]).unwrap().project_id);
+    (pane, move_to_second_window(cx, app, tabs[0], original))
+}
+
+fn move_to_second_window(
+    cx: &mut VisualTestContext,
+    app: &Entity<MuxelApp>,
+    tab: Uuid,
+    original: Option<Uuid>,
+) -> VisualTestContext {
+    let pid = cx.update(|_, cx| app.read(cx).workspace.instance(tab).unwrap().project_id);
     let weak = app.downgrade();
     let display = Uuid::new_v4();
     let handle = cx.cx.add_window(|window, cx| {
@@ -439,7 +590,118 @@ fn secondary(cx: &mut VisualTestContext, app: &Entity<MuxelApp>) -> (Uuid, Visua
     other.simulate_resize(size(px(1400.0), px(800.0)));
     frames(cx);
     frames(&mut other);
-    (pane, other)
+    other
+}
+
+#[test]
+fn moving_a_project_to_another_window_keeps_the_scrolled_place() {
+    with_app(|app, cx| {
+        let (_, tabs) = fixture(cx, &app, 14);
+        frames(cx);
+        let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+        wheel(cx, row, px(10000.0));
+        wheel(cx, row, px(-60.0));
+        assert!((place(cx, tabs[0]) - px(60.0)).abs() < px(0.5));
+        let mut other = move_to_second_window(cx, &app, tabs[0], None);
+        let after = place(&mut other, tabs[0]);
+        assert!((after - px(60.0)).abs() < px(0.5), "came back at {after:?}");
+    });
+}
+
+/// How many frames the windows still ask for once nothing happens. Each gets the
+/// frames it asks for, and GPUI draws only the windows those change.
+fn idle_frames(windows: &mut [&mut VisualTestContext]) -> usize {
+    for cx in windows.iter_mut() {
+        // The fixture's tabs have no file loaded, so their pane shows a spinner,
+        // which would ask for a frame on every draw. The strip's own requests
+        // don't depend on this.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        frame(cx);
+    }
+    let mut asked = 0;
+    for round in 0..12 {
+        for cx in windows.iter_mut() {
+            let pending = cx.update(|window, cx| window.simulate_next_frame(cx));
+            if round >= 8 {
+                asked += pending;
+            }
+        }
+    }
+    asked
+}
+
+fn check_undo_with_two_windows(undo_in_main: bool) {
+    with_app(|app, cx| {
+        let (_, tabs) = fixture(cx, &app, 14);
+        let shown = cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                let root = muxel_store::data_dir().unwrap();
+                app.workspace.add_project(Project::new("Other", root))
+            })
+        });
+        let mut other = move_to_second_window(cx, &app, tabs[0], Some(shown));
+        assert_eq!(idle_frames(&mut [&mut *cx, &mut other]), 0);
+
+        let group = cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.hold_closes(vec![(tabs[5], false)], None, cx).unwrap()
+            })
+        });
+        let undo = if undo_in_main { &mut *cx } else { &mut other };
+        undo.update(|window, cx| {
+            app.update(cx, |app, cx| app.undo_close(group, window, cx));
+        });
+        cx.run_until_parked();
+
+        // Its own window keeps the project and has the tab back in place. The
+        // main window stays on the project it was showing.
+        cx.update(|_, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.active_instance, Some(tabs[5]));
+            assert_eq!(app.workspace.active_project, Some(shown));
+            let pid = app.workspace.instance(tabs[5]).unwrap().project_id;
+            assert_eq!(app.workspace.project(pid).unwrap().instances(), tabs);
+        });
+        assert_eq!(idle_frames(&mut [&mut *cx, &mut other]), 0);
+        let row = format!("tabrow-{}", tabs[0].simple());
+        assert!(bounds(cx, row.clone()).is_none());
+        assert!(bounds(&mut other, row).is_some());
+    });
+}
+
+#[test]
+fn undoing_from_the_main_window_leaves_a_project_in_its_own() {
+    check_undo_with_two_windows(true);
+}
+
+#[test]
+fn undoing_from_a_project_window_leaves_the_main_one_alone() {
+    check_undo_with_two_windows(false);
+}
+
+#[test]
+fn a_closed_pane_leaves_nothing_behind() {
+    with_app(|app, cx| {
+        let (pane, tabs) = fixture(cx, &app, 14);
+        frames(cx);
+        let kept = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.tick(window, cx);
+                    app.tab_strips.contains_key(&pane)
+                })
+            })
+        };
+        assert!(kept(cx));
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                for iid in &tabs {
+                    remove_tab(app, *iid);
+                }
+            })
+        });
+        assert!(!kept(cx));
+    });
 }
 
 #[test]
@@ -986,6 +1248,182 @@ fn a_stationary_drag_at_the_left_edge_reaches_earlier_drop_slots() {
                 .as_ref()
                 .unwrap();
             assert_eq!(layout.tab_group(tabs[1]).unwrap()[target], tabs[13]);
+        });
+    });
+}
+
+/// Drag a tab onto the count or the +, look at the marker, and let go.
+fn check_drop_at_the_end(onto_count: bool, end_in_view: bool) {
+    with_app(|app, cx| {
+        let (pane, tabs) = fixture(cx, &app, 14);
+        cx.simulate_resize(size(px(1000.0), px(800.0)));
+        frames(cx);
+        let row = bounds(cx, format!("tabrow-{}", tabs[0].simple())).unwrap();
+        wheel(cx, row, px(if end_in_view { -10000.0 } else { 10000.0 }));
+        let last = || format!("tab-{}", tabs[13].simple());
+        let before = bounds(cx, last()).unwrap();
+        assert_eq!(before.right() <= row.right() + px(0.5), end_in_view);
+        let count = bounds(cx, format!("tab-overflow-{pane}")).unwrap();
+        let plus = bounds(cx, format!("newtab-{}", tabs[13].simple())).unwrap();
+
+        let dragged = tabs[if end_in_view { 11 } else { 1 }];
+        let tab = bounds(cx, format!("tab-{}", dragged.simple())).unwrap();
+        let target = if onto_count { count } else { plus }.center();
+        cx.simulate_mouse_down(tab.center(), MouseButton::Left, Modifiers::none());
+        for position in [tab.center() + point(px(30.0), px(0.0)), target] {
+            cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+        }
+        frames(cx);
+        let marker = bounds(cx, "tab-drop".into()).expect("a marker for the drop");
+        if end_in_view {
+            assert!((marker.right() - before.right()).abs() < px(1.5));
+        } else {
+            assert!(
+                marker.left() > count.center().x && marker.right() <= plus.left() + px(0.5),
+                "the marker is at {marker:?}, the row ends at {:?}",
+                row.right()
+            );
+        }
+        assert_eq!(bounds(cx, last()), Some(before), "the row moved");
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.update(|_, cx| {
+            let project = app.read(cx).workspace.active().unwrap();
+            let layout = project.layout.as_ref().unwrap();
+            assert_eq!(layout.tab_group(dragged).unwrap().last(), Some(&dragged));
+        });
+    });
+}
+
+#[test]
+fn a_tab_dragged_onto_the_count_is_marked_past_the_hidden_tabs() {
+    check_drop_at_the_end(true, false);
+}
+
+#[test]
+fn a_tab_dragged_onto_plus_is_marked_past_the_hidden_tabs() {
+    check_drop_at_the_end(false, false);
+}
+
+#[test]
+fn a_tab_dragged_onto_plus_is_marked_on_a_last_tab_in_view() {
+    check_drop_at_the_end(false, true);
+}
+
+/// Drag a tab onto the left or right half of another. The marker stands in the
+/// given gap and the drop leaves the given order.
+fn check_landing(
+    cx: &mut VisualTestContext,
+    app: &Entity<MuxelApp>,
+    dragged: Uuid,
+    (target, right_half): (Uuid, bool),
+    gap: usize,
+    expected: &[Uuid],
+) {
+    let of = |tab: Uuid| format!("tab-{}", tab.simple());
+    let row = cx.update(|_, cx| {
+        let project = app.read(cx).workspace.active().unwrap();
+        let layout = project.layout.as_ref().unwrap();
+        layout.tab_group(target).unwrap().to_vec()
+    });
+    let marked = match row.get(gap) {
+        Some(&tab) => bounds(cx, of(tab)).unwrap().left(),
+        None => bounds(cx, of(*row.last().unwrap())).unwrap().right(),
+    };
+    let start = bounds(cx, of(dragged)).unwrap().center();
+    let onto = bounds(cx, of(target)).unwrap();
+    let across = onto.size.width * if right_half { 0.75 } else { 0.25 };
+    let end = point(onto.left() + across, onto.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    for position in [start + point(px(12.0), px(0.0)), end] {
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+    }
+    frames(cx);
+    let marker = bounds(cx, "tab-drop".into()).expect("a marker for the drop");
+    let off = (marker.left() - marked)
+        .abs()
+        .min((marker.right() - marked).abs());
+    assert!(
+        off < px(1.5),
+        "marker at {marker:?}, gap {gap} at {marked:?}"
+    );
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    frames(cx);
+    cx.update(|_, cx| {
+        let project = app.read(cx).workspace.active().unwrap();
+        let layout = project.layout.as_ref().unwrap();
+        assert_eq!(layout.tab_group(target).unwrap(), expected, "gap {gap}");
+    });
+}
+
+#[test]
+fn a_dragged_tab_lands_where_the_marker_is() {
+    with_app(|app, cx| {
+        // The first tab is pinned.
+        let (_, tabs) = fixture(cx, &app, 4);
+        let [a, b, c, d] = tabs[..] else {
+            unreachable!()
+        };
+        frames(cx);
+        for (dragged, onto, gap, expected) in [
+            // To the right, then to the left.
+            (b, (d, false), 3, [a, c, b, d]),
+            (b, (d, true), 4, [a, c, d, b]),
+            (d, (b, false), 1, [a, d, b, c]),
+            (d, (b, true), 2, [a, b, d, c]),
+            // Its own two halves.
+            (c, (c, false), 2, [a, b, c, d]),
+            (c, (c, true), 3, [a, b, c, d]),
+            (a, (a, true), 1, [a, b, c, d]),
+            // Held over the pinned tab.
+            (d, (a, false), 1, [a, d, b, c]),
+        ] {
+            check_landing(cx, &app, dragged, onto, gap, &expected);
+            cx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    assert!(app.tab_is_pinned(a));
+                    let project = app.workspace.active_project.unwrap();
+                    let layout = &mut app.workspace.project_mut(project).unwrap().layout;
+                    set_tab_order(layout, a, &tabs);
+                    cx.notify();
+                })
+            });
+            frames(cx);
+        }
+    });
+}
+
+#[test]
+fn a_tab_from_another_pane_lands_where_the_marker_is() {
+    for (onto, gap) in [((2, false), 2), ((3, true), 4), ((0, false), 1)] {
+        with_app(|app, cx| {
+            let (_, tabs) = fixture(cx, &app, 4);
+            let neighbor = split_off(cx, &app, tabs[3], SplitDirection::Horizontal);
+            frames(cx);
+            let mut expected = tabs.clone();
+            expected.insert(gap, neighbor);
+            let onto = (tabs[onto.0], onto.1);
+            check_landing(cx, &app, neighbor, onto, gap, &expected);
+        });
+    }
+}
+
+#[test]
+fn a_copy_of_a_pinned_tab_goes_after_the_pinned_ones() {
+    with_app(|app, cx| {
+        let (_, tabs) = fixture(cx, &app, 5);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for &tab in &tabs[..3] {
+                    app.workspace.instance_mut(tab).unwrap().pinned = true;
+                }
+                app.duplicate_instance(tabs[0], window, cx);
+                let copy = app.active_instance.unwrap();
+                assert!(!tabs.contains(&copy) && !app.tab_is_pinned(copy));
+                let layout = app.workspace.active().unwrap().layout.as_ref().unwrap();
+                let order = layout.tab_group(copy).unwrap();
+                assert_eq!(order, [tabs[0], tabs[1], tabs[2], copy, tabs[3], tabs[4]]);
+            })
         });
     });
 }
