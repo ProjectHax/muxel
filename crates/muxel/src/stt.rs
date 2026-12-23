@@ -131,6 +131,19 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// A recording in which nobody spoke, without a microphone.
+    #[cfg(all(test, windows))]
+    pub fn silent() -> Self {
+        Self {
+            stop: Default::default(),
+            samples: Default::default(),
+            rate: muxel_core::stt::WHISPER_RATE,
+            channels: 1,
+            failure: mpsc::channel().1,
+            thread: None,
+        }
+    }
+
     /// Stop capture and return `(samples, source_rate, channels)`.
     pub fn stop(mut self) -> Result<(Vec<f32>, u32, u16)> {
         self.stop.store(true, Ordering::Relaxed);
