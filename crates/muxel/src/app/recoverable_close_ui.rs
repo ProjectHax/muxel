@@ -491,6 +491,7 @@ impl PopoutView {
     ) -> Option<AnyElement> {
         let pending = self.central_close_confirm(cx)?;
         let alternate = close_alternative_label(&pending.action);
+        let notice = pending.action.is_notice();
         Some(
             modal_backdrop()
                 .on_mouse_down(
@@ -530,14 +531,14 @@ impl PopoutView {
                                 .justify_end()
                                 .gap_2()
                                 .pt_2()
-                                .child(
+                                .children((!notice).then(|| {
                                     Button::new("popout-close-cancel")
                                         .ghost()
                                         .label(t("Cancel"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_central_close_confirm(cx)
-                                        })),
-                                )
+                                        }))
+                                }))
                                 .children(alternate.map(|label| {
                                     Button::new("popout-close-alternative")
                                         .ghost()
@@ -557,7 +558,7 @@ impl PopoutView {
                                 }))
                                 .child(
                                     Button::new("popout-close-ok")
-                                        .danger()
+                                        .map(|ok| if notice { ok.primary() } else { ok.danger() })
                                         .label(pending.confirm_label)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if let Some(app) = main_app(cx) {
