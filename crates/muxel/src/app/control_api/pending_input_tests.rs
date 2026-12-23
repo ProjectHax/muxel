@@ -489,6 +489,10 @@ fn quit_lists_a_pasted_control_send_and_replies_before_its_enter() {
     with_app_drawing(true, |cx, window| {
         cx.update(register_actions);
         let (pane, session) = add_shell(cx, window);
+        // GPUI's test scheduler can deadlock if another thread wakes a task just as
+        // `shutdown` starts. Once the pane has the shell's first output, it waits
+        // on the test's clock, and later output wakes nothing.
+        poll_app(cx, |_| session.output_unparsed());
         window
             .update(cx, |app, _, cx| app.sync_control(cx))
             .unwrap();
