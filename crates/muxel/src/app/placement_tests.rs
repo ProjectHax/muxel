@@ -1701,6 +1701,7 @@ fn reopening_a_file_no_window_shows_from_a_second_window_focuses_it_only_in_the_
             })
             .unwrap();
             cx.run_until_parked();
+            to_front(cx, secondary.into());
 
             assert_eq!(
                 focused(cx, secondary),
@@ -1927,15 +1928,14 @@ fn takes_focus_in_its_own_window(
             pick(app, agent, window, cx)
         });
         assert_eq!(focused(cx, shows), Some(focus), "the agent has no focus");
-        assert_eq!(
-            focused(cx, picked),
-            Some(own),
-            "the other window lost its own"
-        );
         let raised = cx.update_window(shows, |_, window, _| window.is_window_active());
         assert!(raised.unwrap(), "its window stayed behind");
         let active = main.read_with(cx, |app, _| app.active_instance).unwrap();
         assert_eq!(active, Some(agent), "the pane used there last took over");
+
+        to_front(cx, picked);
+        let back = focused(cx, picked);
+        assert_eq!(back, Some(own), "the other window lost its own pane");
     });
 }
 
@@ -2102,7 +2102,9 @@ fn have_history(windows: &[OnTerminal; 2]) -> [bool; 2] {
 /// Open something with a text box by pressing `keys` in the second window, then
 /// type `text` and Enter. The main window draws the box and is in front by then.
 /// All of it has to land in the box, and nothing in an agent but the Enter in
-/// those it is meant to reach. Returns what [`have_history`] says afterwards.
+/// those it is meant to reach. That goes for the second window too, which stays
+/// in front where the desktop won't let the main one come forward, as Wayland
+/// may. Returns what [`have_history`] says afterwards.
 fn typed_into(
     keys: &str,
     from_terminal: bool,
@@ -2131,20 +2133,20 @@ fn typed_into(
 
         cx.simulate_keystrokes(second, keys);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
+        cx.simulate_input(second, text);
         cx.simulate_input(main, text);
         assert_eq!(received(), before, "an agent got what was typed");
         let typed = app.read_with(cx, |app, cx| input(app).read(cx).value().to_string());
         assert_eq!(typed, text);
-        assert_eq!(
-            focused(cx, second),
-            keyboard,
-            "the second window lost its own"
-        );
 
         cx.simulate_keystrokes(main, "enter");
         let after = received();
         assert_eq!([0, 1].map(|i| after[i] != before[i]), enter_reaches);
         history = have_history(&windows);
+
+        to_front(cx, second);
+        let back = focused(cx, second);
+        assert_eq!(back, keyboard, "the second window lost its own pane");
     });
     history
 }
@@ -2316,6 +2318,210 @@ fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
         // Not by its key: closing them leaves the keyboard on nothing.
         app.update(cx, |app, cx| app.clear_active_terminal(cx));
         assert_eq!(have_history(&windows), [false, true]);
+    });
+}
+
+/// The window an agent was picked in types into no agent until it has its own
+/// pane back: on coming to the front, or by a click if it never left it.
+#[test]
+fn a_window_that_picked_an_agent_elsewhere_gets_its_pane_back() {
+    with_app_drawing(true, |cx, main| {
+        let windows = back_in_the_main_window(cx, main);
+        let types_into = |cx: &mut TestAppContext| {
+            let received = || windows.each_ref().map(|on| on.session.input_rev());
+            let before = received();
+            cx.simulate_input(main.into(), "y");
+            let after = received();
+            [0, 1].map(|i| after[i] != before[i])
+        };
+        for click in [false, true] {
+            assert_eq!(types_into(cx), [true, false]);
+            pick_in(cx, main, main, |app, window, cx| {
+                app.show_agent(windows[1].iid, window, cx)
+            });
+            assert_eq!(types_into(cx), [false, false], "click: {click}");
+            if click {
+                let middle = cx
+                    .update_window(main.into(), |_, window, _| {
+                        let size = window.viewport_size();
+                        gpui::point(size.width / 2., size.height / 2.)
+                    })
+                    .unwrap();
+                gpui::VisualTestContext::from_window(main.into(), cx)
+                    .simulate_click(middle, gpui::Modifiers::none());
+            } else {
+                to_front(cx, main.into());
+            }
+            assert_eq!(types_into(cx), [true, false], "click: {click}");
+            let active = main.read_with(cx, |app, _| app.active_instance).unwrap();
+            assert_eq!(active, Some(windows[0].iid), "click: {click}");
+        }
+    });
+}
+
+/// Not on the pane, when it was in a box inside it.
+#[test]
+fn a_window_that_picked_an_agent_elsewhere_gets_its_address_bar_back() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        let address = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let url = "https://example.test/first".to_string();
+                    let near = ResourceOrigin::Pane(here.iid);
+                    let focus = OpenFocus::Focus;
+                    let page = app
+                        .open_browser_in_project(here.pid, url, near, None, focus, window, cx)
+                        .unwrap();
+                    let page = app.browsers[&page].clone();
+                    page.update(cx, |page, cx| page.focus_address_for_test(window, cx));
+                    window.focused(cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(address.is_some());
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.show_agent(there.iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_ne!(focused(cx, main), address);
+        to_front(cx, main);
+        assert_eq!(focused(cx, main), address);
+    });
+}
+
+/// Docking a popped-out pane puts it in front of its tab group. The active pane
+/// in that group stays on screen all the same, and keeps the keyboard.
+#[test]
+fn a_pane_with_another_docked_over_it_gives_up_the_keyboard_too() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, on] = two_terminals(cx, &app, main);
+        cx.update_window(on.window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (docked, _) = live_terminal(app, on.pid, window, cx);
+                let layout = &mut app.workspace.project_mut(on.pid).unwrap().layout;
+                assert!(add_tab(layout, on.iid, docked));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let before = on.session.input_rev();
+        cx.simulate_keystrokes(on.window, "ctrl-shift-p");
+        cx.simulate_input(on.window, "y");
+        assert_eq!(on.session.input_rev(), before, "it got what was typed");
+        to_front(cx, on.window);
+        assert_eq!(focused(cx, on.window), Some(on.keyboard));
+    });
+}
+
+#[test]
+fn a_palette_command_leaves_the_pane_of_the_window_in_front_active() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        cx.simulate_keystrokes(windows[1].window, "ctrl-shift-p");
+        cx.simulate_input(main, "clear scrollback");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(have_history(&windows), [true, false]);
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(windows[0].iid));
+    });
+}
+
+#[test]
+fn a_snippet_picked_in_the_palette_shows_the_agent_it_went_to() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        let before = there.session.input_rev();
+        app.update(cx, |app, _| {
+            app.snippets = vec![muxel_core::Snippet {
+                id: Uuid::new_v4(),
+                name: "Say hello".into(),
+                text: "hello".into(),
+                submit: false,
+            }];
+        });
+        cx.simulate_keystrokes(there.window, "ctrl-shift-p");
+        cx.simulate_input(main, "say hello");
+        cx.simulate_keystrokes(main, "enter");
+        assert_ne!(
+            there.session.input_rev(),
+            before,
+            "the snippet went nowhere"
+        );
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(there.window));
+        assert_eq!(focused(cx, there.window), Some(there.keyboard));
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(there.iid));
+    });
+}
+
+#[test]
+fn a_dictation_that_stops_leaves_the_pane_of_the_window_in_front_active() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+        app.update(cx, |app, _| {
+            let pending = app
+                .pending_inputs
+                .begin(super::pending_input::PendingKind::Dictation, None)
+                .unwrap();
+            app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+            app.stt_state = SttState::Recording;
+        });
+        to_front(cx, main);
+        assert_eq!(active(cx), Some(windows[1].iid));
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.toggle_speech(window, cx))
+        })
+        .unwrap();
+        assert_eq!(active(cx), Some(windows[0].iid));
+        cx.run_until_parked();
+    });
+}
+
+/// The main window recorded it. By the time the words are there, it is still in
+/// front, or you have gone to another app, which must stay in front.
+#[test]
+fn a_dictation_ends_on_its_agent_in_that_agents_window() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        for in_front in [true, false] {
+            cx.update_window(there.window, |_, window, _| window.blur())
+                .unwrap();
+            to_front(cx, main);
+            if !in_front {
+                gpui::VisualTestContext::from_window(main, cx).deactivate_window();
+            }
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let target = app.terminal_input_admission(there.iid, cx);
+                    assert!(target.is_some());
+                    app.insert_transcript(target, "words", false, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(focused(cx, there.window), Some(there.keyboard.clone()));
+            let front = cx.update(|cx| cx.active_window());
+            assert_eq!(front, in_front.then_some(there.window));
+        }
     });
 }
 

@@ -2233,7 +2233,11 @@ feature is added or changed, update the matching entry here in the same change**
   its title bar, makes its own pane the active one again: the one with its
   keyboard, or the one used last there if you had clicked the toolbar. So
   shortcuts and toolbar buttons act on the agent in front of you. A dictation
-  started in another window still goes to the agent it was started for.
+  started in another window still goes to the agent it was started for, and ends
+  on it, in its own window. That window comes to the front if you're still in
+  muxel when the words arrive. Where the desktop won't let muxel bring another
+  window forward, as Wayland may, what you type goes to no agent until you click
+  one.
   Every project window's monitor + exact position/size is saved **in the
   workspace**, so reopening the workspace restores each window right where it
   was — dragging a window to another monitor updates its pin, and a
