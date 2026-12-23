@@ -81,6 +81,7 @@ mod control_api;
 #[cfg(test)]
 mod default_preset_tests;
 mod diff_panes;
+use diff_panes::{CHANGES_FILES, CHANGES_WORKTREES};
 #[cfg(test)]
 mod diff_refresh_tests;
 #[cfg(test)]
@@ -7172,10 +7173,6 @@ pub struct MuxelApp {
     /// the pane-area "Reconnect / Scan for projects" state; cleared on retry
     /// and on a successful connect.
     remote_connect_failed: HashMap<Uuid, String>,
-    /// Guards against overlapping git-status refreshes for the panel.
-    git_diff_loading: bool,
-    /// The same, for the panel's Worktrees tab.
-    git_diff_worktrees_loading: bool,
     /// The git-diff panel's commit-message input.
     git_diff_commit_input: Entity<InputState>,
     /// Open per-file diff windows, keyed by (project id, repo-relative path), so
@@ -10271,8 +10268,6 @@ impl MuxelApp {
             git_diff_worktrees_expanded: std::collections::HashSet::new(),
             git_diff_branches: Vec::new(),
             git_diff_branches_from: None,
-            git_diff_loading: false,
-            git_diff_worktrees_loading: false,
             git_diff_commit_input,
             diff_file_windows: HashMap::new(),
             show_new_remote: false,
@@ -15446,28 +15441,25 @@ impl MuxelApp {
         self.show_git_diff = !self.show_git_diff;
         if self.show_git_diff {
             self.show_tasks = false;
-            self.refresh_git_diff_panel(cx);
         }
         cx.notify();
     }
 
     /// Kick off a background `git_status` for the active project, caching the
-    /// result in `git_diff_files`. Guarded so refreshes never pile up (matters for
-    /// remote/SSH projects, where each call is an SSH round-trip).
+    /// result in `git_diff_files`. The diff schedule runs it, one at a time, so
+    /// refreshes never pile up (matters for remote/SSH projects, where each call
+    /// is an SSH round-trip); [`Self::request_changes`] asks for one.
     fn refresh_git_diff_panel(&mut self, cx: &mut Context<Self>) {
-        if self.git_diff_loading {
-            return;
-        }
-        let Some(pid) = self.workspace.active_project else {
-            self.git_diff_files = None;
-            return;
-        };
-        let Some(loc) = self.repo_loc(pid) else {
-            self.git_diff_files = None;
+        let pid = self.workspace.active_project;
+        let Some(loc) = pid.and_then(|pid| self.repo_loc(pid)) else {
+            if self.git_diff_files.take().is_some() {
+                cx.notify();
+            }
+            self.changes_landed(CHANGES_FILES, cx);
             return;
         };
-        self.git_diff_loading = true;
         let source = self.changes_source();
+        let showing = self.diff_panes.showing;
         cx.spawn(async move |this, cx| {
             let (files, place) = cx
                 .background_executor()
@@ -15480,18 +15472,31 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.git_diff_loading = false;
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    (this.git_diff_files, this.git_diff_error) = match files {
+                    let (files, error) = match files {
                         Ok(files) => (Some(files), None),
                         Err(e) => (None, Some(git_read_error(&e))),
                     };
+                    // One begun before the panel was shown may miss what came
+                    // since: the list's actions wait for the next.
+                    let caught_up = error.is_none()
+                        && showing == this.diff_panes.showing
+                        && std::mem::take(&mut this.diff_panes.unread);
+                    if caught_up
+                        || this.git_diff_files != files
+                        || this.git_diff_error != error
+                        || this.git_diff_files_from != source
+                    {
+                        cx.notify();
+                    }
+                    this.git_diff_files = files;
+                    this.git_diff_error = error;
                     this.git_diff_files_from = source;
                     this.git_diff_files_place = place;
                 }
-                cx.notify();
+                this.changes_landed(CHANGES_FILES, cx);
             });
         })
         .detach();
@@ -15512,8 +15517,12 @@ impl MuxelApp {
     /// root git reported with the list; when the folder's place in its
     /// repository is unknown, returns `None` rather than guessing from the
     /// project folder. A remote project's path is the host's, so it joins with
-    /// `/` whatever this machine's separator, as git lists it.
+    /// `/` whatever this machine's separator, as git lists it. `None` as well
+    /// until the list is [current](Self::changes_current).
     fn changes_file(&self, src: GitSource, rel: &str) -> Option<(Uuid, PathBuf)> {
+        if !self.changes_current() {
+            return None;
+        }
         match src {
             GitSource::Project(pid) => {
                 let project = self.workspace.project(pid)?;
@@ -15563,6 +15572,14 @@ impl MuxelApp {
                 .is_some_and(|project| Self::changes_folder(project) == folder.as_path())
     }
 
+    /// Whether the Changes list on screen began to be read after the panel was
+    /// shown. One from before is only to look at: a file, a folder or a worktree
+    /// can hold more by now than its row says. Everything that acts on a list
+    /// asks this, when it's drawn and again when it's chosen.
+    fn changes_current(&self) -> bool {
+        !self.diff_panes.unread
+    }
+
     /// The changed files the panel shows: the list read for the active
     /// project in its current folder, or `None` until that one is read.
     fn shown_git_diff_files(&self) -> Option<&[integrations::GitChange]> {
@@ -15610,7 +15627,8 @@ impl MuxelApp {
     }
 
     /// Run a git op on a [`GitSource`]'s repo off the UI thread — like
-    /// `run_project_git`, but for either the project or one of its worktrees.
+    /// `run_project_git`, but for either the project or one of its worktrees. For
+    /// a row of the Changes panel, so not until its list is current.
     fn run_git_source<F>(
         &mut self,
         src: GitSource,
@@ -15622,6 +15640,9 @@ impl MuxelApp {
     ) where
         F: FnOnce(&integrations::RepoLoc) -> anyhow::Result<String> + Send + 'static,
     {
+        if !self.changes_current() {
+            return;
+        }
         let Some(loc) = self.git_source_loc(src) else {
             return;
         };
@@ -15756,6 +15777,9 @@ impl MuxelApp {
     }
 
     fn git_diff_panel_commit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.changes_current() {
+            return;
+        }
         let msg = self
             .git_diff_commit_input
             .read(cx)
@@ -15779,16 +15803,11 @@ impl MuxelApp {
         );
         self.git_diff_commit_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.refresh_git_diff_panel(cx);
     }
 
     fn set_git_diff_tab(&mut self, tab: GitDiffTab, cx: &mut Context<Self>) {
         if self.git_diff_tab != tab {
             self.git_diff_tab = tab;
-            match tab {
-                GitDiffTab::Files => self.refresh_git_diff_panel(cx),
-                GitDiffTab::Worktrees => self.refresh_git_diff_worktrees(cx),
-            }
             cx.notify();
         }
     }
@@ -15802,9 +15821,11 @@ impl MuxelApp {
 
     /// Refresh each active-project worktree's changed-file lists off the UI
     /// thread: what it committed since its base, and what it hasn't committed.
+    /// Run by the diff schedule, as [`Self::refresh_git_diff_panel`] is.
     fn refresh_git_diff_worktrees(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.workspace.active_project else {
             self.git_diff_worktree_files.clear();
+            self.changes_landed(CHANGES_WORKTREES, cx);
             return;
         };
         let paths: Vec<(Uuid, PathBuf, Option<String>)> = self
@@ -15817,14 +15838,12 @@ impl MuxelApp {
         if paths.is_empty() {
             self.git_diff_worktree_files.clear();
             self.git_diff_branches.clear();
+            self.changes_landed(CHANGES_WORKTREES, cx);
             return;
         }
-        if self.git_diff_worktrees_loading {
-            return;
-        }
-        self.git_diff_worktrees_loading = true;
         let loc = self.repo_loc(pid);
         let source = self.changes_source();
+        let showing = self.diff_panes.showing;
         cx.spawn(async move |this, cx| {
             let (results, branches): (Vec<(Uuid, WorktreeChanges)>, Vec<String>) = cx
                 .background_executor()
@@ -15854,15 +15873,24 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.git_diff_worktrees_loading = false;
                 // As for the project's own list: another project's worktrees
                 // and branches don't land in this one's tab.
                 if this.changes_source() == source {
-                    this.git_diff_worktree_files = results.into_iter().collect();
+                    let files = results.into_iter().collect();
+                    let caught_up = showing == this.diff_panes.showing
+                        && std::mem::take(&mut this.diff_panes.unread);
+                    if caught_up
+                        || this.git_diff_worktree_files != files
+                        || this.git_diff_branches != branches
+                        || this.git_diff_branches_from != source
+                    {
+                        cx.notify();
+                    }
+                    this.git_diff_worktree_files = files;
                     this.git_diff_branches = branches;
                     this.git_diff_branches_from = source;
                 }
-                cx.notify();
+                this.changes_landed(CHANGES_WORKTREES, cx);
             });
         })
         .detach();
@@ -15878,6 +15906,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.changes_current() {
+            return;
+        }
         let Some(w) = self.workspace.worktree(wid) else {
             return;
         };
@@ -15931,6 +15962,7 @@ impl MuxelApp {
                         }
                     }
                 }
+                this.request_changes(cx);
                 cx.notify();
             });
         })
@@ -15940,6 +15972,10 @@ impl MuxelApp {
     /// Delete worktree `wid` — only when no instance is loaded in it. Removes the
     /// worktree dir + its branch (local or remote) and drops the registry entry.
     fn worktree_delete(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        // It goes by force: a list from before can call it clean.
+        if !self.changes_current() {
+            return;
+        }
         let Some(w) = self.workspace.worktree(wid) else {
             return;
         };
@@ -16326,15 +16362,6 @@ impl MuxelApp {
     /// and an antivirus scan). Remote project branches are handled separately by
     /// `poll_remote_branches`.
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
-        // Keep the git-diff panel current while it's open, docked or as the
-        // Changes view (covers edits and active-project switches; the calls
-        // self-guard re-entrancy).
-        if self.show_git_diff || self.main_view == hotbar::MainView::Changes {
-            match self.git_diff_tab {
-                GitDiffTab::Files => self.refresh_git_diff_panel(cx),
-                GitDiffTab::Worktrees => self.refresh_git_diff_worktrees(cx),
-            }
-        }
         if self.status_refresh_in_flight {
             return;
         }
@@ -19097,7 +19124,11 @@ impl MuxelApp {
                 _ if self.use_worktree => WorktreeChoice::New,
                 _ => WorktreeChoice::None,
             });
+            let new_worktree = matches!(choice, WorktreeChoice::New);
             self.apply_worktree_choice(pid, &mut instance, choice);
+            if new_worktree {
+                self.request_changes(cx);
+            }
 
             if instance.use_tmux && !adopted {
                 let project_name = self
@@ -20018,6 +20049,21 @@ impl MuxelApp {
     /// workspace selector or the terms screen takes their place.
     fn main_panes_covered(&self) -> bool {
         self.main_view_replaced() || self.show_workspace_selector || self.show_terms
+    }
+
+    /// Whether the Changes panel is docked beside the main window's panes, where
+    /// a full view covers it and the Tasks panel takes its place.
+    fn changes_docked(&self) -> bool {
+        self.show_git_diff
+            && !self.main_view_replaced()
+            && !(self.show_tasks && self.tasks_available())
+    }
+
+    /// Whether the main window draws the Changes panel, docked or as its full
+    /// view. No other window does.
+    fn changes_drawn(&self) -> bool {
+        !(self.show_workspace_selector || self.show_terms)
+            && (self.main_view == hotbar::MainView::Changes || self.changes_docked())
     }
 
     /// The instances whose pane content is on screen in a pane layout: the shown
@@ -22982,15 +23028,18 @@ impl MuxelApp {
         self.workspace.remove_worktree_meta(wid);
         self.worktree_changes.remove(&wid);
         self.persist();
+        self.request_changes(cx);
         cx.notify();
     }
 
-    /// Leave worktree `wid` on disk and, with no pane in it, in the sidebar.
+    /// Leave worktree `wid` on disk and, with no pane in it, in the sidebar. It
+    /// may have been committed or merged before something went wrong.
     fn keep_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         if let Some(w) = self.workspace.worktree_mut(wid) {
             w.detached = true;
         }
         self.persist();
+        self.request_changes(cx);
         cx.notify();
     }
 
@@ -23196,8 +23245,10 @@ impl MuxelApp {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = cx.background_executor().spawn(async move { op() }).await;
             let _ = this.update(cx, |this, cx| {
-                // Commit, stash, pull… may have changed a worktree's change count.
+                // Commit, stash, pull… may have changed a worktree's change count,
+                // and what the Changes panel lists.
                 this.worktree_changes_stale = true;
+                this.request_changes(cx);
                 match result {
                     Ok(out) => this.add_event(NotifKind::Success, ok, git_notify_detail(&out)),
                     Err(e) => {
@@ -24327,8 +24378,10 @@ impl MuxelApp {
         result: anyhow::Result<integrations::GitCommandRun>,
         cx: &mut Context<Self>,
     ) {
-        // Whatever it was, it may have changed a worktree's change count.
+        // Whatever it was, it may have changed a worktree's change count, and
+        // what the Changes panel lists.
         self.worktree_changes_stale = true;
+        self.request_changes(cx);
         let result = result
             .map(GitCommandDone::new)
             .map_err(|e| SharedString::from(format!("{e}")));
@@ -25224,6 +25277,7 @@ impl MuxelApp {
             log::warn!("discard worktree changes failed: {e}");
         }
         self.worktree_changes.insert(wid, 0);
+        self.request_changes(cx);
         cx.notify();
     }
 
@@ -26710,7 +26764,6 @@ impl MuxelApp {
                     window,
                     cx,
                 );
-                self.refresh_git_diff_panel(cx);
             }
             ConfirmAction::DeleteWorktreeFromPanel { wid } => self.worktree_delete(wid, window, cx),
             ConfirmAction::TrustHostKey { entry, file, retry } => {
@@ -29737,6 +29790,7 @@ impl MuxelApp {
                     Err(e) => this.add_event(NotifKind::Error, t("git add"), format!("{e:#}")),
                 }
                 // Re-read status either way: a partial add still moved something.
+                this.request_changes(cx);
                 if let Some(pid) = this.file_browser_pid {
                     this.load_file_browser(pid, cx);
                 }
@@ -32563,10 +32617,7 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::Redo)
                     .tooltip(t("Refresh"))
-                    .on_click(cx.listener(|this, _e, _w, cx| match this.git_diff_tab {
-                        GitDiffTab::Files => this.refresh_git_diff_panel(cx),
-                        GitDiffTab::Worktrees => this.refresh_git_diff_worktrees(cx),
-                    })),
+                    .on_click(cx.listener(|this, _e, _w, cx| this.request_changes(cx))),
             );
 
         // Files / Worktrees tab toggle.
@@ -32605,7 +32656,7 @@ impl MuxelApp {
         let files_body: AnyElement = match self.shown_git_diff_files() {
             None => {
                 let note = self.shown_git_diff_error().unwrap_or_else(|| {
-                    if is_repo || self.git_diff_loading {
+                    if is_repo || self.diff_panes.schedule.running(CHANGES_FILES) {
                         t("Loading…")
                     } else {
                         t("Not a git repository.")
@@ -32653,7 +32704,8 @@ impl MuxelApp {
                         .primary()
                         .w_full()
                         .label(t("Commit all"))
-                        .disabled(pid.is_none())
+                        // It takes in every file, listed or not.
+                        .disabled(pid.is_none() || !self.changes_current())
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.git_diff_panel_commit_all(window, cx)
                         })),
@@ -32689,9 +32741,11 @@ impl MuxelApp {
         };
         let open_path = path.clone();
         let menu_path = path.clone();
-        // A path can show in two lists, and in two worktrees.
+        let old = !self.changes_current();
+        // A path can show in two lists, and in two worktrees. An open menu keeps the
+        // items it was built with, so it closes once the list is current.
         div()
-            .id(SharedString::from(format!("gdiff-{src:?}-{path}")))
+            .id(SharedString::from(format!("gdiff-{src:?}-{old}-{path}")))
             .flex()
             .items_center()
             .gap_2()
@@ -32745,6 +32799,7 @@ impl MuxelApp {
                     menu.item(
                         PopupMenuItem::new(t("Stage"))
                             .icon(IconName::Plus)
+                            .disabled(old)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                                 let p = stage_p.clone();
                                 this.run_git_source(
@@ -32760,6 +32815,7 @@ impl MuxelApp {
                     .item(
                         PopupMenuItem::new(t("Unstage"))
                             .icon(IconName::Undo)
+                            .disabled(old)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                                 let p = unstage_p.clone();
                                 this.run_git_source(
@@ -32776,7 +32832,11 @@ impl MuxelApp {
                     .item(
                         PopupMenuItem::new(t("Discard changes"))
                             .icon(IconName::Delete)
+                            .disabled(old)
                             .on_click(window.listener_for(&entity, move |this, _, _w, cx| {
+                                if !this.changes_current() {
+                                    return;
+                                }
                                 this.request_confirm(
                                     t("Discard changes?"),
                                     tf(
@@ -32796,6 +32856,7 @@ impl MuxelApp {
                 menu.item(
                     PopupMenuItem::new(t("Open file"))
                         .icon(IconName::File)
+                        .disabled(old)
                         .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                             if let Some((pid, full)) = this.changes_file(src, &open_p) {
                                 let origin = ResourceOrigin::Chrome {
@@ -32858,6 +32919,7 @@ impl MuxelApp {
         let count = changes.map(WorktreeChanges::file_count).unwrap_or(0);
         let hover_bg = cx.theme().sidebar_accent;
         let branches = self.shown_git_diff_branches().to_vec();
+        let old = !self.changes_current();
         let chevron = if expanded {
             IconName::ChevronDown
         } else {
@@ -32865,7 +32927,7 @@ impl MuxelApp {
         };
 
         let header = div()
-            .id(SharedString::from(format!("wt-row-{}", wid.simple())))
+            .id(SharedString::from(format!("wt-row-{}-{old}", wid.simple())))
             .flex()
             .items_center()
             .gap_2()
@@ -32911,7 +32973,7 @@ impl MuxelApp {
                     move |mut sm, window, _c| {
                         for b in &bs {
                             let bn = b.clone();
-                            sm = sm.item(PopupMenuItem::new(b.clone()).on_click(
+                            sm = sm.item(PopupMenuItem::new(b.clone()).disabled(old).on_click(
                                 window.listener_for(&entity_sub, move |this, _, window, cx| {
                                     this.worktree_merge_into(wid, bn.clone(), window, cx)
                                 }),
@@ -32922,12 +32984,15 @@ impl MuxelApp {
                 );
                 let mut delete_item =
                     PopupMenuItem::new(t("Delete worktree")).icon(IconName::Delete);
-                if loaded {
+                if loaded || old {
                     delete_item = delete_item.disabled(true);
                 }
                 menu.separator().item(delete_item.on_click(window.listener_for(
                     &entity_del,
                     move |this, _, _w, cx| {
+                        if !this.changes_current() {
+                            return;
+                        }
                         this.request_confirm(
                             tf("Delete {name}?", &[("name", &nm)]),
                             t("This removes the worktree and its branch. No instance is loaded in it."),
@@ -38811,7 +38876,8 @@ impl Render for MuxelApp {
         // Native browser webviews draw above all gpui content in their bounds —
         // keep them shown/hidden in lockstep with what this frame displays.
         self.sync_browser_visibility(cx);
-        // A diff pane coming into view refreshes at once (hidden ones run no git).
+        // A diff pane coming into view refreshes at once (hidden ones run no git),
+        // and so does the Changes panel.
         self.sync_diff_visibility(cx);
         // Cache the settings pane width so deep helpers can size wrapping labels
         // absolutely (their multi-line height is otherwise mis-measured).
@@ -39175,9 +39241,8 @@ impl Render for MuxelApp {
         };
 
         // Optional right-side git-diff panel, wrapping everything to its left.
-        let show_tasks = self.show_tasks && self.tasks_available();
-        let outer: AnyElement = if (self.show_git_diff || show_tasks) && !full_view {
-            let tasks = show_tasks;
+        let tasks = self.show_tasks && self.tasks_available() && !full_view;
+        let outer: AnyElement = if tasks || self.changes_docked() {
             let gd_half = (f32::from(window.viewport_size().width) * 0.4).max(220.0);
             let gd_saved = if tasks {
                 self.workspace.tasks_panel_width.unwrap_or(320.0)

@@ -2227,6 +2227,11 @@ feature is added or changed, update the matching entry here in the same change**
     work is in that branch and it has no submodules set up), and **Delete** the
     worktree + its branch (enabled only when no instance is loaded in it).
   Works for local and remote (SSH) projects; panel width persists per workspace.
+  While the panel is on screen, docked or as the **Changes** view, its list
+  refreshes 1.5 s after the last read, and as soon as it can after a git action in
+  muxel or a project switch (for a workflow's commit, at the next one-second check).
+  Covered by another view it starts no git, and refreshes as soon as it's shown again.
+  Until that list is there, its rows are only to look at.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
   directory. From a pane's diff button it opens as a tab beside that pane; from
   the project menu or a worktree's **View changes** it joins the nearest diff

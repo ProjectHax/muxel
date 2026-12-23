@@ -3,8 +3,11 @@
 //! gpui-component `Root`, as muxel opens it, since an editor needs one to
 //! paint; on macOS that `Root` asks gpui's test window for an NSView it can't
 //! give, so these run on Windows and Linux.
+use super::hotbar::MainView;
+use super::workflows_host::WorkflowResult;
 use super::{
-    GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow,
+    ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin,
+    SecondaryWindow, WorkspaceWindow,
 };
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
@@ -12,6 +15,7 @@ use crate::file_watch::test_backend::TestBackend;
 use crate::integrations::git_launches;
 use crate::test_support::TestRepo;
 use crate::theme;
+use crate::workflow_engine::{Delivery, Ticket};
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext, Window,
     WindowHandle,
@@ -19,7 +23,7 @@ use gpui::{
 use gpui_component::Root;
 use muxel_core::diff_schedule::{BACKSTOP, MIN_GAP, POLL};
 use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -771,6 +775,455 @@ fn switching_projects_stops_showing_the_last_ones_changes() {
         // Until B's own read lands, B has nothing to show.
         main.update(cx, |app, window, cx| app.select_project(b, window, cx));
         assert_eq!(changes_shown(cx, main), None, "B shows A's changes");
+    });
+}
+
+/// The Changes panel, docked beside the panes with its first list read.
+fn dock_changes(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
+    seconds_pass(cx, main, 1);
+    assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+}
+
+/// `seconds` go by with the app's one-second status refresh, whose timer
+/// `with_app` stops.
+fn seconds_pass(cx: &mut TestAppContext, main: &Main, seconds: usize) {
+    for _ in 0..seconds {
+        wait(cx, Duration::from_millis(500));
+        wait(cx, Duration::from_millis(500));
+        main.update(cx, |app, _, cx| app.refresh_status(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_covered_changes_panel_runs_no_git_and_refreshes_once_shown() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        let covers: [fn(&mut MuxelApp, bool); 2] = [
+            |app, covered| {
+                app.main_view = if covered {
+                    MainView::Dashboard
+                } else {
+                    MainView::Panes
+                }
+            },
+            |app, covered| app.show_workspace_selector = covered,
+        ];
+        for (n, cover) in covers.into_iter().enumerate() {
+            let set = |cx: &mut TestAppContext, covered: bool| {
+                main.update(cx, |app, _, cx| {
+                    cover(app, covered);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            set(cx, true);
+            let file = format!("new-{n}.txt");
+            std::fs::write(fx.a.path().join(&file), "new\n").unwrap();
+            let launches = launches_while(|| seconds_pass(cx, main, 6));
+            assert_eq!(launches, 0, "git ran behind cover {n}");
+            // Frames only: no time passes.
+            set(cx, false);
+            let listed = changes_shown(cx, main).unwrap();
+            assert!(listed.contains(&file), "cover {n}: {listed:?}");
+        }
+    });
+}
+
+/// Docked or as the full view, the list on screen is read every 1.5 s, by two git
+/// runs. A list that comes back the same draws nothing.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_changes_panel_on_screen_polls_and_redraws_only_for_news() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        for view in [MainView::Panes, MainView::Changes] {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+            cx.run_until_parked();
+            let launches = launches_while(|| seconds_pass(cx, main, 6));
+            assert_eq!(launches, 8, "{view:?}: a read every 1.5 s");
+        }
+        let main_renders = || super::MAIN_TEST_RENDERS.with(|count| count.get());
+        let before = main_renders();
+        assert_eq!(launches_while(|| tick(cx)), 2);
+        assert_eq!(main_renders(), before, "the same list drew a frame");
+        add_line(&fx.a);
+        tick(cx);
+        assert_eq!(changes_shown(cx, main), Some(vec!["notes.txt".to_string()]));
+        assert!(main_renders() > before, "the new list wasn't drawn");
+    });
+}
+
+/// No time passes here: what muxel did itself shows without waiting for the
+/// next poll.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_changes_panel_refreshes_after_muxels_own_git_and_a_project_switch() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        add_line(&fx.a);
+        seconds_pass(cx, main, 2);
+        let status = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list");
+                files.iter().map(|f| f.status.clone()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(status(cx), [" M"]);
+        main.update(cx, |app, window, cx| {
+            app.run_git_source(
+                GitSource::Project(fx.pid),
+                "Staged".into(),
+                "Stage failed".into(),
+                |loc| crate::integrations::git_stage_path(loc, "notes.txt"),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(status(cx), ["M "], "the list from before staging");
+
+        let b = project_on_b(cx, main, fx);
+        main.update(cx, |app, window, cx| app.select_project(b, window, cx));
+        cx.run_until_parked();
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()), "B's own list");
+    });
+}
+
+/// The Worktrees tab keeps to the same rules as the Files tab.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_covered_worktrees_tab_isnt_read_until_its_shown() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let uncommitted = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                app.git_diff_worktree_files[&wt.wid].uncommitted.len()
+            })
+        };
+        let show = |cx: &mut TestAppContext, view: MainView| {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+            cx.run_until_parked();
+        };
+        let edit = || std::fs::write(wt.path.join("notes.txt"), "third\n").unwrap();
+        show(cx, MainView::Dashboard);
+        edit();
+        // The status refresh counts a worktree's changes itself, so the list
+        // tells whether the tab ran git, not the number of launches.
+        seconds_pass(cx, main, 4);
+        assert_eq!(uncommitted(cx), 0, "the covered tab was read");
+        show(cx, MainView::Panes);
+        assert_eq!(uncommitted(cx), 1, "the list from before it was covered");
+        // Discarding a worktree's work runs outside the shared git task.
+        main.update(cx, |app, _, cx| app.discard_worktree_changes(wt.wid, cx));
+        cx.run_until_parked();
+        assert_eq!(uncommitted(cx), 0, "the list from before the discard");
+        edit();
+        seconds_pass(cx, main, 2);
+        assert_eq!(uncommitted(cx), 1, "no poll on screen");
+    });
+}
+
+/// Commit all takes in every changed file, so it waits for a list that began to
+/// be read after the panel was shown. Frames are drawn between the steps, and git
+/// runs only when a step lets it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_waits_for_a_list_read_since_the_panel_was_shown() {
+    with_app(|cx, main, fx| {
+        let show = |cx: &mut TestAppContext, view: MainView| {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+        };
+        let commit = |cx: &mut TestAppContext, message: &str| {
+            main.update(cx, |app, window, cx| {
+                app.git_diff_commit_input.update(cx, |input, cx| {
+                    input.set_value(message.to_string(), window, cx)
+                });
+                app.git_diff_panel_commit_all(window, cx);
+            });
+        };
+        let last_commit = || fx.a.git(&["log", "-1", "--format=%s"]).trim().to_string();
+        dock_changes(cx, main);
+        show(cx, MainView::Dashboard);
+        cx.run_until_parked();
+        std::fs::write(fx.a.path().join("unseen.txt"), "new\n").unwrap();
+        show(cx, MainView::Panes);
+        commit(cx, "too early");
+
+        // Covered and shown again before that read ran: it began too soon to
+        // count, so its landing lets nothing through.
+        show(cx, MainView::Dashboard);
+        show(cx, MainView::Panes);
+        let launches = git_launches();
+        while git_launches() < launches + 4 {
+            commit(cx, "too early");
+            assert!(cx.executor().tick(), "the second read never ran");
+        }
+        cx.run_until_parked();
+        assert_eq!(last_commit(), "seed", "it committed a file nobody had seen");
+        assert_eq!(
+            changes_shown(cx, main),
+            Some(vec!["unseen.txt".to_string()])
+        );
+        commit(cx, "seen");
+        cx.run_until_parked();
+        assert_eq!(last_commit(), "seen");
+    });
+}
+
+/// Git that muxel runs outside its shared git task ends with a refresh too, also
+/// when it stopped halfway. No time passes.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn git_from_the_file_browser_and_a_workflow_refreshes_the_changes_panel() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        let status = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list");
+                files.iter().map(|f| f.status.clone()).collect::<Vec<_>>()
+            })
+        };
+        let added = fx.a.path().join("added.txt");
+        std::fs::write(&added, "new\n").unwrap();
+        main.update(cx, |app, _, cx| app.load_file_browser(fx.pid, cx));
+        seconds_pass(cx, main, 2);
+        assert_eq!(status(cx), ["??"]);
+        main.update(cx, |app, _, cx| app.git_add_from_browser(added, cx));
+        cx.run_until_parked();
+        assert_eq!(status(cx), ["A "], "the list from before Add to git");
+
+        // A workflow staged everything, and a hook refused its commit.
+        add_line(&fx.a);
+        fx.a.git(&["add", "-A"]);
+        main.update(cx, |app, window, cx| {
+            let ticket = Ticket {
+                workflow: Uuid::new_v4(),
+                run: Uuid::new_v4(),
+            };
+            let delivery = Delivery::Published(Err("a hook refused".into()));
+            app.workflow_inbox
+                .push(WorkflowResult::Delivery { ticket, delivery });
+            app.observe_workflows(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            status(cx),
+            ["A ", "M "],
+            "the list from before the workflow"
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn merge_and_close_refreshes_the_worktrees_tab() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        fx.a.commit(&[("notes.txt", "first\nother\n")], "in its way");
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let merge_and_close = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, cx| {
+                app.review_worktree(wt.wid, cx);
+                let question = app.pending_worktree_dispose.pop_front().unwrap();
+                let merge = super::WorktreeDisposeAction::Merge("saved".into());
+                app.execute_worktree_dispose(question, merge, cx);
+            });
+            cx.run_until_parked();
+        };
+        let uncommitted = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let changes = app.git_diff_worktree_files.get(&wt.wid)?;
+                Some(
+                    changes
+                        .uncommitted
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        assert_eq!(uncommitted(cx), Some(vec!["draft.txt".to_string()]));
+        // It commits the draft, and the merge then conflicts.
+        merge_and_close(cx);
+        assert!(wt.path.exists(), "a worktree that didn't merge stays");
+        assert_eq!(uncommitted(cx), Some(Vec::new()), "the list from before");
+
+        let branches = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| app.shown_git_diff_branches().to_vec())
+        };
+        assert!(branches(cx).contains(&"muxel/wt".to_string()));
+        fx.a.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        merge_and_close(cx);
+        assert!(!wt.path.exists(), "the worktree is merged and gone");
+        assert!(!branches(cx).contains(&"muxel/wt".to_string()));
+    });
+}
+
+/// Delete removes a worktree by force, and Discard takes what is at its row's path
+/// by then. On a list from before the panel was shown, neither does anything.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn delete_and_discard_wait_for_a_list_read_since_the_panel_was_shown() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let choose = |cx: &mut TestAppContext, action: &ConfirmAction| {
+            main.update(cx, |app, window, cx| {
+                app.request_confirm("", "", "", action.clone(), cx);
+                app.run_confirm(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let tab = |cx: &mut TestAppContext, tab: GitDiffTab| {
+            main.update(cx, |app, _, cx| app.set_git_diff_tab(tab, cx));
+            cx.run_until_parked();
+        };
+        // Written while the panel is covered. It's drawn again, and git hasn't run.
+        let unseen = |cx: &mut TestAppContext, file: &Path| {
+            main.update(cx, |app, window, cx| {
+                app.set_main_view(MainView::Dashboard, window, cx)
+            });
+            cx.run_until_parked();
+            std::fs::write(file, "unseen\n").unwrap();
+            main.update(cx, |app, window, cx| {
+                app.set_main_view(MainView::Panes, window, cx)
+            });
+        };
+        let discard = ConfirmAction::DiscardFilePath {
+            src: GitSource::Project(fx.pid),
+            path: "notes.txt".into(),
+        };
+        let delete = ConfirmAction::DeleteWorktreeFromPanel { wid: wt.wid };
+        let (notes, draft) = (fx.a.path().join("notes.txt"), wt.path.join("draft.txt"));
+        let edited = || std::fs::read_to_string(&notes).unwrap() == "unseen\n";
+
+        dock_changes(cx, main);
+        unseen(cx, &notes);
+        choose(cx, &discard);
+        let kept = edited();
+        tab(cx, GitDiffTab::Worktrees);
+        unseen(cx, &draft);
+        choose(cx, &delete);
+        assert_eq!(
+            [kept, draft.exists()],
+            [true; 2],
+            "it took work nobody had seen"
+        );
+
+        // By now the new lists are there.
+        choose(cx, &delete);
+        assert!(!wt.path.exists());
+        tab(cx, GitDiffTab::Files);
+        choose(cx, &discard);
+        assert!(!edited());
+    });
+}
+
+/// Point the folder link `at` at `to`: a junction on Windows, which needs no
+/// rights a symlink does.
+fn link_folder(at: &Path, to: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(at);
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(at);
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+}
+
+/// The project's folder is a link, switched from one checkout to another that has
+/// the same files while the panel is covered. Open file must not open, and later
+/// save, the first one's.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn open_file_follows_a_folder_link_to_another_checkout() {
+    with_app(|cx, main, fx| {
+        for repo in [&fx.a, &fx.b] {
+            repo.commit(
+                &[("README.md", "one\n"), ("src/main.rs", "one\n")],
+                "layout",
+            );
+            std::fs::write(repo.path().join("README.md"), "two\n").unwrap();
+        }
+        let show = |cx: &mut TestAppContext, view: MainView| {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+        };
+        let readme = |cx: &mut TestAppContext| {
+            let file = main.update(cx, |app, _, _| {
+                app.changes_file(GitSource::Project(fx.pid), "README.md")
+            });
+            file.map(|(_, path)| std::fs::canonicalize(path).unwrap())
+        };
+        let link = crate::test_support::short_temp_path();
+        link_folder(&link, &fx.a.path().join("src"));
+        main.update(cx, |app, _, cx| {
+            app.workspace.project_mut(fx.pid).unwrap().root_path = link.clone();
+            app.toggle_git_diff(cx);
+        });
+        cx.run_until_parked();
+        let in_a = readme(cx);
+        show(cx, MainView::Dashboard);
+        cx.run_until_parked();
+        link_folder(&link, &fx.b.path().join("src"));
+        show(cx, MainView::Panes);
+        let early = readme(cx);
+        cx.run_until_parked();
+        let in_b = readme(cx);
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        let of = |repo: &TestRepo| std::fs::canonicalize(repo.path().join("README.md")).ok();
+        assert_eq!(in_a, of(&fx.a));
+        assert_eq!(early, None, "the list is from before the panel was shown");
+        assert_eq!(in_b, of(&fx.b), "the other checkout's file");
     });
 }
 

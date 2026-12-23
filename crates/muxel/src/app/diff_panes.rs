@@ -12,13 +12,16 @@
 //!
 //! A pane over a muxel worktree diffs against the branch the worktree came
 //! from ([`MuxelApp::diff_base`]), and its watch follows that branch too.
+//!
+//! The Changes panel's two lists run on the same schedule. Nothing watches for
+//! them, so the one on screen refreshes every 1.5 s.
 
-use super::MuxelApp;
 use super::watching::WatchTarget;
+use super::{GitDiffTab, MuxelApp};
 use crate::file_watch::diff_sources;
 use crate::integrations::{self, DiffPlan, PlanInputs};
 use crate::ui_profile;
-use gpui::{Context, Task, WeakEntity};
+use gpui::{App, Context, Task, WeakEntity};
 use muxel_core::diff_schedule::DiffSchedule;
 use muxel_core::file_watch::{TrackedFiles, WatchFilter, WatchId, WatchSpec};
 use std::collections::{HashMap, HashSet};
@@ -27,7 +30,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Refresh state for every open diff pane.
+/// The Changes panel's lists, in the schedule beside the diff panes.
+pub(super) const CHANGES_FILES: Uuid = Uuid::from_u128(1);
+pub(super) const CHANGES_WORKTREES: Uuid = Uuid::from_u128(2);
+
+/// Refresh state for every open diff pane, and for the Changes panel.
 #[derive(Default)]
 pub(super) struct DiffPanes {
     pub(super) schedule: DiffSchedule,
@@ -35,6 +42,13 @@ pub(super) struct DiffPanes {
     /// The diff panes open, and those on screen, at the last frame.
     open: HashSet<Uuid>,
     visible: HashSet<Uuid>,
+    /// The Changes list on screen at the last frame, with the project and
+    /// folder it lists.
+    changes: Option<(Uuid, (Uuid, PathBuf))>,
+    /// Counts the changes of `changes`, so a refresh knows the one it began in.
+    pub(super) showing: u64,
+    /// No refresh begun since `changes` last changed has landed.
+    pub(super) unread: bool,
     /// When the timer below wakes; `None` while nothing is due without news.
     armed: Option<Instant>,
     timer: Option<Task<()>>,
@@ -165,9 +179,20 @@ impl MuxelApp {
         })
     }
 
-    /// Run each frame: tell the schedule which diff panes are open and on
-    /// screen, docked in a shown tab or popped out.
+    /// Run each frame, in any window: tell the schedule which diff panes and which
+    /// Changes list are on screen, then refresh what came into view. Both come
+    /// first, so the frame that covers them starts no refresh.
     pub(super) fn sync_diff_visibility(&mut self, cx: &mut Context<Self>) {
+        let panes = self.sync_shown_diffs(cx);
+        let changes = self.sync_shown_changes();
+        if panes || changes {
+            self.pump_diffs(cx);
+        }
+    }
+
+    /// Tell the schedule which diff panes are open and on screen, docked in a
+    /// shown tab or popped out, and whether that changed.
+    fn sync_shown_diffs(&mut self, cx: &App) -> bool {
         let diffs: Vec<_> = self
             .editor_views()
             .filter_map(|(iid, editor)| {
@@ -180,7 +205,7 @@ impl MuxelApp {
             .collect();
         // Walk the layout only when there's a diff pane to place.
         if diffs.is_empty() && self.diff_panes.open.is_empty() {
-            return;
+            return false;
         }
         let open: HashSet<Uuid> = diffs.iter().map(|(iid, _)| *iid).collect();
         let shown: HashSet<Uuid> = self.shown_layout_tabs().into_iter().collect();
@@ -190,7 +215,7 @@ impl MuxelApp {
             .copied()
             .collect();
         if open == self.diff_panes.open && visible == self.diff_panes.visible {
-            return;
+            return false;
         }
         for (iid, dir) in diffs {
             self.diff_panes
@@ -226,6 +251,58 @@ impl MuxelApp {
         }
         self.diff_panes.open = open;
         self.diff_panes.visible = visible;
+        true
+    }
+
+    /// Tell the schedule which of the Changes panel's lists is on screen, and
+    /// whether that changed. One coming into view refreshes at once, and so does
+    /// one that lists another project.
+    fn sync_shown_changes(&mut self) -> bool {
+        let list = match self.git_diff_tab {
+            GitDiffTab::Files => CHANGES_FILES,
+            GitDiffTab::Worktrees => CHANGES_WORKTREES,
+        };
+        let shown = self
+            .changes_drawn()
+            .then(|| self.changes_source())
+            .flatten()
+            .map(|source| (list, source));
+        if shown == self.diff_panes.changes {
+            return false;
+        }
+        for id in [CHANGES_FILES, CHANGES_WORKTREES] {
+            let visible = shown.as_ref().is_some_and(|(list, _)| *list == id);
+            self.diff_panes.schedule.set_visible(id, visible);
+            if visible {
+                self.diff_panes.schedule.request(id);
+            }
+        }
+        self.diff_panes.changes = shown;
+        self.diff_panes.showing += 1;
+        self.diff_panes.unread = true;
+        true
+    }
+
+    /// Refresh the Changes panel at the first chance: its refresh button, or
+    /// after muxel ran git itself, whether or not that went well. Off screen it
+    /// runs nothing, and refreshes when it's shown.
+    pub(super) fn request_changes(&mut self, cx: &mut Context<Self>) {
+        let Some((list, _)) = self.diff_panes.changes else {
+            return;
+        };
+        self.diff_panes.schedule.request(list);
+        // Not before the caller is done: it may remove another worktree next,
+        // and on Windows a folder git is reading in can't go.
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| app.pump_diffs(cx));
+        });
+    }
+
+    /// A Changes list's refresh has ended, whether or not git ran.
+    pub(super) fn changes_landed(&mut self, list: Uuid, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.diff_panes.schedule.landed(list, now);
         self.pump_diffs(cx);
     }
 
@@ -239,7 +316,15 @@ impl MuxelApp {
     /// Start every refresh that's due, and wake again when the next one is.
     pub(super) fn pump_diffs(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        let due = self.diff_panes.schedule.take_due(now);
+        let mut due = self.diff_panes.schedule.take_due(now);
+        due.retain(|id| {
+            match *id {
+                CHANGES_FILES => self.refresh_git_diff_panel(cx),
+                CHANGES_WORKTREES => self.refresh_git_diff_worktrees(cx),
+                _ => return true,
+            }
+            false
+        });
         if !due.is_empty() {
             self.refresh_diffs(due, cx);
         }
