@@ -170,10 +170,12 @@ final class ProtocolPortTests: XCTestCase {
         let program = "\"${SHELL:-/bin/sh}\" -ilc 'exec claude'"
         XCTAssertEqual(
             TmuxCommands.remoteExec(program),
-            "if command -v systemd-run >/dev/null 2>&1 && "
-                + "systemd-run --user --scope --quiet --collect -p OOMPolicy=continue true </dev/null >/dev/null 2>&1; "
-                + "then exec systemd-run --user --scope --quiet --collect -p OOMPolicy=continue "
-                + "'--description=muxel pane' -- \(program); fi; exec \(program)")
+            "if command -v systemd-run >/dev/null 2>&1; then "
+                + "set -- systemd-run --user --scope --quiet --collect -p OOMPolicy=continue "
+                + "$(systemd-run --expand-environment=no --version >/dev/null 2>&1 "
+                + "&& echo --expand-environment=no); "
+                + "\"$@\" -- test '$-' </dev/null >/dev/null 2>&1 && "
+                + "exec \"$@\" '--description=muxel pane' -- \(program); fi; exec \(program)")
         let cmd = TmuxCommands.launchAgent(session: "s", cwd: "/w", program: "claude", args: [])
         XCTAssertTrue(cmd.contains("OOMPolicy=continue"))
     }
