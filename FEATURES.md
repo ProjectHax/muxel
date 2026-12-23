@@ -2059,7 +2059,13 @@ feature is added or changed, update the matching entry here in the same change**
 
 ## Editor & tools
 
-- **Code editor pane** — open and edit files in a pane (save / save-as).
+- **Code editor pane** — open and edit files in a pane. The pane's Save button or
+  `Ctrl+S` (rebindable; also `Cmd+S` on macOS) saves, docked or popped out, and
+  `Ctrl+Shift+S` saves as. What a file holds decides, not its name: UTF-8 text up to
+  8 MB can be edited. Anything else (a photo, a program, text in another encoding
+  such as Big5) is never saved over, and its pane says why it can't be edited. A
+  file over 8 MB also says so in a dialog when it's opened or saved. A save that
+  fails is reported in the notifications feed and leaves the pane unsaved.
 - **File browser** — a second, toggleable sidebar (the project row's **files**
   button) showing the project's files as an expandable, gitignore-aware folder
   tree with a search box; click a file to open it in an editor. Resizable; width
@@ -2074,7 +2080,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Markdown & image rendering** — `.md`/`.markdown` files render as formatted
   markdown and image files (`png`, `jpg`, `gif`, `webp`, `bmp`, `svg`, …) render as
   images, both by default, with a header **Raw / Rendered** toggle to view the
-  source (e.g. an SVG's XML or the markdown text). Paragraphs combining inline
+  source (e.g. an SVG's XML or the markdown text). A photo has no source text, so
+  it is view-only and has no toggle. Paragraphs combining inline
   images and line breaks render without crashing, including linked HTML images.
 - **PDF viewing** — opening a `.pdf` (from the file browser, Ctrl+P, a Changes row
   or a terminal link) shows it in the built-in browser, whose system webview renders
@@ -2111,7 +2118,8 @@ feature is added or changed, update the matching entry here in the same change**
   **Reload / Keep mine** instead of being overwritten. Explicit **Reload** discards
   local edits, including any active composition. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
-  with a warning. The same behavior works in
+  with a warning; saving over one that can no longer be read as text waits for its
+  **Keep open**. The same behavior works in
   main, secondary, and popped-out editor windows.
 - **Resources open beside their pane** — a file, diff or web page opened from a
   pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
@@ -2508,8 +2516,12 @@ feature is added or changed, update the matching entry here in the same change**
   bisect.
 - **Remote files** — the file browser lists a remote project's files over SSH
   (gitignore-aware via `git ls-files`, else `find`); opening a file reads it over
-  SSH into the editor and Ctrl+S writes it back. Open-in-terminal opens a remote
-  shell in that directory.
+  SSH into the editor (up to 8 MB, as for a local file) and Ctrl+S writes it back.
+  A save reads the file again first: if it changed on the host since it was opened,
+  nothing is written and the pane offers **Reload / Keep mine**. The host receives
+  the whole text before it touches the file, so a dropped connection never leaves
+  half of one, and what you type during an upload stays unsaved. Open-in-terminal
+  opens a remote shell in that directory.
 
 ## iOS companion
 

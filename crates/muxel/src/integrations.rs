@@ -1,6 +1,7 @@
 //! Side-effecting wrappers around the `git` and `tmux` CLIs — the I/O half of
 //! muxel-core's pure tmux/worktree helpers.
 
+use crate::editor::{ExternalChange, MAX_EDITOR_BYTES, Unreadable};
 use crate::i18n::{t, tf};
 #[cfg(test)]
 use crate::test_support::{GitStopReason, GitTimingReceipt, GitTimings};
@@ -10,6 +11,7 @@ use muxel_core::library::GitFailure;
 use muxel_core::library::resync::LocalChanges;
 use muxel_core::memory::{self, MemoryEntry};
 use muxel_core::reminders::{self, Reminder};
+use muxel_core::remote_ops::TextReply;
 use muxel_core::tmux::{ClaimWrite, ServerOrigin, SessionTarget, Socket};
 use muxel_core::{
     ACCOMPLISHMENTS_FILE, MEMORY_DIR, MEMORY_FILE, REMINDERS_FILE, RemoteHost, RemoteOs, SshAuth,
@@ -258,7 +260,8 @@ fn read_only_git(mut cmd: Command) -> Command {
     cmd
 }
 
-/// Cap on the size of a remote file muxel will read into the editor (2 MB).
+/// Cap on the size of a project file muxel reads for its own use, such as the
+/// synced layout or `MEMORY.md` (2 MB). The editor has its own: [`read_remote_text`].
 const MAX_REMOTE_BYTES: u64 = 2_000_000;
 
 /// List files under a remote project root: gitignore-aware via `git ls-files`
@@ -292,6 +295,40 @@ pub fn list_remote_files(loc: &RepoLoc) -> Vec<String> {
 pub fn read_remote_file(loc: &RepoLoc, abs_path: &str) -> Option<String> {
     read_remote_bytes(loc, abs_path, MAX_REMOTE_BYTES)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read a remote file of up to `max_bytes` for the editor. `Ok(None)`: there is
+/// no such file.
+pub(crate) fn read_remote_text(
+    loc: &RepoLoc,
+    abs_path: &str,
+    max_bytes: u64,
+) -> std::result::Result<Option<String>, Unreadable> {
+    let RepoLoc::Remote(c) = loc else {
+        return Err(Unreadable::Failed("not a remote file".into()));
+    };
+    let cmd = remote_ops::read_text(c.host.os, abs_path, max_bytes);
+    let out = remote_ssh_command(c, cmd)
+        .output()
+        .map_err(|e| Unreadable::Failed(format!("{:#}", ssh_spawn_error(c.host.auth, e))))?;
+    editor_text(out)
+}
+
+/// What [`remote_ops::read_text`] said of the file.
+fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>, Unreadable> {
+    if !out.status.success() {
+        return Err(Unreadable::Failed(ssh_error_message(&out)));
+    }
+    match remote_ops::parse_text_reply(out.stdout) {
+        Some(TextReply::Missing) => Ok(None),
+        Some(TextReply::TooLarge) => Err(Unreadable::TooLarge),
+        Some(TextReply::Bytes(bytes)) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Unreadable::NotText),
+        None => Err(Unreadable::Failed(
+            "unexpected reply from the remote host".into(),
+        )),
+    }
 }
 
 /// A remote file's bytes, exactly as on disk. `None` on failure or a local loc;
@@ -477,9 +514,45 @@ pub fn write_remote_file(loc: &RepoLoc, abs_path: &str, content: &str) -> Result
     let RepoLoc::Remote(c) = loc else {
         bail!("not a remote file");
     };
-    let cmd = remote_ops::write_file(c.host.os, abs_path);
+    let cmd = remote_ops::write_file(c.host.os, abs_path, content.len());
     pipe_to_remote(c, cmd, content.as_bytes(), "write failed")?;
     Ok(())
+}
+
+/// Save an editor's `text` to its remote file, unless the file isn't what the
+/// editor last read or wrote there (`known`): then nothing is written, and what
+/// changed is returned. The lock is held throughout, so saves from one editor run
+/// one at a time and none takes the one before it for someone else's change.
+pub(crate) fn save_remote_text(
+    loc: &RepoLoc,
+    abs_path: &str,
+    known: &Mutex<String>,
+    text: &str,
+) -> Result<Option<ExternalChange>> {
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    // An earlier save may have taken the file past what the editor opens.
+    let max_bytes = MAX_EDITOR_BYTES.max(known.len() as u64);
+    let change = change_since(read_remote_text(loc, abs_path, max_bytes), &known, text)?;
+    if change.is_none() {
+        write_remote_file(loc, abs_path, text)?;
+        *known = text.to_string();
+    }
+    Ok(change)
+}
+
+/// What happened to a file since it held `known`, which saving `text` would
+/// undo. A file that's gone has nothing to lose; `Err` when that can't be told.
+fn change_since(
+    now: std::result::Result<Option<String>, Unreadable>,
+    known: &str,
+    text: &str,
+) -> Result<Option<ExternalChange>> {
+    match now {
+        Ok(Some(now)) if now != known && now != text => Ok(Some(ExternalChange::Modified(now))),
+        Ok(_) => Ok(None),
+        Err(Unreadable::Failed(error)) => bail!(error),
+        Err(reason) => Ok(Some(ExternalChange::Unavailable(reason))),
+    }
 }
 
 /// Copy a pasted file to the host — see [`remote_ops::upload_paste`] — and return
@@ -6925,6 +6998,142 @@ mod tests {
              MUXEL_GIT_BASH names another)"
         );
         command(bash)
+    }
+
+    /// Run a Unix host's `script` here as ssh runs it there, with `input` for
+    /// its stdin and `tmp` for its temporary files.
+    fn run_on_host(script: &str, input: &[u8], tmp: &Path) -> std::process::Output {
+        use std::io::Write;
+        let mut child = host_sh()
+            .arg("-c")
+            .arg(script)
+            .env("TMPDIR", tmp.to_string_lossy().replace('\\', "/"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Dropped after the write: the host's stdin ends there.
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// A temporary folder with an empty `tmp` inside, and the path of `name` in
+    /// it as a Unix host would spell it.
+    fn host_folder(name: &str) -> (PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("muxel-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        let file = root.join(name);
+        let spelled = file.to_string_lossy().replace('\\', "/");
+        (root, file, spelled)
+    }
+
+    #[test]
+    fn a_remote_read_tells_text_from_what_a_save_would_wipe() {
+        let (root, file, spelled) = host_folder("it's a file.md");
+        let read = || {
+            let script = remote_ops::read_text(muxel_core::RemoteOs::Unix, &spelled, 10);
+            editor_text(run_on_host(&script, b"", &root.join("tmp")))
+        };
+        assert_eq!(read(), Ok(None), "no such file");
+        for text in ["", "一\r\n二", "10 bytes.\n"] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read(), Ok(Some(text.to_string())));
+        }
+        std::fs::write(&file, "11 bytes..\n").unwrap();
+        assert_eq!(read(), Err(Unreadable::TooLarge));
+        std::fs::write(&file, b"\xa4\xa4\xa4\xe5\n").unwrap();
+        assert_eq!(read(), Err(Unreadable::NotText));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(
+            read(),
+            Err(Unreadable::Failed("not a regular file".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_remote_write_cut_short_leaves_the_file_alone() {
+        let (root, file, spelled) = host_folder("it's a file.md");
+        std::fs::write(&file, "before\n").unwrap();
+        let text = "一 after\r\n".as_bytes();
+        let script = remote_ops::write_file(muxel_core::RemoteOs::Unix, &spelled, text.len());
+        let write = |input: &[u8]| {
+            let out = run_on_host(&script, input, &root.join("tmp"));
+            let left = std::fs::read_dir(root.join("tmp")).unwrap().count();
+            assert_eq!(left, 0, "left its temporary file behind");
+            out.status.success()
+        };
+        // A dropped connection ends the host's stdin like a finished upload.
+        for sent in [0, 1, text.len() - 1] {
+            assert!(!write(&text[..sent]), "{sent} bytes passed for all of them");
+            assert_eq!(std::fs::read(&file).unwrap(), b"before\n", "{sent} bytes");
+        }
+        assert!(write(text));
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+
+        // A new file is made; one in a folder that isn't there fails.
+        std::fs::remove_file(&file).unwrap();
+        assert!(write(text));
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        let lost = remote_ops::write_file(
+            muxel_core::RemoteOs::Unix,
+            &format!("{spelled}.d/a"),
+            text.len(),
+        );
+        let out = run_on_host(&lost, text, &root.join("tmp"));
+        assert!(!out.status.success() && !out.stderr.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_write_keeps_the_files_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, file, _) = host_folder("run.sh");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let script = remote_ops::write_file(
+            muxel_core::RemoteOs::Unix,
+            &link.to_string_lossy(),
+            "new\n".len(),
+        );
+        let out = run_on_host(&script, b"new\n", &root.join("tmp"));
+        assert!(out.status.success());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), b"new\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_save_goes_ahead_only_over_the_text_it_was_edited_from() {
+        let change = |now| change_since(now, "opened", "mine").map_err(|e| e.to_string());
+        let some = |text: &str| Ok(Some(text.to_string()));
+        // Untouched, already saved by a try that lost its answer, or deleted.
+        for now in [some("opened"), some("mine"), Ok(None)] {
+            assert!(matches!(change(now), Ok(None)));
+        }
+        for theirs in ["theirs", ""] {
+            assert!(matches!(
+                change(some(theirs)),
+                Ok(Some(ExternalChange::Modified(now))) if now == theirs
+            ));
+        }
+        for reason in [Unreadable::TooLarge, Unreadable::NotText] {
+            assert!(matches!(
+                change(Err(reason.clone())),
+                Ok(Some(ExternalChange::Unavailable(now))) if now == reason
+            ));
+        }
+        assert!(matches!(
+            change(Err(Unreadable::Failed("no connection".into()))),
+            Err(error) if error == "no connection"
+        ));
     }
 
     /// [`remote_ops::branches`]' Unix command, run here by a Unix shell as ssh

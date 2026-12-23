@@ -9,11 +9,48 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
 use gpui_component::text::markdown;
 use gpui_component::{ActiveTheme, Sizable};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// Don't try to open files larger than this (treated as non-text).
+/// Files larger than this, local or remote, aren't opened as text.
 pub const MAX_EDITOR_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Why a file can't be shown as text. Its pane says so in place of the text: an
+/// empty buffer there would look like an empty file, and saving would make it one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Unreadable {
+    /// Over [`MAX_EDITOR_BYTES`].
+    TooLarge,
+    /// Not UTF-8: a picture, a program, text in another encoding.
+    NotText,
+    /// Reading it failed, with this error.
+    Failed(String),
+}
+
+impl Unreadable {
+    /// The reason, said of the file called `name`.
+    fn message(&self, name: &str) -> String {
+        match self {
+            Self::TooLarge => tf(
+                "{name} is larger than {max} MB, so muxel can't edit or save it.",
+                &[
+                    ("name", name),
+                    ("max", &(MAX_EDITOR_BYTES / (1024 * 1024)).to_string()),
+                ],
+            ),
+            Self::NotText => tf(
+                "{name} isn't UTF-8 text, so muxel can't edit or save it.",
+                &[("name", name)],
+            ),
+            Self::Failed(error) => tf(
+                "{name} couldn't be read: {error}",
+                &[("name", name), ("error", error)],
+            ),
+        }
+    }
+}
 
 /// User-configurable editor appearance/behavior (from `Settings`).
 #[derive(Clone)]
@@ -74,6 +111,12 @@ pub struct EditorView {
     /// A remote file whose contents haven't arrived over SSH; saving would
     /// overwrite the file with this placeholder buffer.
     remote_pending: bool,
+    /// The file has no text to show, so the buffer isn't what it holds.
+    unreadable: Option<Unreadable>,
+    /// What the remote file held when this editor last read or wrote it. A save
+    /// holds the lock while it runs (see `integrations::save_remote_text`), so
+    /// the UI thread replaces this rather than locking it.
+    remote_text: Arc<Mutex<String>>,
     #[cfg(all(test, windows))]
     last_input_window: std::cell::Cell<Option<WindowId>>,
 }
@@ -82,7 +125,7 @@ pub struct EditorView {
 pub(crate) enum ExternalChange {
     Modified(String),
     Deleted,
-    Unavailable,
+    Unavailable(Unreadable),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,9 +135,15 @@ pub(crate) struct DiskStamp {
 }
 
 pub(crate) enum DiskChange {
-    Content { stamp: DiskStamp, content: String },
+    Content {
+        stamp: DiskStamp,
+        content: String,
+    },
     Deleted,
-    Unavailable { stamp: DiskStamp },
+    Unavailable {
+        stamp: DiskStamp,
+        reason: Unreadable,
+    },
 }
 
 pub(crate) fn disk_stamp(path: &Path) -> Option<DiskStamp> {
@@ -113,13 +162,11 @@ pub(crate) fn read_disk_change(path: &Path, known: Option<DiskStamp>) -> Option<
     if known == Some(stamp) {
         return None;
     }
-    if stamp.len > MAX_EDITOR_BYTES {
-        return Some(DiskChange::Unavailable { stamp });
-    }
-    match std::fs::read_to_string(path) {
-        Ok(content) => Some(DiskChange::Content { stamp, content }),
-        Err(_) => Some(DiskChange::Unavailable { stamp }),
-    }
+    Some(match read_text_file(path) {
+        Ok(Some(content)) => DiskChange::Content { stamp, content },
+        Ok(None) => DiskChange::Deleted,
+        Err(reason) => DiskChange::Unavailable { stamp, reason },
+    })
 }
 
 /// Whether `path` is a markdown file by extension.
@@ -158,13 +205,20 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let content = path.as_deref().and_then(read_text_file).unwrap_or_default();
+        // No file there yet is a new, empty one.
+        let (content, unreadable) = match path.as_deref().map(read_text_file) {
+            Some(Err(reason)) => (String::new(), Some(reason)),
+            Some(Ok(content)) => (content.unwrap_or_default(), None),
+            None => (String::new(), None),
+        };
         let language = path
             .as_deref()
             .map(language_for_path)
             .unwrap_or("text")
             .to_string();
-        Self::build(path, content, language, None, false, config, window, cx)
+        let mut editor = Self::build(path, content, language, None, false, config, window, cx);
+        editor.unreadable = unreadable;
+        editor
     }
 
     /// Open a remote `path` as an empty placeholder until SSH supplies its text
@@ -213,6 +267,8 @@ impl EditorView {
         disk_stamp: Option<DiskStamp>,
         show_rendered: bool,
         remote_pending: bool,
+        unreadable: Option<Unreadable>,
+        remote_text: Arc<Mutex<String>>,
         config: EditorConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -221,6 +277,8 @@ impl EditorView {
         editor.external_change = external_change;
         editor.disk_stamp = disk_stamp;
         editor.remote_pending = remote_pending;
+        editor.unreadable = unreadable;
+        editor.remote_text = remote_text;
         if editor.is_renderable() {
             editor.show_rendered = show_rendered;
         }
@@ -291,6 +349,8 @@ impl EditorView {
             external_change: None,
             disk_stamp: stamp,
             remote_pending: false,
+            unreadable: None,
+            remote_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -333,6 +393,8 @@ impl EditorView {
             external_change: None,
             disk_stamp: None,
             remote_pending: false,
+            unreadable: None,
+            remote_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
         }
@@ -343,9 +405,14 @@ impl EditorView {
         self.diff_dir.is_some()
     }
 
-    /// Whether this file has a rendered view (image or markdown).
+    /// Whether this file has a rendered view (image or markdown) and raw text to
+    /// switch to. A photo has only its picture.
     pub fn is_renderable(&self) -> bool {
-        self.is_markdown || self.is_image
+        (self.is_markdown || self.is_image) && self.unreadable.is_none()
+    }
+
+    pub(crate) fn is_image(&self) -> bool {
+        self.is_image
     }
 
     pub(crate) fn is_pollable_text(&self) -> bool {
@@ -379,7 +446,7 @@ impl EditorView {
 
     /// Whether "Copy as rich text" is offered: rendered Markdown only.
     pub fn can_copy_rich_text(&self) -> bool {
-        self.is_markdown && self.show_rendered
+        self.is_markdown && self.show_rendered && self.unreadable.is_none()
     }
 
     /// Whether a rich-text copy just succeeded (the header shows a check).
@@ -485,6 +552,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Moving the cursor focuses the input, which isn't drawn without text.
+        if self.unreadable.is_some() {
+            return;
+        }
         #[cfg(all(test, windows))]
         self.last_input_window
             .set(Some(window.window_handle().window_id()));
@@ -521,7 +592,7 @@ impl EditorView {
         if self.dirty {
             return;
         }
-        let Some(content) = read_text_file(&path) else {
+        let Ok(Some(content)) = read_text_file(&path) else {
             return;
         };
         #[cfg(all(test, windows))]
@@ -560,10 +631,43 @@ impl EditorView {
                 self.disk_stamp = None;
                 self.external_change = Some(ExternalChange::Deleted);
             }
-            DiskChange::Unavailable { stamp } => {
+            DiskChange::Unavailable { stamp, reason } => {
                 self.disk_stamp = Some(stamp);
-                self.external_change = Some(ExternalChange::Unavailable);
+                self.set_unreadable(reason, window, cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// The file can't be read as text. A pane without its text says why in the
+    /// text's place; one that has it keeps it, under a notice.
+    pub(crate) fn set_unreadable(
+        &mut self,
+        reason: Unreadable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lacks_text() {
+            self.remote_pending = false;
+            self.show_unreadable(Some(reason), window, cx);
+        } else {
+            self.external_change = Some(ExternalChange::Unavailable(reason));
+            cx.notify();
+        }
+    }
+
+    /// Show `unreadable` in place of the text, or the text again. Focus held in
+    /// the view going away moves to the one shown.
+    fn show_unreadable(
+        &mut self,
+        unreadable: Option<Unreadable>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.focus_handle(cx).contains_focused(window, cx);
+        self.unreadable = unreadable;
+        if focused {
+            window.focus(&self.focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -580,6 +684,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.unreadable.is_some() {
+            self.show_unreadable(None, window, cx);
+        }
         if &*self.input.read(cx).value() == content.as_str() {
             self.clean_text = self.input.read(cx).text().clone();
             return;
@@ -643,12 +750,7 @@ impl EditorView {
                 .unwrap_or_else(|| "diff".to_string());
             return tf("Diff · {name}", &[("name", &name)]);
         }
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| t("Untitled").to_string());
+        let name = self.file_name();
         if self.dirty {
             format!("● {name}")
         } else {
@@ -656,16 +758,23 @@ impl EditorView {
         }
     }
 
-    /// Mark the buffer as saved (clears the dirty flag).
-    pub fn mark_saved(&mut self, cx: &mut Context<Self>) {
+    fn file_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| t("Untitled").to_string())
+    }
+
+    /// The file now holds `saved`. What was typed since that text was taken,
+    /// while it uploaded say, stays unsaved.
+    pub fn mark_saved(&mut self, saved: &str, cx: &mut Context<Self>) {
         let was_dirty = self.dirty;
         let changed = self.external_change.take().is_some();
-        self.clean_text = self.input.read(cx).text().clone();
+        self.clean_text = Rope::from(saved);
         self.disk_stamp = self.path.as_deref().and_then(disk_stamp);
-        if self.dirty {
-            self.dirty = false;
-        }
-        if was_dirty || changed {
+        self.dirty = self.input.read(cx).text() != &self.clean_text;
+        if was_dirty != self.dirty || changed {
             cx.notify();
         }
     }
@@ -673,6 +782,10 @@ impl EditorView {
     /// Replace the buffer contents (used after an async remote read), keeping the
     /// path/language, and clear the dirty flag.
     pub fn set_content(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unreadable.is_some() {
+            self.show_unreadable(None, window, cx);
+        }
+        self.remote_text = Arc::new(Mutex::new(text.clone()));
         self.input.update(cx, |s, cx| s.set_value(text, window, cx));
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
@@ -684,6 +797,48 @@ impl EditorView {
 
     pub(crate) fn remote_pending(&self) -> bool {
         self.remote_pending
+    }
+
+    pub(crate) fn remote_text(&self) -> Arc<Mutex<String>> {
+        self.remote_text.clone()
+    }
+
+    pub(crate) fn unreadable(&self) -> Option<&Unreadable> {
+        self.unreadable.as_ref()
+    }
+
+    /// Whether the buffer isn't the file's text: that hasn't arrived, or can't
+    /// be read.
+    pub(crate) fn lacks_text(&self) -> bool {
+        self.remote_pending || self.unreadable.is_some()
+    }
+
+    /// Why saving would put something other than an edit of the file in its
+    /// place, if it would. Once the file on disk turns unreadable, that is until
+    /// the notice's **Keep open**.
+    pub(crate) fn save_block(&self) -> Option<&Unreadable> {
+        self.unreadable.as_ref().or(match &self.external_change {
+            Some(ExternalChange::Unavailable(reason)) => Some(reason),
+            _ => None,
+        })
+    }
+
+    /// Whether a save would do anything: a diff, or a file that can't be saved
+    /// over, has no Save button.
+    pub(crate) fn can_save(&self) -> bool {
+        !self.is_diff() && self.save_block().is_none()
+    }
+
+    /// `reason`, said of this editor's file.
+    pub(crate) fn unreadable_message(&self, reason: &Unreadable) -> String {
+        reason.message(&self.file_name())
+    }
+
+    /// A save wrote nothing because the remote file had changed: show that as
+    /// the poll does for a local file.
+    pub(crate) fn set_external_change(&mut self, change: ExternalChange, cx: &mut Context<Self>) {
+        self.external_change = Some(change);
+        cx.notify();
     }
 
     /// Point the editor at a new on-disk path (after Save As), re-detecting the
@@ -706,6 +861,7 @@ impl EditorView {
         let Some(ExternalChange::Modified(content)) = self.external_change.take() else {
             return;
         };
+        self.remote_text = Arc::new(Mutex::new(content.clone()));
         // End composition even if the chosen disk text already equals the input.
         self.input
             .update(cx, |input, cx| input.unmark_text(window, cx));
@@ -714,14 +870,24 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Dismiss the notice. The version it offered is then one this buffer may
+    /// replace, so the next save goes through.
+    pub(crate) fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(ExternalChange::Modified(content)) = self.external_change.take() {
+            self.remote_text = Arc::new(Mutex::new(content));
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
     fn render_external_change(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let no_disk_version = matches!(
             self.external_change,
-            Some(ExternalChange::Deleted | ExternalChange::Unavailable)
+            Some(ExternalChange::Deleted | ExternalChange::Unavailable(_))
         );
         let label = match self.external_change {
             Some(ExternalChange::Deleted) => t("Moved, deleted, or inaccessible on disk"),
-            Some(ExternalChange::Unavailable) => t("Couldn't read file from disk"),
+            Some(ExternalChange::Unavailable(_)) => t("Couldn't read file from disk"),
             _ => t("File changed on disk"),
         };
         let mut actions = div().flex().items_center().gap_1();
@@ -744,10 +910,7 @@ impl EditorView {
                 } else {
                     t("Keep mine")
                 })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.external_change = None;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _event, _window, cx| this.keep_mine(cx))),
         );
 
         Some(
@@ -770,10 +933,10 @@ impl EditorView {
 }
 
 impl Focusable for EditorView {
-    /// The handle of the view that's drawn: the rendered view's while it
-    /// shows, otherwise the text input's.
+    /// The handle of the view that's drawn: the rendered view's while it (or
+    /// why there's no text) shows, otherwise the text input's.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.show_rendered && self.is_renderable() {
+        if self.unreadable.is_some() || (self.show_rendered && self.is_renderable()) {
             self.view_focus.clone()
         } else {
             self.input.read(cx).focus_handle(cx)
@@ -811,7 +974,29 @@ impl Render for EditorView {
                 .justify_center()
                 .bg(cx.theme().background)
                 .p_4()
-                .child(img(path).max_w_full())
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                // A damaged picture, or a remote one: `img` loads from this machine.
+                .child(img(path).max_w_full().with_fallback(|| {
+                    div()
+                        .child(t("Couldn't show this image"))
+                        .into_any_element()
+                }))
+                .into_any_element()
+        } else if let Some(reason) = &self.unreadable {
+            div()
+                .id("unreadable-view")
+                .debug_selector(|| "unreadable-view".into())
+                .track_focus(&self.view_focus)
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(cx.theme().background)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.unreadable_message(reason))
                 .into_any_element()
         // Rendered markdown view: a fixed-size scrollable container holding the
         // formatted markdown (the InputState text stays the source of truth, so
@@ -850,13 +1035,17 @@ impl Render for EditorView {
     }
 }
 
-/// Read a file as UTF-8 text, skipping oversized/unreadable files.
-fn read_text_file(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_EDITOR_BYTES {
-        return None;
+/// Read a file as UTF-8 text. `Ok(None)`: there is no such file.
+fn read_text_file(path: &Path) -> Result<Option<String>, Unreadable> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_EDITOR_BYTES) {
+        return Err(Unreadable::TooLarge);
     }
-    std::fs::read_to_string(path).ok()
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::InvalidData => Err(Unreadable::NotText),
+        Err(e) => Err(Unreadable::Failed(e.to_string())),
+    }
 }
 
 /// Map a file's extension to a gpui-component highlighter language name.
@@ -908,12 +1097,12 @@ pub fn language_for_path(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiskChange, EditorConfig, EditorView, Position, disk_stamp, language_for_path,
-        read_disk_change,
+        DiskChange, EditorConfig, EditorView, MAX_EDITOR_BYTES, Position, Unreadable, disk_stamp,
+        language_for_path, read_disk_change,
     };
     use gpui::{
-        AppContext, Context, Entity, FocusHandle, IntoElement, Render, TestAppContext, Window,
-        WindowHandle,
+        AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Render, TestAppContext,
+        Window, WindowHandle,
     };
     use std::path::{Path, PathBuf};
 
@@ -1128,6 +1317,87 @@ mod tests {
             assert!(!e.is_dirty(cx));
             assert_eq!(e.text(cx), "remote\n");
         });
+    }
+
+    #[test]
+    fn a_file_that_isnt_text_says_so_until_it_is() {
+        let mut reload = Reload::new("unreadable");
+        let too_large = vec![b'a'; MAX_EDITOR_BYTES as usize + 1];
+        for (bytes, reason) in [
+            (&b"\x89PNG\r\n\x1a\n"[..], Unreadable::NotText),
+            // "Chinese" in Big5: text, but not in the encoding a save writes.
+            (&b"\xa4\xa4\xa4\xe5\n"[..], Unreadable::NotText),
+            (&too_large[..], Unreadable::TooLarge),
+        ] {
+            std::fs::write(&reload.path, bytes).unwrap();
+            let path = reload.path.clone();
+            let editor = reload
+                .window
+                .update(&mut reload.cx, |_, window, cx| {
+                    cx.new(|cx| EditorView::open(Some(path), EditorConfig::default(), window, cx))
+                })
+                .unwrap();
+            editor.read_with(&reload.cx, |e, cx| {
+                assert_eq!(e.unreadable(), Some(&reason));
+                assert_eq!(e.save_block(), Some(&reason), "saving would empty the file");
+                assert!(!e.is_dirty(cx));
+            });
+
+            // Once the poll finds text there, it shows, and takes the focus the
+            // message had.
+            let message = editor.read_with(&reload.cx, |e, cx| e.focus_handle(cx));
+            reload.focus(&message);
+            reload.editor = editor.clone();
+            reload.poll("text again\n");
+            let input = editor.read_with(&reload.cx, |e, cx| e.focus_handle(cx));
+            assert_ne!(message, input);
+            assert_eq!(reload.focused(), Some(input));
+            assert_eq!(
+                editor.read_with(&reload.cx, |e, _| e.save_block().cloned()),
+                None
+            );
+        }
+    }
+
+    /// Draws real frames. A pane without a text input needs no gpui-component
+    /// `Root`, which gpui's test window can't hold on macOS.
+    #[test]
+    fn a_pane_without_text_draws_the_reason_or_the_picture() {
+        for (name, says_why) in [("big5.md", true), ("shot.png", false)] {
+            let path = std::env::temp_dir().join(format!("muxel-{}-{name}", uuid::Uuid::new_v4()));
+            std::fs::write(&path, b"\xa4\xa4\xa4\xe5\n").unwrap();
+            let mut cx = TestAppContext::single();
+            cx.update(gpui_component::init);
+            let window = cx.add_window(|window, cx| {
+                EditorView::open(Some(path.clone()), EditorConfig::default(), window, cx)
+            });
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+            visual.run_until_parked();
+            let drawn = visual.debug_bounds("unreadable-view").is_some();
+            assert_eq!(drawn, says_why, "{name}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_file_turned_unreadable_under_its_text_blocks_saving_until_kept() {
+        let mut reload = Reload::new("turned-unreadable");
+        let editor = reload.editor.clone();
+        let stamp = editor.read_with(&reload.cx, |e, _| e.disk_stamp());
+        std::fs::write(&reload.path, b"\xff\xfe\xfd").unwrap();
+        let change = read_disk_change(&reload.path, stamp).unwrap();
+        reload
+            .window
+            .update(&mut reload.cx, |_, window, cx| {
+                editor.update(cx, |e, cx| {
+                    e.apply_disk_change(change, window, cx);
+                    assert_eq!(e.text(cx), "one\n", "the text it had is gone");
+                    assert_eq!(e.save_block(), Some(&Unreadable::NotText));
+                    e.keep_mine(cx);
+                    assert_eq!(e.save_block(), None);
+                })
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1378,12 +1648,36 @@ mod ime_tests {
 
             // Saving accepts the composed text as the new clean version.
             let saved_text = reload.text();
-            std::fs::write(&reload.path, saved_text).unwrap();
-            reload.update(|editor, _, cx| editor.mark_saved(cx));
+            std::fs::write(&reload.path, &saved_text).unwrap();
+            reload.update(|editor, _, cx| editor.mark_saved(&saved_text, cx));
             std::fs::write(&reload.path, "later disk version\n").unwrap();
             reload.poll();
             assert_eq!(reload.text(), "later disk version\n");
         }
+    }
+
+    #[test]
+    fn text_typed_while_a_save_uploads_stays_unsaved() {
+        let mut reload = ImeReload::new("typed-while-saving");
+        let kind = |reload: &mut ImeReload, text: &str| {
+            reload.update(|editor, window, cx| {
+                editor.input.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, text, window, cx)
+                })
+            });
+            reload.text()
+        };
+        let sent = kind(&mut reload, "sent ");
+        kind(&mut reload, "and more ");
+        assert!(reload.update(|editor, _, cx| {
+            editor.mark_saved(&sent, cx);
+            editor.is_dirty(cx)
+        }));
+        let sent = reload.text();
+        assert!(!reload.update(|editor, _, cx| {
+            editor.mark_saved(&sent, cx);
+            editor.is_dirty(cx)
+        }));
     }
 
     #[test]

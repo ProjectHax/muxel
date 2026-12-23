@@ -5,7 +5,7 @@
 
 use crate::accomplishments_view;
 use crate::editor::{
-    DiskChange, DiskStamp, EditorConfig, EditorView, ExternalChange, read_disk_change,
+    DiskChange, DiskStamp, EditorConfig, EditorView, ExternalChange, Unreadable, read_disk_change,
 };
 use crate::i18n::{t, tf, tn};
 use crate::integrations;
@@ -58,7 +58,7 @@ use muxel_terminal::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -83,6 +83,8 @@ mod default_preset_tests;
 mod diff_panes;
 #[cfg(test)]
 mod diff_refresh_tests;
+#[cfg(test)]
+mod editor_save_tests;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
@@ -4633,6 +4635,8 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         // The Mac's standard New Window chord, beside the rebindable one.
         bindings.push(KeyBinding::new("cmd-n", NewWindow, None));
         bindings.push(KeyBinding::new("alt-cmd-h", HideOtherApps, None));
+        // Its Save chord too. First, so a shortcut the user put on it wins.
+        bindings.insert(0, KeyBinding::new("cmd-s", SaveFile, Some("!Terminal")));
     }
     cx.bind_keys(bindings);
 }
@@ -7763,6 +7767,8 @@ struct EditorSnapshot {
     disk_stamp: Option<DiskStamp>,
     show_rendered: bool,
     remote_pending: bool,
+    unreadable: Option<Unreadable>,
+    remote_text: Arc<Mutex<String>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
     diff_dir: Option<PathBuf>,
 }
@@ -7780,6 +7786,8 @@ impl EditorSnapshot {
             disk_stamp: e.disk_stamp(),
             show_rendered: e.show_rendered(),
             remote_pending: e.remote_pending(),
+            unreadable: e.unreadable().cloned(),
+            remote_text: e.remote_text(),
             diff_dir: e.diff_dir().map(|p| p.to_path_buf()),
         }
     }
@@ -7799,6 +7807,8 @@ impl EditorSnapshot {
                 self.disk_stamp,
                 self.show_rendered,
                 self.remote_pending,
+                self.unreadable,
+                self.remote_text,
                 config,
                 window,
                 cx,
@@ -8076,6 +8086,15 @@ impl PopoutView {
         }
     }
 
+    fn save(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(app) = cx
+            .try_global::<MuxelHandle>()
+            .and_then(|handle| handle.0.upgrade())
+        {
+            app.update(cx, |app, cx| app.save_editor(self.iid, window, cx));
+        }
+    }
+
     fn content(&self, cx: &App) -> AnyElement {
         match &self.view {
             PaneView::Terminal(v) => terminal_pane_element(v, false, &self.shown, cx),
@@ -8241,6 +8260,8 @@ enum ConfirmAction {
         iid: Uuid,
         rest: Vec<Uuid>,
     },
+    /// Nothing to confirm: says that this pane's file is too large to edit.
+    FileTooLarge(Uuid),
     /// Switch the project's git branch (warned — it touches the working tree).
     SwitchBranch {
         pid: Uuid,
@@ -8297,8 +8318,14 @@ impl ConfirmAction {
         match self {
             Self::CloseBatch(ids) => ids.first().copied(),
             Self::SaveEditorBeforeClose { iid, .. } => Some(*iid),
+            Self::FileTooLarge(iid) => Some(*iid),
             _ => None,
         }
+    }
+
+    /// Whether this only tells the user something, with nothing to cancel.
+    fn is_notice(&self) -> bool {
+        matches!(self, Self::FileTooLarge(_))
     }
 }
 
@@ -8738,6 +8765,7 @@ impl Render for PopoutView {
         self.shown.advance();
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
+        let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -8771,6 +8799,7 @@ impl Render for PopoutView {
                     app.update(cx, |app, cx| app.undo_latest_close(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
                 if let PaneView::Terminal(v) = &this.view {
                     v.read(cx).session().write_user_input(b"\t");
@@ -8836,9 +8865,20 @@ impl Render for PopoutView {
                             )
                             .child(
                                 div()
+                                    .flex()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
+                                    .children(can_save.then(|| {
+                                        Button::new("save")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::empty().path("icons/save.svg"))
+                                            .tooltip(t("Save"))
+                                            .on_click(cx.listener(|this, _e, window, cx| {
+                                                this.save(window, cx)
+                                            }))
+                                    }))
                                     .child(
                                         Button::new("dock-back")
                                             .ghost()
@@ -14145,7 +14185,7 @@ impl MuxelApp {
                     });
                     self.editors.insert(iid, ed);
                     if is_remote {
-                        self.load_remote_editor(iid, pid, window, cx);
+                        self.load_remote_editor(iid, pid, false, window, cx);
                     }
                 }
             }
@@ -20003,7 +20043,7 @@ impl MuxelApp {
             if let Some(editor) = self.open_editor_view(iid) {
                 if self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
                     if !editor.read(cx).is_dirty(cx) {
-                        self.load_remote_editor(iid, pid, window, cx);
+                        self.load_remote_editor(iid, pid, true, window, cx);
                     }
                 } else {
                     let owner = self.editor_secondary_window(iid).or(self.main_window);
@@ -20013,6 +20053,10 @@ impl MuxelApp {
                 }
             }
             self.focus_resource(iid, focus, window, cx);
+            // A remote file is being read again, and says so once it has been.
+            if host.is_none() {
+                self.warn_if_too_large(iid, cx);
+            }
             return Some(iid);
         }
         let instance = Instance::editor(pid, path.clone());
@@ -20031,9 +20075,10 @@ impl MuxelApp {
         });
         self.editors.insert(iid, ed);
         if is_remote {
-            self.load_remote_editor(iid, pid, window, cx);
+            self.load_remote_editor(iid, pid, true, window, cx);
         }
         self.focus_resource(iid, focus, window, cx);
+        self.warn_if_too_large(iid, cx);
         self.persist();
         cx.notify();
         Some(iid)
@@ -20044,10 +20089,12 @@ impl MuxelApp {
     /// Does not re-arm `remote_pending`: initial creation/restore sets it via
     /// `EditorView::open_remote`, while refreshes of an already-loaded buffer
     /// remain saveable if the user starts typing or the refresh fails.
+    /// `opened`: the user opened the file, rather than muxel restoring its pane.
     fn load_remote_editor(
         &self,
         iid: Uuid,
         pid: Uuid,
+        opened: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -20067,10 +20114,15 @@ impl MuxelApp {
             let abs = path.clone();
             let content = cx
                 .background_executor()
-                .spawn(async move { integrations::read_remote_file(&loc, &abs) })
+                .spawn(async move {
+                    integrations::read_remote_text(&loc, &abs, crate::editor::MAX_EDITOR_BYTES)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.apply_remote_editor_content(iid, &path, content, window, cx);
+                if opened {
+                    this.warn_if_too_large(iid, cx);
+                }
             });
         })
         .detach();
@@ -20080,7 +20132,7 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         path: &str,
-        content: Option<String>,
+        content: Result<Option<String>, Unreadable>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -20094,26 +20146,80 @@ impl MuxelApp {
         {
             return;
         }
-        let Some(text) = content else {
-            self.add_event(
-                NotifKind::Error,
-                t("Couldn't open file"),
-                tf(
-                    "{path} couldn't be read from the remote host.",
-                    &[("path", path)],
-                ),
-            );
+        let typed = ed.read(cx).is_dirty(cx);
+        let failed = matches!(content, Err(Unreadable::Failed(_)));
+        if let Err(reason) = &content
+            && (failed || typed)
+        {
+            let message = ed.read(cx).unreadable_message(reason);
+            self.add_event(NotifKind::Error, t("Couldn't open file"), message);
             cx.notify();
-            return;
-        };
-        // Typing during the fetch wins over the fetched text.
-        if ed.read(cx).is_dirty(cx) {
+        }
+        // Typing during the fetch wins over the fetched text, and a refresh that
+        // fails leaves the text it was to replace.
+        if typed || (failed && !ed.read(cx).lacks_text()) {
             return;
         }
         let owner = self.editor_secondary_window(iid).or(self.main_window);
         in_window(owner, window, cx, |window, cx| {
-            ed.update(cx, |e, cx| e.set_content(text, window, cx));
+            ed.update(cx, |e, cx| match content {
+                // No file there yet is a new, empty one.
+                Ok(text) => e.set_content(text.unwrap_or_default(), window, cx),
+                Err(reason) => e.set_unreadable(reason, window, cx),
+            });
         });
+    }
+
+    /// Say so when the file just opened in pane `iid` is too large to edit. A
+    /// picture still shows, so opening one says nothing. The pane says it as
+    /// well, so a dialog that's asking something stays.
+    fn warn_if_too_large(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        let too_large = self.open_editor_view(iid).is_some_and(|editor| {
+            let editor = editor.read(cx);
+            editor.unreadable() == Some(&Unreadable::TooLarge) && !editor.is_image()
+        });
+        if too_large && self.confirm.is_none() {
+            self.refuse_save(iid, Unreadable::TooLarge, cx);
+        }
+    }
+
+    /// Tell the user why pane `iid`'s file can't be saved: in a dialog when it's
+    /// too large, otherwise in the feed.
+    fn refuse_save(&mut self, iid: Uuid, reason: Unreadable, cx: &mut Context<Self>) {
+        let Some(editor) = self.open_editor_view(iid) else {
+            return;
+        };
+        let message = editor.read(cx).unreadable_message(&reason);
+        if reason == Unreadable::TooLarge {
+            self.request_confirm(
+                t("File too large"),
+                message,
+                t("OK"),
+                ConfirmAction::FileTooLarge(iid),
+                cx,
+            );
+        } else {
+            self.add_event(NotifKind::Error, t("Save failed"), message);
+            cx.notify();
+        }
+    }
+
+    /// Pane `iid`'s remote file changed since its editor read it, so a save wrote
+    /// nothing: its pane now asks which version to keep.
+    fn refuse_stale_save(&mut self, iid: Uuid, change: ExternalChange, cx: &mut Context<Self>) {
+        let Some(editor) = self.open_editor_view(iid) else {
+            return;
+        };
+        editor.update(cx, |editor, cx| editor.set_external_change(change, cx));
+        if let Some(reason) = editor.read(cx).save_block().cloned() {
+            return self.refuse_save(iid, reason, cx);
+        }
+        self.add_event(
+            NotifKind::Error,
+            t("Save failed"),
+            t("The file changed on the remote host. Choose Reload or Keep mine in its pane."),
+        );
+        cx.notify();
     }
 
     /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's
@@ -21132,17 +21238,22 @@ impl MuxelApp {
 
     // ===== Editor save / save-as =====
 
-    fn active_editor(&self) -> Option<(Uuid, Entity<EditorView>)> {
-        let iid = self.active_instance?;
-        self.editors.get(&iid).map(|e| (iid, e.clone()))
+    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(iid) = self.active_instance {
+            self.save_editor(iid, window, cx);
+        }
     }
 
-    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((iid, ed)) = self.active_editor() else {
+    /// Save the file in editor pane `iid`, docked or popped out.
+    fn save_editor(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.open_editor_view(iid) else {
             return;
         };
         if ed.read(cx).is_diff() {
             return; // diff panes are read-only
+        }
+        if let Some(reason) = ed.read(cx).save_block().cloned() {
+            return self.refuse_save(iid, reason, cx);
         }
         let path = ed.read(cx).path().map(|p| p.to_path_buf());
         match path {
@@ -21180,18 +21291,21 @@ impl MuxelApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let known = ed.read(cx).remote_text();
+                    let saved = text.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
-                            .spawn(
-                                async move { integrations::write_remote_file(&loc, &abs, &text) },
-                            )
+                            .spawn(async move {
+                                integrations::save_remote_text(&loc, &abs, &known, &text)
+                            })
                             .await;
                         let _ = this.update(cx, |this, cx| {
                             match res {
-                                Ok(()) => {
-                                    if let Some(ed) = this.editors.get(&iid).cloned() {
-                                        ed.update(cx, |e, cx| e.mark_saved(cx));
+                                Ok(Some(change)) => this.refuse_stale_save(iid, change, cx),
+                                Ok(None) => {
+                                    if let Some(ed) = this.open_editor_view(iid) {
+                                        ed.update(cx, |e, cx| e.mark_saved(&saved, cx));
                                     }
                                     this.add_event(
                                         NotifKind::Success,
@@ -21212,27 +21326,36 @@ impl MuxelApp {
                     .detach();
                     return;
                 }
-                if let Err(e) = std::fs::write(&p, text) {
-                    log::warn!("save failed for {}: {e}", p.display());
-                    return;
+                match std::fs::write(&p, &text) {
+                    Ok(()) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                    Err(e) => self.add_event(NotifKind::Error, t("Save failed"), e.to_string()),
                 }
-                ed.update(cx, |e, cx| e.mark_saved(cx));
                 cx.notify();
             }
-            None => self.save_as_active_editor(window, cx),
+            None => self.save_editor_as(iid, cx),
         }
     }
 
     fn save_as_active_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((iid, ed)) = self.active_editor() else {
+        if let Some(iid) = self.active_instance {
+            self.save_editor_as(iid, cx);
+        }
+    }
+
+    fn save_editor_as(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        let Some(ed) = self.open_editor_view(iid) else {
             return;
         };
         if ed.read(cx).is_diff() {
             return; // diff panes are read-only
         }
+        if let Some(reason) = ed.read(cx).unreadable().cloned() {
+            return self.refuse_save(iid, reason, cx);
+        }
         let dir = self
             .workspace
-            .active()
+            .instance(iid)
+            .and_then(|i| self.workspace.project(i.project_id))
             .map(|p| p.root_path.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let suggested = ed
@@ -21249,11 +21372,13 @@ impl MuxelApp {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
-                let Some(ed) = this.editors.get(&iid).cloned() else {
+                let Some(ed) = this.open_editor_view(iid) else {
                     return;
                 };
                 let text = ed.read(cx).text(cx);
-                if std::fs::write(&path, text).is_err() {
+                if let Err(e) = std::fs::write(&path, text) {
+                    this.add_event(NotifKind::Error, t("Save failed"), e.to_string());
+                    cx.notify();
                     return;
                 }
                 ed.update(cx, |e, cx| e.set_path(path.clone(), cx));
@@ -26290,6 +26415,7 @@ impl MuxelApp {
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
                 self.save_editor_before_close(iid, rest, cx)
             }
+            ConfirmAction::FileTooLarge(_) => {}
             ConfirmAction::SwitchBranch { pid, branch } => {
                 self.do_switch_branch(pid, branch, window, cx)
             }
@@ -30051,6 +30177,21 @@ impl MuxelApp {
                                 this.request_diff(iid, cx)
                             }))
                     }))
+                    .children(
+                        self.editors
+                            .get(&iid)
+                            .filter(|e| e.read(cx).can_save())
+                            .map(|_| {
+                                StripIconButton::new(
+                                    SharedString::from(format!("save-{sid}")),
+                                    Icon::empty().path("icons/save.svg"),
+                                    t("Save"),
+                                )
+                                .on_click(cx.listener(move |this, _e, window, cx| {
+                                    this.save_editor(iid, window, cx)
+                                }))
+                            }),
+                    )
                     // Image/markdown editors get a rendered/raw toggle.
                     .children(
                         self.editors
@@ -36809,6 +36950,7 @@ impl MuxelApp {
         let message = pending.message.clone();
         let confirm_label = pending.confirm_label.clone();
         let alternative = recoverable_close_ui::close_alternative_label(&pending.action);
+        let notice = pending.action.is_notice();
         let details = pending.details.clone();
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
@@ -36863,14 +37005,14 @@ impl MuxelApp {
                             .justify_end()
                             .gap_2()
                             .pt_2()
-                            .child(
+                            .children((!notice).then(|| {
                                 Button::new("confirm-cancel")
                                     .ghost()
                                     .label(t("Cancel"))
                                     .on_click(
                                         cx.listener(|this, _e, _w, cx| this.cancel_confirm(cx)),
-                                    ),
-                            )
+                                    )
+                            }))
                             .children(alternative.map(|label| {
                                 Button::new("confirm-alternative")
                                     .ghost()
@@ -36883,7 +37025,7 @@ impl MuxelApp {
                             }))
                             .child(
                                 Button::new("confirm-ok")
-                                    .danger()
+                                    .map(|ok| if notice { ok.primary() } else { ok.danger() })
                                     .label(confirm_label)
                                     .on_click(cx.listener(|this, _e, window, cx| {
                                         this.run_confirm(window, cx)

@@ -1707,6 +1707,9 @@ impl MuxelApp {
                 .instance(iid)
                 .and_then(|inst| self.workspace.project(inst.project_id))
                 .is_some_and(|project| project.is_remote());
+        if let Some(reason) = editor.read(cx).save_block().cloned() {
+            return self.refuse_save(iid, reason, cx);
+        }
         if is_remote && editor.read(cx).remote_pending() {
             self.add_event(
                 NotifKind::Error,
@@ -1719,6 +1722,7 @@ impl MuxelApp {
         let text = editor.read(cx).text(cx);
         let was_untitled = editor.read(cx).path().is_none();
         let expected = text.clone();
+        let known = editor.read(cx).remote_text();
         let saved_path = path.clone();
         let loc = self
             .workspace
@@ -1740,9 +1744,12 @@ impl MuxelApp {
                 .spawn(async move {
                     match loc {
                         Some(loc @ integrations::RepoLoc::Remote(_)) => {
-                            integrations::write_remote_file(&loc, &path.to_string_lossy(), &text)
+                            let path = path.to_string_lossy();
+                            integrations::save_remote_text(&loc, &path, &known, &text)
                         }
-                        _ => std::fs::write(path, text).map_err(anyhow::Error::from),
+                        _ => std::fs::write(path, text)
+                            .map(|()| None)
+                            .map_err(anyhow::Error::from),
                     }
                 })
                 .await;
@@ -1754,12 +1761,13 @@ impl MuxelApp {
                     return;
                 }
                 match result {
-                    Ok(()) if editor.read(cx).text(cx) == expected => {
+                    Ok(Some(change)) => this.refuse_stale_save(iid, change, cx),
+                    Ok(None) if editor.read(cx).text(cx) == expected => {
                         editor.update(cx, |editor, cx| {
                             if was_untitled {
                                 editor.set_path(saved_path.clone(), cx);
                             } else {
-                                editor.mark_saved(cx);
+                                editor.mark_saved(&expected, cx);
                             }
                         });
                         if let Some(inst) = this.workspace.instance_mut(iid) {
@@ -1774,11 +1782,16 @@ impl MuxelApp {
                         this.persist();
                         this.continue_close_request(rest, cx);
                     }
-                    Ok(()) => this.add_event(
-                        NotifKind::Error,
-                        t("Editor changed while saving"),
-                        t("The pane stays open with your newer changes."),
-                    ),
+                    Ok(None) => {
+                        if !was_untitled {
+                            editor.update(cx, |editor, cx| editor.mark_saved(&expected, cx));
+                        }
+                        this.add_event(
+                            NotifKind::Error,
+                            t("Editor changed while saving"),
+                            t("The pane stays open with your newer changes."),
+                        )
+                    }
                     Err(error) => {
                         this.add_event(NotifKind::Error, t("Save failed"), error.to_string())
                     }

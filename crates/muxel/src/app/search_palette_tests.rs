@@ -93,7 +93,10 @@ fn enter_opens_the_match_chosen_in_find_in_project() {
         cx.update(|_, cx| {
             let app = app.read(cx);
             assert!(!app.show_find_panel);
-            let (_, editor) = app.active_editor().expect("Enter opens the file");
+            let editor = app
+                .active_instance
+                .and_then(|iid| app.open_editor_view(iid))
+                .expect("Enter opens the file");
             assert_eq!(editor.read(cx).cursor(cx).line, 1, "at the match");
         });
     });

@@ -1,9 +1,12 @@
 //! Remote editor loading and save-guard regressions: opening, restoring,
 //! reopening, pop-out snapshotting, and closing unloaded remote files.
 
-use super::{EditorSnapshot, Instance, MuxelApp, OpenFocus, PaneNode, Project, ResourceOrigin};
+use super::{
+    ConfirmAction, EditorSnapshot, ExternalChange, Instance, MuxelApp, OpenFocus, PaneNode,
+    Project, ResourceOrigin, Unreadable,
+};
 use crate::theme;
-use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
+use gpui::{App, Context, EntityInputHandler, TestAppContext, Window, WindowHandle};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -76,7 +79,7 @@ fn reopening_a_loaded_remote_editor_keeps_it_saveable_while_refreshing() {
                 app.apply_remote_editor_content(
                     iid,
                     "/remote-project/main.rs",
-                    Some("loaded\n".into()),
+                    Ok(Some("loaded\n".into())),
                     window,
                     cx,
                 );
@@ -102,7 +105,8 @@ fn reopening_a_loaded_remote_editor_keeps_it_saveable_while_refreshing() {
                     !editor.read(cx).remote_pending(),
                     "reopening a loaded remote editor re-armed remote_pending"
                 );
-                app.apply_remote_editor_content(iid, "/remote-project/main.rs", None, window, cx);
+                let failed = Err(Unreadable::Failed("no connection".into()));
+                app.apply_remote_editor_content(iid, "/remote-project/main.rs", failed, window, cx);
                 assert!(!editor.read(cx).remote_pending());
                 assert!(
                     app.notifications
@@ -124,7 +128,7 @@ fn reopening_a_loaded_remote_editor_keeps_it_saveable_while_refreshing() {
                 app.apply_remote_editor_content(
                     iid,
                     "/remote-project/main.rs",
-                    Some("remote v2\n".into()),
+                    Ok(Some("remote v2\n".into())),
                     window,
                     cx,
                 );
@@ -207,7 +211,7 @@ fn remote_editor_fetch_updates_a_rebuilt_view_and_ignores_a_closed_pane() {
                 app.apply_remote_editor_content(
                     iid,
                     "/remote-project/pop.rs",
-                    Some("from ssh\n".into()),
+                    Ok(Some("from ssh\n".into())),
                     window,
                     cx,
                 );
@@ -217,11 +221,114 @@ fn remote_editor_fetch_updates_a_rebuilt_view_and_ignores_a_closed_pane() {
                 // Closing the pane before a fetch finishes suppresses error toasts.
                 app.editors.remove(&iid);
                 app.notifications.clear();
-                app.apply_remote_editor_content(iid, "/remote-project/pop.rs", None, window, cx);
+                let failed = Err(Unreadable::Failed("no connection".into()));
+                app.apply_remote_editor_content(iid, "/remote-project/pop.rs", failed, window, cx);
                 assert!(
                     app.notifications.is_empty(),
                     "closed pane should not emit a remote read failure notification"
                 );
+            })
+            .unwrap();
+    });
+}
+
+/// Open `path` of the remote project `pid`, whose host never answers here.
+fn open_remote(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    path: &str,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> Uuid {
+    let origin = ResourceOrigin::Chrome { near: None };
+    let path = Some(PathBuf::from(path));
+    app.open_editor_at(pid, path, origin, OpenFocus::Focus, window, cx)
+        .unwrap()
+}
+
+#[test]
+fn a_remote_file_that_isnt_text_says_so_and_never_saves() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                for reason in [
+                    Unreadable::TooLarge,
+                    Unreadable::NotText,
+                    Unreadable::Failed("no connection".into()),
+                ] {
+                    let iid = open_remote(app, pid, "/remote-project/data", window, cx);
+                    let answer = Err(reason.clone());
+                    app.apply_remote_editor_content(
+                        iid,
+                        "/remote-project/data",
+                        answer,
+                        window,
+                        cx,
+                    );
+                    let editor = app.editors[&iid].clone();
+                    assert_eq!(editor.read(cx).unreadable(), Some(&reason));
+
+                    app.notifications.clear();
+                    app.save_active_editor(window, cx);
+                    let dialog = app.confirm.take().map(|pending| pending.action);
+                    if reason == Unreadable::TooLarge {
+                        assert!(
+                            matches!(dialog, Some(ConfirmAction::FileTooLarge(id)) if id == iid)
+                        );
+                    } else {
+                        assert!(dialog.is_none());
+                        assert_eq!(app.notifications[0].title, "Save failed");
+                    }
+
+                    // The pane loads as soon as the host has text for it.
+                    let text = Ok(Some("text\n".into()));
+                    app.apply_remote_editor_content(iid, "/remote-project/data", text, window, cx);
+                    assert_eq!(editor.read(cx).save_block(), None);
+                    assert_eq!(editor.read(cx).text(cx), "text\n");
+                    app.close_instance_inner(iid, "test", cx);
+                }
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_save_over_someone_elses_change_asks_which_version_to_keep() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let iid = open_remote(app, pid, "/remote-project/a.rs", window, cx);
+                let text = Ok(Some("opened\n".into()));
+                app.apply_remote_editor_content(iid, "/remote-project/a.rs", text, window, cx);
+                let editor = app.editors[&iid].clone();
+                editor.read(cx).input_for_test().update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "mine ", window, cx);
+                });
+                let known = |app: &MuxelApp, cx: &App| {
+                    let editor = app.editors[&iid].read(cx);
+                    editor.remote_text().lock().unwrap().clone()
+                };
+                assert_eq!(known(app, cx), "opened\n");
+
+                app.notifications.clear();
+                let theirs = ExternalChange::Modified("theirs\n".into());
+                app.refuse_stale_save(iid, theirs, cx);
+                assert_eq!(app.notifications[0].title, "Save failed");
+                assert!(editor.read(cx).is_dirty(cx));
+                assert_eq!(editor.read(cx).text(cx), "mine opened\n");
+                // Until the user answers, another save is refused the same way.
+                assert_eq!(known(app, cx), "opened\n");
+
+                // The question moves with the pane to another window.
+                let moved =
+                    EditorSnapshot::capture(&editor, cx).build(app.editor_config(), window, cx);
+                app.editors.insert(iid, moved.clone());
+                moved.update(cx, |editor, cx| editor.keep_mine(cx));
+                assert_eq!(known(app, cx), "theirs\n");
+                assert_eq!(moved.read(cx).text(cx), "mine opened\n");
+                assert!(moved.read(cx).is_dirty(cx));
             })
             .unwrap();
     });
