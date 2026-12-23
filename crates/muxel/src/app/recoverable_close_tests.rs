@@ -3561,11 +3561,9 @@ fn clean_worktree(
             instance.worktree_id = Some(wid);
             instance.worktree_path = Some(path.clone());
             instance.worktree_branch = Some("muxel/clean-close-fixture".into());
-            assert_eq!(super::integrations::worktree_change_count(&path), 0);
-            let base = super::integrations::repo_head(&root).expect("fixture base HEAD");
             assert_eq!(
-                super::integrations::worktree_unmerged_count(&path, &base),
-                0
+                super::integrations::unlanded_work(&root, &path, None).unwrap(),
+                (0, 0)
             );
             (wid, path)
         })

@@ -1727,22 +1727,29 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Count commits on the worktree's HEAD that are not reachable from `base` (the
-/// main repo's HEAD) — i.e. unmerged work. 0 if the path is gone or git fails;
-/// naturally 0 once the branch has been merged into `base`.
-pub fn worktree_unmerged_count(worktree_path: &Path, base: &str) -> usize {
-    if !worktree_path.exists() {
-        return 0;
+/// What removing the worktree at `path` and its `branch` would lose, as (files,
+/// commits): files changed or never added, and commits that `repo`'s HEAD doesn't
+/// have, on that branch or on whatever else is checked out there. An error means
+/// git couldn't tell, never that there is nothing.
+pub fn unlanded_work(repo: &Path, path: &Path, branch: Option<&str>) -> Result<(usize, usize)> {
+    let there = path.try_exists()?;
+    // Somebody can delete the folder by hand, and leave the branch.
+    let loc = RepoLoc::Local(if there { path } else { repo }.to_path_buf());
+    let files = if there { uncommitted_files(&loc)? } else { 0 };
+    let branch = branch
+        .filter(|branch| branch_exists(repo, branch))
+        .map(branch_ref);
+    let mut held: Vec<&str> = branch.as_deref().into_iter().collect();
+    held.extend(there.then_some("HEAD"));
+    if held.is_empty() {
+        return Ok((files, 0));
     }
-    git_read_command()
-        .arg("-C")
-        .arg(worktree_path)
-        .args(["rev-list", "--count", &format!("{base}..HEAD")])
-        .profiled_output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
+    let project = RepoLoc::Local(repo.to_path_buf());
+    let base = verified_ref(&project, &["HEAD"])?.context("the project has no commits")?;
+    let mut count = vec!["rev-list", "--count"];
+    count.extend(held);
+    count.extend(["--not", base.as_str()]);
+    Ok((files, git_read(&loc, &count)?.trim().parse()?))
 }
 
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
@@ -1760,14 +1767,8 @@ pub fn delete_branch(repo: &Path, branch: &str) -> bool {
 /// Whether `repo` has a local branch `branch`; yes when git can't say. A missing
 /// ref exits 1, and a repository git can't read exits 128.
 fn branch_exists(repo: &Path, branch: &str) -> bool {
-    let missing = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("refs/heads/{branch}"))
-        .profiled_output()
-        .is_ok_and(|out| out.status.code() == Some(1));
-    !missing
+    let loc = RepoLoc::Local(repo.to_path_buf());
+    !matches!(verified_ref(&loc, &[&branch_ref(branch)]), Ok(None))
 }
 
 /// Stage **all** changes (tracked, untracked, and deletions) and commit them at
@@ -1777,6 +1778,20 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
     git_run_loc(loc, &["add", "-A"])?;
     git_run_loc(loc, &["commit", "-m", msg])
+}
+
+/// Commit everything in the worktree at `path`, which is about to be removed. Not
+/// with a conflict nobody has marked resolved: staging it would commit the conflict
+/// markers. Nor with no branch checked out, where the commit would go with it.
+pub fn commit_worktree(path: &Path, msg: &str) -> Result<()> {
+    let loc = RepoLoc::Local(path.to_path_buf());
+    if !git_read(&loc, &["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
+        bail!("some of its files are in conflict: resolve and stage them first");
+    }
+    if checked_out_branch(&loc).is_none() {
+        bail!("it has no branch checked out, so a commit there would be lost with it");
+    }
+    git_commit(&loc, msg).map(|_| ())
 }
 
 /// Stage `paths` (`git add -- <paths>`), relative to the repo root. A directory
@@ -2162,9 +2177,19 @@ pub fn merge_into(
 /// error means git couldn't tell, never that there is nothing.
 pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind> {
     let loc = RepoLoc::Local(path.to_path_buf());
+    Ok(LeftBehind {
+        on_branch: checked_out_branch(&loc).as_deref() == Some(branch),
+        files: uncommitted_files(&loc)?,
+        commits: commits_not_in(&loc, branch, &branch_ref(target))?,
+        submodules: has_submodules(path)?,
+    })
+}
+
+/// How many files at `loc` were changed or never added.
+fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
     // Both flags override a config that would hide some of them.
     let status = git_read(
-        &loc,
+        loc,
         &[
             "status",
             "--porcelain",
@@ -2172,12 +2197,7 @@ pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind
             "--ignore-submodules=none",
         ],
     )?;
-    Ok(LeftBehind {
-        on_branch: checked_out_branch(&loc).as_deref() == Some(branch),
-        files: status.lines().count(),
-        commits: commits_not_in(&loc, branch, target)?,
-        submodules: has_submodules(path)?,
-    })
+    Ok(status.lines().count())
 }
 
 /// Whether a submodule has been set up in the worktree at `path`, which is what
@@ -2190,10 +2210,11 @@ fn has_submodules(path: &Path) -> Result<bool> {
     Ok(git_dir.join("modules").is_dir())
 }
 
-/// How many commits local branch `branch` has that `target` doesn't.
+/// How many commits local branch `branch` has that `target`, a full ref or
+/// `HEAD`, doesn't.
 fn commits_not_in(loc: &RepoLoc, branch: &str, target: &str) -> Result<usize> {
-    let (branch, target) = (branch_ref(branch), branch_ref(target));
-    let count = git_read(loc, &["rev-list", "--count", &branch, "--not", &target])?;
+    let branch = branch_ref(branch);
+    let count = git_read(loc, &["rev-list", "--count", &branch, "--not", target])?;
     Ok(count.trim().parse()?)
 }
 
@@ -2210,15 +2231,20 @@ fn git_read(loc: &RepoLoc, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Delete `branch` unless it has commits `target` doesn't, and say whether it is
-/// gone.
+/// Delete `branch` unless it has commits `target`, a full ref or `HEAD`, doesn't,
+/// and say whether it is gone.
 pub fn delete_landed_branch(repo: &Path, branch: &str, target: &str) -> bool {
     let loc = RepoLoc::Local(repo.to_path_buf());
-    commits_not_in(&loc, branch, target).is_ok_and(|n| n == 0) && delete_branch(repo, branch)
+    match commits_not_in(&loc, branch, target) {
+        Ok(0) => delete_branch(repo, branch),
+        Ok(_) => false,
+        // An agent can have renamed it.
+        Err(_) => !branch_exists(repo, branch),
+    }
 }
 
 /// The full name of local branch `branch`, which git takes for nothing else.
-fn branch_ref(branch: &str) -> String {
+pub fn branch_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
@@ -7554,16 +7580,15 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "init"]);
 
         create_worktree(&repo, &worktree, "muxel/test").expect("create worktree");
-        let base = repo_head(&repo).expect("repo head");
+        let unlanded = || unlanded_work(&repo, &worktree, Some("muxel/test")).unwrap();
         // A fresh worktree has nothing ahead of base.
-        assert_eq!(worktree_unmerged_count(&worktree, &base), 0);
+        assert_eq!(unlanded(), (0, 0));
 
         // Commit inside the worktree → one unmerged commit, but a clean tree.
         std::fs::write(worktree.join("feature.txt"), "work").unwrap();
         git(&worktree, &["add", "."]);
         git(&worktree, &["commit", "-q", "-m", "feature"]);
-        assert_eq!(worktree_change_count(&worktree), 0, "tree should be clean");
-        assert_eq!(worktree_unmerged_count(&worktree, &base), 1);
+        assert_eq!(unlanded(), (0, 1));
 
         // Merge it into the repo's base branch → the work lands there.
         merge_branch(&RepoLoc::Local(repo.clone()), "muxel/test").expect("merge");
@@ -7572,8 +7597,7 @@ mod tests {
             "merged file should appear in the base repo"
         );
         // After merging, nothing is unmerged anymore.
-        let base2 = repo_head(&repo).expect("repo head");
-        assert_eq!(worktree_unmerged_count(&worktree, &base2), 0);
+        assert_eq!(unlanded(), (0, 0));
 
         // Cleanup: remove the worktree, then the (now merged) branch.
         remove_worktree(&repo, &worktree).expect("remove the worktree");

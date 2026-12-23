@@ -28,7 +28,12 @@ fn choose_remove(cx: &mut TestAppContext, main: &Main) {
 }
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
-fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
+pub(super) fn there(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+    wt: &WorktreeOfA,
+) -> [bool; 3] {
     [
         wt.path.exists(),
         !fx.a.git(&["branch", "--list", "muxel/wt"]).is_empty(),
@@ -136,8 +141,25 @@ fn a_worktree_without_its_branch_checked_out_is_not_offered_for_removal() {
     });
 }
 
-/// Answer the question a worktree's last pane leaves with **Merge & close**.
 fn merge_and_close(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) {
+    answer(
+        cx,
+        main,
+        fx,
+        wt,
+        WorktreeDisposeAction::Merge("work".into()),
+    );
+}
+
+/// Answer the question a worktree's last pane leaves, asked with the project on
+/// `main`.
+pub(super) fn answer(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+    wt: &WorktreeOfA,
+    action: WorktreeDisposeAction,
+) {
     let choice = WorktreeDispose {
         project_id: fx.pid,
         close_after: Vec::new(),
@@ -150,10 +172,10 @@ fn merge_and_close(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &Work
         branch: "muxel/wt".into(),
         changed: 0,
         unmerged: 1,
-        base_label: "base".into(),
+        base_label: "main".into(),
     };
     main.update(cx, |app, _, cx| {
-        app.execute_worktree_dispose(choice, WorktreeDisposeAction::Merge("work".into()), cx)
+        app.execute_worktree_dispose(choice, action, cx)
     });
 }
 

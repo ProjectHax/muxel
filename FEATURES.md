@@ -255,7 +255,7 @@ feature is added or changed, update the matching entry here in the same change**
   keeps its existing server-discovery scope and excludes pending kills on that host.
   Local worktree cleanup waits for confirmed session death. A remote close keeps
   its worktree on the host and logs why. Legacy worktrees are kept when
-  dirty, unmerged or still shared by another pane.
+  dirty, unmerged, still shared by another pane, or when git can't tell.
   Removing a project never waits on those kills. One already running finishes in
   the background and an older unconfirmed one gets a last try, but nothing retries
   after that. A session that survives keeps running, the removal says so, and
@@ -856,8 +856,11 @@ feature is added or changed, update the matching entry here in the same change**
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
-  **Merge & close**, **Discard**, or **Keep**. Merge & close needs a branch
-  checked out in the project, and keeps a worktree that still holds other work.
+  **Merge & close**, **Discard**, or **Keep**. All but Keep also remove files git
+  ignores. Merge & close needs the project on the branch it names, and keeps a
+  worktree that still holds other work. Neither it nor Commit & close commits a
+  conflict that isn't marked resolved. A worktree git can't check is kept, and
+  the feed says why.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base.
