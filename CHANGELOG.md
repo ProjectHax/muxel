@@ -5,6 +5,12 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- **muxel Cloud no longer freezes the window while the disk is busy** — every
+  sync rewrote its files and waited for the disk each time, even when nothing
+  had changed. During a heavy build that could stop muxel for seconds. A sync
+  now writes only what changed.
+
 ## [0.4.6] — 2026-12-23
 
 ### Added

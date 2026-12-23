@@ -257,8 +257,14 @@ impl CloudDir {
     }
 
     fn write<T: Serialize>(&self, name: &str, value: &T) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(value)?;
+        // Most sync cycles change nothing, and the UI thread waits for the flush
+        // below, which can take seconds while the disk is busy.
+        if fs::read(self.path(name)).is_ok_and(|old| old == bytes) {
+            return Ok(());
+        }
         fs::create_dir_all(&self.root)?;
-        write_atomic(&self.path(name), &serde_json::to_vec_pretty(value)?)
+        write_atomic(&self.path(name), &bytes)
     }
 
     pub fn load_state(&self) -> EngineState {
@@ -309,7 +315,7 @@ impl CloudDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let value = format!("{nanos}-{}", Uuid::new_v4().simple());
-        write_atomic(&self.path("stamp"), value.as_bytes()).ok()?;
+        write_unflushed(&self.path("stamp"), value.as_bytes()).ok()?;
         Some(value)
     }
 
@@ -449,7 +455,7 @@ impl CloudDir {
     pub fn put_presence(&self, window: &str, p: &[WindowPresence]) -> std::io::Result<()> {
         let dir = self.path("presence");
         fs::create_dir_all(&dir)?;
-        write_atomic(&dir.join(format!("{window}.json")), &serde_json::to_vec(p)?)
+        write_unflushed(&dir.join(format!("{window}.json")), &serde_json::to_vec(p)?)
     }
 
     pub fn clear_presence(&self, window: &str) {
@@ -495,11 +501,23 @@ impl CloudDir {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_file(path, bytes, true)
+}
+
+/// [`write_atomic`] without waiting for the disk, for files that only the running
+/// windows read: after a crash of the computer they may be empty.
+fn write_unflushed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_file(path, bytes, false)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if flush {
+            f.sync_all()?;
+        }
     }
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -540,6 +558,35 @@ mod tests {
         let back = dir.load_state();
         assert_eq!(back.sync.cursor, 0, "the sync state starts over");
         assert_eq!(back.trust[&team].approved.get(&member), Some(&keys));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn saving_what_is_on_disk_already_leaves_the_file_alone() {
+        let d = tmp();
+        let dir = CloudDir::new(&d);
+        let written = || {
+            std::fs::metadata(dir.root().join("state.json"))
+                .and_then(|m| m.modified())
+                .unwrap()
+        };
+        let mut state = EngineState::default();
+        state.sync.cursor = 1;
+        dir.save_state(&state).unwrap();
+        let first = written();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        dir.save_state(&state).unwrap();
+        assert_eq!(written(), first);
+
+        state.sync.cursor = 2;
+        dir.save_state(&state).unwrap();
+        assert_ne!(written(), first);
+        assert_eq!(dir.load_state().sync.cursor, 2);
+
+        // One that was damaged since is written again.
+        std::fs::write(dir.root().join("state.json"), "").unwrap();
+        dir.save_state(&state).unwrap();
+        assert_eq!(dir.load_state().sync.cursor, 2);
         let _ = std::fs::remove_dir_all(d);
     }
 
