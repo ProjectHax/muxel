@@ -601,26 +601,69 @@ fn what_was_synced_is_recorded_only_once_the_settings_are_saved() {
     }
 }
 
-/// A warning that names a long path can be taller than a short window. macOS is
-/// left out, as gpui's test window there can't hold the `Root` these draw in.
+/// A warning, a list or large text can need more room than the window has. macOS
+/// is left out, as gpui's test window there can't hold the `Root` these draw in.
 #[cfg(not(target_os = "macos"))]
 mod short_window {
-    use super::super::diff_refresh_tests::with_app;
-    use super::super::{BusyWorkspace, SettingsProblem, WorkspaceMeta};
-    use gpui::{Bounds, Pixels, ScrollDelta, ScrollWheelEvent, VisualTestContext, point, px, size};
+    use super::super::diff_refresh_tests::{Main, with_app};
+    use super::super::{BusyWorkspace, MuxelApp, SettingsProblem, WorkspaceMeta};
+    use crate::theme;
+    use gpui::{
+        Bounds, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
+        px, size,
+    };
     use uuid::Uuid;
 
-    fn long_error() -> String {
-        let path = "/a folder with a long name".repeat(9);
-        format!("parsing {path}/config.toml: line 3, column 17: invalid boolean")
+    fn long_path() -> String {
+        format!("{}/config.toml", "/a folder with a long name".repeat(9))
     }
 
-    /// The window at 640 by `height`, and where it draws `names`.
+    fn long_error() -> String {
+        format!(
+            "parsing {}: line 3, column 17: invalid boolean",
+            long_path()
+        )
+    }
+
+    /// The main window after `set`.
+    fn showing(
+        cx: &mut TestAppContext,
+        main: &Main,
+        set: impl FnOnce(&mut MuxelApp),
+    ) -> VisualTestContext {
+        let window = main.update(cx, |app, window, cx| {
+            set(app);
+            cx.notify();
+            window.window_handle()
+        });
+        VisualTestContext::from_window(window, cx)
+    }
+
+    fn terms(app: &mut MuxelApp) {
+        app.show_terms = true;
+        app.settings_problem = Some(SettingsProblem::Damaged(long_error()));
+    }
+
+    fn picker(app: &mut MuxelApp) {
+        app.show_workspace_selector = true;
+        app.workspaces.workspaces = (0..14)
+            .map(|n| WorkspaceMeta {
+                id: Uuid::new_v4(),
+                name: format!("workspace {n}"),
+            })
+            .collect();
+        app.workspace_busy = Some(BusyWorkspace::Unreadable(Uuid::new_v4(), long_error()));
+    }
+
+    /// The window at 640 by `height` with `text` pixel text, and where it draws
+    /// `names`.
     fn drawn<const N: usize>(
         visual: &mut VisualTestContext,
+        text: f32,
         height: f32,
         names: [&'static str; N],
     ) -> [Bounds<Pixels>; N] {
+        visual.update(|_, cx| theme::set_ui_font_size(text, cx));
         visual.simulate_resize(size(px(640.0), px(height)));
         visual.update(|window, cx| {
             let _ = window.draw(cx);
@@ -628,70 +671,159 @@ mod short_window {
         names.map(|name| visual.debug_bounds(name).expect(name))
     }
 
+    /// One turn of the wheel with the pointer over the card, `y` down the window.
+    fn wheel(visual: &mut VisualTestContext, y: Pixels, by: f32) {
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(px(320.0), y),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(by))),
+            ..Default::default()
+        });
+    }
+
     #[test]
     fn the_terms_scroll_above_their_buttons() {
         with_app(|cx, main, _| {
-            let window = main.update(cx, |app, window, _| {
-                app.show_terms = true;
-                app.settings_problem = Some(SettingsProblem::Damaged(long_error()));
-                window.window_handle()
-            });
-            let visual = &mut VisualTestContext::from_window(window, cx);
-            let [buttons, links] = drawn(visual, 480.0, ["terms-buttons", "terms-links"]);
+            let visual = &mut showing(cx, main, terms);
+            let names = ["terms-buttons", "terms-links"];
+            let [buttons, links] = drawn(visual, 16.0, 480.0, names);
             assert!(buttons.bottom() <= px(480.0), "{buttons:?}");
-            assert!(
-                links.bottom() > buttons.top(),
-                "the fixture fits the window"
-            );
+            assert!(links.bottom() > buttons.top(), "the fixture fits");
 
-            visual.simulate_event(ScrollWheelEvent {
-                position: point(px(320.0), px(240.0)),
-                delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
-                ..Default::default()
-            });
-            let [links] = drawn(visual, 480.0, ["terms-links"]);
+            wheel(visual, px(240.0), -4000.0);
+            let [still, links] = drawn(visual, 16.0, 480.0, names);
             assert!(links.bottom() <= buttons.top(), "{links:?}");
+            assert_eq!(still, buttons, "one turn moved the whole card too");
         });
     }
 
     #[test]
     fn the_workspace_picker_keeps_its_buttons_and_its_list() {
         with_app(|cx, main, _| {
-            let window = main.update(cx, |app, window, _| {
-                app.show_workspace_selector = true;
-                app.workspaces.workspaces = (0..14)
-                    .map(|n| WorkspaceMeta {
-                        id: Uuid::new_v4(),
-                        name: format!("workspace {n}"),
-                    })
-                    .collect();
-                app.workspace_busy = Some(BusyWorkspace::Unreadable(Uuid::new_v4(), long_error()));
-                window.window_handle()
-            });
-            let visual = &mut VisualTestContext::from_window(window, cx);
+            let visual = &mut showing(cx, main, picker);
             let names = ["workspace-buttons", "workspaces-list"];
-            let [buttons, list] = drawn(visual, 480.0, names);
+            let [buttons, list] = drawn(visual, 16.0, 480.0, names);
             assert!(buttons.bottom() <= px(480.0), "{buttons:?}");
-            assert!(
-                list.size.height > px(64.0),
-                "no room for the list: {list:?}"
+            assert!(list.size.height > px(64.0), "{list:?}");
+        });
+    }
+
+    /// The largest interface text, then the default text at the largest zoom.
+    #[test]
+    fn large_text_leaves_every_button_in_reach() {
+        with_app(|cx, main, _| {
+            let mut reach = |set: fn(&mut MuxelApp), buttons: &'static str| {
+                let visual = &mut showing(cx, main, set);
+                for text in [28.0, 64.0] {
+                    drawn(visual, text, 480.0, [buttons]);
+                    wheel(visual, px(100.0), -4000.0);
+                    let [row] = drawn(visual, text, 480.0, [buttons]);
+                    assert!(row.bottom() <= px(480.0), "{buttons} at {text}: {row:?}");
+                }
+            };
+            reach(terms, "terms-buttons");
+            reach(
+                |app| {
+                    app.show_terms = false;
+                    picker(app);
+                },
+                "workspace-buttons",
             );
         });
     }
 
+    #[test]
+    fn a_changed_settings_warning_starts_at_its_top() {
+        with_app(|cx, main, _| {
+            for text in [16.0, 28.0] {
+                let visual = &mut showing(cx, main, terms);
+                let names = ["terms-body", "settings-warning"];
+                let [body, before] = drawn(visual, text, 480.0, names);
+                assert!(body.size.height >= px(4.0 * text), "{body:?}");
+                assert!(before.top() < px(400.0), "{before:?}");
+                wheel(visual, body.center().y, -4000.0);
+                let [_, scrolled] = drawn(visual, text, 480.0, names);
+                assert!(scrolled.top() < before.top(), "nothing scrolled");
+
+                // Somebody repaired the file, and I Agree was clicked.
+                let visual = &mut showing(cx, main, |app| {
+                    app.settings_problem = Some(SettingsProblem::NeverLoaded(long_path()));
+                });
+                let [_, changed] = drawn(visual, text, 480.0, names);
+                assert_eq!(changed.top(), before.top(), "at {text}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_changed_workspace_warning_starts_at_its_top_and_keeps_the_list() {
+        with_app(|cx, main, _| {
+            for text in [16.0, 28.0] {
+                let visual = &mut showing(cx, main, picker);
+                let names = [
+                    "workspace-warning",
+                    "workspace-warning-text",
+                    "workspaces-list",
+                ];
+                let [warning, before, list] = drawn(visual, text, 480.0, names);
+                assert!(warning.size.height >= px(3.0 * text), "{warning:?}");
+                assert!(before.top() < px(400.0), "{before:?}");
+                wheel(visual, list.center().y, -100.0);
+                wheel(visual, warning.center().y, -4000.0);
+                let [_, scrolled, _] = drawn(visual, text, 480.0, names);
+                assert!(scrolled.top() < before.top(), "nothing scrolled");
+                let place = |cx: &mut TestAppContext| {
+                    main.update(cx, |app, _, _| app.workspace_list_scroll.offset())
+                };
+                let listed = place(cx);
+                assert!(listed.y < px(0.0), "the list didn't scroll");
+
+                // Another workspace fails with the same words.
+                let visual = &mut showing(cx, main, |app| {
+                    app.workspace_busy =
+                        Some(BusyWorkspace::Unreadable(Uuid::new_v4(), long_error()));
+                });
+                let [_, changed, _] = drawn(visual, text, 480.0, names);
+                assert_eq!(changed.top(), before.top(), "at {text}");
+                assert_eq!(place(cx), listed, "the list lost its place");
+            }
+        });
+    }
+
+    /// Window heights with the text size they are drawn at. The last is too short
+    /// for the card, which scrolls.
+    const SHORT: [(f32, f32); 3] = [(16.0, 280.0), (28.0, 480.0), (28.0, 280.0)];
+
+    /// The `button` is in view, after a turn of the wheel where the card needs one.
+    fn reach_and_return(
+        visual: &mut VisualTestContext,
+        text: f32,
+        height: f32,
+        button: &'static str,
+    ) {
+        if text > 16.0 {
+            wheel(visual, px(100.0), -4000.0);
+        }
+        let [row] = drawn(visual, text, height, [button]);
+        assert!(row.bottom() <= px(height), "{height} at {text}: {row:?}");
+        wheel(visual, px(100.0), 4000.0);
+    }
+
     /// Quit draws the same card.
     #[test]
-    fn the_restart_question_keeps_its_buttons() {
+    fn the_restart_question_shows_what_it_interrupts() {
         with_app(|cx, main, _| {
-            let window = main.update(cx, |app, window, _| {
+            let visual = &mut showing(cx, main, |app| {
                 app.show_terms = true;
                 app.show_quit_confirm = true;
-                app.restart_question = Some(vec!["Queued prompt".into(); 20]);
-                window.window_handle()
+                app.restart_question = Some((0..20).map(|n| format!("input {n}")).collect());
             });
-            let visual = &mut VisualTestContext::from_window(window, cx);
-            let [button] = drawn(visual, 280.0, ["restart-confirm"]);
-            assert!(button.bottom() <= px(280.0), "{button:?}");
+            for (text, height) in SHORT {
+                let names = ["quit-pending-input", "input 0"];
+                let [list, row] = drawn(visual, text, height, names);
+                assert!(row.top() >= list.top(), "{row:?} in {list:?}");
+                assert!(row.bottom() <= list.bottom(), "{row:?} in {list:?}");
+                reach_and_return(visual, text, height, "restart-confirm");
+            }
         });
     }
 }
