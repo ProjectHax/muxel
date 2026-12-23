@@ -8942,7 +8942,7 @@ impl FileDiffView {
         let rows = muxel_core::split_diff(&content);
         Self {
             title: title.into(),
-            unified_src: SharedString::from(format!("```diff\n{content}\n```")),
+            unified_src: SharedString::from(diff_block(&content)),
             rows: std::rc::Rc::new(rows),
             split,
             last_size: None,
@@ -8965,6 +8965,14 @@ impl Focusable for FileDiffView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// `diff` as a Markdown code block, fenced with more backticks than `diff` has in
+/// a row: a Markdown file's own fences would end the block early.
+fn diff_block(diff: &str) -> String {
+    let longest = diff.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}diff\n{diff}\n{fence}")
 }
 
 /// Render one side-by-side diff row (old line left, new line right). Removed cells

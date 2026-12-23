@@ -1349,3 +1349,28 @@ fn a_diff_window_shows_what_git_said_when_there_are_no_lines() {
         assert!(draws(cx, window, "file-diff-text"), "it isn't shown");
     });
 }
+
+/// A code block ends at the first line that is a fence as long as its own. A
+/// Markdown file has such lines, and a diff only puts a space before them.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_markdown_files_diff_stays_in_one_code_block() {
+    with_app(|cx, main, fx| {
+        let guide = |end: &str| format!("# Use\n\n```sh\nrun\n```\n\n{end}\n");
+        fx.a.commit(&[("guide.md", &guide("The end"))], "a guide");
+        std::fs::write(fx.a.path().join("guide.md"), guide("The new end")).unwrap();
+        let src = GitSource::Project(fx.pid);
+        let window = click_changed_file(cx, main, src, "guide.md");
+        let text = file_diff_text(cx, window);
+        let (fence, diff) = text.split_once("diff\n").unwrap();
+        let diff = diff.strip_suffix(fence).unwrap();
+        assert!(diff.contains("\n ```\n"), "no fence in the diff:\n{diff}");
+        assert!(
+            !diff.lines().any(|line| line.trim().starts_with(fence)),
+            "the file's fence ends the block:\n{text}"
+        );
+    });
+}
