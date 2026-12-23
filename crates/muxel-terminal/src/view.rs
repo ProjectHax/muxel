@@ -1341,21 +1341,18 @@ fn status_screen_context(provider: TitleProvider, screen: &crate::startup::Scree
 /// Muse's isn't recorded, so muxel can't tell.
 fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -> bool {
     match provider {
-        TitleProvider::Claude => screen.trust_card(
-            "Accessing workspace",
-            ["No, exit", "Yes, I trust this folder"],
-            "Enter to confirm",
-        ),
-        TitleProvider::Codex => screen.trust_card(
-            "Trust this folder?",
-            ["1. Trust and continue", "2. "],
-            "enter continue · esc ",
-        ),
-        TitleProvider::Grok => screen.trust_card(
-            "Do you trust the contents of this directory?",
-            ["Yes, proceed", "No, quit"],
-            "Grok Build ",
-        ),
+        // A folder, or the repository it is in.
+        TitleProvider::Claude => {
+            screen.trust_card(["No, exit", "Yes, I trust this "], "enter to confirm")
+        }
+        TitleProvider::Codex => {
+            screen.trust_card(["1. Trust and continue", "2. "], "enter continue · esc ")
+        }
+        // Full screen, or `--minimal`.
+        TitleProvider::Grok => {
+            screen.trust_card(["Yes, proceed", "No, quit"], "Grok Build ")
+                || screen.trust_card(["y Yes, proceed", "n No, quit"], "Enter or y to trust")
+        }
         TitleProvider::Antigravity => screen.antigravity_trust_card(),
         TitleProvider::Muse | TitleProvider::Other => false,
     }
@@ -8588,17 +8585,34 @@ mod provider_switch_tests {
     /// tmux's default status bar, on the screen's bottom row.
     const TMUX_BAR: &str = "[muxel_demo0:node*            \"user@host: ~/demo\" 14:50 22-Dec-26";
 
+    /// The agent whose question `name` is. How it was drawn follows the agent.
+    fn asking(name: &str) -> TitleProvider {
+        TitleProvider::from_program(name.split('_').next().unwrap())
+    }
+
     /// Codex and Grok report nothing at their question. Antigravity's reports
     /// don't cross tmux, and a custom status line sits under its card there.
     #[test]
     fn a_recorded_trust_question_reads_blocked_without_a_report() {
-        let blocked = ["codex", "grok", "claude", "antigravity"].map(|name| {
+        let recorded = [
+            "codex",
+            "grok",
+            "grok_minimal",
+            "grok_minimal_40_columns",
+            "claude",
+            "claude_2_1_356",
+            "claude_2_1_356_40_columns",
+            "claude_2_1_356_repository",
+            "claude_2_1_356_repository_40_columns",
+            "antigravity",
+        ];
+        let blocked = recorded.map(|name| {
             let question = trust_question(name);
             // The question draws at the top, far above tmux's bar. Grok's fills the
             // screen, so its pane has one more row for the bar.
             let rows = 40.max(question.lines().count() as u16 + 1);
             let (session, _receiver) = fixture_sized(120, rows);
-            let provider = TitleProvider::from_program(name);
+            let provider = asking(name);
             let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
             // The question, the same over tmux's bar, and the screen once answered.
             let under_tmux = format!("{question}\x1b[{rows};1H{TMUX_BAR}");
@@ -8612,10 +8626,7 @@ mod provider_switch_tests {
             session.kill();
             (name, statuses)
         });
-        assert_eq!(
-            blocked,
-            ["codex", "grok", "claude", "antigravity"].map(|name| (name, [true, true, false]))
-        );
+        assert_eq!(blocked, recorded.map(|name| (name, [true, true, false])));
     }
 
     fn asks_trust(provider: TitleProvider, text: String) -> bool {
@@ -8676,14 +8687,24 @@ mod provider_switch_tests {
         };
         let codex = "› Ask Codex to do anything\n\n  Daybreak Blue low · Context 100% left · C:\\work\\demo-app · ← for agents\n";
         let status_line = "[>_>] · demo";
+        let rule = "─".repeat(40);
+        let narrow = format!("{rule}\n❯ \n{rule}\n  ? for shortcuts");
         for (name, composer) in [
             ("claude", idle("claude")),
+            ("claude_2_1_356", idle("claude")),
+            ("claude_2_1_356_repository", idle("claude")),
+            ("claude_2_1_356_40_columns", narrow.clone()),
+            ("claude_2_1_356_repository_40_columns", narrow),
             ("grok", idle("grok")),
+            ("grok_minimal", idle("grok")),
+            ("grok_minimal_40_columns", idle("grok")),
             ("codex", codex.to_owned()),
             ("codex", "› \n\n  gpt-5.4 high · scratch".to_owned()),
             // On the last row, with nothing under it.
             ("codex", "› ".to_owned()),
             ("claude", "❯ ".to_owned()),
+            ("claude_2_1_356_40_columns", "❯ ".to_owned()),
+            ("claude_2_1_356_40_columns", "> ".to_owned()),
             (
                 "antigravity",
                 format!(
@@ -8692,8 +8713,10 @@ mod provider_switch_tests {
                 ),
             ),
         ] {
-            let provider = TitleProvider::from_program(name);
+            let provider = asking(name);
             let live = trust_question(name);
+            // Claude's marker in a terminal it takes for a basic one.
+            assert!(asks_trust(provider, live.replace('❯', ">")), "{name}");
             for bar in ["", TMUX_BAR] {
                 assert!(
                     asks_trust(provider, format!("{live}\n{bar}")),

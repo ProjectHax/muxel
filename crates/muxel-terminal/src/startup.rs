@@ -534,10 +534,13 @@ impl Screen {
         }
     }
 
-    /// A folder-trust question drawn as the last thing on screen: `closing` is
-    /// its last row, both `answers` sit right above, and `question` opens a row
-    /// over them. One quoted in a transcript has the composer under it.
-    pub(crate) fn trust_card(&self, question: &str, answers: [&str; 2], closing: &str) -> bool {
+    /// A folder-trust question drawn as the last thing on screen: `closing`
+    /// opens its last row, in either case, and both `answers` sit right above.
+    /// Its heading isn't read: providers reword it, and a narrow pane cuts it
+    /// short. One quoted in a transcript has the composer under it.
+    pub(crate) fn trust_card(&self, answers: [&str; 2], closing: &str) -> bool {
+        // Claude marks the selected answer `>` in a terminal it takes for a basic one.
+        const MARKERS: [char; 3] = ['❯', '›', '>'];
         let last_on = |screen: &str| {
             let mut rows = screen
                 .lines()
@@ -545,22 +548,23 @@ impl Screen {
                 .map(str::trim)
                 .filter(|row| !row.is_empty())
                 // An empty composer is a row too, though only its marker shows.
-                .map(|row| row.trim_start_matches(['❯', '›']).trim_start());
-            if !rows.next().is_some_and(|row| row.starts_with(closing)) {
-                return false;
-            }
+                .map(|row| row.trim_start_matches(MARKERS).trim_start());
+            let closed = rows
+                .next()
+                .and_then(|row| row.get(..closing.len()))
+                .is_some_and(|start| start.eq_ignore_ascii_case(closing));
             let drawn = [rows.next(), rows.next()].map(Option::unwrap_or_default);
-            answers
-                .iter()
-                .all(|answer| drawn.iter().any(|row| row.starts_with(answer)))
-                && rows.take(12).any(|row| row.starts_with(question))
+            closed
+                && answers
+                    .iter()
+                    .all(|answer| drawn.iter().any(|row| row.starts_with(answer)))
         };
         // tmux keeps the bottom row for its status bar, under all the program drew.
         // A marker alone there is an empty composer.
         let screen = self.text.strip_suffix('\n').unwrap_or(&self.text);
         let above_bar = screen
             .rsplit_once('\n')
-            .filter(|(_, bar)| !matches!(bar.trim(), "❯" | "›"));
+            .filter(|(_, bar)| !matches!(bar.trim(), "❯" | "›" | ">"));
         last_on(&self.text) || above_bar.is_some_and(|(above, _)| last_on(above))
     }
 
@@ -609,6 +613,7 @@ impl Screen {
         }
         let lower = self.text.to_ascii_lowercase();
         let (kind, marker) = if (lower.contains("trust this folder")
+            || lower.contains("trust this repository")
             || lower.contains("trust the files in this folder")
             || lower.contains("folder access"))
             && (lower.contains("no,")
@@ -1388,6 +1393,10 @@ mod tests {
             ),
             (
                 "Accessing workspace\n❯ No, exit\n  Yes, I trust this folder",
+                StartupBlockerKind::FolderTrust,
+            ),
+            (
+                "Trust this repository?\n❯ No, exit\n  Yes, I trust this repository",
                 StartupBlockerKind::FolderTrust,
             ),
             (

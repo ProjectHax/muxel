@@ -17935,7 +17935,9 @@ impl MuxelApp {
                 self.add_event(
                     NotifKind::Error,
                     tf("{title}: its task wasn't started", &[("title", &title)]),
-                    t("The agent asked whether to trust the folder. Answer it, then run the task again."),
+                    t(
+                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                    ),
                 );
             }
         }

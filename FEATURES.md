@@ -926,8 +926,8 @@ feature is added or changed, update the matching entry here in the same change**
   delay), and at the 30-second cap if it never does, for any agent. If Claude,
   Codex, Grok or Antigravity is asking whether to trust the folder, muxel types
   nothing more, leaves the question to you, and a notification says the task
-  wasn't started. Answer it, then run the task again. A loop starts no new run
-  until that pane is closed or 30 minutes have passed.
+  wasn't started. Answer it, close that pane, then run the task again. A loop
+  starts no new run until that pane is closed or 30 minutes have passed.
   A `ctl new --prompt` task is stricter: it waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
