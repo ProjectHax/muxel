@@ -495,6 +495,16 @@ pub(crate) fn session_thread_field(title: &str) -> Option<&str> {
         .then_some(thread)
 }
 
+/// Codex names its run state last in the title muxel configures. It is
+/// Starting until its MCP servers are up, which can take a while.
+pub(crate) fn codex_title_starting(title: &str) -> bool {
+    title
+        .rsplit(" | ")
+        .next()
+        .and_then(|state| state.split_whitespace().next())
+        .is_some_and(|state| state.eq_ignore_ascii_case("starting"))
+}
+
 impl EventListener for MuxelListener {
     fn send_event(&self, event: Event) {
         match event {

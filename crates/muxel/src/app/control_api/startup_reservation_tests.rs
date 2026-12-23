@@ -1,10 +1,250 @@
-use super::ControlTurn;
+use super::{ControlTurn, Turn};
 use crate::app::LaunchTicket;
 use crate::app::restart_completion_tests::with_app;
-use muxel_core::control::StartupTurnState;
-use muxel_core::{AgentPreset, Instance, Project, TerminalLaunchReason};
+use gpui::AppContext as _;
+use muxel_core::control::{
+    ANSWER_GRACE_MS, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
+    StartupFailure, StartupTurnOwner, StartupTurnState,
+};
+use muxel_core::{
+    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, TerminalLaunchReason,
+};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::time::Instant;
 use uuid::Uuid;
+
+/// A startup task, and the launch that holds it, which was started with it
+/// when `launched`.
+fn owned_task(launched: bool) -> (ControlTurn, StartupTurnOwner) {
+    let turn = ControlTurn::startup("exact first task".into());
+    let owner = turn.startup.as_ref().unwrap().claim().unwrap();
+    if launched {
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(1));
+    }
+    (turn, owner)
+}
+
+/// Undo brings back the same agent, which can still run the task it was
+/// launched with. Called lost, the task would be sent again and run twice.
+#[test]
+fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let project = app
+                .workspace
+                .add_project(Project::new("startup", muxel_store::data_dir().unwrap()));
+            let mut pane = |launched: bool, running: bool| {
+                let instance = Instance::shell(project);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(project).unwrap().layout = Some(PaneNode::leaf(iid));
+                if running {
+                    let args = ["/d", "/q", "/c", "more"].map(String::from).to_vec();
+                    let spec = CommandSpec::program("cmd.exe", args);
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    app.terminals.insert(iid, view);
+                }
+                let (turn, owner) = owned_task(launched);
+                app.control_turns.insert(iid, turn);
+                let group = app.hold_closes(vec![(iid, false)], None, cx).unwrap();
+                (iid, group, owner)
+            };
+            let (iid, group, held) = pane(true, true);
+            let (_, _, untyped) = pane(false, true);
+            let (_, _, launching) = pane(true, false);
+            for owner in [&untyped, &launching] {
+                assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
+            }
+
+            assert!(app.quit_pending_input_rows(cx).is_empty());
+            app.undo_close(group, window, cx);
+            let info = app.control_info_of(iid, 0, cx).unwrap();
+            assert_eq!(info.startup_error, None);
+            assert!(info.prompt_delivery.unwrap().prompt_pending);
+            // Quitting now would lose the task, so it has to ask.
+            let name = app.workspace.instance(iid).unwrap().display_name();
+            let row = format!("Startup prompt: {name}");
+            assert_eq!(app.quit_pending_input_rows(cx), [row]);
+            held.argument_accepted(2);
+            assert!(app.quit_pending_input_rows(cx).is_empty());
+            let info = app.control_info_of(iid, 3, cx).unwrap();
+            assert_eq!(
+                info.prompt_delivery.unwrap().outcome,
+                Some(PromptOutcome::Submitted)
+            );
+        })
+        .unwrap();
+    });
+}
+
+/// `keys` and `answer` can answer the card an agent holds its launch task
+/// behind. The task then runs, so its record has to outlive them.
+#[test]
+fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
+    with_app(|cx, main| {
+        main.update(cx, |app, _, _| {
+            const AT: i64 = 1_000_000;
+            let answer = || {
+                Some(Turn {
+                    prompt: None,
+                    grace_ms: ANSWER_GRACE_MS,
+                    lead_ms: 0,
+                })
+            };
+            let iid = Uuid::new_v4();
+            let (turn, owner) = owned_task(true);
+            app.control_turns.insert(iid, turn);
+            owner.blocked(StartupBlocker {
+                kind: StartupBlockerKind::FolderTrust,
+                excerpt: "Trust this folder?".into(),
+            });
+            let delivery = |app: &crate::app::MuxelApp, now| {
+                app.control_turns[&iid]
+                    .prompt_delivery("pane", false, now)
+                    .unwrap()
+            };
+            let card = Some(StartupBlockerKind::FolderTrust);
+            assert_eq!(delivery(&*app, AT).blocked_by, card);
+
+            app.note_control_turn(iid, answer(), AT);
+            let answered = delivery(&*app, AT);
+            assert!(answered.prompt_pending && answered.launched_with_task);
+            assert_eq!(answered.blocked_by, None, "a wait starting now ends at it");
+            let unmoved = delivery(&*app, AT + ANSWER_GRACE_MS);
+            assert_eq!(unmoved.blocked_by, card, "the answer didn't take");
+            // The login that follows it is another question.
+            let login = StartupBlockerKind::Login;
+            owner.blocked(StartupBlocker {
+                kind: login,
+                excerpt: "Sign in with ChatGPT".into(),
+            });
+            assert_eq!(delivery(&*app, AT).blocked_by, Some(login));
+            owner.unblocked();
+            owner.argument_accepted(AT + 1);
+            let ran = delivery(&*app, AT + 1);
+            assert_eq!(ran.outcome, Some(PromptOutcome::Submitted));
+
+            // Another prompt takes the record over, and so do keys pressed over
+            // a task muxel was still to type.
+            for launched in [true, false] {
+                let (turn, owner) = owned_task(launched);
+                app.control_turns.insert(iid, turn);
+                let turn = if launched {
+                    Some(Turn {
+                        prompt: Some("another prompt".into()),
+                        grace_ms: REPLY_GRACE_MS,
+                        lead_ms: 0,
+                    })
+                } else {
+                    answer()
+                };
+                app.note_control_turn(iid, turn, AT);
+                assert!(app.control_turns[&iid].startup.is_none());
+                assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
+            }
+        })
+        .unwrap();
+    });
+}
+
+/// The next agent in a pane never had the last one's task. A record that still
+/// says the task went in lets a wait take the next agent's turn for it.
+#[test]
+fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let root = muxel_store::data_dir().unwrap();
+            let project = app.workspace.add_project(Project::new("startup", root));
+            let unconfirmed = Some(PromptOutcome::Unconfirmed);
+            for (launched, entered, failure, outcome) in [
+                (
+                    true,
+                    false,
+                    Some(StartupFailure::ArgumentUnconfirmed),
+                    unconfirmed,
+                ),
+                (false, true, Some(StartupFailure::NotAccepted), unconfirmed),
+                (false, true, None, unconfirmed),
+                (false, false, None, Some(PromptOutcome::NotDelivered)),
+            ] {
+                for immediate in [true, false] {
+                    let mut instance = Instance::shell(project);
+                    // Refused past the point that ends the task, so nothing runs.
+                    instance.literal_argv = immediate;
+                    let iid = instance.id;
+                    app.workspace.add_instance(instance);
+                    let (turn, owner) = owned_task(launched);
+                    app.control_turns.insert(iid, turn);
+                    if entered {
+                        owner.record_paste(true);
+                        owner.enter_admitted(1);
+                    }
+                    if let Some(failure) = failure {
+                        owner.fail(failure);
+                    }
+                    let restart = TerminalLaunchReason::Restart;
+                    if immediate {
+                        app.spawn_terminal_for(iid, restart, window, cx);
+                    } else {
+                        let ticket = app.reserve_admitted_spawn(iid, restart, window, cx);
+                        assert!(ticket.is_some());
+                    }
+                    let turn = &app.control_turns[&iid];
+                    let case = format!("{launched} {entered} {failure:?} {immediate}");
+                    let error = turn.startup_error().expect(&case);
+                    assert!(error.contains("restarted"), "{case}: {error}");
+                    let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
+                    assert_eq!(delivery.outcome, outcome, "{case}");
+                    let went_in = delivery.enter_admitted || delivery.launched_with_task;
+                    assert!(!went_in, "{case}");
+                }
+            }
+        })
+        .unwrap();
+    });
+}
+
+/// A pane that lost its connection comes back to the same agent in tmux. Called
+/// lost, a task it is working on would be sent again. One that muxel had still to
+/// type never went to it.
+#[test]
+fn a_pane_that_reconnects_to_tmux_keeps_the_task_its_agent_got() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let host = RemoteHost::new("fixture", "unused.invalid");
+            let mut project = Project::new("startup", muxel_store::data_dir().unwrap());
+            project.remote = Some(RemoteRef {
+                host_id: host.id,
+                remote_root: "/fixture".into(),
+            });
+            app.remotes.push(host);
+            let project = app.workspace.add_project(project);
+            for entered in [true, false] {
+                let mut instance = Instance::shell(project);
+                instance.tmux_session = Some("kept".into());
+                // Refused past the point that settles the task, so nothing runs.
+                instance.literal_argv = true;
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                let (turn, owner) = owned_task(false);
+                app.control_turns.insert(iid, turn);
+                if entered {
+                    owner.record_paste(true);
+                    owner.enter_admitted(1);
+                }
+                app.spawn_terminal_for(iid, TerminalLaunchReason::Recovery, window, cx);
+                let turn = &app.control_turns[&iid];
+                assert_eq!(turn.startup_error().is_none(), entered);
+                let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
+                assert_eq!(delivery.enter_admitted, entered);
+            }
+        })
+        .unwrap();
+    });
+}
 
 #[test]
 fn quit_cancels_only_the_antigravity_startup_that_has_not_spawned() {
@@ -254,9 +494,9 @@ fn tmux_preparation_failure_cancels_a_task_before_or_after_claiming_it() {
 }
 
 /// A ctl task's Codex launch skips the update check exactly when that launch
-/// will type the task: through `command_for`, the final spec, where the
+/// carries the task: through `command_for`, the final spec, where the
 /// owner decides. One whose owner a restart lost, a cancelled one and one
-/// another launch already claimed type nothing and keep the check.
+/// another launch already claimed carry nothing and keep the check.
 #[test]
 fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
     with_app(|cx, main| {
@@ -309,14 +549,15 @@ fn a_ctl_task_reaches_codex_argv_only_through_its_owner() {
                 ("claimed by another launch", taken, None, &[]),
                 ("owned by its reservation", reserved, Some(TASK), SKIP),
             ];
-            for (case, iid, typed, settings) in cases {
+            for (case, iid, task, settings) in cases {
                 let (spec, _) = app.command_for(iid, None).unwrap();
                 assert_eq!(
-                    spec.startup_input.as_deref(),
-                    typed,
-                    "{case}: the task typed"
+                    spec.startup_argument.as_deref(),
+                    task,
+                    "{case}: the task in argv"
                 );
-                assert_eq!(spec.submit, typed.is_some(), "{case}: its Enter");
+                assert_eq!(spec.startup_input, None, "{case}: a task typed as well");
+                assert_eq!(spec.submit, task.is_some(), "{case}: its owner");
                 let set: Vec<&str> = spec
                     .args
                     .iter()

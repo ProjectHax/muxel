@@ -964,10 +964,9 @@ impl Host for AppHost<'_, '_> {
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
         self.app.workspace.add_instance(instance);
-        self.app.control_turns.insert(
-            iid,
-            ControlTurn::startup(spawn.prompt.trim_end().to_string()),
-        );
+        self.app
+            .control_turns
+            .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
         self.app.spawn_terminal_deferred(
             iid,
             muxel_core::TerminalLaunchReason::NewPane,

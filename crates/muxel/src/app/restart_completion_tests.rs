@@ -1,7 +1,8 @@
 use super::codex_capture_tests::{TempRoot, stop_pane_processes};
+use super::control_api::ControlTurn;
 use super::{
-    Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRestartCompletion, SecondaryWindow,
-    WorkspaceWindow,
+    Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRef, RemoteRestartCompletion,
+    SecondaryWindow, WorkspaceWindow,
 };
 use crate::theme;
 use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
@@ -185,6 +186,41 @@ fn close_secondary_while_pending(
         assert!(!app.terminal_launching.contains_key(&completion.instance));
     })
     .unwrap();
+}
+
+/// The pane's tmux session is still on record then, and the host isn't asked
+/// about it.
+#[test]
+fn a_finished_remote_restart_ends_the_old_agents_startup_task() {
+    with_app(|cx, main| {
+        let (completion, _secondary) = pending_secondary_restart(cx, main);
+        let iid = completion.instance;
+        let startup = main
+            .update(cx, |app, _, _| {
+                // Nothing here may start an SSH process.
+                app.remote_branch_poll_inflight = true;
+                let host = RemoteHost::new("remote", "unused.invalid");
+                let project = app.workspace.project_mut(completion.project).unwrap();
+                project.remote = Some(RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/fixture".into(),
+                });
+                app.remotes.push(host);
+                let instance = app.workspace.instance_mut(iid).unwrap();
+                instance.tmux_session = Some("ended".into());
+                instance.literal_argv = true;
+                let turn = ControlTurn::startup("task".into());
+                app.control_turns.insert(iid, turn);
+                let owner = app.claim_control_startup(iid).unwrap();
+                owner.enter_admitted(1);
+                owner.signal()
+            })
+            .unwrap();
+        let app = main.entity(cx).unwrap();
+        MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
+        cx.run_until_parked();
+        assert!(startup.startup_error().is_some());
+    });
 }
 
 #[test]

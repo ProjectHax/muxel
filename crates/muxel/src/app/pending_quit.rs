@@ -1,3 +1,4 @@
+use super::control_api::ControlTurn;
 use super::pending_input::PendingKind;
 use super::{MuxelApp, PopOut, popout_terminal_views};
 use crate::i18n::{t, tf};
@@ -47,7 +48,15 @@ impl MuxelApp {
             .collect();
         let mut terminal_rows = Vec::new();
         for (iid, session) in self.live_sessions(cx) {
-            if session.pending_startup_input() {
+            // Quitting also ends a launch task its agent hasn't begun. A pane
+            // that is closing has already given its task up.
+            let with_the_agent = for_confirmation
+                && !self.is_closing(iid)
+                && self
+                    .control_turns
+                    .get(&iid)
+                    .is_some_and(ControlTurn::with_the_agent);
+            if with_the_agent || session.pending_startup_input() {
                 terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
             }
             if for_confirmation {

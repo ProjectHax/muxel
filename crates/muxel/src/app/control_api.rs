@@ -104,6 +104,14 @@ impl ControlTurn {
         }
     }
 
+    /// A workflow step's prompt. A Codex launched with it could hold it at a
+    /// menu and start the work after the run has ended, so it is typed.
+    pub(super) fn step(prompt: String) -> Self {
+        let mut turn = Self::startup(prompt);
+        turn.startup = Some(ctl::StartupTurn::typed_into_codex());
+        turn
+    }
+
     /// Where the startup task stands. `None` once a later prompt or answer has
     /// replaced it, or when this turn never carried one.
     pub(super) fn startup_state(&self) -> Option<ctl::StartupTurnState> {
@@ -115,6 +123,31 @@ impl ControlTurn {
         self.startup
             .as_ref()
             .and_then(|startup| startup.delivery("", false).blocked_by)
+    }
+
+    /// Whether an agent was launched with the startup task and hasn't begun it.
+    pub(super) fn with_the_agent(&self) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(ctl::StartupTurn::with_the_agent)
+    }
+
+    /// What became of the startup task. A card stays on the screen for a moment
+    /// after `keys` or `answer` has answered it, and a `wait` that starts then
+    /// must not end at it.
+    fn prompt_delivery(
+        &self,
+        agent: &str,
+        exact_draft: bool,
+        now: i64,
+    ) -> Option<ctl::PromptDelivery> {
+        let startup = self.startup.as_ref()?;
+        let mut delivery = startup.delivery(agent, exact_draft);
+        if startup.card_just_answered(now) {
+            delivery.blocked_by = None;
+            delivery.screen_excerpt = None;
+        }
+        Some(delivery)
     }
 
     pub(super) fn awaiting_reply(
@@ -243,6 +276,28 @@ pub(super) fn control_launch_spec(
             owner.fail(ctl::StartupFailure::UnsupportedProvider);
         } else {
             spec.startup_argument = Some(task);
+        }
+    }
+    // Codex takes the same task as its prompt argument, wherever its own
+    // arguments leave that place free. The keys that pick a permission mode have
+    // to be typed first, and a command for Codex leaves no message to confirm it
+    // by, so those launches keep typing.
+    if let Some(owner) = owner.as_ref()
+        && instance.is_some_and(|instance| instance.control_prompt)
+        && !spec.literal_argv
+        && spec.submit
+        && spec.auto_mode_presses == 0
+        && !owner.typed_into_codex()
+        && muxel_core::is_codex_program(&spec.program)
+        && muxel_core::codex_prompt_argument_is_free(&spec.args)
+        && let Some(task) = spec.startup_input.take()
+    {
+        if muxel_core::opens_with_codex_command(&task) {
+            owner.opens_with_codex_command();
+            spec.startup_input = Some(task);
+        } else {
+            // One newline for each line break, as typing makes it.
+            spec.startup_argument = Some(task.replace("\r\n", "\n"));
         }
     }
     spec.startup_turn = owner;
@@ -525,9 +580,13 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
 }
 
 impl MuxelApp {
+    /// Closing a pane withholds a task still to be typed or launched. Undo
+    /// brings a running agent back with the one it was launched with, so that
+    /// one is lost only when the close is final and its view goes.
     pub(super) fn cancel_pending_control_startup(&mut self, iid: Uuid) {
         if let Some(turn) = self.control_turns.get(&iid)
             && let Some(startup) = &turn.startup
+            && !(startup.with_the_agent() && self.terminal_view(iid).is_some())
         {
             startup.cancel();
         }
@@ -1409,7 +1468,7 @@ impl MuxelApp {
                             .as_deref()
                             .is_some_and(|text| view.prompt_in_composer(text))
                 });
-                Some(startup.delivery(&inst.id.to_string(), exact_draft))
+                turn.prompt_delivery(&inst.id.to_string(), exact_draft, now)
             }),
             focused: self.active_instance == Some(inst.id),
             pane,
@@ -2240,6 +2299,15 @@ impl MuxelApp {
             grace_ms: turn.grace_ms,
             startup: None,
         });
+        // Keys can answer the card an agent holds its launch task behind. The
+        // turn that follows is the task's.
+        if turn.prompt.is_none()
+            && let Some(startup) = &entry.startup
+            && startup.with_the_agent()
+        {
+            startup.card_answered(sent_at);
+            return;
+        }
         if let Some(startup) = entry.startup.take() {
             startup.cancel();
         }
@@ -2257,6 +2325,47 @@ impl MuxelApp {
             .and_then(|turn| turn.startup.as_ref())
         {
             startup.cancel();
+        }
+    }
+
+    /// The pane is launching again. In tmux that can find the same agent, still
+    /// about to begin a task whose Enter went in. Any other agent never had it.
+    pub(super) fn relaunch_control_startup(&self, iid: Uuid) {
+        let may_still_begin = self
+            .control_turns
+            .get(&iid)
+            .and_then(|turn| turn.startup.as_ref())
+            .is_some_and(ctl::StartupTurn::may_still_begin);
+        if may_still_begin && self.agent_may_live_in_tmux(iid) {
+            self.cancel_control_startup(iid);
+        } else {
+            self.retire_control_startup(iid);
+        }
+    }
+
+    /// Asking a host would block, so there a recorded session counts as alive.
+    fn agent_may_live_in_tmux(&self, iid: Uuid) -> bool {
+        let Some(instance) = self.workspace.instance(iid) else {
+            return false;
+        };
+        let Some(name) = instance.tmux_session.clone() else {
+            return false;
+        };
+        let socket = instance.tmux_socket.clone();
+        self.remote_host_for_instance(iid).is_some()
+            || integrations::tmux_session_exists(&muxel_core::tmux::SessionTarget::new(
+                name, socket,
+            ))
+    }
+
+    /// The agent that had the pane's startup task is gone.
+    pub(super) fn retire_control_startup(&self, iid: Uuid) {
+        if let Some(startup) = self
+            .control_turns
+            .get(&iid)
+            .and_then(|turn| turn.startup.as_ref())
+        {
+            startup.retire();
         }
     }
 

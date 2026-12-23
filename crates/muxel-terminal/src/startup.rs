@@ -66,6 +66,55 @@ impl Drop for PendingInput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgumentStep {
+    Wait,
+    Started,
+    Unconfirmed,
+}
+
+/// Decides when a task passed as a launch argument has become a turn. muxel
+/// types nothing for it, so all it can do is watch.
+pub(crate) struct ArgumentReceipt {
+    /// When the turn was first seen (unix ms).
+    pub(crate) began_at: Option<i64>,
+    patience: Duration,
+    waiting_since: Duration,
+}
+
+impl ArgumentReceipt {
+    pub(crate) fn new(patience: Duration) -> Self {
+        Self {
+            began_at: None,
+            patience,
+            waiting_since: Duration::ZERO,
+        }
+    }
+
+    /// One look at the agent. `held` says it is still starting, or waits at a
+    /// card that only a person answers. `turn` is set once it has begun a turn,
+    /// and says whether that is the task's.
+    pub(crate) fn observe(
+        &mut self,
+        elapsed: Duration,
+        held: bool,
+        turn: Option<bool>,
+    ) -> ArgumentStep {
+        if held {
+            self.waiting_since = elapsed;
+        }
+        let late = elapsed.saturating_sub(self.waiting_since) >= self.patience;
+        match turn {
+            Some(true) => ArgumentStep::Started,
+            // Codex drops the task when its trust card is declined, and someone
+            // can then start a conversation of their own from there.
+            Some(false) => ArgumentStep::Unconfirmed,
+            None if late => ArgumentStep::Unconfirmed,
+            None => ArgumentStep::Wait,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     Interrupted,
     NotReady,
@@ -456,6 +505,12 @@ fn antigravity_screen(screen: &str) -> &str {
     screen
 }
 
+/// `text` in lower case and without its spaces and line breaks, so that where a
+/// pane wrapped it makes no difference.
+fn unwrapped(text: &str) -> String {
+    text.split_whitespace().collect::<String>().to_lowercase()
+}
+
 fn antigravity_rule(row: &str) -> bool {
     let row = row.trim();
     !row.is_empty() && row.chars().all(|c| c == '─')
@@ -544,41 +599,53 @@ impl Screen {
     }
 
     /// A folder-trust question drawn as the last thing on screen: `closing`
-    /// opens its last row, in either case, and both `answers` sit right above.
+    /// opens its key hints, in either case, and both `answers` sit right above.
     /// Its heading isn't read: providers reword it, and a narrow pane cuts it
-    /// short. One quoted in a transcript has the composer under it. A pane too
-    /// narrow for the last answer or for all of `closing` wraps it once.
+    /// short. One quoted in a transcript has the composer under it. Rows are
+    /// joined without their spaces, so it reads the same however a pane wraps it.
     pub(crate) fn trust_card(&self, answers: [&str; 2], closing: &str) -> bool {
         // Claude marks the selected answer `>` in a terminal it takes for a basic one.
         const MARKERS: [char; 3] = ['❯', '›', '>'];
+        // The most a question adds to the words looked for: the rest of an answer,
+        // like "Back to Agent Command Center", or of its wrapped hints.
+        const REST: usize = 40;
+        // Its first hint is enough: what Esc does is worded in several ways.
+        let enter = unwrapped(closing.split(" · ").next().unwrap_or(closing));
+        let answers = answers.map(unwrapped);
+        let offers = |choices: &str| {
+            [(0, 1), (1, 0)].into_iter().any(|(first, second)| {
+                choices
+                    .strip_prefix(&answers[first])
+                    .is_some_and(|rest| rest.contains(&answers[second]))
+            })
+        };
         let last_on = |screen: &str| {
-            let rows: Vec<&str> = screen
+            let mut rows = screen
                 .lines()
                 .rev()
                 .map(str::trim)
-                .filter(|row| !row.is_empty())
-                // An empty composer is a row too, though only its marker shows.
-                .map(|row| row.trim_start_matches(MARKERS).trim_start())
-                .take(5)
-                .collect();
-            // Its first hint is enough: what Esc does is worded in several ways.
-            let enter = closing.split(" · ").next().unwrap_or(closing);
-            let closed = |row: &str| {
-                row.get(..enter.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(enter))
-            };
-            let above = match rows.as_slice() {
-                [last, above @ ..] if closed(last) => above,
-                [rest, last, above @ ..]
-                    if format!("{last} {rest}").eq_ignore_ascii_case(closing) =>
-                {
-                    above
+                .filter(|row| !row.is_empty());
+            let mut hints = String::new();
+            while !hints.starts_with(&enter) {
+                match rows.next() {
+                    // A composer shows its marker even when it is empty.
+                    Some(row) if !row.starts_with(MARKERS) && hints.len() <= enter.len() + REST => {
+                        hints.insert_str(0, &unwrapped(row));
+                    }
+                    _ => return false,
                 }
-                _ => return false,
-            };
-            answers
-                .iter()
-                .all(|answer| above.iter().take(3).any(|row| row.starts_with(answer)))
+            }
+            let mut choices = String::new();
+            let most = answers[0].len() + answers[1].len() + REST;
+            while !offers(&choices) {
+                match rows.next() {
+                    Some(row) if choices.len() <= most => {
+                        choices.insert_str(0, &unwrapped(row.trim_start_matches(MARKERS)));
+                    }
+                    _ => return false,
+                }
+            }
+            true
         };
         // tmux keeps the bottom row for its status bar, under all the program drew.
         // A marker alone there is an empty composer.
@@ -587,6 +654,24 @@ impl Screen {
             .rsplit_once('\n')
             .filter(|(_, bar)| !matches!(bar.trim(), "❯" | "›" | ">"));
         last_on(&self.text) || above_bar.is_some_and(|(above, _)| last_on(above))
+    }
+
+    /// Codex's question about its folder, known by the heading at the top. Codex
+    /// draws it from there down and leaves out what doesn't fit, the answers and
+    /// the hints first. Enter still trusts the folder then.
+    pub(crate) fn codex_folder_card(&self) -> bool {
+        let mut rows = self
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|row| !row.is_empty());
+        // A pane under 15 columns cuts the heading short.
+        rows.next()
+            .is_some_and(|row| row.len() >= 8 && "Folder access".starts_with(row))
+            // One that is only quoted has the composer under it.
+            && rows.all(|row| {
+                !row.starts_with('›') || row.starts_with("› 1.") || row.starts_with("› 2.")
+            })
     }
 
     /// Antigravity's folder-trust question, found by its controls. Its footer is
@@ -632,35 +717,23 @@ impl Screen {
         {
             return None;
         }
-        let lower = self.text.to_ascii_lowercase();
-        let (kind, marker) = if (lower.contains("trust this folder")
-            || lower.contains("trust this repository")
-            || lower.contains("trust the files in this folder")
-            || lower.contains("folder access"))
-            && (lower.contains("no,")
-                || lower.contains("exit")
-                || lower.contains("quit")
-                || lower.contains("back to agent command center"))
+        let text = unwrapped(&self.text);
+        let shows = |any: &[&str]| any.iter().any(|words| text.contains(&unwrapped(words)));
+        let (kind, marker) = if self.codex_folder_card()
+            || shows(&[
+                "trust this folder",
+                "trust this repository",
+                "trust the files in this folder",
+                "folder access",
+            ]) && shows(&["no,", "exit", "quit", "trust and continue"])
         {
             (StartupBlockerKind::FolderTrust, "trust")
-        } else if lower.contains("update available")
-            && lower.contains("update now")
-            && lower.contains("skip")
-        {
+        } else if shows(&["update available"]) && shows(&["update now"]) && shows(&["skip"]) {
             (StartupBlockerKind::CodexUpdate, "update available")
-        } else if (lower.contains("sign in with chatgpt")
-            && (lower.contains("api key") || lower.contains("device code")))
-            || (lower.contains("select login method")
-                && (lower.contains("console") || lower.contains("claude account")))
-        {
-            (
-                StartupBlockerKind::Login,
-                if lower.contains("sign in with chatgpt") {
-                    "sign in"
-                } else {
-                    "select login"
-                },
-            )
+        } else if shows(&["sign in with chatgpt"]) && shows(&["api key", "device code"]) {
+            (StartupBlockerKind::Login, "sign in")
+        } else if shows(&["select login method"]) && shows(&["console", "claude account"]) {
+            (StartupBlockerKind::Login, "select login")
         } else {
             return None;
         };
@@ -1405,6 +1478,22 @@ mod tests {
     }
 
     #[test]
+    fn a_declined_trust_card_never_lets_another_session_confirm_the_task() {
+        use super::{ArgumentReceipt, ArgumentStep::*};
+        // Nobody has to hurry to the card, and the wait starts over after it.
+        let held = || {
+            let mut receipt = ArgumentReceipt::new(ms(1_000));
+            assert_eq!(receipt.observe(ms(0), true, None), Wait);
+            assert_eq!(receipt.observe(ms(60_000), true, None), Wait);
+            assert_eq!(receipt.observe(ms(60_100), false, None), Wait);
+            receipt
+        };
+        assert_eq!(held().observe(ms(60_900), false, Some(true)), Started);
+        assert_eq!(held().observe(ms(60_900), false, Some(false)), Unconfirmed);
+        assert_eq!(held().observe(ms(61_000), false, None), Unconfirmed);
+    }
+
+    #[test]
     fn known_startup_blockers_are_named_without_treating_quoted_drafts_as_menus() {
         use muxel_core::control::StartupBlockerKind;
         for (text, kind) in [
@@ -1422,6 +1511,10 @@ mod tests {
             ),
             (
                 "Folder access\nTrust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\nenter continue · esc back",
+                StartupBlockerKind::FolderTrust,
+            ),
+            (
+                "Folder access\nTrust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command\n     Center\nenter continue · esc back",
                 StartupBlockerKind::FolderTrust,
             ),
             (

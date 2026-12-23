@@ -132,6 +132,40 @@ fn queued(app: &MuxelApp) -> Vec<RunRequest> {
         .collect()
 }
 
+/// A Codex launched with its step's prompt could hold it at a menu, and start
+/// the work after the run has ended.
+#[test]
+fn a_codex_step_gets_its_prompt_typed() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let mut workflow = restart_workflows::workflow(app);
+            let dir = &app
+                .workspace
+                .project(workflow.project_id)
+                .unwrap()
+                .root_path;
+            let mut codex = AgentPreset::codex();
+            codex.program = Some(dir.join("codex").to_string_lossy().into_owned());
+            workflow.author.preset_id = Some(codex.id);
+            app.presets = vec![codex];
+            app.workflows = vec![workflow.clone()];
+            app.run_workflow_now(workflow.id, window, cx);
+            restart_workflows::ready(app, &workflow);
+            app.observe_workflows(window, cx);
+
+            let pane = app.workspace.instances[0].id;
+            let token = app.terminal_launching[&pane].token;
+            let reason = muxel_core::TerminalLaunchReason::NewPane;
+            let (_, spec, _) = app
+                .prepare_resolved_terminal_spawn(pane, token, reason, None, cx)
+                .unwrap();
+            assert_eq!(spec.startup_argument, None);
+            assert!(spec.startup_input.unwrap().contains(&workflow.prompt));
+        })
+        .unwrap();
+    });
+}
+
 mod restart_workflows {
     use super::*;
     use crate::app::UpdateState;
@@ -141,7 +175,7 @@ mod restart_workflows {
     use muxel_core::workflow::Isolation;
     use muxel_core::workflow::run::{InterruptReason, RunOutcome};
 
-    fn workflow(app: &mut MuxelApp) -> Workflow {
+    pub(super) fn workflow(app: &mut MuxelApp) -> Workflow {
         let mut workflow = set_up(app, CreationPolicy::Allow);
         workflow.isolation = Isolation::InPlace;
         let dir = &app
@@ -156,7 +190,7 @@ mod restart_workflows {
 
     // Deliver the result at a precise point between GUI actions, as the
     // background git worker does. Only the observer can apply it.
-    fn ready(app: &mut MuxelApp, workflow: &Workflow) {
+    pub(super) fn ready(app: &mut MuxelApp, workflow: &Workflow) {
         let run = app
             .workflow_engine
             .as_ref()

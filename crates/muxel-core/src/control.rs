@@ -2276,14 +2276,17 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   on one exact ASCII row in its live idle editor, with no new user row. Wrapped
   or ambiguous drafts get no retry; task text is never pasted again. A missing acceptance
   within sixty seconds, failed readiness or unsupported provider sets
-  `agent.startup_error` in show (or `startup_error` in status). Inspect the pane
-  before sending another task; do not repeat creation. When the task's Enter
-  went in without a receipt (`prompt_delivery.outcome` `unconfirmed` with
-  `enter_admitted: true`), a wait that then sees the pane working or blocked
+  `agent.startup_error` in show (or `startup_error` in status). A Codex launched
+  with its task has ninety seconds, not counting its own startup, and accepts it
+  by saving it in its session file. Inspect the pane
+  before sending another task; do not repeat creation. When the task went in
+  without a receipt (`prompt_delivery.outcome` `unconfirmed` with
+  `enter_admitted: true`, or `launched_with_task: true` for one passed as a
+  launch argument), a wait that then sees the pane working or blocked
   follows that turn instead of returning submission_failed, since the task may
-  have started it. The turn may also be another, so inspect the pane after a
-  `finished` wait that still shows `startup_error`. Muse and other providers
-  without a verified startup protocol receive no task input.
+  have started it, until the pane is restarted. The turn may also be another, so
+  inspect the pane after a `finished` wait that still shows `startup_error`. Muse
+  and other providers without a verified startup protocol receive no task input.
   The `wait.outcome` values are finished, blocked, exited, not_running,
   submission_failed or timed_out. Default
   timeout 600 seconds.

@@ -249,10 +249,9 @@ impl log::Log for LaunchLogger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        // portable-pty can log its own spawn error before returning it to us.
-        if record.target().starts_with("portable_pty::")
-            && record.args().to_string().contains("--prompt-interactive=")
-        {
+        // portable-pty can log its own spawn error, command line and all,
+        // before returning it to us.
+        if record.target().starts_with("portable_pty::") && muxel_terminal::spawning_task() {
             return;
         }
         log::Log::log(&self.0, record);
