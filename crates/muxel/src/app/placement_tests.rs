@@ -2698,3 +2698,35 @@ fn an_agent_that_launches_behind_another_window_has_the_keyboard_on_coming_back(
         assert_eq!(active(cx), Some(new));
     });
 }
+
+/// You have gone on to something else by the time the words are there. They go to
+/// their agent, but what is on screen and the keyboard stay as they are.
+#[test]
+fn a_dictation_doesnt_bring_back_an_agent_you_left() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, _] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        let before = here.session.input_rev();
+        cx.update_window(main, |_, window, cx| {
+            window.blur();
+            app.update(cx, |app, cx| {
+                app.main_view = MainView::Dashboard;
+                let target = app.terminal_input_admission(here.iid, cx);
+                assert!(target.is_some());
+                app.insert_transcript(target, "words", false, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_ne!(here.session.input_rev(), before, "the words went nowhere");
+        assert_eq!(focused(cx, main), None);
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.main_view == MainView::Dashboard,
+                "it left the Dashboard"
+            );
+        });
+    });
+}

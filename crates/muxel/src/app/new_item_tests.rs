@@ -315,3 +315,63 @@ fn a_right_click_on_blank_space_makes_an_item_in_the_projects_folder() {
     let _ = std::fs::remove_dir_all(root);
     drop(storage);
 }
+
+#[test]
+fn a_new_folder_git_ignores_stays_in_the_tree() {
+    in_browser(|cx, window, root| {
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "dist*\n").unwrap();
+        type_item(cx, window, (root, "dist", true), enter());
+        let folders = |cx: &mut TestAppContext| {
+            let rows = tree(cx, window).into_iter();
+            rows.filter(|row| row.2)
+                .map(|row| row.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(folders(cx), ["dist"]);
+        update(cx, window, |app, _, cx| {
+            app.rename_file_on_disk(&root.join("dist"), "dist2", cx);
+            app.load_file_browser(app.file_browser_pid.unwrap(), cx);
+        });
+        assert_eq!(folders(cx), ["dist2"]);
+        std::fs::remove_dir(root.join("dist2")).unwrap();
+        update(cx, window, |app, _, cx| {
+            app.load_file_browser(app.file_browser_pid.unwrap(), cx)
+        });
+        assert!(folders(cx).is_empty(), "it shows a folder that's gone");
+    });
+}
+
+/// `.venv` and the like ignore everything in them. The tree has nothing to list
+/// there, and showing them as empty folders would be wrong.
+#[test]
+fn only_an_empty_folder_shows_as_one() {
+    in_browser(|cx, window, root| {
+        for folder in ["cache/deep", "outer/inner", "src"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("cache/.gitignore"), "*\n").unwrap();
+        std::fs::write(root.join("cache/deep/blob"), "").unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        update(cx, window, |app, _, cx| {
+            app.load_file_browser(app.file_browser_pid.unwrap(), cx)
+        });
+        let rows = tree(cx, window);
+        let names: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(names, ["outer", "src"]);
+    });
+}
+
+/// Both use one input, which can't be drawn in two places.
+#[test]
+fn renaming_something_else_ends_the_naming_of_a_new_item() {
+    in_browser(|cx, window, root| {
+        update(cx, window, |app, window, cx| {
+            app.start_new_item(root.to_path_buf(), false, window, cx);
+            assert!(app.file_browser_rows.iter().any(|row| row.is_draft()));
+            app.start_rename_project(app.file_browser_pid.unwrap(), window, cx);
+            assert!(!app.file_browser_rows.iter().any(|row| row.is_draft()));
+        });
+    });
+}

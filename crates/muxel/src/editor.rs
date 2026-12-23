@@ -126,6 +126,9 @@ pub(crate) enum ExternalChange {
     Modified(String),
     Deleted,
     Unavailable(Unreadable),
+    /// The user answered `Unavailable` with **Keep open**: a save may replace the
+    /// file, unless something else has become of it by then.
+    KeptOver(Unreadable),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -599,6 +602,8 @@ impl EditorView {
         self.last_input_window
             .set(Some(window.window_handle().window_id()));
         self.disk_stamp = disk_stamp(&path);
+        // It can be read, so a notice that it couldn't be is out of date.
+        self.external_change = None;
         self.replace_disk_content(content, window, cx);
     }
 
@@ -823,6 +828,29 @@ impl EditorView {
         })
     }
 
+    /// Why the file has no text, where the user chose to keep this one instead.
+    pub(crate) fn kept_over(&self) -> Option<Unreadable> {
+        match &self.external_change {
+            Some(ExternalChange::KeptOver(reason)) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// The remote file's text, or `None` with no file there, for a buffer that
+    /// already has some: typed before the file arrived, or loaded from it
+    /// earlier. The buffer stays, and the notice says what became of the file.
+    pub(crate) fn keep_over_remote(&mut self, now: Option<String>, cx: &mut Context<Self>) {
+        self.external_change = match now {
+            // A new file, or an empty one: nothing there to lose.
+            None if self.remote_pending => None,
+            Some(text) if text.is_empty() => None,
+            Some(text) => Some(ExternalChange::Modified(text)),
+            None => Some(ExternalChange::Deleted),
+        };
+        self.remote_pending = false;
+        cx.notify();
+    }
+
     /// Whether a save would do anything: a diff, or a file that can't be saved
     /// over, has no Save button.
     pub(crate) fn can_save(&self) -> bool {
@@ -873,9 +901,15 @@ impl EditorView {
     /// Dismiss the notice. The version it offered is then one this buffer may
     /// replace, so the next save goes through.
     pub(crate) fn keep_mine(&mut self, cx: &mut Context<Self>) {
-        if let Some(ExternalChange::Modified(content)) = self.external_change.take() {
-            self.remote_text = Arc::new(Mutex::new(content));
-            self.dirty = true;
+        match self.external_change.take() {
+            Some(ExternalChange::Modified(content)) => {
+                self.remote_text = Arc::new(Mutex::new(content));
+                self.dirty = true;
+            }
+            Some(ExternalChange::Unavailable(reason)) => {
+                self.external_change = Some(ExternalChange::KeptOver(reason));
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -959,6 +993,7 @@ impl Render for EditorView {
         let notice = self
             .external_change
             .as_ref()
+            .filter(|change| !matches!(change, ExternalChange::KeptOver(_)))
             .and_then(|_| self.render_external_change(cx));
         // Rendered image view (incl. SVG, which `img` rasterizes).
         let content = if self.is_image

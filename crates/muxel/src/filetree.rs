@@ -2,8 +2,9 @@
 //! of project file paths into renderable rows — an expandable folder tree, or a
 //! flat search result. No GPUI here, so it's unit-testable on its own.
 
+use muxel_core::RemoteOs;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// One renderable row in the file browser.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,19 +116,27 @@ pub fn insert_draft(rows: &mut Vec<Row>, folder: &Path, is_dir: bool) {
 }
 
 /// The path of an item typed as `typed` in `folder`: a name, or a path such as
-/// `docs/a.md`. `None` when that names nothing below the folder. A `remote` path
-/// keeps its `/`, as in [`children_of`].
-pub fn new_item_path(folder: &Path, typed: &str, remote: bool) -> Option<PathBuf> {
-    let names = Path::new(typed)
-        .components()
-        .map(|part| match part {
-            // On Windows `a:b` would write into a hidden stream of the file `a`.
-            Component::Normal(name) => name.to_str().filter(|n| !cfg!(windows) || !n.contains(':')),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .filter(|names| !names.is_empty())?;
-    Some(if remote {
+/// `docs/a.md`. `None` when that names nothing below the folder. `host` is what a
+/// remote project's host runs, whose rules for a path count there, not this
+/// computer's. A remote path keeps its `/`, as in [`children_of`].
+pub fn new_item_path(folder: &Path, typed: &str, host: Option<RemoteOs>) -> Option<PathBuf> {
+    let windows = host.map_or(cfg!(windows), |os| os == RemoteOs::Windows);
+    let separator = |c: char| c == '/' || (windows && c == '\\');
+    // `~` is a home folder to whoever types it, not a folder of that name.
+    if typed.starts_with(separator) || typed.split(separator).next() == Some("~") {
+        return None;
+    }
+    let names: Vec<&str> = typed
+        .split(separator)
+        .filter(|name| !matches!(*name, "" | "."))
+        .collect();
+    // On Windows `a:b` would write into a hidden stream of the file `a`, and `a:`
+    // is a drive.
+    let refused = |name: &&str| *name == ".." || (windows && name.contains(':'));
+    if names.is_empty() || names.iter().any(refused) {
+        return None;
+    }
+    Some(if host.is_some() {
         let folder = folder.to_string_lossy();
         format!("{}/{}", folder.trim_end_matches('/'), names.join("/")).into()
     } else {
@@ -214,7 +223,7 @@ pub fn filter(files: &[PathBuf], root: &Path, query: &str) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, filter, insert_draft, new_item_path, visible_rows};
+    use super::{RemoteOs, Row, filter, insert_draft, new_item_path, visible_rows};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -301,17 +310,54 @@ mod tests {
 
     #[test]
     fn a_new_item_lands_below_the_folder_it_is_typed_in() {
-        for remote in [false, true] {
-            let path = |typed| new_item_path(Path::new("/proj/docs"), typed, remote);
+        for host in [None, Some(RemoteOs::Unix), Some(RemoteOs::Windows)] {
+            let path = |typed| new_item_path(Path::new("/proj/docs"), typed, host);
             assert_eq!(path("a b.md"), Some(PathBuf::from("/proj/docs/a b.md")));
             assert_eq!(path("x/y/.env"), Some(PathBuf::from("/proj/docs/x/y/.env")));
-            for typed in ["", ".", "..", "../a.md", "x/../../a.md", "/etc/a.md"] {
+            assert_eq!(path("./x/a.md"), Some(PathBuf::from("/proj/docs/x/a.md")));
+            assert_eq!(path("~a.md"), Some(PathBuf::from("/proj/docs/~a.md")));
+            for typed in [
+                "",
+                ".",
+                "..",
+                "../a.md",
+                "x/../../a.md",
+                "/etc/a.md",
+                "~",
+                "~/a.md",
+            ] {
                 assert_eq!(path(typed), None, "{typed:?}");
             }
         }
         // Spelled with `/` on a Windows client too.
-        let remote = new_item_path(Path::new("/proj/"), "x/a.md", true).unwrap();
+        let remote = new_item_path(Path::new("/proj/"), "x/a.md", Some(RemoteOs::Unix)).unwrap();
         assert_eq!(remote.to_str(), Some("/proj/x/a.md"));
+    }
+
+    /// The host's rules decide, whatever this computer runs.
+    #[test]
+    fn a_new_item_on_a_remote_host_is_named_by_the_hosts_rules() {
+        let path = |typed, host| {
+            let path = new_item_path(Path::new("C:/proj"), typed, Some(host))?;
+            Some(path.to_str().unwrap().to_string())
+        };
+        for typed in [
+            r"..\a.md",
+            r"x\..\..\a.md",
+            r"\etc\a.md",
+            r"D:\a.md",
+            "a:b",
+            r"~\a.md",
+        ] {
+            assert_eq!(path(typed, RemoteOs::Windows), None, "{typed:?}");
+        }
+        let nested = path(r"docs\a.md", RemoteOs::Windows);
+        assert_eq!(nested.as_deref(), Some("C:/proj/docs/a.md"));
+        // Both are ordinary characters in a Unix name.
+        for typed in [r"a\b.md", "a:b"] {
+            let made = path(typed, RemoteOs::Unix);
+            assert_eq!(made, Some(format!("C:/proj/{typed}")));
+        }
     }
 
     #[test]

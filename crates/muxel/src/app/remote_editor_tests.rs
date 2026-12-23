@@ -333,3 +333,128 @@ fn a_save_over_someone_elses_change_asks_which_version_to_keep() {
             .unwrap();
     });
 }
+
+fn type_text(app: &MuxelApp, iid: Uuid, text: &str, window: &mut Window, cx: &mut App) {
+    let input = app.editors[&iid].read(cx).input_for_test().clone();
+    input.update(cx, |input, cx| {
+        input.replace_text_in_range(None, text, window, cx);
+    });
+}
+
+/// The file arrives after typing has begun: the pane isn't locked, and the file's
+/// text is offered beside what was typed.
+#[test]
+fn typing_before_a_remote_file_arrives_keeps_the_typing_and_offers_the_file() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        for (host, offered) in [
+            (Some("theirs\n"), Some("theirs\n")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            window
+                .update(cx, |app, window, cx| {
+                    let iid = open_remote(app, pid, "/remote-project/a.rs", window, cx);
+                    type_text(app, iid, "mine", window, cx);
+                    let answer = Ok(host.map(String::from));
+                    app.apply_remote_editor_content(
+                        iid,
+                        "/remote-project/a.rs",
+                        answer,
+                        window,
+                        cx,
+                    );
+                    let editor = app.editors[&iid].read(cx);
+                    assert_eq!(editor.text(cx), "mine");
+                    assert!(!editor.lacks_text(), "it can't be saved");
+                    let change = editor.external_change();
+                    assert_eq!(
+                        change.is_some(),
+                        offered.is_some(),
+                        "with {host:?} on the host"
+                    );
+                    if let Some(ExternalChange::Modified(text)) = change {
+                        assert_eq!(Some(text.as_str()), offered);
+                    }
+                    app.close_instance_inner(iid, "test", cx);
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_loaded_remote_file_that_goes_missing_keeps_its_text() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let iid = open_remote(app, pid, "/remote-project/a.rs", window, cx);
+                for answer in [Some("loaded\n".to_string()), None] {
+                    let answer = Ok(answer);
+                    app.apply_remote_editor_content(
+                        iid,
+                        "/remote-project/a.rs",
+                        answer,
+                        window,
+                        cx,
+                    );
+                }
+                let editor = app.editors[&iid].read(cx);
+                assert_eq!(editor.text(cx), "loaded\n");
+                assert!(matches!(
+                    editor.external_change(),
+                    Some(ExternalChange::Deleted)
+                ));
+                assert_eq!(editor.save_block(), None);
+            })
+            .unwrap();
+    });
+}
+
+/// **Keep open** lets the next save through, also after the pane has moved to
+/// another window.
+#[test]
+fn keep_open_lets_a_save_replace_a_remote_file_that_cant_be_read() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let iid = open_remote(app, pid, "/remote-project/a.rs", window, cx);
+                let text = Ok(Some("opened\n".into()));
+                app.apply_remote_editor_content(iid, "/remote-project/a.rs", text, window, cx);
+                let editor = app.editors[&iid].clone();
+                let reason = Unreadable::TooLarge;
+                app.refuse_stale_save(iid, ExternalChange::Unavailable(reason.clone()), cx);
+                assert_eq!(editor.read(cx).save_block(), Some(&reason));
+                assert_eq!(editor.read(cx).kept_over(), None);
+
+                editor.update(cx, |editor, cx| editor.keep_mine(cx));
+                let moved =
+                    EditorSnapshot::capture(&editor, cx).build(app.editor_config(), window, cx);
+                assert_eq!(moved.read(cx).save_block(), None);
+                assert_eq!(moved.read(cx).kept_over(), Some(reason));
+                moved.update(cx, |editor, cx| editor.mark_saved("opened\n", cx));
+                assert_eq!(moved.read(cx).kept_over(), None, "it was answered once");
+            })
+            .unwrap();
+    });
+}
+
+/// The buffer is only a placeholder until the file arrives: Save As would write
+/// that over the file picked.
+#[test]
+fn save_as_waits_for_a_remote_file_to_arrive() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let iid = open_remote(app, pid, "/remote-project/a.rs", window, cx);
+                app.notifications.clear();
+                app.save_editor_as(iid, cx);
+                assert_eq!(app.notifications[0].title, "Save failed");
+            })
+            .unwrap();
+        assert!(!cx.did_prompt_for_new_path(), "it asked where to save");
+    });
+}

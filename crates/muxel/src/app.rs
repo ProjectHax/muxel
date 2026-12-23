@@ -7189,6 +7189,9 @@ pub struct MuxelApp {
     /// shortcut: a remote project lists files only, so just the folders made here
     /// are known, until another project's tree shows; list them over SSH if missed.
     file_browser_folders: Vec<PathBuf>,
+    /// The folders made here since this project's tree shows. One that git ignores
+    /// is in no listing.
+    file_browser_made: Vec<PathBuf>,
     file_browser_expanded: HashSet<PathBuf>,
     file_browser_scroll: UniformListScrollHandle,
     file_browser_input: Entity<InputState>,
@@ -8627,6 +8630,19 @@ fn worktree_unchecked_note(name: &str, target: &str, error: &anyhow::Error) -> S
     )
 }
 
+/// What to show when git couldn't read a project. A plain folder is no fault, so
+/// it isn't shown as an error.
+fn git_read_error(error: &anyhow::Error) -> SharedString {
+    let said = format!("{error:#}");
+    // "… (or any of the parent directories)": a worktree whose link is broken gets
+    // the first words too, and then the path that is missing.
+    if said.contains("not a git repository (or any") {
+        t("Not a git repository.")
+    } else {
+        said.into()
+    }
+}
+
 /// Why the landed worktree `name` was kept: git can't tell what is in a submodule.
 fn worktree_submodules_note(name: &str) -> String {
     tf(
@@ -8823,7 +8839,13 @@ impl Render for PopoutView {
                     app.update(cx, |app, cx| app.undo_latest_close(window, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SaveFile, window, cx| match this.view {
+                    PaneView::Editor(_) => this.save(window, cx),
+                    // A shortcut put on Save may be a key the terminal wants.
+                    _ => cx.propagate(),
+                }),
+            )
             .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
                 if let PaneView::Terminal(v) = &this.view {
                     v.read(cx).session().write_user_input(b"\t");
@@ -10121,6 +10143,7 @@ impl MuxelApp {
             file_browser_pid: None,
             file_browser_files: Vec::new(),
             file_browser_folders: Vec::new(),
+            file_browser_made: Vec::new(),
             file_browser_expanded: HashSet::new(),
             file_browser_scroll: UniformListScrollHandle::new(),
             file_browser_input,
@@ -15463,7 +15486,7 @@ impl MuxelApp {
                 if this.changes_source() == source {
                     (this.git_diff_files, this.git_diff_error) = match files {
                         Ok(files) => (Some(files), None),
-                        Err(e) => (None, Some(format!("{e:#}").into())),
+                        Err(e) => (None, Some(git_read_error(&e))),
                     };
                     this.git_diff_files_from = source;
                     this.git_diff_files_place = place;
@@ -20225,9 +20248,16 @@ impl MuxelApp {
             cx.notify();
         }
         // Typing during the fetch wins over the fetched text, and a refresh that
-        // fails leaves the text it was to replace.
-        if typed || (failed && !ed.read(cx).lacks_text()) {
-            return;
+        // fails, or finds the file gone, leaves the text it was to replace.
+        let editor = ed.read(cx);
+        let pending = editor.remote_pending();
+        let has_text = !editor.lacks_text() && !editor.text(cx).is_empty();
+        match content {
+            Ok(text) if (typed && pending) || (!typed && has_text && text.is_none()) => {
+                return ed.update(cx, |e, cx| e.keep_over_remote(text, cx));
+            }
+            _ if typed || (failed && !editor.lacks_text()) => return,
+            _ => {}
         }
         let owner = self.editor_secondary_window(iid).or(self.main_window);
         in_window(owner, window, cx, |window, cx| {
@@ -21110,7 +21140,8 @@ impl MuxelApp {
             && let Some(project) = self.workspace.active()
         {
             let (root, typed) = (self.browser_root(project.id), query.trim());
-            let path = crate::filetree::new_item_path(&root, typed, project.is_remote());
+            let host = self.host_os(project);
+            let path = crate::filetree::new_item_path(&root, typed, host);
             // Outside the project nothing is made: the file is opened, if it's there.
             let outside = || SearchItem::OpenFile(root.join(typed));
             results.push(path.map_or_else(outside, SearchItem::CreateFile));
@@ -21382,12 +21413,19 @@ impl MuxelApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let known = ed.read(cx).remote_text();
+                    let kept_over = ed.read(cx).kept_over();
                     let saved = text.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
                             .spawn(async move {
-                                integrations::save_remote_text(&loc, &abs, &known, &text)
+                                integrations::save_remote_text(
+                                    &loc,
+                                    &abs,
+                                    &known,
+                                    kept_over.as_ref(),
+                                    &text,
+                                )
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
@@ -21426,6 +21464,25 @@ impl MuxelApp {
         }
     }
 
+    /// Say why pane `iid` has nothing to save, if its buffer isn't its file's
+    /// text: that can't be read, or hasn't arrived from the host.
+    fn refuse_without_text(&mut self, iid: Uuid, cx: &mut Context<Self>) -> bool {
+        let Some(ed) = self.open_editor_view(iid) else {
+            return false;
+        };
+        if let Some(reason) = ed.read(cx).unreadable().cloned() {
+            self.refuse_save(iid, reason, cx);
+            return true;
+        }
+        let pending = ed.read(cx).remote_pending();
+        if pending {
+            let reason = t("This file hasn't loaded from the remote host yet.");
+            self.add_event(NotifKind::Error, t("Save failed"), reason.to_string());
+            cx.notify();
+        }
+        pending
+    }
+
     fn save_as_active_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(iid) = self.active_instance {
             self.save_editor_as(iid, cx);
@@ -21439,8 +21496,8 @@ impl MuxelApp {
         if ed.read(cx).is_diff() {
             return; // diff panes are read-only
         }
-        if let Some(reason) = ed.read(cx).unreadable().cloned() {
-            return self.refuse_save(iid, reason, cx);
+        if self.refuse_without_text(iid, cx) {
+            return;
         }
         let dir = self
             .workspace
@@ -21465,6 +21522,10 @@ impl MuxelApp {
                 let Some(ed) = this.open_editor_view(iid) else {
                     return;
                 };
+                // The file may have turned out unreadable behind the dialog.
+                if this.refuse_without_text(iid, cx) {
+                    return;
+                }
                 let text = ed.read(cx).text(cx);
                 if let Err(e) = std::fs::write(&path, text) {
                     this.add_event(NotifKind::Error, t("Save failed"), e.to_string());
@@ -24054,8 +24115,8 @@ impl MuxelApp {
     /// Open the single-input git modal (commit message / new branch name / git
     /// command). For a commit it lists every changed/untracked file (all checked
     /// by default) so the user can review and uncheck before committing. It opens
-    /// before git has read them, and takes a message once they're listed: Enter
-    /// must not commit files nobody has seen.
+    /// before git has read them. A message can be typed meanwhile, and Enter does
+    /// nothing until they're listed: it must not commit files nobody has seen.
     fn open_git_modal(
         &mut self,
         pid: Uuid,
@@ -24114,7 +24175,7 @@ impl MuxelApp {
                         m.selected = vec![true; files.len()];
                         m.files = files;
                     }
-                    Err(e) => m.note = Some(format!("{e:#}").into()),
+                    Err(e) => m.note = Some(git_read_error(&e)),
                 }
                 cx.notify();
             });
@@ -24948,11 +25009,7 @@ impl MuxelApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(label),
                     )
-                    .child(
-                        Input::new(&self.git_action_input)
-                            .disabled(m.note.is_some())
-                            .w_full(),
-                    )
+                    .child(Input::new(&self.git_action_input).w_full())
                     .children(file_list)
                     .child(
                         div()
@@ -28428,7 +28485,7 @@ impl MuxelApp {
 
     /// Paste a transcript into its original prompt (bracketed paste, so it lands
     /// unsubmitted for review — mirrors `send_snippet_to`), and focus that agent
-    /// in its own window.
+    /// in its own window, if one shows it.
     fn insert_transcript(
         &mut self,
         target: Option<TerminalInputAdmission>,
@@ -28458,6 +28515,11 @@ impl MuxelApp {
         // you are in another app by now, which stays there, or in a popped-out
         // pane. One of those has its own window's keyboard already.
         let iid = target.iid;
+        // You went on to another tab, project or view while it was transcribed.
+        // Showing this agent again would take the keys you type there.
+        if !self.popouts.contains_key(&iid) && !self.shown_layout_tabs().contains(&iid) {
+            return;
+        }
         let front = self.window_in_front();
         if front.is_none() && self.popouts.contains_key(&iid) {
             return;
@@ -28640,8 +28702,13 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let draft = matches!(self.rename, Some(RenameTarget::NewItem { .. }));
         self.rename = Some(target);
         self.rename_origin = Some(origin);
+        if draft {
+            // Its row in the tree would show this name's input too.
+            self.rebuild_file_browser_rows(cx);
+        }
         self.rename_input
             .update(cx, |s, cx| s.set_value(current, window, cx));
         let handle = self.rename_input.read(cx).focus_handle(cx);
@@ -28706,6 +28773,7 @@ impl MuxelApp {
             }
         };
         let folders = self.file_browser_folders.iter_mut();
+        let folders = folders.chain(&mut self.file_browser_made);
         for p in self.file_browser_files.iter_mut().chain(folders) {
             if let Some(np) = remap(p) {
                 *p = np;
@@ -28790,6 +28858,13 @@ impl MuxelApp {
         }
     }
 
+    /// What a remote project's host runs, or `None` for a local project.
+    fn host_os(&self, project: &Project) -> Option<muxel_core::RemoteOs> {
+        let host_id = project.remote.as_ref()?.host_id;
+        let host = self.remotes.iter().find(|host| host.id == host_id);
+        Some(host.map(|host| host.os).unwrap_or_default())
+    }
+
     fn create_typed_item(
         &mut self,
         folder: &Path,
@@ -28801,8 +28876,8 @@ impl MuxelApp {
         let Some(pid) = self.file_browser_pid.filter(|_| !typed.is_empty()) else {
             return;
         };
-        let remote = self.workspace.project(pid).is_some_and(|p| p.is_remote());
-        match crate::filetree::new_item_path(folder, typed, remote) {
+        let host = self.workspace.project(pid).and_then(|p| self.host_os(p));
+        match crate::filetree::new_item_path(folder, typed, host) {
             Some(path) => self.create_item(pid, path, is_dir, false, window, cx),
             None => self.report_not_created(
                 typed,
@@ -28883,6 +28958,7 @@ impl MuxelApp {
         }
         if is_dir {
             self.file_browser_folders.push(path.to_path_buf());
+            self.file_browser_made.push(path.to_path_buf());
         }
         self.load_file_browser(pid, cx);
     }
@@ -29538,6 +29614,7 @@ impl MuxelApp {
             self.file_browser_expanded.clear();
             self.file_browser_files.clear();
             self.file_browser_folders.clear();
+            self.file_browser_made.clear();
             self.file_browser_status = Arc::new(HashMap::new());
             if matches!(self.rename, Some(RenameTarget::NewItem { .. })) {
                 self.cancel_rename(cx);
@@ -29556,6 +29633,7 @@ impl MuxelApp {
         // The repo the rows live in, for their git marks — resolves local or remote.
         let git_loc = self.repo_loc(pid);
         let status_root = root.clone();
+        let made = self.file_browser_made.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let (files, folders) = if let Some(loc) = remote_loc {
                 cx.background_executor()
@@ -29570,7 +29648,9 @@ impl MuxelApp {
             } else {
                 cx.background_executor()
                     .spawn(async move {
-                        let (files, folders) = list_project_tree(&root);
+                        let (files, mut folders) = list_project_tree(&root);
+                        // One git ignores isn't listed, but was asked for here.
+                        folders.extend(made.into_iter().filter(|folder| folder.is_dir()));
                         (files, Some(folders))
                     })
                     .await
@@ -32518,34 +32598,35 @@ impl MuxelApp {
                         })),
                 );
 
-        let files_body: AnyElement = if !is_repo {
-            self.gitdiff_empty(t("Not a git repository."), cx)
-        } else {
-            match self.shown_git_diff_files() {
-                None => {
-                    let error = self.shown_git_diff_error();
-                    self.gitdiff_empty(error.unwrap_or_else(|| t("Loading…")), cx)
-                }
-                Some([]) => self.gitdiff_empty(t("Clean — no changes."), cx),
-                Some(files) => {
-                    let mut list = div()
-                        .id("gitdiff-list")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col();
-                    if let Some(p) = pid {
-                        for f in files {
-                            list = list.child(self.render_git_diff_file_row(
-                                f,
-                                GitSource::Project(p),
-                                cx,
-                            ));
-                        }
+        // What git said comes first: a host that never answered has no
+        // `project_branches` entry, which doesn't make its project no repository.
+        let files_body: AnyElement = match self.shown_git_diff_files() {
+            None => {
+                let note = self.shown_git_diff_error().unwrap_or_else(|| {
+                    if is_repo || self.git_diff_loading {
+                        t("Loading…")
+                    } else {
+                        t("Not a git repository.")
                     }
-                    list.into_any_element()
+                });
+                self.gitdiff_empty(note, cx)
+            }
+            Some([]) => self.gitdiff_empty(t("Clean — no changes."), cx),
+            Some(files) => {
+                let mut list = div()
+                    .id("gitdiff-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col();
+                if let Some(p) = pid {
+                    for f in files {
+                        list =
+                            list.child(self.render_git_diff_file_row(f, GitSource::Project(p), cx));
+                    }
                 }
+                list.into_any_element()
             }
         };
 
@@ -38639,7 +38720,8 @@ fn list_project_files(root: &std::path::Path) -> Vec<PathBuf> {
     list_project_tree(root).0
 }
 
-/// [`list_project_files`] and the folders: no file's path has an empty one.
+/// [`list_project_files`] and the folders with nothing in them, which no file's
+/// path has. One that only holds ignored files isn't empty, so it's left out.
 fn list_project_tree(root: &std::path::Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = Vec::new();
     let mut folders = Vec::new();
@@ -38657,6 +38739,16 @@ fn list_project_tree(root: &std::path::Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             folders.push(entry.into_path());
         }
     }
+    let mut filled: HashSet<&Path> = HashSet::new();
+    for file in &out {
+        // The folders above one already there are too.
+        let above = file.ancestors().skip(1);
+        above.take_while(|dir| filled.insert(dir)).for_each(drop);
+    }
+    folders.retain(|dir| {
+        !filled.contains(dir.as_path())
+            && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+    });
     (out, folders)
 }
 

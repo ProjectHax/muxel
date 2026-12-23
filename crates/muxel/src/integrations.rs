@@ -521,18 +521,22 @@ pub fn write_remote_file(loc: &RepoLoc, abs_path: &str, content: &str) -> Result
 
 /// Save an editor's `text` to its remote file, unless the file isn't what the
 /// editor last read or wrote there (`known`): then nothing is written, and what
-/// changed is returned. The lock is held throughout, so saves from one editor run
-/// one at a time and none takes the one before it for someone else's change.
+/// changed is returned. A file with no text to compare is replaced only where the
+/// user chose to (`kept_over` says why it had none). The lock is held throughout,
+/// so saves from one editor run one at a time and none takes the one before it for
+/// someone else's change.
 pub(crate) fn save_remote_text(
     loc: &RepoLoc,
     abs_path: &str,
     known: &Mutex<String>,
+    kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
     let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
     // An earlier save may have taken the file past what the editor opens.
     let max_bytes = MAX_EDITOR_BYTES.max(known.len() as u64);
-    let change = change_since(read_remote_text(loc, abs_path, max_bytes), &known, text)?;
+    let now = read_remote_text(loc, abs_path, max_bytes);
+    let change = change_since(now, &known, kept_over, text)?;
     if change.is_none() {
         write_remote_file(loc, abs_path, text)?;
         *known = text.to_string();
@@ -545,12 +549,14 @@ pub(crate) fn save_remote_text(
 fn change_since(
     now: std::result::Result<Option<String>, Unreadable>,
     known: &str,
+    kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
     match now {
         Ok(Some(now)) if now != known && now != text => Ok(Some(ExternalChange::Modified(now))),
         Ok(_) => Ok(None),
         Err(Unreadable::Failed(error)) => bail!(error),
+        Err(reason) if Some(&reason) == kept_over => Ok(None),
         Err(reason) => Ok(Some(ExternalChange::Unavailable(reason))),
     }
 }
@@ -7182,7 +7188,7 @@ mod tests {
 
     #[test]
     fn a_save_goes_ahead_only_over_the_text_it_was_edited_from() {
-        let change = |now| change_since(now, "opened", "mine").map_err(|e| e.to_string());
+        let change = |now| change_since(now, "opened", None, "mine").map_err(|e| e.to_string());
         let some = |text: &str| Ok(Some(text.to_string()));
         // Untouched, already saved by a try that lost its answer, or deleted.
         for now in [some("opened"), some("mine"), Ok(None)] {
@@ -7199,6 +7205,10 @@ mod tests {
                 change(Err(reason.clone())),
                 Ok(Some(ExternalChange::Unavailable(now))) if now == reason
             ));
+            // The answer holds for what was asked about, and only that.
+            let kept = |now| change_since(now, "opened", Some(&reason), "mine");
+            assert!(matches!(kept(Err(reason.clone())), Ok(None)));
+            assert!(matches!(kept(some("theirs")), Ok(Some(_))));
         }
         assert!(matches!(
             change(Err(Unreadable::Failed("no connection".into()))),

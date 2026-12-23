@@ -1493,3 +1493,55 @@ fn what_git_said_wraps_in_the_changes_panel() {
         assert!(note.size.width <= gpui::px(200.0), "{note:?}");
     });
 }
+
+/// A plain folder isn't a project whose git failed, and a host that can't be
+/// reached isn't a folder without a repository.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn only_a_folder_without_a_repository_is_called_one() {
+    with_app(|cx, main, fx| {
+        let plain = std::env::temp_dir().join(format!("muxel-plain-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&plain).unwrap();
+        let error = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, cx| app.refresh_git_diff_panel(cx));
+            cx.run_until_parked();
+            main.update(cx, |app, _, _| app.shown_git_diff_error())
+        };
+        main.update(cx, |app, _, _| {
+            let pid = app.workspace.add_project(Project::new("plain", &plain));
+            app.workspace.active_project = Some(pid);
+        });
+        assert_eq!(error(cx).as_deref(), Some("Not a git repository."));
+
+        main.update(cx, |app, _, _| app.workspace.active_project = Some(fx.pid));
+        break_index(&fx.a);
+        let said = error(cx).expect("git's failure is dropped");
+        assert_ne!(said.as_ref(), "Not a git repository.");
+        let _ = std::fs::remove_dir_all(plain);
+    });
+}
+
+/// What is typed before the files are listed is kept, and Enter commits nothing.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_message_typed_while_the_commit_dialog_loads_is_kept() {
+    with_app(|cx, main, fx| {
+        // It never lists the files here, as while git is still reading them.
+        break_index(&fx.a);
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        cx.simulate_input(main.window.into(), "fix the login");
+        cx.simulate_keystrokes(main.window.into(), "enter");
+        let typed = main.update(cx, |app, _, cx| {
+            app.git_action_input.read(cx).value().to_string()
+        });
+        assert_eq!(typed, "fix the login");
+        assert_eq!(commit_files(cx, main), Some(Vec::new()), "it committed");
+    });
+}

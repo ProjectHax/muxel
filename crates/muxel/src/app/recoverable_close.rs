@@ -1723,6 +1723,7 @@ impl MuxelApp {
         let was_untitled = editor.read(cx).path().is_none();
         let expected = text.clone();
         let known = editor.read(cx).remote_text();
+        let kept_over = editor.read(cx).kept_over();
         let saved_path = path.clone();
         let loc = self
             .workspace
@@ -1745,7 +1746,13 @@ impl MuxelApp {
                     match loc {
                         Some(loc @ integrations::RepoLoc::Remote(_)) => {
                             let path = path.to_string_lossy();
-                            integrations::save_remote_text(&loc, &path, &known, &text)
+                            integrations::save_remote_text(
+                                &loc,
+                                &path,
+                                &known,
+                                kept_over.as_ref(),
+                                &text,
+                            )
                         }
                         _ => std::fs::write(path, text)
                             .map(|()| None)

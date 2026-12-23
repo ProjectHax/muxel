@@ -2079,7 +2079,8 @@ feature is added or changed, update the matching entry here in the same change**
   folder, or a file for the folder it's in, adds one there. Its name is typed in the
   tree: `Enter` makes it, `Esc` or clicking away doesn't. A path such as
   `docs/notes.md` makes the folders it's missing. A name that's taken is refused,
-  never replaced. A new file opens at once, Markdown in Raw, and the `Ctrl+P`
+  never replaced, and one that leads out of the project or starts at `~` is too.
+  A new file opens at once, Markdown in Raw, and the `Ctrl+P`
   palette's **＋ Create** makes its file the same way. Works on remote projects too,
   where a folder with no files in it shows only until the browser moves to another
   project.
