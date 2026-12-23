@@ -9481,6 +9481,12 @@ fn link_source_project(workspace: &Workspace, source: Option<Uuid>) -> Option<Uu
         .or(workspace.active_project)
 }
 
+/// Whether a link to `path` shows it in Finder and doesn't open it: on a Mac an app
+/// is a folder, and opening that starts it. `os` is [`std::env::consts::OS`].
+fn link_shows_folder(path: &Path, os: &str) -> bool {
+    os == "macos" && path.is_dir()
+}
+
 /// Web content may request a new browsing context, but it must not gain the
 /// broader file and OS-protocol powers intentionally available to terminal links.
 fn browser_popup_url_allowed(url: &str) -> bool {
@@ -9491,7 +9497,10 @@ fn browser_popup_url_allowed(url: &str) -> bool {
 
 #[cfg(test)]
 mod link_source_tests {
-    use super::{Instance, Project, Workspace, browser_popup_url_allowed, link_source_project};
+    use super::{
+        Instance, Project, Workspace, browser_popup_url_allowed, link_shows_folder,
+        link_source_project,
+    };
 
     #[test]
     fn emitting_pane_beats_the_later_active_project() {
@@ -9520,6 +9529,24 @@ mod link_source_tests {
         assert!(!browser_popup_url_allowed("mailto:test@example.com"));
         assert!(!browser_popup_url_allowed("custom-protocol:payload"));
         assert!(!browser_popup_url_allowed("//example.com/scheme-relative"));
+    }
+
+    #[test]
+    fn a_link_to_a_folder_only_shows_it_on_a_mac() {
+        let app = std::env::temp_dir().join(format!("muxel-link-{}.app", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&app).unwrap();
+        let file = app.join("notes.txt");
+        std::fs::write(&file, "").unwrap();
+        for (path, os, shown) in [
+            (&app, "macos", true),
+            (&app, "windows", false),
+            (&app, "linux", false),
+            (&file, "macos", false),
+        ] {
+            let path_name = path.display();
+            assert_eq!(link_shows_folder(path, os), shown, "{path_name} on {os}");
+        }
+        std::fs::remove_dir_all(&app).unwrap();
     }
 }
 
@@ -19384,9 +19411,9 @@ impl MuxelApp {
     /// Route a link relative to `source`, the pane it came from (a terminal, or
     /// a browser page whose new-window event arrives a tick later, when another
     /// pane may be active): local `file://` paths open in a muxel editor pane;
-    /// other `file://` / disabled-browser cases go to the OS handler; otherwise
-    /// macOS/Windows open an embedded browser pane and Linux spawns the separate
-    /// muxel browser window.
+    /// a folder on macOS is shown in Finder; other `file://` / disabled-browser
+    /// cases go to the OS handler; otherwise macOS/Windows open an embedded browser
+    /// pane and Linux spawns the separate muxel browser window.
     ///
     /// Going to a link's line can move focus in the editor's window, so remember
     /// every window's focus first. A background open restores each window's
@@ -19444,6 +19471,12 @@ impl MuxelApp {
             // prefix, but use the canonical path for file identity/editor IO.
             if let Ok(canonical) = std::fs::canonicalize(&target.path) {
                 target.path = canonical;
+            }
+            if link_shows_folder(&target.path, std::env::consts::OS) {
+                cx.background_executor()
+                    .spawn(async move { integrations::reveal_in_file_manager(&target.path) })
+                    .detach();
+                return;
             }
             let is_pdf = crate::editor::is_pdf_path(&target.path);
             #[cfg(not(target_os = "linux"))]
