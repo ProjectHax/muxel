@@ -1041,10 +1041,8 @@ impl Host for AppHost<'_, '_> {
         }
     }
 
-    fn discard_worktree(&mut self, worktree: &RunWorktree) {
-        if self.app.workspace.worktree(worktree.id).is_some() {
-            self.app.discard_worktree(worktree.id, self.cx);
-        }
+    fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool {
+        self.app.discard_run_worktree(worktree.id, self.cx)
     }
 
     fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid> {
@@ -1110,6 +1108,26 @@ impl MuxelApp {
             return None;
         }
         self.with_workflow_host(Some(window), cx, work)
+    }
+
+    /// Remove worktree `wid`, in which a run saw no change. It looked only at what
+    /// is checked out there, and the author can have committed to the run's branch
+    /// and then left it. If that would leave work on no branch, or git can't tell,
+    /// it stays, the feed says so, and this is `false`.
+    pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        let Some(made) = self.workspace.worktree(wid).cloned() else {
+            return true;
+        };
+        let root = self.workspace.project(made.project_id);
+        let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
+        let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
+        let work = integrations::work_only_there(&root, &made.path, branch, base);
+        if work.as_ref().is_ok_and(|work| work.is_none()) {
+            self.discard_worktree(wid, cx);
+            return true;
+        }
+        self.note_worktree_kept(&made.name, &root, work);
+        false
     }
 
     /// [`Self::with_workflow_engine`] for a caller that may have no window.

@@ -1727,22 +1727,134 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Count commits on the worktree's HEAD that are not reachable from `base` (the
-/// main repo's HEAD) — i.e. unmerged work. 0 if the path is gone or git fails;
-/// naturally 0 once the branch has been merged into `base`.
-pub fn worktree_unmerged_count(worktree_path: &Path, base: &str) -> usize {
-    if !worktree_path.exists() {
-        return 0;
+/// Work that would go with a worktree and its branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnlandedWork {
+    /// Files changed or never added, as `git status` lists them.
+    pub files: usize,
+    pub commits: usize,
+    /// See [`LeftBehind::submodules`].
+    pub submodules: bool,
+}
+
+impl UnlandedWork {
+    /// Whether there is none that git knows of. Look at `submodules` too before
+    /// removing anything.
+    pub fn is_none(self) -> bool {
+        self.files == 0 && self.commits == 0
     }
-    git_read_command()
-        .arg("-C")
-        .arg(worktree_path)
-        .args(["rev-list", "--count", &format!("{base}..HEAD")])
-        .profiled_output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
+}
+
+/// What the worktree at `path` and its `branch` hold that the project at `repo`
+/// doesn't. The commits are those of the branch and of whatever is checked out in
+/// the worktree: an agent can have left its branch for another, or for none. They
+/// count unless they are in the branch the project has checked out. With none
+/// checked out there, as while trying the worktree's own commit or in a paused
+/// rebase, they count as in [`work_only_there`].
+///
+/// An error when git can't tell. That is not the same as nothing, and nothing may
+/// be removed on it.
+pub fn unlanded_work(
+    repo: &Path,
+    path: &Path,
+    branch: Option<&str>,
+    made_from: Option<&str>,
+) -> Result<UnlandedWork> {
+    let loc = RepoLoc::Local(repo.to_path_buf());
+    match checked_out_branch(&loc) {
+        Some(target) => work_outside(repo, path, branch, &[branch_ref(&target)]),
+        None => work_only_there(repo, path, branch, made_from),
+    }
+}
+
+/// [`unlanded_work`], but a commit counts only if no other branch, no tag and
+/// nothing fetched has it: what would be on none once the worktree and its
+/// `branch` are gone. Nor does it count if the worktree started with it.
+/// `made_from` is [`muxel_core::Worktree::base`], a commit when the project was on
+/// no branch then.
+pub fn work_only_there(
+    repo: &Path,
+    path: &Path,
+    branch: Option<&str>,
+    made_from: Option<&str>,
+) -> Result<UnlandedWork> {
+    let mut others = Vec::new();
+    others.extend(branch.map(|branch| format!("--exclude={branch}")));
+    others.extend(["--branches", "--remotes", "--tags"].map(String::from));
+    if let Some(made_from) = made_from {
+        let loc = RepoLoc::Local(repo.to_path_buf());
+        let commit = format!("{made_from}^{{commit}}");
+        others.extend(git_name(
+            &loc,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit,
+            ],
+        ));
+    }
+    work_outside(repo, path, branch, &others)
+}
+
+/// The commits are those that `landed`, as `git rev-list` arguments, doesn't reach.
+fn work_outside(
+    repo: &Path,
+    path: &Path,
+    branch: Option<&str>,
+    landed: &[String],
+) -> Result<UnlandedWork> {
+    let mut work = UnlandedWork::default();
+    let mut tips = Vec::new();
+    if path.try_exists()? {
+        let loc = RepoLoc::Local(path.to_path_buf());
+        work.files = uncommitted_files(&loc)?;
+        work.submodules = has_submodules(path)?;
+        let head = git_read(&loc, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        tips.push(head.trim().to_string());
+    } else if let Some(listed) = listed_worktree(repo, path)? {
+        // Git still knows what was checked out in a folder that is gone.
+        tips.extend(listed.head);
+    }
+    if let Some(branch) = branch.filter(|branch| branch_exists(repo, branch)) {
+        tips.push(branch_ref(branch));
+    }
+    if !tips.is_empty() {
+        let mut args = vec!["rev-list", "--count"];
+        args.extend(tips.iter().map(String::as_str));
+        args.push("--not");
+        args.extend(landed.iter().map(String::as_str));
+        let count = git_read(&RepoLoc::Local(repo.to_path_buf()), &args)?;
+        work.commits = count.trim().parse()?;
+    }
+    Ok(work)
+}
+
+/// How many files at `loc` were changed or never added, whatever the config there
+/// would hide.
+fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
+    let status = git_read(
+        loc,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(status.lines().count())
+}
+
+/// Commit everything in the worktree at `path` to the branch checked out there.
+/// On no branch, as in a paused rebase, nothing would hold the commit once the
+/// worktree is gone, so nothing is committed and this returns `false`.
+pub fn commit_worktree(path: &Path, msg: &str) -> Result<bool> {
+    let loc = RepoLoc::Local(path.to_path_buf());
+    if checked_out_branch(&loc).is_none() {
+        return Ok(false);
+    }
+    git_commit(&loc, msg).map(|_| true)
 }
 
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
@@ -2154,27 +2266,29 @@ pub fn merge_into(
     Ok(MergedInto {
         summary,
         moved: tip() != before,
-        left: worktree.map(|path| left_behind(path, branch, target)),
+        left: worktree.map(|path| left_behind(loc, path, branch, target)),
     })
 }
 
-/// What the worktree at `path`, made for `branch`, holds that `target` doesn't. An
-/// error means git couldn't tell, never that there is nothing.
-pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind> {
+/// What the worktree at `path`, made for `branch` of `repo`, holds that `target`
+/// doesn't. An error means git couldn't tell, never that there is nothing.
+pub fn left_behind(repo: &RepoLoc, path: &Path, branch: &str, target: &str) -> Result<LeftBehind> {
+    if let RepoLoc::Local(root) = repo
+        && !path.try_exists()?
+    {
+        // No files are left. Commits made on no branch can be.
+        let listed = listed_worktree(root, path)?;
+        return Ok(LeftBehind {
+            on_branch: listed.is_none_or(|w| w.branch == Some(branch_ref(branch))),
+            files: 0,
+            commits: commits_not_in(repo, branch, target)?,
+            submodules: false,
+        });
+    }
     let loc = RepoLoc::Local(path.to_path_buf());
-    // Both flags override a config that would hide some of them.
-    let status = git_read(
-        &loc,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ],
-    )?;
     Ok(LeftBehind {
         on_branch: checked_out_branch(&loc).as_deref() == Some(branch),
-        files: status.lines().count(),
+        files: uncommitted_files(&loc)?,
         commits: commits_not_in(&loc, branch, target)?,
         submodules: has_submodules(path)?,
     })
@@ -2407,27 +2521,59 @@ fn remove_worktree_with(
 /// Whether `git worktree list` still names `worktree_path`, or `None` when git
 /// can't say.
 fn worktree_registered(repo: &Path, worktree_path: &Path) -> Option<bool> {
-    let out = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "list", "--porcelain"])
-        .profiled_output()
+    listed_worktree(repo, worktree_path)
         .ok()
-        .filter(|out| out.status.success())?;
-    let resolve = |path: &Path| std::fs::canonicalize(path).ok();
+        .map(|listed| listed.is_some())
+}
+
+/// What `git worktree list` says of a worktree, whether its folder is there or not.
+#[derive(Debug, Default)]
+struct ListedWorktree {
+    /// The commit checked out. `None` on a branch without any.
+    head: Option<String>,
+    /// The full name of the branch checked out, if one is.
+    branch: Option<String>,
+}
+
+/// The entry of the worktree at `worktree_path`, or `None` when there isn't one.
+fn listed_worktree(repo: &Path, worktree_path: &Path) -> Result<Option<ListedWorktree>> {
+    let list = git_read(
+        &RepoLoc::Local(repo.to_path_buf()),
+        &["worktree", "list", "--porcelain"],
+    )?;
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).ok().or_else(|| {
+            // One that is gone, by the folder it was in.
+            let parent = std::fs::canonicalize(path.parent()?).ok()?;
+            Some(parent.join(path.file_name()?))
+        })
+    };
     let wanted = resolve(worktree_path);
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| line.strip_prefix("worktree "))
-            .any(|listed| {
-                let listed = Path::new(listed);
-                same_folder(
-                    (listed, resolve(listed).as_deref()),
-                    (worktree_path, wanted.as_deref()),
-                )
-            }),
-    )
+    let mut lines = list.lines();
+    while let Some(line) = lines.next() {
+        let Some(listed) = line.strip_prefix("worktree ").map(Path::new) else {
+            continue;
+        };
+        if !same_folder(
+            (listed, resolve(listed).as_deref()),
+            (worktree_path, wanted.as_deref()),
+        ) {
+            continue;
+        }
+        let mut found = ListedWorktree::default();
+        for line in lines.by_ref().take_while(|line| !line.is_empty()) {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                found.head = head
+                    .bytes()
+                    .any(|digit| digit != b'0')
+                    .then(|| head.to_string());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                found.branch = Some(branch.to_string());
+            }
+        }
+        return Ok(Some(found));
+    }
+    Ok(None)
 }
 
 /// Whether two paths, each as written and as the disk resolves it (`None`
@@ -7554,16 +7700,18 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "init"]);
 
         create_worktree(&repo, &worktree, "muxel/test").expect("create worktree");
-        let base = repo_head(&repo).expect("repo head");
+        let unlanded = || {
+            let work = unlanded_work(&repo, &worktree, Some("muxel/test"), None).unwrap();
+            (work.files, work.commits)
+        };
         // A fresh worktree has nothing ahead of base.
-        assert_eq!(worktree_unmerged_count(&worktree, &base), 0);
+        assert_eq!(unlanded(), (0, 0));
 
         // Commit inside the worktree → one unmerged commit, but a clean tree.
         std::fs::write(worktree.join("feature.txt"), "work").unwrap();
         git(&worktree, &["add", "."]);
         git(&worktree, &["commit", "-q", "-m", "feature"]);
-        assert_eq!(worktree_change_count(&worktree), 0, "tree should be clean");
-        assert_eq!(worktree_unmerged_count(&worktree, &base), 1);
+        assert_eq!(unlanded(), (0, 1), "tree should be clean");
 
         // Merge it into the repo's base branch → the work lands there.
         merge_branch(&RepoLoc::Local(repo.clone()), "muxel/test").expect("merge");
@@ -7572,8 +7720,7 @@ mod tests {
             "merged file should appear in the base repo"
         );
         // After merging, nothing is unmerged anymore.
-        let base2 = repo_head(&repo).expect("repo head");
-        assert_eq!(worktree_unmerged_count(&worktree, &base2), 0);
+        assert_eq!(unlanded(), (0, 0));
 
         // Cleanup: remove the worktree, then the (now merged) branch.
         remove_worktree(&repo, &worktree).expect("remove the worktree");

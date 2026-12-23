@@ -272,8 +272,9 @@ pub(crate) trait Host {
     fn close_pane(&mut self, pane: Uuid);
     /// The run is done with the worktree; keep it for the person.
     fn release_worktree(&mut self, worktree: &RunWorktree);
-    /// The worktree holds nothing; remove it and its panes.
-    fn discard_worktree(&mut self, worktree: &RunWorktree);
+    /// The run saw nothing in the worktree; remove it and its panes. `false` when it
+    /// holds work after all, or that can't be told: nothing was removed.
+    fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool;
     fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid>;
     fn notify(&mut self, notice: Notice);
 }
@@ -653,9 +654,17 @@ impl ActiveRun {
                 None
             }
             RunAction::DiscardWorktree => {
-                if let Some(worktree) = self.worktree() {
-                    io.host.discard_worktree(worktree);
-                    self.worktree_gone = true;
+                if let Some(worktree) = self.worktree().cloned() {
+                    self.worktree_gone = io.host.discard_worktree(&worktree);
+                    if !self.worktree_gone {
+                        // Kept as after a run that changed something, and like the
+                        // discard it stands in for, without the author's pane.
+                        io.host.release_worktree(&worktree);
+                        if let Some(pane) = self.state.author_pane {
+                            io.host.close_pane(pane);
+                            self.closed.push(pane);
+                        }
+                    }
                 }
                 None
             }
@@ -1358,8 +1367,9 @@ impl Engine {
                 worktree: Some(worktree),
                 ..
             })) = delivery
+                && !host.discard_worktree(&worktree)
             {
-                host.discard_worktree(&worktree);
+                host.release_worktree(&worktree);
             }
             return;
         }
@@ -1937,6 +1947,8 @@ mod tests {
         task: Option<Uuid>,
         /// The worktrees the workspace still has.
         worktrees: HashSet<Uuid>,
+        /// The host finds work in a worktree the run saw no change in.
+        holds_work: bool,
         calls: Vec<Call>,
         /// The cancel flag of each command the host was asked to run, in order.
         cancels: Vec<Arc<AtomicBool>>,
@@ -1956,6 +1968,7 @@ mod tests {
                 samples: HashMap::new(),
                 task: Some(TASK),
                 worktrees: HashSet::new(),
+                holds_work: false,
                 calls: Vec::new(),
                 cancels: Vec::new(),
                 sampled: RefCell::new(Vec::new()),
@@ -2101,8 +2114,9 @@ mod tests {
             self.calls.push(Call::ReleaseWorktree(worktree.clone()));
         }
 
-        fn discard_worktree(&mut self, worktree: &RunWorktree) {
+        fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool {
             self.calls.push(Call::DiscardWorktree(worktree.clone()));
+            !self.holds_work
         }
 
         fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid> {
@@ -2915,6 +2929,32 @@ mod tests {
         assert_eq!(record.files_changed, Some(0));
         assert_eq!(record.steps.len(), 1);
         assert!(!rig.engine.is_running(rig.id()));
+    }
+
+    /// The author committed to the run's branch and left it, so nothing showed.
+    #[test]
+    fn no_changes_keeps_a_worktree_the_host_finds_work_in() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.host.holds_work = true;
+        rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+            commits: 0,
+            dirty: 0,
+            files: 0,
+        })));
+        assert_eq!(
+            rig.host.calls[3..].to_vec(),
+            vec![
+                Call::DiscardWorktree(worktree()),
+                Call::ReleaseWorktree(worktree()),
+                Call::ClosePane(pane(1)),
+            ]
+        );
+        let record = rig.record();
+        assert_eq!(record.outcome, RunOutcome::NoChanges);
+        assert!(!record.worktree_gone, "it counts among the kept ones");
     }
 
     #[test]

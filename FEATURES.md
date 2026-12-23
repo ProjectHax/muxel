@@ -858,9 +858,15 @@ feature is added or changed, update the matching entry here in the same change**
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
   **Merge & close**, **Discard**, or **Keep**. Merge & close needs a branch
   checked out in the project, and keeps a worktree that still holds other work.
+  Commit & close needs one checked out in the worktree, to hold the commit. A
+  worktree with submodules is kept, since they can hold commits of their own.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
-  orphaned; Merge lands them on the base.
+  orphaned; Merge lands them on the base. It counts those on the worktree's branch
+  and on whatever an agent checked out there instead. With no branch checked out in
+  the project, they count unless another branch or a tag has them. A worktree git can't check
+  is kept, and the feed says why. A workflow run that found no changes checks the
+  same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
   resumed (spawn a new agent into them) or resolved later.
 - **Review workflow** — each worktree shows its uncommitted-change count;
