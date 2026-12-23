@@ -1871,8 +1871,9 @@ feature is added or changed, update the matching entry here in the same change**
   notifications feed reports each such stop and whether the pane's limit or the
   computer ran out. A change applies to panes started after it. It needs a
   systemd user session; without one (or with `MUXEL_PANE_SCOPE=0`) panes start
-  as before. A pane on a remote Linux host (from the desktop or the iOS app)
-  also runs in a scope of its own there when the host has a systemd user
+  as before. The program gets its arguments as they were given, a `$` in a task
+  or prompt included. A pane on a remote Linux host (from the desktop or the iOS
+  app) also runs in a scope of its own there when the host has a systemd user
   session, so a process killed there for memory no longer takes the agent and
   its tmux session with it; the limit and the feed report apply only to local
   panes.

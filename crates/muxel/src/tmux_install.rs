@@ -336,8 +336,9 @@ fn system_program(name: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-#[cfg(target_os = "macos")]
-fn on_path(name: &str) -> Option<PathBuf> {
+/// A program on muxel's own `PATH`. Gated like its callers.
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(test))))]
+pub(crate) fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|p| executable(p))
