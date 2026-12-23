@@ -79,7 +79,7 @@ pub(super) struct ReminderState {
     /// Whether the reminder popup is showing.
     pub popup: bool,
     /// Bring the window forward on the next tick (it needs the `Window`).
-    raise_pending: bool,
+    pub raise_pending: bool,
 }
 
 impl ReminderState {
@@ -266,9 +266,13 @@ impl MuxelApp {
     /// local files every [`REMINDER_CHECK`], and send due reminders through a
     /// confirming re-read before they ring.
     pub(super) fn poll_reminders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.reminders.raise_pending) {
-            window.activate_window();
-            window.request_attention();
+        // Taken either way: a popup closed before this tick has nothing to show.
+        if std::mem::take(&mut self.reminders.raise_pending) && self.reminders.popup {
+            // Only the main window draws the popup.
+            in_window(self.main_window, window, cx, |window, _| {
+                window.activate_window();
+                window.request_attention();
+            });
         }
         if self.reminder_projects().next().is_none() {
             return;
