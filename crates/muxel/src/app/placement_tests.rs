@@ -827,23 +827,22 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
     });
 }
 
-/// The words are for an agent in the workspace they were spoken in. The selector
-/// doesn't see a held key come up, so opening it counts as leaving.
+/// The words are for an agent in the workspace they were spoken in, also while
+/// they are being transcribed. The selector doesn't see a held key come up, so
+/// opening it drops that key's recording.
 #[test]
-fn a_recording_ends_with_its_workspace() {
+fn a_dictation_ends_with_its_workspace() {
     with_app(|cx, main| {
         project(cx, main, "workspace A");
         let app = main.entity(cx).unwrap();
-        let record = |cx: &mut TestAppContext, held| {
-            app.update(cx, |app, _| {
-                let pending = app
-                    .pending_inputs
-                    .begin(super::pending_input::PendingKind::Dictation, None)
-                    .unwrap();
-                app.stt_recording = Some((crate::stt::Recording::silent(), pending));
-                app.stt_state = super::SttState::Recording;
-                app.stt_hold = held;
-            })
+        let record = |app: &mut MuxelApp, held: bool| {
+            let pending = app
+                .pending_inputs
+                .begin(super::pending_input::PendingKind::Dictation, None)
+                .unwrap();
+            app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+            app.stt_state = super::SttState::Recording;
+            app.stt_hold = held;
         };
         let ended = |cx: &mut TestAppContext| {
             app.read_with(cx, |app, _| {
@@ -851,22 +850,58 @@ fn a_recording_ends_with_its_workspace() {
             })
         };
 
-        record(cx, false);
-        let next = Uuid::new_v4();
-        main.update(cx, |app, window, cx| {
-            app.enter_workspace(next, window, cx);
-            assert_eq!(app.current_workspace, Some(next));
-        })
-        .unwrap();
-        let by_switching = ended(cx);
+        let mut kept = Vec::new();
+        for (deleting, transcribing) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            main.update(cx, |app, window, cx| {
+                let workspace = Uuid::new_v4();
+                app.enter_workspace(workspace, window, cx);
+                assert_eq!(app.current_workspace, Some(workspace));
+                record(app, false);
+                if transcribing {
+                    app.toggle_speech(window, cx);
+                    assert!(matches!(app.stt_state, super::SttState::Busy(_)));
+                }
+                if deleting {
+                    // The only workspace there is can't be deleted.
+                    app.update_workspaces_index(|index| {
+                        let ids = [workspace, Uuid::new_v4()];
+                        index
+                            .workspaces
+                            .extend(ids.map(|id| muxel_core::WorkspaceMeta {
+                                id,
+                                name: "fixture".into(),
+                            }));
+                    });
+                    app.delete_workspace(workspace, cx);
+                } else {
+                    app.enter_workspace(Uuid::new_v4(), window, cx);
+                }
+                assert_ne!(app.current_workspace, Some(workspace));
+            })
+            .unwrap();
+            let at_once = ended(cx);
+            // Nothing said there turns up later, and no error does.
+            cx.run_until_parked();
+            if !(at_once && ended(cx)) {
+                let how = if deleting { "deleting" } else { "switching" };
+                let what = if transcribing {
+                    "transcription"
+                } else {
+                    "recording"
+                };
+                kept.push(format!("{how}: {what}"));
+            }
+        }
 
-        record(cx, true);
-        app.update(cx, |app, cx| app.open_workspace_selector(cx));
-        let by_the_selector = ended(cx);
-        assert!(
-            by_switching && by_the_selector,
-            "ended by switching: {by_switching}, by the selector with the key held: {by_the_selector}"
-        );
+        app.update(cx, |app, cx| {
+            record(app, true);
+            app.open_workspace_selector(cx);
+        });
+        if !ended(cx) {
+            kept.push("the selector: recording".into());
+        }
+        assert!(kept.is_empty(), "still there after {kept:?}");
     });
 }
 

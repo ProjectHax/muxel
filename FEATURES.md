@@ -498,10 +498,11 @@ feature is added or changed, update the matching entry here in the same change**
   toggle, or hold `Ctrl+Shift+H` to push-to-talk) records the microphone and
   types the transcript into the **focused** agent's prompt, left unsubmitted so
   you can review before pressing Enter (or enable auto-submit). Going to another
-  app while you hold the key ends the recording, like letting go, and so does
-  clicking Settings in its own window or a popped-out pane. Switching workspaces
-  drops a recording, and so does opening the workspace selector with the key
-  held. Two engines,
+  app while you hold the key ends the recording once you've been away for about
+  half a second, and so does clicking Settings in its own window or a popped-out
+  pane. Switching workspaces, or deleting the one you're in, drops what you said,
+  also while it's being transcribed. Opening the workspace selector with the key
+  held drops the recording. Two engines,
   chosen in Settings → Dictation: **Local** runs whisper.cpp entirely on your
   machine (the model downloads once on first use), or a **Provider** — any
   OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI, Groq, a self-hosted

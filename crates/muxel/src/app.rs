@@ -7533,6 +7533,9 @@ pub struct MuxelApp {
     /// True from the hold chord's key-down to the next key-up, or until muxel is
     /// no longer in front. It has had its one try, which may have failed.
     stt_hold: bool,
+    /// The next look at whether the hold key was left behind in another app. It
+    /// goes with the hold it is for.
+    stt_hold_check: Option<Task<()>>,
     /// Every pane's read-aloud, and which one the voice is on.
     readings: Readings,
     /// The voice for `readings`' current reading, once it has started speaking.
@@ -10245,6 +10248,7 @@ impl MuxelApp {
             stt_state: SttState::Idle,
             stt_recording: None,
             stt_hold: false,
+            stt_hold_check: None,
             readings: Readings::default(),
             read_aloud_speech: None,
             waking: false,
@@ -14430,7 +14434,7 @@ impl MuxelApp {
         // The switch is certain. Runs belong to the workspace they started in, so
         // record them as interrupted while it is still the current one.
         self.interrupt_workflows(Some(&mut *window), cx);
-        self.drop_recording();
+        self.drop_dictation();
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
         self.workspace_lock = Some(lock);
@@ -26936,6 +26940,7 @@ impl MuxelApp {
             }
         });
         if self.current_workspace == Some(id) {
+            self.drop_dictation();
             self.current_workspace = None;
             // Release the lock so the now-deleted workspace's id is free.
             self.workspace_lock = None;
@@ -27718,17 +27723,19 @@ impl MuxelApp {
             return;
         }
         self.stt_hold = true;
+        self.stt_hold_check = None;
         self.start_recording(cx);
     }
 
     /// The main or a project's window lost the keyboard, got it or closed. With
-    /// none of them having it, a held key comes up elsewhere and its key-up never
-    /// gets here, so the recording ends now.
+    /// none of them having it a moment later, a held key comes up elsewhere and
+    /// its key-up never gets here, so the recording ends. Each such event starts
+    /// the wait over.
     fn end_hold_if_away(&mut self, cx: &mut Context<Self>) {
         if !self.stt_hold {
             return;
         }
-        cx.spawn(async move |this, cx| {
+        self.stt_hold_check = Some(cx.spawn(async move |this, cx| {
             // Pressed in a project's window, the key brings the main one forward,
             // and for a moment neither has the keyboard.
             cx.background_executor().timer(HOLD_AWAY).await;
@@ -27740,17 +27747,25 @@ impl MuxelApp {
                     this.stop_hold(window, cx)
                 });
             }
-        })
-        .detach();
+        }));
     }
 
-    /// Stop recording and forget what was said: its workspace is being left, and
-    /// the words were for an agent there.
+    /// Stop recording and forget what was said.
     fn drop_recording(&mut self) {
         self.stt_hold = false;
+        self.stt_hold_check = None;
         if self.stt_recording.take().is_some() {
             self.stt_state = SttState::Idle;
         }
+    }
+
+    /// The workspace is being left, and what was said is for an agent there. Forget
+    /// it, also while it is being transcribed: its words or its error have no place
+    /// in the next workspace.
+    fn drop_dictation(&mut self) {
+        self.drop_recording();
+        self.pending_inputs.interrupt_dictation();
+        self.stt_state = SttState::Idle;
     }
 
     /// Push-to-hold key-up: stop and transcribe.
@@ -27759,6 +27774,7 @@ impl MuxelApp {
             return;
         }
         self.stt_hold = false;
+        self.stt_hold_check = None;
         if self.stt_state == SttState::Recording {
             self.stop_and_transcribe(window, cx);
         }

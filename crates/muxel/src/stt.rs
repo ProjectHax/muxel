@@ -484,6 +484,10 @@ pub fn transcribe_provider(
 /// Ensure the whisper model for `model` exists under `models_dir`, downloading
 /// it from HuggingFace if missing. Returns its path.
 pub fn ensure_model(model: &str, models_dir: &Path) -> Result<PathBuf> {
+    // One at a time: a dictation dropped with its workspace may still be
+    // downloading when the next one asks, and both would write the same file.
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let _downloading = DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner());
     let path = models_dir.join(muxel_core::stt::whisper_model_filename(model));
     if path.is_file() {
         return Ok(path);
