@@ -40,7 +40,7 @@ impl StartupFailure {
                 "Startup task submission was not confirmed by the provider after at most one Enter retry. Inspect the pane before sending another task."
             }
             Self::ArgumentUnconfirmed => {
-                "The agent was launched with the startup task, but its turn was not confirmed. Inspect the pane before sending another task."
+                "The agent was launched with the startup task, but muxel couldn't confirm that it began. It may be working on the task already. Look at the pane before sending it again."
             }
             Self::WriteFailed => "Startup task could not be written to its terminal.",
             Self::UnsupportedProvider => {
@@ -128,7 +128,7 @@ impl StartupTurn {
     }
 
     /// Whether an agent was launched with the task and hasn't been seen to
-    /// begin it. It can still run it, so muxel can't take it back.
+    /// take it. It can still run it, so muxel can't take it back.
     pub fn with_the_agent(&self) -> bool {
         let tracked = self.lock();
         tracked.argument_dispatched && tracked.state.is_pending()
@@ -218,7 +218,7 @@ impl StartupTurn {
             }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
             (StartupTurnState::Cancelled, _) if tracked.argument_dispatched => Some(
-                "The agent was launched with the startup task, but was restarted or closed before its turn was confirmed. Send the task again if it is still wanted.".into()
+                "The agent was launched with the startup task, but was restarted or closed before muxel could confirm that it began. Look at the pane before sending the task again.".into()
             ),
             _ => None,
         }

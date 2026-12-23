@@ -953,10 +953,12 @@ feature is added or changed, update the matching entry here in the same change**
   that muxel's own Shift+Tab opened, which its next Enter answers.
   A `ctl new --prompt` task is stricter. A Codex that muxel starts directly on
   this computer gets it as Codex's own prompt argument, whatever its footer or
-  status line looks like, and the turn it starts confirms it: a working title,
-  or a Working report begun after Codex finished starting. A turn has 90 seconds
-  to begin, not counting the time Codex says it is starting, as it does while it
-  waits for slow MCP servers. Codex holds
+  status line looks like. It counts as submitted once Codex has saved it in its
+  own session file, under `CODEX_HOME` where that is set, which takes a few
+  seconds from the start of the turn. Codex has 90 seconds, not counting the time
+  it says it is starting, as it does while it waits for slow MCP servers. After
+  that the task is `unconfirmed`, though Codex may be working on it, so look at
+  the pane before sending it again. Codex holds
   the task while it asks about folder trust or a login. muxel answers nothing and
   types nothing, and `prompt_delivery` stays `prompt_pending` with `blocked_by`
   until someone does. Restarting the pane before then loses the task, and
@@ -965,9 +967,9 @@ feature is added or changed, update the matching entry here in the same change**
   Quit, Tray Quit and an update's **Restart now** ask first and list the pane's
   startup prompt. A task that quotes such a menu isn't taken for
   one once Codex has named its conversation in the title, which it does before it shows the
-  task. Declining trust makes Codex drop the task, which muxel then
-  reports as unconfirmed, as it does when someone types, clicks or scrolls in the
-  pane between trusting the folder and the turn. A task passed this way is part of
+  task. With a title of its own from the preset's arguments, Codex names none, and
+  the task stays unconfirmed. Declining trust makes Codex drop the task, which
+  muxel then reports as unconfirmed. A task passed this way is part of
   the command line, which other programs on the computer can read while Codex runs.
   Codex still has its task typed under tmux or SSH, through a Windows batch
   wrapper, when muxel can't find its program file on Windows, with a permission

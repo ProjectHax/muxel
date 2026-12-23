@@ -1,4 +1,7 @@
-use super::{CodexResumePath, CodexSessionNames, codex_resume_path, codex_session_id_from_hint};
+use super::{
+    CodexLaunchRollout, CodexResumePath, CodexSessionNames, codex_resume_path,
+    codex_session_id_from_hint,
+};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -94,6 +97,41 @@ fn b9_codex_hint_resolution_never_enumerates_other_days() {
             .count(),
         1
     );
+}
+
+/// The rollout is a recorded one from Codex 0.179, with its text made up and
+/// repeated lines dropped. Codex 0.146 saves the message in the same shape.
+#[test]
+fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
+    use std::time::{Duration, SystemTime};
+    let rollout = include_str!("fixtures/codex-0.179-launched-with-a-task.jsonl");
+    let thread = "01a29ddc-8000-7000-8000-000000000001";
+    let hint = format!("{}...", &thread[..29]);
+    let root = std::env::temp_dir().join(format!("muxel-codex-launch-{}", Uuid::new_v4()));
+    let day = super::codex_sessions::directories(&root, thread).remove(0);
+    std::fs::create_dir_all(&day).unwrap();
+    let created = 0x01a2_9ddc_8000;
+    let launched = SystemTime::UNIX_EPOCH + Duration::from_millis(created - 1_000);
+    let sessions = root.join(".codex/sessions");
+    let mut codex = CodexLaunchRollout::new(sessions.clone(), launched);
+    assert_eq!(codex.first_message(&hint), None, "no turn yet");
+
+    // The turn has started, and AGENTS.md is in the file.
+    let message = rollout.find("\"UserMessage\"").unwrap();
+    let path = day.join(format!("rollout-2026-12-22T12-00-00-{thread}.jsonl"));
+    std::fs::write(&path, &rollout[..message]).unwrap();
+    assert_eq!(codex.first_message(&hint), None, "half a line");
+    std::fs::write(&path, rollout).unwrap();
+    assert_eq!(
+        codex.first_message(&hint).as_deref(),
+        Some("Reply with READY.")
+    );
+
+    // An older conversation that someone opened in the pane.
+    let later = launched + Duration::from_secs(60);
+    let mut other = CodexLaunchRollout::new(sessions, later);
+    assert_eq!(other.first_message(&hint), None);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

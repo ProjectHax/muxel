@@ -8,8 +8,7 @@
 
 use crate::colors::TerminalPalette;
 use crate::listener::{
-    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, codex_title_starting,
-    session_thread_field,
+    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
 };
 use crate::profile;
 use crate::program_status::{
@@ -2037,6 +2036,7 @@ pub struct TerminalSession {
     title_generation: Arc<AtomicU64>,
     title_changed_at: Arc<Mutex<Option<Instant>>>,
     session_id_hint: Arc<Mutex<Option<String>>>,
+    codex_sessions: Option<std::path::PathBuf>,
     bell: Arc<AtomicBool>,
     bell_after_text: Arc<AtomicBool>,
     /// OSC-52 copies parsed from output, pending pickup by the view (which owns
@@ -2483,6 +2483,9 @@ impl TerminalSession {
 
         let phase = std::time::Instant::now();
         let task_in_argv = spec.materialize_startup_argument(&program, &mut builder)?;
+        let codex_sessions = (task_in_argv && spec.runs_codex())
+            .then(|| codex_sessions_dir(&builder))
+            .flatten();
         // The retry is for a program that never started, so only one gets the task.
         let spawned = {
             let _quiet = task_in_argv.then(TaskSpawn::begin);
@@ -2739,6 +2742,7 @@ impl TerminalSession {
             title_generation,
             title_changed_at,
             session_id_hint,
+            codex_sessions,
             bell,
             bell_after_text,
             clipboard_store,
@@ -2952,12 +2956,7 @@ impl TerminalSession {
                         status.shell_prompt();
                     }
                 }
-                ProgramStatusEvent::Title(title) => {
-                    self.program_status
-                        .lock()
-                        .observe_starting(codex_title_starting(&title));
-                }
-                ProgramStatusEvent::Query => {}
+                ProgramStatusEvent::Query | ProgramStatusEvent::Title(_) => {}
             }
         }
     }
@@ -4442,6 +4441,11 @@ impl TerminalSession {
         self.session_id_hint.lock().clone()
     }
 
+    /// Where the Codex that this launch gave a task keeps its conversations.
+    pub(crate) fn codex_sessions(&self) -> Option<&std::path::Path> {
+        self.codex_sessions.as_deref()
+    }
+
     /// Revision of the provider conversation bound to this live PTY launch.
     pub fn binding_revision(&self) -> u64 {
         self.evidence.lock().binding_rev()
@@ -4945,6 +4949,17 @@ impl Drop for TaskSpawn {
     fn drop(&mut self) {
         SPAWNING_TASK.set(false);
     }
+}
+
+/// Where a Codex started by `builder` keeps its conversations.
+fn codex_sessions_dir(builder: &CommandBuilder) -> Option<std::path::PathBuf> {
+    let var = |name: &str| builder.get_env(name).filter(|value| !value.is_empty());
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let codex_home = match var("CODEX_HOME") {
+        Some(moved) => std::path::PathBuf::from(moved),
+        None => std::path::Path::new(var(home)?).join(".codex"),
+    };
+    Some(codex_home.join("sessions"))
 }
 
 #[derive(Debug)]

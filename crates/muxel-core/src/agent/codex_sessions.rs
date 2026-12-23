@@ -3,7 +3,7 @@
 use super::{codex_session_meta, is_codex_thread_id_hint, paths_loosely_equal};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, Timelike, Utc};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -92,14 +92,17 @@ fn dates(local: DateTime<FixedOffset>) -> Vec<NaiveDate> {
 }
 
 pub(super) fn directories(home: &Path, hint: &str) -> Vec<PathBuf> {
+    directories_in(&home.join(".codex/sessions"), hint)
+}
+
+fn directories_in(sessions: &Path, hint: &str) -> Vec<PathBuf> {
     let Some(created) = creation_time(hint) else {
         return Vec::new();
     };
     let local = created.with_timezone(&Local).fixed_offset();
-    let root = home.join(".codex/sessions");
     dates(local)
         .into_iter()
-        .map(|day| root.join(day.format("%Y/%m/%d").to_string()))
+        .map(|day| sessions.join(day.format("%Y/%m/%d").to_string()))
         .collect()
 }
 
@@ -188,6 +191,92 @@ pub fn codex_session_from_hint(home: &Path, hint: &str, cwd: &Path) -> Option<Co
         .iter()
         .all(|candidate| *candidate == id)
         .then_some(matched)
+}
+
+/// Whether a Codex launched with a task has taken it, by its own rollout. Codex
+/// creates that file as the first turn starts and saves the user's message a few
+/// seconds into it, so only the message shows that the task was taken.
+#[derive(Debug)]
+pub struct CodexLaunchRollout {
+    sessions: PathBuf,
+    launched_at: SystemTime,
+    thread: String,
+    path: Option<PathBuf>,
+    read: u64,
+}
+
+impl CodexLaunchRollout {
+    /// `sessions` is Codex's rollout store.
+    pub fn new(sessions: PathBuf, launched_at: SystemTime) -> Self {
+        Self {
+            sessions,
+            launched_at,
+            thread: String::new(),
+            path: None,
+            read: 0,
+        }
+    }
+
+    /// The first message in conversation `thread`, named as in Codex's title,
+    /// once Codex has saved it. A conversation older than the launch has none:
+    /// someone opened it in the pane. Only a background worker may call this. It
+    /// reads on from where the last call stopped.
+    pub fn first_message(&mut self, thread: &str) -> Option<String> {
+        if SystemTime::from(creation_time(thread)?) < self.launched_at {
+            return None;
+        }
+        if self.thread != thread {
+            self.thread = thread.to_owned();
+            self.path = None;
+            self.read = 0;
+        }
+        if self.path.is_none() {
+            self.path = directories_in(&self.sessions, thread)
+                .iter()
+                .find_map(|day| rollout_in(day, thread));
+        }
+        let mut file = std::fs::File::open(self.path.as_ref()?).ok()?;
+        file.seek(SeekFrom::Start(self.read)).ok()?;
+        let mut lines = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            lines.read_until(b'\n', &mut line).ok()?;
+            // Codex may still be writing the last line.
+            if line.last() != Some(&b'\n') {
+                return None;
+            }
+            self.read += line.len() as u64;
+            if let Some(message) = user_message(&line) {
+                return Some(message);
+            }
+        }
+    }
+}
+
+fn rollout_in(day: &Path, thread: &str) -> Option<PathBuf> {
+    let id = thread.strip_suffix("...").unwrap_or(thread);
+    list(day).ok()?.flatten().find_map(|entry| {
+        filename_uuid(&entry.file_name())?
+            .get(..id.len())?
+            .eq_ignore_ascii_case(id)
+            .then(|| entry.path())
+    })
+}
+
+/// The text of the message a rollout line completes, if it is the user's. Codex
+/// also sends AGENTS.md and the like in the user's role, but completes no item
+/// for them.
+fn user_message(line: &[u8]) -> Option<String> {
+    let line: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let payload = &line["payload"];
+    let item = &payload["item"];
+    let completed = line["type"] == "event_msg" && payload["type"] == "item_completed";
+    (completed && item["type"] == "UserMessage").then(|| {
+        let content = item["content"].as_array().into_iter().flatten();
+        let text: Vec<_> = content.filter_map(|part| part["text"].as_str()).collect();
+        text.join("\n")
+    })
 }
 
 /// A stored path takes one stat in the normal case. A rollout compressed since

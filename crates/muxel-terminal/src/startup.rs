@@ -68,8 +68,10 @@ impl Drop for PendingInput {
 /// What an agent launched with its task as an argument shows at one look.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ArgumentLook {
-    /// The agent has begun a turn, by its title or its own report.
+    /// The agent has begun a turn.
     pub(crate) turn: bool,
+    /// That turn's message has the task's words.
+    pub(crate) same_words: bool,
     /// The title says the agent is still starting.
     pub(crate) starting: bool,
     /// The card it waits at, which only a person answers.
@@ -90,6 +92,8 @@ pub(crate) enum ArgumentStep {
 /// Decides when a task passed as a launch argument has become a turn. muxel
 /// types nothing for it, so all it can do is watch.
 pub(crate) struct ArgumentReceipt {
+    /// When the turn was first seen (unix ms).
+    pub(crate) began_at: Option<i64>,
     patience: Duration,
     waiting_since: Duration,
     trust_card: bool,
@@ -100,6 +104,7 @@ pub(crate) struct ArgumentReceipt {
 impl ArgumentReceipt {
     pub(crate) fn new(patience: Duration) -> Self {
         Self {
+            began_at: None,
             patience,
             waiting_since: Duration::ZERO,
             trust_card: false,
@@ -117,15 +122,14 @@ impl ArgumentReceipt {
             self.waiting_since = elapsed;
             return ArgumentStep::Held;
         }
-        // Codex drops the task when its trust card is declined, and lists its
-        // other sessions instead. Opening one takes more input, and its turn
-        // is not this task's.
-        if self.trust_card && *self.trust_answered.get_or_insert(look.input_rev) != look.input_rev {
-            return ArgumentStep::Unconfirmed;
-        }
-        if look.turn {
+        // Codex drops the task when its trust card is declined, and someone can
+        // then start a conversation of their own from there.
+        let typed =
+            self.trust_card && *self.trust_answered.get_or_insert(look.input_rev) != look.input_rev;
+        let late = elapsed.saturating_sub(self.waiting_since) >= self.patience;
+        if look.turn && (look.same_words || !typed) {
             ArgumentStep::Started
-        } else if elapsed.saturating_sub(self.waiting_since) >= self.patience {
+        } else if look.turn || late {
             ArgumentStep::Unconfirmed
         } else {
             ArgumentStep::Wait
@@ -1487,8 +1491,9 @@ mod tests {
             input_rev: 5,
             ..card
         };
-        let turn = |input_rev| ArgumentLook {
+        let turn = |input_rev, same_words| ArgumentLook {
             turn: true,
+            same_words,
             input_rev,
             ..answered
         };
@@ -1500,10 +1505,12 @@ mod tests {
             assert_eq!(receipt.observe(ms(60_100), answered), Wait);
             receipt
         };
-        assert_eq!(held().observe(ms(60_900), turn(5)), Started);
+        assert_eq!(held().observe(ms(60_900), turn(5, false)), Started);
         assert_eq!(held().observe(ms(61_000), answered), Unconfirmed);
-        // The key that opened the other session came after the card.
-        assert_eq!(held().observe(ms(60_900), turn(6)), Unconfirmed);
+        // Someone typed after the card: their own message, or only a click
+        // while the task began.
+        assert_eq!(held().observe(ms(60_900), turn(6, false)), Unconfirmed);
+        assert_eq!(held().observe(ms(60_900), turn(6, true)), Started);
     }
 
     #[test]

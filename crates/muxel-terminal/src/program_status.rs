@@ -550,12 +550,6 @@ pub(crate) struct ProgramStatusSnapshot {
     /// [`Self::launch_facts`]. One newer than a read taken as Enter went in
     /// shows a turn began after that Enter, even one over before it's sampled.
     pub working_revision: u64,
-    /// [`Self::working_revision`] of the latest Working turn that began before or
-    /// while the title said Starting. Codex 0.163 to 0.173 reports its own
-    /// startup so, and the report can come ahead of the title.
-    pub starting_revision: u64,
-    /// Whether the title in force says Starting.
-    starting: bool,
     /// Whether this launch's program has sent any root report, `clear`
     /// included. Nothing retires it before the launch ends: a reporter stays
     /// one through `/clear`, RIS and binding switches.
@@ -573,7 +567,6 @@ impl ProgramStatusSnapshot {
         Self {
             reported: self.reported,
             working_revision: self.working_revision,
-            starting_revision: self.starting_revision,
             ..Self::default()
         }
     }
@@ -599,13 +592,6 @@ impl ProgramStatusSnapshot {
             self.clear_binding();
             self.working_active = working;
         }
-    }
-
-    pub fn observe_starting(&mut self, starting: bool) {
-        if starting && !self.starting {
-            self.starting_revision = self.working_revision;
-        }
-        self.starting = starting;
     }
 
     pub fn adopt_binding(&mut self, revision: u64) {
@@ -645,9 +631,6 @@ impl ProgramStatusSnapshot {
             ProgramState::Working => {
                 if !self.working_active {
                     self.working_revision = self.revision;
-                    if self.starting {
-                        self.starting_revision = self.revision;
-                    }
                 }
                 self.working_active = true;
             }
