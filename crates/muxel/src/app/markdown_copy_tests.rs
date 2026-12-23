@@ -22,10 +22,10 @@ const LINE: &str = "Copy this line from the rendered view.";
 /// Fields drop in order: the app's handle before the context checks for
 /// leaks, the app before its storage root, and the root's isolation before
 /// the directory goes.
-struct MdPane {
-    app: Entity<MuxelApp>,
-    visual: VisualTestContext,
-    md: Uuid,
+pub(super) struct MdPane {
+    pub(super) app: Entity<MuxelApp>,
+    pub(super) visual: VisualTestContext,
+    pub(super) md: Uuid,
     _storage: muxel_store::test_support::TestRoot,
     _root: RemoveDir,
 }
@@ -40,10 +40,14 @@ impl Drop for RemoveDir {
 
 impl MdPane {
     fn new(beside: bool) -> Self {
+        Self::showing(&format!("{LINE}\n"), beside)
+    }
+
+    pub(super) fn showing(text: &str, beside: bool) -> Self {
         let root = std::env::temp_dir().join(format!("muxel-md-copy-{}", Uuid::new_v4()));
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("notes.md"), format!("{LINE}\n")).unwrap();
+        std::fs::write(project.join("notes.md"), text).unwrap();
         std::fs::write(project.join("other.txt"), "other\n").unwrap();
         let (root, project) = (
             root.canonicalize().unwrap(),
@@ -106,7 +110,7 @@ impl MdPane {
         pane
     }
 
-    fn draw(&mut self) {
+    pub(super) fn draw(&mut self) {
         self.visual.run_until_parked();
         self.visual.update(|window, cx| {
             let _ = window.draw(cx);
@@ -115,7 +119,7 @@ impl MdPane {
 
     /// A point on the rendered view's first line, `x` in from its left and
     /// short of its right edge.
-    fn at(&mut self, x: f32) -> Point<Pixels> {
+    pub(super) fn at(&mut self, x: f32) -> Point<Pixels> {
         let md: Bounds<Pixels> = self
             .visual
             .debug_bounds("md-view")
@@ -165,7 +169,7 @@ impl MdPane {
     }
 
     /// Pop the pane out into its own window and work there from now on.
-    fn pop_out(&mut self) {
+    pub(super) fn pop_out(&mut self) {
         let (app, md) = (self.app.clone(), self.md);
         let popout = self.visual.update(|window, cx| {
             app.update(cx, |app, cx| {

@@ -1,0 +1,126 @@
+//! A click on a link in a rendered Markdown pane.
+
+use super::markdown_copy_tests::MdPane;
+use crate::editor::Unreadable;
+use gpui::{Modifiers, MouseButton};
+use muxel_core::RemoteRef;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+impl MdPane {
+    /// Click the first line of the rendered view, near its left.
+    fn click(&mut self, button: MouseButton) {
+        let at = self.at(40.);
+        self.visual
+            .simulate_mouse_down(at, button, Modifiers::default());
+        self.visual
+            .simulate_mouse_up(at, button, Modifiers::default());
+        self.draw();
+    }
+
+    fn folder(&mut self) -> PathBuf {
+        let (app, md) = (self.app.clone(), self.md);
+        self.visual.update(|_, cx| {
+            let app = app.read(cx);
+            let path = app.editors[&md].read(cx).path().unwrap();
+            path.parent().unwrap().to_path_buf()
+        })
+    }
+
+    /// The files open in editors, and the newest notification's text.
+    fn shows(&mut self) -> (Vec<String>, String) {
+        let app = self.app.clone();
+        self.visual.update(|_, cx| {
+            let app = app.read(cx);
+            let name = |path: &std::path::Path| path.file_name()?.to_str().map(String::from);
+            let files = app.editor_views();
+            let files = files.filter_map(|(_, view)| name(view.read(cx).path()?));
+            let said = app.notifications.last().map(|n| n.subtitle.clone());
+            (files.collect(), said.unwrap_or_default())
+        })
+    }
+}
+
+#[test]
+fn a_click_on_a_relative_link_opens_the_file_in_the_editor() {
+    for popped_out in [false, true] {
+        let mut pane = MdPane::showing("[the linked file](linked%20file.rs#L3)\n", false);
+        let linked = pane.folder().join("linked file.rs");
+        std::fs::write(&linked, "one\ntwo\nthree\n").unwrap();
+        let linked = linked.canonicalize().unwrap();
+        if popped_out {
+            pane.pop_out();
+        }
+
+        pane.click(MouseButton::Right);
+        assert!(!pane.shows().0.contains(&"linked file.rs".into()));
+
+        pane.click(MouseButton::Left);
+        let app = pane.app.clone();
+        pane.visual.update(|_, cx| {
+            let app = app.read(cx);
+            let active = app.active_instance.expect("a focused pane");
+            let editor = app.editors[&active].read(cx);
+            assert_eq!(editor.path(), Some(linked.as_path()));
+            assert_eq!(editor.cursor(cx).line, 2);
+        });
+        assert_eq!(pane.visual.opened_url(), None);
+    }
+}
+
+#[test]
+fn a_link_that_cannot_open_says_so_and_starts_nothing() {
+    for (href, remote) in [
+        ("gone.md", false),
+        ("ms-settings:privacy", false),
+        ("file://server/share/a.md", false),
+        // The same path on this computer is another file than the one on the host.
+        ("fine.txt", true),
+        ("shot.png", true),
+    ] {
+        let mut pane = MdPane::showing(&format!("[the linked file]({href})\n"), false);
+        let folder = pane.folder();
+        for name in ["fine.txt", "shot.png"] {
+            std::fs::write(folder.join(name), "fine").unwrap();
+        }
+        let (app, md) = (pane.app.clone(), pane.md);
+        pane.visual.update(|_, cx| {
+            app.update(cx, |app, _| {
+                let pid = app.workspace.instance(md).unwrap().project_id;
+                app.workspace.project_mut(pid).unwrap().remote = remote.then(|| RemoteRef {
+                    host_id: Uuid::new_v4(),
+                    remote_root: folder.to_string_lossy().into_owned(),
+                });
+            });
+        });
+        let open = pane.shows().0;
+        pane.click(MouseButton::Left);
+        let (files, said) = pane.shows();
+        assert_eq!(pane.visual.opened_url(), None, "{href}");
+        assert!(said.contains(href), "{href}: {said}");
+        assert_eq!(files, open, "{href}");
+    }
+}
+
+#[test]
+fn a_link_to_a_program_only_shows_that_it_is_no_text() {
+    let mut pane = MdPane::showing("[the linked file](tool.exe)\n", false);
+    std::fs::write(pane.folder().join("tool.exe"), b"MZ\x90\x00\xff").unwrap();
+    pane.click(MouseButton::Left);
+    assert_eq!(pane.visual.opened_url(), None);
+    let app = pane.app.clone();
+    pane.visual.update(|_, cx| {
+        let app = app.read(cx);
+        let active = app.active_instance.expect("a focused pane");
+        let editor = app.editors[&active].read(cx);
+        assert_eq!(editor.unreadable(), Some(&Unreadable::NotText));
+    });
+}
+
+#[test]
+fn a_web_link_goes_to_the_system() {
+    let page = "https://example.com/a";
+    let mut pane = MdPane::showing(&format!("[the page]({page})\n"), false);
+    pane.click(MouseButton::Left);
+    assert_eq!(pane.visual.opened_url().as_deref(), Some(page));
+}

@@ -3,11 +3,11 @@
 //! tab indent, undo — all provided by the widget). This module adds file
 //! load/save plumbing, language detection, and a dirty flag on top.
 
+use crate::app::markdown_links::markdown;
 use crate::i18n::{t, tf};
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
-use gpui_component::text::markdown;
 use gpui_component::{ActiveTheme, Sizable};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -188,7 +188,7 @@ pub(crate) fn is_pdf_path(p: &Path) -> bool {
 
 /// Whether `path` is a renderable image by extension (`img()` decodes these,
 /// incl. SVG via rasterization).
-fn is_image_path(p: &Path) -> bool {
+pub(crate) fn is_image_path(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
@@ -1044,7 +1044,7 @@ impl Render for EditorView {
                 .track_focus(&self.view_focus)
                 .size_full()
                 .bg(cx.theme().background)
-                .child(markdown(src).selectable(true).scrollable(true).p_4())
+                .child(markdown(src, Some(cx.entity_id())).scrollable(true).p_4())
                 .into_any_element()
         } else {
             let family: SharedString = if self.config.font_family.trim().is_empty() {

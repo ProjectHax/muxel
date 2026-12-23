@@ -24,7 +24,6 @@ use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_component::spinner::Spinner;
 use gpui_component::tag::Tag;
-use gpui_component::text::markdown;
 use gpui_component::{button::*, *};
 use muxel_core::accomplishments::{self, Accomplishment};
 use muxel_core::autopilot::{self, AutoAction, AutoContinue, PaneActivity};
@@ -97,6 +96,9 @@ mod last_pane_worktree_tests;
 mod libraries_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
+pub(crate) mod markdown_links;
+#[cfg(all(test, not(target_os = "macos")))]
+mod markdown_links_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod merge_into_tests;
 #[cfg(test)]
@@ -163,6 +165,7 @@ mod transcript_read_tests;
 #[cfg(test)]
 mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
+use markdown_links::markdown;
 mod tmux_install_modal;
 mod upkeep;
 mod watching;
@@ -9024,10 +9027,7 @@ impl Render for DevConsoleView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(
-                    markdown(SharedString::from(format!("```\n{}\n```", self.log)))
-                        .selectable(true),
-                )
+                .child(markdown(format!("```\n{}\n```", self.log), None))
                 .into_any_element()
         };
 
@@ -9302,7 +9302,7 @@ impl Render for FileDiffView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(markdown(self.unified_src.clone()).selectable(true))
+                .child(markdown(self.unified_src.clone(), None))
                 .into_any_element()
         };
         let toggle_label = if self.split { t("Unified") } else { t("Split") };
@@ -38523,11 +38523,10 @@ impl MuxelApp {
                     // The full release notes as scrollable markdown, growing to
                     // fill the (resizable) card.
                     body = body.child(
-                        div().flex_1().min_h_0().child(
-                            gpui_component::text::markdown(notes.to_string())
-                                .selectable(true)
-                                .scrollable(true),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(markdown(notes.to_string(), None).scrollable(true)),
                     );
                 }
                 if !self_updatable && let Some(hint) = self.install_kind.upgrade_hint() {
