@@ -561,22 +561,23 @@ impl RenderOnce for TabStrip {
 }
 
 impl MuxelApp {
-    fn tab_strip_state(&mut self, pane: Uuid, cx: &mut App) -> Entity<StripState> {
+    pub(super) fn tab_strip_state(&mut self, pane: Uuid, cx: &mut App) -> Entity<StripState> {
         self.tab_strips
             .entry(pane)
             .or_insert_with(|| cx.new(|_| StripState::default()))
             .clone()
     }
 
-    /// Forget the strips of panes that left every layout.
+    /// Forget the strips of panes that left every layout, and that Undo can't
+    /// bring back.
     pub(super) fn prune_tab_strips(&mut self) {
         let mut panes = HashSet::new();
-        for project in &self.workspace.projects {
-            if let Some(layout) = &project.layout {
-                layout.visit_leaves(&mut |leaf| {
-                    panes.insert(leaf.pane_id);
-                });
-            }
+        let shown = self.workspace.projects.iter().map(|p| &p.layout);
+        let closing = self.close_groups.iter().flat_map(|g| g.layouts.values());
+        for layout in shown.chain(closing).flatten() {
+            layout.visit_leaves(&mut |leaf| {
+                panes.insert(leaf.pane_id);
+            });
         }
         self.tab_strips.retain(|pane, _| panes.contains(pane));
     }

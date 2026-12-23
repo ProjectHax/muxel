@@ -33,8 +33,8 @@ pub(super) struct Fixture {
 
 /// The main window as muxel opens it: the app inside a `Root`.
 pub(super) struct Main {
-    window: WindowHandle<Root>,
-    app: Entity<MuxelApp>,
+    pub(super) window: WindowHandle<Root>,
+    pub(super) app: Entity<MuxelApp>,
 }
 
 impl Main {

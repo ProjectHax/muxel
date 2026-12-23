@@ -130,6 +130,8 @@ mod restart_pending;
 #[cfg(all(test, windows))]
 mod restart_refused_launch_tests;
 use restart_pending::RestartPhase;
+#[cfg(all(test, not(target_os = "macos")))]
+mod project_window_tests;
 #[cfg(all(test, windows))]
 mod restart_pending_tests;
 mod restart_question;
@@ -25050,11 +25052,12 @@ impl MuxelApp {
         };
         let handle = sec.handle;
         // `remove_window` fires the app-wide on_window_closed hook, which runs
-        // `handle_secondary_closed` for the actual cleanup + editor rebuilds.
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
-        self.workspace.active_project = Some(pid);
-        self.persist();
-        cx.notify();
+        // `handle_secondary_closed` for everything else. Deferred, because that
+        // window's own sidebar has this too, and a window can't be reached from
+        // inside its own update: it would stay, with the project in both.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
     }
 
     /// A secondary window is gone (user closed it, or bring-to-main): drop the
