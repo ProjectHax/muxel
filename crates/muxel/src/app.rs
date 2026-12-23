@@ -129,6 +129,8 @@ mod reminders_ui;
 mod remote_editor_tests;
 #[cfg(all(test, windows))]
 mod remote_reconnect_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod remote_worktree_tests;
 #[cfg(all(test, windows))]
 mod restart_completion_tests;
 mod restart_guard;
@@ -15598,14 +15600,16 @@ impl MuxelApp {
     /// Open a per-file diff in its own OS window — or focus the existing one for
     /// this file so re-clicking doesn't spawn duplicates.
     /// Resolve a [`GitSource`] to its `RepoLoc`: the active project's repo, or a
-    /// worktree's local checkout.
+    /// worktree's local checkout. A worktree on a project's host has none, and
+    /// nothing in it is listed.
     fn git_source_loc(&self, src: GitSource) -> Option<integrations::RepoLoc> {
         match src {
             GitSource::Project(pid) => self.repo_loc(pid),
-            GitSource::Worktree(wid) | GitSource::WorktreeCommits(wid) => self
-                .workspace
-                .worktree(wid)
-                .map(|w| integrations::RepoLoc::Local(w.path.clone())),
+            GitSource::Worktree(wid) | GitSource::WorktreeCommits(wid) => {
+                let w = self.workspace.worktree(wid)?;
+                self.local_root(w.project_id).ok()?;
+                Some(integrations::RepoLoc::Local(w.path.clone()))
+            }
         }
     }
 
@@ -15824,6 +15828,8 @@ impl MuxelApp {
         }
         self.git_diff_worktrees_loading = true;
         let loc = self.repo_loc(pid);
+        // On a host, each worktree would take SSH calls on every tick.
+        let on_host = self.local_root(pid).is_err();
         let source = self.changes_source();
         cx.spawn(async move |this, cx| {
             let (results, branches): (Vec<(Uuid, WorktreeChanges)>, Vec<String>) = cx
@@ -15832,6 +15838,7 @@ impl MuxelApp {
                     let _git = ui_profile::git_caller("git-panel-worktrees");
                     let files = paths
                         .into_iter()
+                        .filter(|_| !on_host)
                         .map(|(wid, path, base)| {
                             let loc = integrations::RepoLoc::Local(path);
                             let committed = base
@@ -16351,6 +16358,7 @@ impl MuxelApp {
             .workspace
             .worktrees
             .iter()
+            .filter(|w| self.local_root(w.project_id).is_ok())
             .map(|w| (w.id, w.path.clone()))
             .collect();
         let codex_home = self
@@ -20340,10 +20348,11 @@ impl MuxelApp {
     /// Open a read-only git-diff pane for the worktree `wid`, anchored beside one
     /// of its panes (or the active/first pane).
     fn open_worktree_diff(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |_: &str| t("Couldn't open the diff").into();
+        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let (pid, dir) = (w.project_id, w.path.clone());
+        let (pid, dir) = (w.project_id, w.path);
         let anchor = self
             .workspace
             .instances_using(wid)
@@ -22621,6 +22630,36 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// The folder of project `pid`, when git can work here on it and its worktrees.
+    /// A remote project's paths are its host's, and could be other folders on this
+    /// machine.
+    fn local_root(&self, pid: Uuid) -> anyhow::Result<PathBuf> {
+        let project = self.workspace.project(pid);
+        let project = project.context("its project was removed")?;
+        anyhow::ensure!(!project.is_remote(), "it is on the project's host");
+        Ok(project.root_path.clone())
+    }
+
+    /// Worktree `wid` and its [`Self::local_root`], for something a person chose.
+    /// When git can't work on it here, an entry in the feed says why, under the title
+    /// `failed` makes from its name.
+    fn worktree_here(
+        &mut self,
+        wid: Uuid,
+        failed: impl FnOnce(&str) -> String,
+        cx: &mut Context<Self>,
+    ) -> Option<(Worktree, PathBuf)> {
+        let w = self.workspace.worktree(wid)?.clone();
+        match self.local_root(w.project_id) {
+            Ok(root) => Some((w, root)),
+            Err(why) => {
+                self.add_event(NotifKind::Error, failed(&w.name), why.to_string());
+                cx.notify();
+                None
+            }
+        }
+    }
+
     /// The question to ask before worktree `w` goes, and the work it is about. Look
     /// at that first: with none, there is nothing to ask. An error means that git
     /// couldn't tell.
@@ -22628,13 +22667,7 @@ impl MuxelApp {
         &self,
         w: &Worktree,
     ) -> anyhow::Result<(WorktreeDispose, integrations::UnlandedWork)> {
-        let project = self
-            .workspace
-            .project(w.project_id)
-            .context("its project was removed")?;
-        // Its path is the host's, and could be another folder on this machine.
-        anyhow::ensure!(!project.is_remote(), "it is on the project's host");
-        let root = project.root_path.clone();
+        let root = self.local_root(w.project_id)?;
         let work = integrations::unlanded_work(&root, &w.path, Some(&w.branch), w.base.as_deref())?;
         let base = integrations::checked_out_branch(&integrations::RepoLoc::Local(root.clone()));
         let question = WorktreeDispose {
@@ -23217,43 +23250,43 @@ impl MuxelApp {
 
     /// Push a worktree's branch to `origin`.
     fn worktree_push_branch(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |name: &str| tf("Couldn't push “{name}”", &[("name", name)]);
+        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let (path, branch, name) = (w.path.clone(), w.branch.clone(), w.name.clone());
+        let (path, branch, name) = (w.path, w.branch, w.name);
         self.run_git_task(
             window,
             cx,
             tf("Pushed “{name}”", &[("name", &name.to_string())]),
-            tf("Couldn't push “{name}”", &[("name", &name.to_string())]),
+            failed(&name),
             move || integrations::push_branch(&path, &branch).map(|()| String::new()),
         );
     }
 
     /// Push a worktree's branch and open the PR-create page in a browser.
     fn worktree_create_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |name: &str| tf("Couldn't create a PR for “{name}”", &[("name", name)]);
+        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let (path, branch, name) = (w.path.clone(), w.branch.clone(), w.name.clone());
+        let (path, branch, name) = (w.path, w.branch, w.name);
         self.run_git_task(
             window,
             cx,
             tf("Opening a PR for “{name}”…", &[("name", &name.to_string())]),
-            tf(
-                "Couldn't create a PR for “{name}”",
-                &[("name", &name.to_string())],
-            ),
+            failed(&name),
             move || integrations::create_pr(&path, &branch).map(|()| String::new()),
         );
     }
 
     /// Open a worktree branch's existing PR in a browser.
     fn worktree_open_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |name: &str| tf("Couldn't open the PR for “{name}”", &[("name", name)]);
+        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let (path, name) = (w.path.clone(), w.name.clone());
+        let (path, name) = (w.path, w.name);
         self.run_git_task(
             window,
             cx,
@@ -25204,15 +25237,10 @@ impl MuxelApp {
     /// Throw away everything an agent did in worktree `wid` (uncommitted + its
     /// commits) by resetting it to the base, keeping the worktree + its panes.
     fn discard_worktree_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
+        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let path = w.path.clone();
-        let root = self
-            .workspace
-            .project(w.project_id)
-            .map(|p| p.root_path.clone())
-            .unwrap_or_default();
         let Some(base) = integrations::repo_head(&root) else {
             log::warn!(
                 "discard changes: couldn't resolve base for {}",
@@ -25220,7 +25248,7 @@ impl MuxelApp {
             );
             return;
         };
-        if let Err(e) = integrations::discard_worktree_changes(&path, &base) {
+        if let Err(e) = integrations::discard_worktree_changes(&w.path, &base) {
             log::warn!("discard worktree changes failed: {e}");
         }
         self.worktree_changes.insert(wid, 0);
@@ -25244,21 +25272,14 @@ impl MuxelApp {
     /// delete the worktree + its branch, drop the registry entry. All but its panes
     /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        self.close_worktree_panes(wid, cx);
-        let Some(w) = self.workspace.worktree(wid) else {
+        let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
+        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        let pid = w.project_id;
-        let path = w.path.clone();
-        let branch = w.branch.clone();
-        let root = self
-            .workspace
-            .project(pid)
-            .map(|p| p.root_path.clone())
-            .unwrap_or_default();
+        self.close_worktree_panes(wid, cx);
         // An answer waiting on these panes has nothing left to act on.
-        self.take_deferred_worktree_dispose(pid, wid);
-        self.discard_worktree_and_branch(wid, &root, &path, &branch, cx);
+        self.take_deferred_worktree_dispose(w.project_id, wid);
+        self.discard_worktree_and_branch(wid, &root, &w.path, &w.branch, cx);
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group
@@ -30651,6 +30672,7 @@ impl MuxelApp {
                 // tab drag or focus change.
                 let sid = iid.simple();
                 let kind = inst.map(|i| i.kind).unwrap_or_default();
+                let local = inst.is_some_and(|i| self.local_root(i.project_id).is_ok());
                 let max_icon = if self.maximized.is_some_and(|m| tabs.contains(&m)) {
                     IconName::Minimize
                 } else {
@@ -30760,7 +30782,8 @@ impl MuxelApp {
                                 }),
                             )
                     }))
-                    .children((kind == InstanceKind::Terminal).then(|| {
+                    // As in the project menu, the diff pane is for local projects only.
+                    .children((kind == InstanceKind::Terminal && local).then(|| {
                         StripIconButton::new(
                             SharedString::from(format!("diff-{sid}")),
                             Icon::empty().path("icons/diff.svg"),
@@ -32854,7 +32877,9 @@ impl MuxelApp {
         let dot = worktree_color(w.color);
         let expanded = self.git_diff_worktrees_expanded.contains(&wid);
         let loaded = !self.workspace.instances_using(wid).is_empty();
-        let changes = self.git_diff_worktree_files.get(&wid);
+        // A list kept from here can be of the same layout opened on this machine.
+        let on_host = self.local_root(w.project_id).is_err();
+        let changes = self.git_diff_worktree_files.get(&wid).filter(|_| !on_host);
         let count = changes.map(WorktreeChanges::file_count).unwrap_or(0);
         let hover_bg = cx.theme().sidebar_accent;
         let branches = self.shown_git_diff_branches().to_vec();
@@ -32950,6 +32975,10 @@ impl MuxelApp {
                     .child(msg)
             };
             match changes {
+                None if on_host => {
+                    let note = indented(t("On the project's host. Files aren't listed."));
+                    col = col.child(note.debug_selector(|| "worktree-on-host".into()))
+                }
                 None => col = col.child(indented(t("Loading…"))),
                 Some(changes) if changes.is_empty() => {
                     col = col.child(indented(t("Clean — no changes.")))
