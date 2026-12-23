@@ -21,22 +21,22 @@ pub(crate) fn open_link(
     editor: Option<EntityId>,
 ) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
     move |href, event, _, cx| {
-        let opens = match event {
-            ClickEvent::Mouse(click) => {
-                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-            }
-            ClickEvent::Keyboard(_) => true,
-            ClickEvent::Touch(click) => !click.long_press,
+        let focus = match event {
+            ClickEvent::Mouse(click) => match click.up.button {
+                MouseButton::Left => OpenFocus::Focus,
+                MouseButton::Middle => OpenFocus::Background,
+                _ => return,
+            },
+            ClickEvent::Touch(click) if click.long_press => return,
+            ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => OpenFocus::Focus,
         };
-        if opens {
-            let href = href.clone();
-            // The file can open in this window, which is busy with the click.
-            cx.defer(move |cx| follow_link(&href, editor, cx));
-        }
+        let href = href.clone();
+        // The file can open in this window, which is busy with the click.
+        cx.defer(move |cx| follow_link(&href, editor, focus, cx));
     }
 }
 
-fn follow_link(href: &str, editor: Option<EntityId>, cx: &mut App) {
+fn follow_link(href: &str, editor: Option<EntityId>, focus: OpenFocus, cx: &mut App) {
     let handle = cx.try_global::<MuxelHandle>();
     let Some(app) = handle.and_then(|handle| handle.0.upgrade()) else {
         return;
@@ -47,15 +47,22 @@ fn follow_link(href: &str, editor: Option<EntityId>, cx: &mut App) {
         let (pane, view) = views.find(|(_, view)| view.entity_id() == editor)?;
         let folder = view.read(cx).path()?.parent()?.to_string_lossy();
         let pid = app.workspace.instance(pane)?.project_id;
-        Some((pane, folder.into_owned(), app.project_window(pid)?))
+        Some((pane, pid, folder.into_owned(), app.project_window(pid)?))
     });
-    let folder = source.as_ref().map(|(_, folder, _)| folder.as_str());
+    let folder = source.as_ref().map(|(_, _, folder, _)| folder.as_str());
     match (resolve(href, folder), source) {
         (MarkdownLink::System, _) => cx.open_url(href.trim()),
         (MarkdownLink::Here, _) => {}
-        (MarkdownLink::File { path, line }, Some((pane, _, window))) => {
+        (MarkdownLink::File { path, line }, Some((pane, pid, _, window))) => {
+            let link = LinkedFile {
+                pane,
+                pid,
+                path,
+                line,
+                focus,
+            };
             MuxelApp::update_in_window(&app.downgrade(), window, cx, |app, window, cx| {
-                app.open_linked_file(pane, path, line, window, cx);
+                app.open_linked_file(link, window, cx);
             });
         }
         _ => app.update(cx, |app, cx| {
@@ -67,39 +74,56 @@ fn follow_link(href: &str, editor: Option<EntityId>, cx: &mut App) {
     }
 }
 
+/// A file that a link in the Markdown pane `pane` goes to, on the computer that
+/// pane's project `pid` is on.
+pub(super) struct LinkedFile {
+    pub(super) pane: Uuid,
+    pub(super) pid: Uuid,
+    pub(super) path: String,
+    pub(super) line: Option<u32>,
+    pub(super) focus: OpenFocus,
+}
+
+/// Where you are: the window in front, each window's focus, and what the main
+/// window shows.
+#[derive(PartialEq)]
+pub(super) struct Whereabouts {
+    front: Option<AnyWindowHandle>,
+    focus: Vec<(AnyWindowHandle, Option<FocusHandle>)>,
+    project: Option<Uuid>,
+    view: hotbar::MainView,
+}
+
 impl MuxelApp {
-    /// Open the file a link in the Markdown pane `pane` goes to, on the computer
-    /// that pane's project is on.
-    fn open_linked_file(
-        &mut self,
-        pane: Uuid,
-        path: String,
-        line: Option<u32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pid) = self.workspace.instance(pane).map(|i| i.project_id) else {
-            return;
-        };
-        let file = PathBuf::from(&path);
-        let named = [("path", path.as_str())];
-        let remote = self.files_host(pid).is_some();
+    pub(super) fn whereabouts(&self, window: &Window, cx: &mut App) -> Whereabouts {
+        Whereabouts {
+            front: cx.active_window(),
+            focus: window_focus(window, cx),
+            project: self.workspace.active_project,
+            view: self.main_view,
+        }
+    }
+
+    fn open_linked_file(&mut self, link: LinkedFile, window: &mut Window, cx: &mut Context<Self>) {
+        let pid = link.pid;
+        let file = Path::new(&link.path);
+        let named = [("path", link.path.as_str())];
+        let host = self.files_host(pid);
         // Without the built-in browser a PDF would go to the system's viewer. And a
         // picture is always loaded from this computer.
-        let elsewhere = if crate::editor::is_pdf_path(&file) {
+        let elsewhere = if crate::editor::is_pdf_path(file) {
             !self.embeds_pages()
         } else {
-            remote && crate::editor::is_image_path(&file)
+            host.is_some() && crate::editor::is_image_path(file)
         };
         if elsewhere {
             return self.linked_file_trouble(tf("muxel can't show {path}.", &named), cx);
         }
-        let missing = tf("There is no file at {path}.", &named);
-        if !remote {
+        if host.is_none() {
             return if file.is_file() {
-                self.show_linked_file(pane, pid, file, line, window, cx)
+                self.show_linked_file(link, window, cx)
             } else {
-                self.linked_file_trouble(missing, cx)
+                self.linked_file_missing(&link, cx)
             };
         }
         let Some(loc) = self.repo_loc(pid) else {
@@ -108,20 +132,51 @@ impl MuxelApp {
         };
         // The editor shows a missing file as a new, empty one, so ask first. With no
         // bytes allowed, the host only says whether the file is there.
-        cx.spawn_in(window, async move |this, cx| {
+        let path = link.path.clone();
+        let from = self.whereabouts(window, cx);
+        cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move { integrations::read_remote_text(&loc, &path, 0) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if found == Ok(None) {
-                    this.linked_file_trouble(missing, cx);
-                } else {
-                    this.show_linked_file(pane, pid, file, line, window, cx);
-                }
+            // The window the project is in now. If it was closed, or is on another
+            // host, the path is no longer that file.
+            let shown = this.read_with(cx, |this, _| {
+                let same = this.files_host(pid) == host;
+                this.project_window(pid).filter(|_| same)
             });
+            if let Ok(Some(window)) = shown {
+                Self::update_in_window(&this, window, cx, |this, window, cx| {
+                    this.linked_file_answer(link, found, from, window, cx);
+                });
+            }
         })
         .detach();
+    }
+
+    /// What the host said of a linked file, maybe long after the click. `from`: where
+    /// you were at the click.
+    pub(super) fn linked_file_answer(
+        &mut self,
+        mut link: LinkedFile,
+        found: Result<Option<String>, Unreadable>,
+        from: Whereabouts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if found == Ok(None) {
+            return self.linked_file_missing(&link, cx);
+        }
+        // You went on meanwhile. Coming forward would take the keys you type there.
+        if self.whereabouts(window, cx) != from {
+            link.focus = OpenFocus::Background;
+        }
+        self.show_linked_file(link, window, cx);
+    }
+
+    fn linked_file_missing(&mut self, link: &LinkedFile, cx: &mut Context<Self>) {
+        let missing = tf("There is no file at {path}.", &[("path", &link.path)]);
+        self.linked_file_trouble(missing, cx);
     }
 
     fn linked_file_trouble(&mut self, why: String, cx: &mut Context<Self>) {
@@ -129,31 +184,29 @@ impl MuxelApp {
         cx.notify();
     }
 
-    fn show_linked_file(
-        &mut self,
-        pane: Uuid,
-        pid: Uuid,
-        file: PathBuf,
-        line: Option<u32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let origin = ResourceOrigin::Pane(pane);
-        let opened = self.open_editor_at(pid, Some(file), origin, OpenFocus::Focus, window, cx);
-        // The click can have come from a popped-out pane.
-        window.activate_window();
-        // Rendered Markdown has no lines to go to.
-        if let Some(line) = line
-            && let Some(iid) = opened
-            && let Some(editor) = self.open_editor_view(iid)
-            && !editor.read(cx).show_rendered()
-        {
-            let owner = self.editor_secondary_window(iid).or(self.main_window);
-            in_window(owner, window, cx, |window, cx| {
-                editor.update(cx, |editor, cx| {
-                    editor.goto_line(line.saturating_sub(1), window, cx)
+    fn show_linked_file(&mut self, link: LinkedFile, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = link.focus;
+        self.open_with_focus(focus, window, cx, |this, window, cx| {
+            let origin = ResourceOrigin::Pane(link.pane);
+            let path = Some(PathBuf::from(link.path));
+            let opened = this.open_editor_at(link.pid, path, origin, focus, window, cx);
+            // Rendered Markdown has no lines to go to.
+            if let Some(line) = link.line
+                && let Some(iid) = opened
+                && let Some(editor) = this.open_editor_view(iid)
+                && !editor.read(cx).show_rendered()
+            {
+                let owner = this.editor_secondary_window(iid).or(this.main_window);
+                in_window(owner, window, cx, |window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.goto_line(line.saturating_sub(1), window, cx)
+                    });
                 });
-            });
+            }
+        });
+        // The click can have come from a popped-out pane.
+        if focus == OpenFocus::Focus {
+            window.activate_window();
         }
     }
 }

@@ -1,6 +1,8 @@
 //! A click on a link in a rendered Markdown pane.
 
+use super::OpenFocus;
 use super::markdown_copy_tests::MdPane;
+use super::markdown_links::LinkedFile;
 use crate::editor::Unreadable;
 use gpui::{Modifiers, MouseButton};
 use muxel_core::RemoteRef;
@@ -99,6 +101,45 @@ fn a_link_that_cannot_open_says_so_and_starts_nothing() {
         assert_eq!(pane.visual.opened_url(), None, "{href}");
         assert!(said.contains(href), "{href}: {said}");
         assert_eq!(files, open, "{href}");
+    }
+}
+
+#[test]
+fn a_late_answer_from_a_host_leaves_you_where_you_went() {
+    for went_on in [false, true] {
+        let mut pane = MdPane::showing("text\n", true);
+        let (app, md) = (pane.app.clone(), pane.md);
+        let before = pane.visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pid = app.workspace.instance(md).unwrap().project_id;
+                app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+                    host_id: Uuid::new_v4(),
+                    remote_root: "/repo".into(),
+                });
+                let other = app.active_instance.expect("a focused pane");
+                app.focus_instance(md, window, cx);
+                let from = app.whereabouts(window, cx);
+                if went_on {
+                    app.focus_instance(other, window, cx);
+                }
+                let before = window.focused(cx);
+                let link = LinkedFile {
+                    pane: md,
+                    pid,
+                    path: "/repo/late.rs".into(),
+                    line: Some(3),
+                    focus: OpenFocus::Focus,
+                };
+                // It is there, and longer than the no bytes that were asked for.
+                let found = Err(Unreadable::TooLarge);
+                app.linked_file_answer(link, found, from, window, cx);
+                before
+            })
+        });
+        pane.draw();
+        assert!(pane.shows().0.contains(&"late.rs".into()));
+        let after = pane.visual.update(|window, cx| window.focused(cx));
+        assert_eq!(after == before, went_on, "went on: {went_on}");
     }
 }
 

@@ -144,6 +144,21 @@ pub fn new_item_path(folder: &Path, typed: &str, host: Option<RemoteOs>) -> Opti
     })
 }
 
+/// Whether two paths of a project are the same file by the rules of `host`, what a
+/// remote project's host runs. Windows takes `\` for `/` and ignores case, also
+/// when this computer doesn't.
+pub fn same_file(a: &Path, b: &Path, host: Option<RemoteOs>) -> bool {
+    if host != Some(RemoteOs::Windows) {
+        return a == b;
+    }
+    let names = |path: &Path| {
+        let path = path.to_string_lossy().to_lowercase();
+        let names = path.split(['/', '\\']).filter(|name| !name.is_empty());
+        names.map(String::from).collect::<Vec<_>>()
+    };
+    names(a) == names(b)
+}
+
 /// How loudly a git status wants to be seen, when one row has to stand for many.
 /// A conflict outranks everything; then a file git doesn't know about yet;
 /// then any ordinary change.
@@ -223,7 +238,7 @@ pub fn filter(files: &[PathBuf], root: &Path, query: &str) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteOs, Row, filter, insert_draft, new_item_path, visible_rows};
+    use super::{RemoteOs, Row, filter, insert_draft, new_item_path, same_file, visible_rows};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -332,6 +347,27 @@ mod tests {
         // Spelled with `/` on a Windows client too.
         let remote = new_item_path(Path::new("/proj/"), "x/a.md", Some(RemoteOs::Unix)).unwrap();
         assert_eq!(remote.to_str(), Some("/proj/x/a.md"));
+    }
+
+    #[test]
+    fn the_host_decides_whether_two_paths_are_one_file() {
+        use RemoteOs::{Unix, Windows};
+        for (a, b, host, same) in [
+            // As the file browser and a link write it.
+            (r"C:\repo/main.rs", "C:/repo/main.rs", Windows, true),
+            (
+                r"C:\repo\/src/main.rs",
+                "c:/Repo/src/Main.rs",
+                Windows,
+                true,
+            ),
+            (r"C:\repo/main.rs", "C:/repo/main.c", Windows, false),
+            ("/repo/main.rs", "/repo/main.rs", Unix, true),
+            ("/repo/main.rs", "/repo/Main.rs", Unix, false),
+        ] {
+            let found = same_file(Path::new(a), Path::new(b), Some(host));
+            assert_eq!(found, same, "{a} and {b}");
+        }
     }
 
     /// The host's rules decide, whatever this computer runs.

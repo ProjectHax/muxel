@@ -19401,8 +19401,22 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_with_focus(focus, window, cx, |app, window, cx| {
+            app.route_link(url, source, focus, window, cx)
+        });
+    }
+
+    /// Run `open`, which opens what a link goes to, and settle each window's focus
+    /// after it as `focus` says: see [`Self::open_link_from`].
+    fn open_with_focus(
+        &mut self,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
         let kept = window_focus(window, cx);
-        self.route_link(url, source, focus, window, cx);
+        open(self, window, cx);
         match focus {
             OpenFocus::Background => self.give_back_focus(&kept, window, cx),
             OpenFocus::Focus => {
@@ -20125,9 +20139,11 @@ impl MuxelApp {
         // Reuse an already-open editor for this exact path on the same machine,
         // docked or popped out.
         let host = self.files_host(pid);
+        let os = self.workspace.project(pid).and_then(|p| self.host_os(p));
         let open = path.as_ref().and_then(|p| {
             self.editor_views().find_map(|(iid, ed)| {
-                (ed.read(cx).path() == Some(p.as_path()) && self.shows_files_of(iid, host))
+                let shown = ed.read(cx).path()?;
+                (crate::filetree::same_file(shown, p, os) && self.shows_files_of(iid, host))
                     .then_some(iid)
             })
         });
