@@ -1315,6 +1315,9 @@ impl MuxelApp {
         // Both are taken, whichever changed.
         let own = self.adopt_workflows(disk.workflows);
         let shared = self.adopt_shared_workflows(disk.shared_workflows);
+        // A window that started without them has the real lists now. Unmarked, its
+        // next save would have another window put older ones back.
+        self.settings.workflows_saved = true;
         own || shared
     }
 

@@ -7,6 +7,7 @@ use super::{MuxelApp, NotifKind, Project, Workspace};
 use gpui::{TestAppContext, WindowHandle};
 use muxel_cloud::store::CloudDir;
 use muxel_core::cloud::WorkspaceCloud;
+use muxel_core::workflow::Workflow;
 use muxel_core::{CURRENT_TERMS_VERSION, Settings};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -308,6 +309,20 @@ fn defaults_saved_over_a_file_that_did_not_load_do_not_speak_for_its_workflows()
                     assert!(!saved.workflows_saved, "{contents:?}");
                     let cloud = CloudDir::new(&muxel_store::data_dir().unwrap());
                     assert!(cloud.workflow_recheck_requested(), "{contents:?}");
+
+                    // The other window puts its list back. From then on this one
+                    // knows it, and says so: otherwise the other would take the
+                    // next save for one that had lost the list.
+                    let theirs = Settings {
+                        workflows: vec![Workflow::new("Theirs", Uuid::new_v4())],
+                        workflows_saved: true,
+                        ..saved
+                    };
+                    muxel_store::save_settings(&theirs).unwrap();
+                    app.persist_settings_checked().unwrap();
+                    let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                    assert_eq!(saved.workflows, theirs.workflows, "{contents:?}");
+                    assert!(saved.workflows_saved, "{contents:?}");
                 })
                 .unwrap();
         });

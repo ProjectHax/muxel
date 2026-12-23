@@ -15759,7 +15759,7 @@ impl MuxelApp {
             NotifKind::Error,
             title,
             tf(
-                "A copy of the old file is kept in {path}",
+                "A copy of the old file is kept in {path}. Quit muxel before you put it back, or muxel saves over it.",
                 &[("path", &path)],
             ),
         );

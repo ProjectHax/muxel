@@ -100,7 +100,9 @@ pub fn parse_settings(text: &str) -> Result<Settings> {
 /// prints the line, and a wrong value inside its message. Either can hold a key
 /// that a preset passes on.
 fn settings_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
-    let why = if text.parse::<toml::Table>().is_err() {
+    // `toml::Table` won't do here: it also refuses TOML that is fine but holds a
+    // number too big for it, and the message can then be about a value.
+    let why = if toml::de::DeTable::parse(text).is_err() {
         // Not TOML at all, so there's no value to quote.
         error.message().to_string()
     } else {
@@ -1601,6 +1603,16 @@ minute = 30
             let error = format!("{error:#}");
             assert!(error.contains("line 2"), "{error}");
             assert!(!error.contains("sk-key"), "{error}");
+        }
+        // Numbers too big for TOML's own types, which a key of digits can be.
+        let big = "12345678901234567890";
+        for text in [
+            format!("theme = {big}\n"),
+            format!("font_size = \"sk-key\"\nunknown = {big}\n"),
+        ] {
+            let error = format!("{:#}", parse_settings(&text).unwrap_err());
+            assert!(error.contains("line 1"), "{error}");
+            assert!(!error.contains(big) && !error.contains("sk-key"), "{error}");
         }
     }
 
