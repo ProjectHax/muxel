@@ -102,6 +102,7 @@ impl MuxelApp {
                         app.resume_close_countdowns();
                         app.restart_writers.resume();
                         app.pending_inputs.resume();
+                        cx.notify();
                         if !app.confirm_quit {
                             let reason = app.restart_failure_detail(reason);
                             app.retry_restart_launches(cx);

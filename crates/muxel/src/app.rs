@@ -90,6 +90,8 @@ mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
+#[cfg(all(test, not(target_os = "macos")))]
+mod idle_redraw_tests;
 #[cfg(test)]
 mod issue_palette_tests;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -2563,6 +2565,17 @@ fn reattach_backoff(attempts: Option<u32>) -> Duration {
     REATTACH_COOLDOWN
         .saturating_mul(1u32 << attempts.unwrap_or(0).min(16))
         .min(REATTACH_BACKOFF_MAX)
+}
+
+/// The most ticks from one that asks for a frame to the next that does. A change
+/// that asks for none is drawn with it, so about ten seconds late at most.
+const QUIET_TICKS: u8 = 10;
+
+/// Put `value` in `slot`. Returns whether that changed it.
+fn set_changed<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
 }
 
 /// What runs beside a turn, for a person. Counted by what the agent's screen lists.
@@ -7271,6 +7284,11 @@ pub struct MuxelApp {
     /// Last rendered lifecycle copy per instance. Age labels change at coarse
     /// minute/hour/day boundaries without changing the underlying status.
     last_activity_labels: HashMap<Uuid, String>,
+    /// Ticks since one asked for a frame (see [`QUIET_TICKS`]).
+    quiet_ticks: u8,
+    /// The feed got an entry since the last tick. Most of what adds one has no way
+    /// to ask for a frame.
+    feed_changed: bool,
     /// Restored panes whose CLI bootstrap status must not rewrite durable age.
     restoring_activity: HashSet<Uuid>,
     /// Per-pane auto-continue state (the pane's **Auto** toggle). Only panes the
@@ -10316,6 +10334,8 @@ impl MuxelApp {
             dev_console_window: None,
             last_status: HashMap::new(),
             last_activity_labels: HashMap::new(),
+            quiet_ticks: 0,
+            feed_changed: false,
             restoring_activity: HashSet::new(),
             auto: HashMap::new(),
             exit_logged: HashSet::new(),
@@ -16439,11 +16459,12 @@ impl MuxelApp {
                 this.status_refresh_in_flight = false;
                 this.status_polls = polls;
                 this.codex_name_index = codex_name_index;
+                let mut changed = false;
                 if let Some((available, gh, sshpass, tmux)) = programs {
-                    this.available_programs = available;
-                    this.gh_available = gh;
-                    this.sshpass_available = sshpass;
-                    this.tmux_available = tmux;
+                    changed |= set_changed(&mut this.available_programs, available);
+                    changed |= set_changed(&mut this.gh_available, gh);
+                    changed |= set_changed(&mut this.sshpass_available, sshpass);
+                    changed |= set_changed(&mut this.tmux_available, tmux);
                 }
                 // Keep only current projects (drop removed ones); overwrite the
                 // local branches that were re-read. Remote ones are maintained by
@@ -16452,21 +16473,26 @@ impl MuxelApp {
                 this.project_branches.retain(|id, _| ids.contains(id));
                 this.project_branch_lists.retain(|id, _| ids.contains(id));
                 for (id, b, list) in branches {
+                    changed |= this.project_branches.get(&id) != Some(&b)
+                        || this.project_branch_lists.get(&id) != Some(&list);
                     this.project_branches.insert(id, b);
                     this.project_branch_lists.insert(id, list);
                 }
                 if let Some(changes) = changes {
-                    this.worktree_changes = changes.into_iter().collect();
+                    let changes = changes.into_iter().collect();
+                    changed |= set_changed(&mut this.worktree_changes, changes);
                 }
                 match codex_names {
-                    Some(Ok(Some(names))) => this.codex_session_names = names,
+                    Some(Ok(Some(names))) => {
+                        changed |= set_changed(&mut this.codex_session_names, names);
+                    }
                     Some(Ok(None)) => {}
                     Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                        this.codex_session_names.clear();
+                        changed |= set_changed(&mut this.codex_session_names, HashMap::new());
                     }
                     Some(Err(_)) => {}
                     None => {
-                        this.codex_session_names.clear();
+                        changed |= set_changed(&mut this.codex_session_names, HashMap::new());
                         this.codex_name_index = Default::default();
                     }
                 }
@@ -16492,7 +16518,9 @@ impl MuxelApp {
                 if name_changed && this.auto_name_save_due.is_none() {
                     this.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
                 }
-                cx.notify();
+                if changed || name_changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -16546,16 +16574,25 @@ impl MuxelApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_branch_poll_inflight = false;
+                let changed = results.iter().any(|(pid, _, _, read)| match read {
+                    integrations::BranchRead::Read(branch, list) => {
+                        this.project_branches.get(pid) != Some(branch)
+                            || this.project_branch_lists.get(pid) != Some(list)
+                    }
+                    _ => false,
+                });
                 let notices = land_branch_reads(
                     &mut this.project_branches,
                     &mut this.project_branch_lists,
                     &mut this.branch_read_failures,
                     results,
                 );
+                if changed {
+                    cx.notify();
+                }
                 for (title, detail) in notices {
                     this.add_event(NotifKind::Error, title, detail);
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -17151,9 +17188,11 @@ impl MuxelApp {
                 name_changed |= inst.update_auto_name(name);
             }
         }
+        if name_changed {
+            cx.notify();
+        }
         if name_changed && self.auto_name_save_due.is_none() {
             self.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
-            cx.notify();
         } else if self
             .auto_name_save_due
             .is_some_and(|due| Instant::now() >= due)
@@ -17845,6 +17884,9 @@ impl MuxelApp {
         activity_changed |= popout_activity.persist;
         dirty |= popout_activity.redraw;
         if activity_changed {
+            // A new turn can end in the state it began in. What a pane needs of a
+            // person has changed all the same.
+            dirty = true;
             self.persist();
         }
 
@@ -17886,7 +17928,11 @@ impl MuxelApp {
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
         self.tick_remote_sync(window, cx);
+        dirty |= std::mem::take(&mut self.feed_changed);
+        self.quiet_ticks += 1;
+        dirty |= self.quiet_ticks >= QUIET_TICKS;
         if dirty {
+            self.quiet_ticks = 0;
             if let Some(generation) = status_notify_generation {
                 ui_profile::status_dirty_root_notify(generation, status_transition_count);
             }
@@ -18395,6 +18441,7 @@ impl MuxelApp {
     /// pane so notifications don't pile up.
     fn add_notification(&mut self, iid: Uuid, kind: NotifKind, title: &str, project: &str) {
         self.notifications.retain(|n| n.instance != Some(iid));
+        self.feed_changed = true;
         self.notifications.push(Notification {
             id: Uuid::new_v4(),
             instance: Some(iid),
@@ -18603,6 +18650,7 @@ impl MuxelApp {
                 self.dev_log.drain(0..len - DEV_MAX);
             }
         }
+        self.feed_changed = true;
         self.notifications.retain(|n| n.id != id);
         self.notifications.push(Notification {
             id,
