@@ -3639,6 +3639,20 @@ fn worktree_removal_report(
                 &[("path", path), ("error", error)],
             ),
         ),
+        // It held nothing to lose. Git never removes one with a submodule checked out,
+        // though, nor one where a file has turned up since.
+        (Some(true), Some((branch, false))) if !left.forced => (
+            t("Worktree not removed"),
+            tf(
+                "Git could not remove the worktree at {path}, so it and its branch {branch} are still there. If you need nothing in it, use {discard} in its sidebar menu. Git said: {error}",
+                &[
+                    ("path", path),
+                    ("branch", branch),
+                    ("discard", &t("Discard worktree…")),
+                    ("error", error),
+                ],
+            ),
+        ),
         (Some(true), Some((branch, false))) => (
             t("Worktree not removed"),
             tf(
@@ -22442,9 +22456,23 @@ impl MuxelApp {
                                 &[("target", &target), ("asked", &d.base_label)],
                             )
                         );
-                        // Recheck at execution: the agent could edit during its hold.
-                        if integrations::worktree_change_count(&d.path) > 0 {
-                            integrations::commit_worktree(&d.path, message)?;
+                        // With its folder deleted by hand, only its branch is left.
+                        if d.path.try_exists()? {
+                            let worktree = integrations::RepoLoc::Local(d.path.clone());
+                            // The commit would go on whatever its agent switched to.
+                            anyhow::ensure!(
+                                integrations::checked_out_branch(&worktree).as_ref()
+                                    == Some(&d.branch),
+                                "{}",
+                                tf(
+                                    "{name} isn't on its branch {branch}, so nothing was merged.",
+                                    &[("name", &d.name), ("branch", &d.branch)],
+                                )
+                            );
+                            // Recheck at execution: the agent could edit during its hold.
+                            if integrations::uncommitted_files(&worktree)? > 0 {
+                                integrations::commit_worktree(&d.path, message)?;
+                            }
                         }
                         integrations::merge_branch(&root, &d.branch)?;
                         merged_into = Some(target);

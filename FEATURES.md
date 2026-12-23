@@ -857,10 +857,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
   **Merge & close**, **Discard**, or **Keep**. All but Keep also remove files git
-  ignores. Merge & close needs the project on the branch it names, and keeps a
-  worktree that still holds other work. Neither it nor Commit & close commits a
-  conflict that isn't marked resolved. A worktree git can't check is kept, and
-  the feed says why.
+  ignores. Merge & close needs the project on the branch it names and the worktree
+  on its own, and keeps a worktree that still holds other work. Neither it nor
+  Commit & close commits a conflict that isn't marked resolved. A worktree is kept
+  when git can't check it, when it has a submodule set up, when its drive is away,
+  or while the project has no branch checked out, and the feed says why.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base.

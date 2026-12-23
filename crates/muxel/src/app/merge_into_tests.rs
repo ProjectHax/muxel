@@ -180,7 +180,7 @@ pub(super) fn answer(
 }
 
 /// Set up a submodule in the worktree. The project's own copy isn't.
-fn set_up_submodule(fx: &Fixture, wt: &WorktreeOfA) {
+pub(super) fn set_up_submodule(fx: &Fixture, wt: &WorktreeOfA) {
     let lib = fx.b.path().to_string_lossy().replace('\\', "/");
     let allow = "protocol.file.allow=always";
     git_out(

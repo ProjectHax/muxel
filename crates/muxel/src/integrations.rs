@@ -1733,7 +1733,11 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
 /// git couldn't tell, never that there is nothing.
 pub fn unlanded_work(repo: &Path, path: &Path, branch: Option<&str>) -> Result<(usize, usize)> {
     let there = path.try_exists()?;
-    // Somebody can delete the folder by hand, and leave the branch.
+    // Somebody can delete the folder by hand, and leave the branch. With the one
+    // around it gone too, as on a drive that is away, it may still hold work.
+    if !there && !path.parent().is_some_and(Path::exists) {
+        bail!("its folder can't be reached");
+    }
     let loc = RepoLoc::Local(if there { path } else { repo }.to_path_buf());
     let files = if there { uncommitted_files(&loc)? } else { 0 };
     let branch = branch
@@ -1746,6 +1750,10 @@ pub fn unlanded_work(repo: &Path, path: &Path, branch: Option<&str>) -> Result<(
     }
     let project = RepoLoc::Local(repo.to_path_buf());
     let base = verified_ref(&project, &["HEAD"])?.context("the project has no commits")?;
+    // Then no branch would hold these commits once the worktree's own has gone.
+    if checked_out_branch(&project).is_none() {
+        bail!("the project has no branch checked out");
+    }
     let mut count = vec!["rev-list", "--count"];
     count.extend(held);
     count.extend(["--not", base.as_str()]);
@@ -2186,7 +2194,7 @@ pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind
 }
 
 /// How many files at `loc` were changed or never added.
-fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
+pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
     // Both flags override a config that would hide some of them.
     let status = git_read(
         loc,
@@ -2367,6 +2375,8 @@ pub struct WorktreeLeft {
     /// the worktree and only its folder is left. `None`: git can't be asked,
     /// or the folder can't be checked, so neither is known.
     pub registered: Option<bool>,
+    /// Whether git was to remove it whatever it holds.
+    pub forced: bool,
     /// Git's error, or why the folder is still there.
     pub error: String,
 }
@@ -2426,6 +2436,7 @@ fn remove_worktree_with(
         registered: exists
             .ok()
             .and_then(|_| worktree_registered(repo, worktree_path)),
+        forced: remove.contains(&"--force"),
         error,
     })
 }
