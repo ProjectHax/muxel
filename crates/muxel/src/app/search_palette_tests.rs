@@ -58,7 +58,8 @@ fn enter_sends_the_chosen_snippet_once() {
             let app = app.read(cx);
             assert!(matches!(
                 app.search_results.get(app.search_selected),
-                Some(SearchItem::RunCommand(PaletteCommand::SendSnippet(0)))
+                Some(SearchItem::RunCommand(PaletteCommand::SendSnippet(id)))
+                    if *id == app.snippets[0].id
             ));
         });
 

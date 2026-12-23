@@ -171,21 +171,22 @@ pub struct SettingsUi {
     pub p_blocked_markers: Entity<InputState>,
     pub p_startup_delay: Entity<InputState>,
 
-    // Runner editor.
-    pub selected_runner: Option<usize>,
+    // Runner editor. What an editor has open is kept by id: a sync can move the
+    // lists under it.
+    pub selected_runner: Option<Uuid>,
     pub r_preset_id: Option<Uuid>,
     pub r_presses: u8,
     pub r_name: Entity<InputState>,
     pub r_prompt: Entity<InputState>,
 
     // Snippet editor.
-    pub selected_snippet: Option<usize>,
+    pub selected_snippet: Option<Uuid>,
     pub sn_submit: bool,
     pub sn_name: Entity<InputState>,
     pub sn_text: Entity<InputState>,
 
     // Loop editor.
-    pub selected_loop: Option<usize>,
+    pub selected_loop: Option<Uuid>,
     pub l_preset_id: Option<Uuid>,
     pub l_project_id: Option<Uuid>,
     pub l_presses: u8,
@@ -243,7 +244,7 @@ pub struct SettingsUi {
     pub control_skill_copied: bool,
 
     // SSH remote-host editor.
-    pub selected_remote: Option<usize>,
+    pub selected_remote: Option<Uuid>,
     pub s_auth: SshAuth,
     /// Inline result of the last "Test connection".
     pub s_test: RemoteTestState,
@@ -272,7 +273,7 @@ pub struct SettingsUi {
     pub s_identity_id: Option<Uuid>,
 
     // Shared login-identity editor.
-    pub selected_identity: Option<usize>,
+    pub selected_identity: Option<Uuid>,
     pub id_auth: SshAuth,
     pub id_has_password: bool,
     pub id_name: Entity<InputState>,

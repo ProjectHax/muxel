@@ -135,19 +135,22 @@ impl MuxelApp {
             ),
             SettingsSection::Runners => named(
                 self.runners
-                    .get(ui.selected_runner?)
+                    .iter()
+                    .find(|r| Some(r.id) == ui.selected_runner)
                     .map(|r| unnamed_or(&r.name)),
                 t("Save runner"),
             ),
             SettingsSection::Snippets => named(
                 self.snippets
-                    .get(ui.selected_snippet?)
+                    .iter()
+                    .find(|s| Some(s.id) == ui.selected_snippet)
                     .map(|s| unnamed_or(&s.name)),
                 t("Save snippet"),
             ),
             SettingsSection::Loops => named(
                 self.loops
-                    .get(ui.selected_loop?)
+                    .iter()
+                    .find(|l| Some(l.id) == ui.selected_loop)
                     .map(|l| unnamed_or(&l.name)),
                 t("Save loop"),
             ),
@@ -160,13 +163,15 @@ impl MuxelApp {
             ),
             SettingsSection::Remotes => named(
                 self.remotes
-                    .get(ui.selected_remote?)
+                    .iter()
+                    .find(|h| Some(h.id) == ui.selected_remote)
                     .map(|h| unnamed_or(&h.name)),
                 t("Save host"),
             ),
             SettingsSection::Identities => named(
                 self.identities
-                    .get(ui.selected_identity?)
+                    .iter()
+                    .find(|i| Some(i.id) == ui.selected_identity)
                     .map(|i| unnamed_or(&i.name)),
                 t("Save identity"),
             ),
@@ -205,18 +210,18 @@ impl MuxelApp {
                 }
             }
             SettingsSection::Runners => {
-                if let Some(idx) = ui.selected_runner {
-                    self.open_runner_editor(idx, window, cx);
+                if let Some(id) = ui.selected_runner {
+                    self.open_runner_editor(id, window, cx);
                 }
             }
             SettingsSection::Snippets => {
-                if let Some(idx) = ui.selected_snippet {
-                    self.open_snippet_editor(idx, window, cx);
+                if let Some(id) = ui.selected_snippet {
+                    self.open_snippet_editor(id, window, cx);
                 }
             }
             SettingsSection::Loops => {
-                if let Some(idx) = ui.selected_loop {
-                    self.open_loop_editor(idx, window, cx);
+                if let Some(id) = ui.selected_loop {
+                    self.open_loop_editor(id, window, cx);
                 }
             }
             SettingsSection::Workflows => {
@@ -225,13 +230,13 @@ impl MuxelApp {
                 }
             }
             SettingsSection::Remotes => {
-                if let Some(idx) = ui.selected_remote {
-                    self.open_remote_editor(idx, window, cx);
+                if let Some(id) = ui.selected_remote {
+                    self.open_remote_editor(id, window, cx);
                 }
             }
             SettingsSection::Identities => {
-                if let Some(idx) = ui.selected_identity {
-                    self.open_identity_editor(idx, window, cx);
+                if let Some(id) = ui.selected_identity {
+                    self.open_identity_editor(id, window, cx);
                 }
             }
             SettingsSection::Projects => {
@@ -286,12 +291,20 @@ impl MuxelApp {
         let before = self.settings.clone();
         self.settings = snap.settings.clone();
         self.settings.settings_floating = before.settings_floating;
+        let picked = self.current_preset_id();
         self.presets = snap.presets.clone();
         self.theme = snap.theme.clone();
         self.theme_mode = snap.theme_mode.clone();
         self.use_tmux = snap.use_tmux;
         self.use_worktree = snap.use_worktree;
         self.notifications_enabled = snap.notifications;
+        // The agent picked in the toolbar stays picked, unless it is gone now.
+        if self.current_preset_id() != picked {
+            let kept = self.presets.iter().position(|p| Some(p.id) == picked);
+            self.current_preset = kept
+                .or_else(|| self.settings.default_preset_index(&self.presets))
+                .unwrap_or(0);
+        }
         // Re-apply the live visual state that editing may have changed.
         let zoom = self.settings.zoom;
         let ui_font = self.settings.ui_font_size;
@@ -666,23 +679,23 @@ impl MuxelApp {
         if let Some(idx) = preset {
             self.open_preset_editor(idx, window, cx);
         }
-        if let Some(idx) = runner {
-            self.open_runner_editor(idx, window, cx);
+        if let Some(id) = runner {
+            self.open_runner_editor(id, window, cx);
         }
-        if let Some(idx) = snippet {
-            self.open_snippet_editor(idx, window, cx);
+        if let Some(id) = snippet {
+            self.open_snippet_editor(id, window, cx);
         }
-        if let Some(idx) = lp {
-            self.open_loop_editor(idx, window, cx);
+        if let Some(id) = lp {
+            self.open_loop_editor(id, window, cx);
         }
         if let Some(id) = workflow {
             self.open_workflow_editor(id, window, cx);
         }
-        if let Some(idx) = remote {
-            self.open_remote_editor(idx, window, cx);
+        if let Some(id) = remote {
+            self.open_remote_editor(id, window, cx);
         }
-        if let Some(idx) = identity {
-            self.open_identity_editor(idx, window, cx);
+        if let Some(id) = identity {
+            self.open_identity_editor(id, window, cx);
         }
         if let Some(pid) = project {
             self.open_project_editor(pid, window, cx);
@@ -1342,23 +1355,25 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         self.pick_section(section, window, cx);
-        match section {
-            SettingsSection::Agents => self.open_preset_editor(ix, window, cx),
-            SettingsSection::Runners => self.open_runner_editor(ix, window, cx),
-            SettingsSection::Snippets => self.open_snippet_editor(ix, window, cx),
-            SettingsSection::Loops => self.open_loop_editor(ix, window, cx),
-            SettingsSection::Workflows => {
-                if let Some(id) = self.workflows.get(ix).map(|w| w.id) {
-                    self.open_workflow_editor(id, window, cx);
-                }
-            }
-            SettingsSection::Remotes => self.open_remote_editor(ix, window, cx),
-            SettingsSection::Identities => self.open_identity_editor(ix, window, cx),
-            SettingsSection::Projects => {
-                if let Some(pid) = self.workspace.projects.get(ix).map(|p| p.id) {
-                    self.open_project_editor(pid, window, cx);
-                }
-            }
+        let id = match section {
+            SettingsSection::Runners => self.runners.get(ix).map(|r| r.id),
+            SettingsSection::Snippets => self.snippets.get(ix).map(|s| s.id),
+            SettingsSection::Loops => self.loops.get(ix).map(|l| l.id),
+            SettingsSection::Workflows => self.workflows.get(ix).map(|w| w.id),
+            SettingsSection::Remotes => self.remotes.get(ix).map(|h| h.id),
+            SettingsSection::Identities => self.identities.get(ix).map(|i| i.id),
+            SettingsSection::Projects => self.workspace.projects.get(ix).map(|p| p.id),
+            _ => None,
+        };
+        match (section, id) {
+            (SettingsSection::Agents, _) => self.open_preset_editor(ix, window, cx),
+            (SettingsSection::Runners, Some(id)) => self.open_runner_editor(id, window, cx),
+            (SettingsSection::Snippets, Some(id)) => self.open_snippet_editor(id, window, cx),
+            (SettingsSection::Loops, Some(id)) => self.open_loop_editor(id, window, cx),
+            (SettingsSection::Workflows, Some(id)) => self.open_workflow_editor(id, window, cx),
+            (SettingsSection::Remotes, Some(id)) => self.open_remote_editor(id, window, cx),
+            (SettingsSection::Identities, Some(id)) => self.open_identity_editor(id, window, cx),
+            (SettingsSection::Projects, Some(id)) => self.open_project_editor(id, window, cx),
             _ => {}
         }
         cx.notify();
