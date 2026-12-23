@@ -258,6 +258,45 @@ pub fn write_file(os: RemoteOs, abs_path: &str) -> String {
     }
 }
 
+/// What [`create_item`] exits with when something already has that path.
+pub const ITEM_EXISTS: i32 = 17;
+
+/// Make an empty file, or a folder, and any folder missing above it. Whatever
+/// already has that path is left as it is.
+pub fn create_item(os: RemoteOs, abs_path: &str, folder: bool) -> String {
+    match os {
+        // Under `sh -c`, since the login shell may not be POSIX (fish).
+        RemoteOs::Unix => {
+            let p = sh_quote(abs_path);
+            // Either fails if something took the path since the check: `set -C`
+            // keeps `>` from replacing a file.
+            let make = if folder {
+                format!("mkdir {p}")
+            } else {
+                format!("set -C && : > {p}")
+            };
+            let script = format!(
+                "if [ -e {p} ] || [ -L {p} ]; then exit {ITEM_EXISTS}; fi; \
+                 mkdir -p \"$(dirname {p})\" && {make}"
+            );
+            format!("sh -c {}", sh_quote(&script))
+        }
+        RemoteOs::Windows => {
+            let p = ps_quote(abs_path);
+            let make = if folder {
+                format!("[System.IO.Directory]::CreateDirectory({p}) | Out-Null")
+            } else {
+                format!("[System.IO.File]::Open({p}, 'CreateNew').Close()")
+            };
+            ps(&format!(
+                "if (Test-Path -LiteralPath {p}) {{ exit {ITEM_EXISTS} }}; \
+                 $parent = [System.IO.Path]::GetDirectoryName({p}); \
+                 [System.IO.Directory]::CreateDirectory($parent) | Out-Null; {make}"
+            ))
+        }
+    }
+}
+
 /// A shell no-op that exits 0 on the remote host, used by the SSH login and
 /// connection checks.
 ///
@@ -586,6 +625,7 @@ pub fn parse_found_programs(out: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::create_item;
     use super::{
         BRANCHES_FAILED, branches, ensure_seeded_file, find_programs, git, git_read_only,
         git_unattended, list_files, parse_found_programs, paste_file_name, push_prep, read_file,
@@ -812,6 +852,7 @@ mod tests {
         assert_opaque(&read_file(WIN, "C:/p/a.txt", 10));
         assert_opaque(&write_file(WIN, "C:/p/a.txt"));
         assert_opaque(&test_dir(WIN, "C:/p"));
+        assert_opaque(&create_item(WIN, "C:/p/a.txt", false));
         assert_opaque(&test_file(WIN, "C:/p/a.txt"));
         assert_opaque(&scan_projects(
             WIN,
@@ -856,6 +897,7 @@ mod tests {
             read_file(WIN, "C:/p[1]/a", 9),
             write_file(WIN, "C:/p[1]/a"),
             test_dir(WIN, "C:/p[1]"),
+            create_item(WIN, "C:/p[1]/a", false),
             test_file(WIN, "C:/p[1]/a"),
             list_files(WIN, "C:/p[1]", 5),
         ] {
@@ -925,6 +967,7 @@ mod tests {
         for cmd in [
             write_file(WIN, "C:/p/a"),
             ensure_seeded_file(WIN, "C:/p", ".muxel", ".muxel/M.md", "#", ".muxel/"),
+            create_item(WIN, "C:/p/a", true),
             push_prep(
                 WIN,
                 "C:/p",

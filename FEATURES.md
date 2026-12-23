@@ -2063,6 +2063,15 @@ feature is added or changed, update the matching entry here in the same change**
   tree with a search box; click a file to open it in an editor. Resizable; width
   persists. Right-click a row for: copy path, copy relative path, reveal in the OS
   file manager, rename on disk, and open a terminal in that directory.
+- **New files and folders** — two buttons at the top of the file browser, or a
+  right-click on its blank space, add one to the project's folder; right-clicking a
+  folder, or a file for the folder it's in, adds one there. Its name is typed in the
+  tree: `Enter` makes it, `Esc` or clicking away doesn't. A path such as
+  `docs/notes.md` makes the folders it's missing. A name that's taken is refused,
+  never replaced. A new file opens at once, Markdown in Raw, and the `Ctrl+P`
+  palette's **＋ Create** makes its file the same way. Works on remote projects too,
+  where a folder with no files in it shows only until the browser moves to another
+  project.
 - **Git marks in the browser** — each row carries its git status: `?` for a file git
   hasn't been told about, `A` staged, `M` modified, `D` deleted, `!` conflicted.
   Folders carry the strongest status beneath them, so a collapsed folder still shows

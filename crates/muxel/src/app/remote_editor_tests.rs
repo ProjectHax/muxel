@@ -7,7 +7,7 @@ use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>)) {
+pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>)) {
     let root = std::env::temp_dir().join(format!("muxel-remote-editor-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap_or(root);
@@ -27,7 +27,7 @@ fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>)) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn remote_project(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
+pub(super) fn remote_project(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
     window
         .update(cx, |app, _, _| {
             let root = muxel_store::data_dir().unwrap().join("remote-proj");
