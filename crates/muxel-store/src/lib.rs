@@ -9,6 +9,8 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use muxel_core::{Settings, Uuid, WindowGeom, Workspace, WorkspaceMeta, WorkspacesIndex};
+use std::cell::LazyCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -92,8 +94,54 @@ fn parse_settings_bytes(bytes: &[u8]) -> Result<Settings> {
     parse_settings(std::str::from_utf8(bytes).context("it isn't saved as UTF-8 text")?)
 }
 
+/// Every read of `config.toml` ends up here.
 pub fn parse_settings(text: &str) -> Result<Settings> {
-    toml::from_str(text).map_err(|error| settings_error(text, &error))
+    let mut settings: Settings =
+        toml::from_str(text).map_err(|error| settings_error(text, &error))?;
+    let file = LazyCell::new(|| {
+        let mut file: serde_json::Value = toml::from_str(text).unwrap_or_default();
+        file.sort_all_objects();
+        file
+    });
+    let s = &mut settings;
+    separate_ids(&mut s.presets, |p| &mut p.id, |i| &file["presets"][i]);
+    separate_ids(&mut s.runners, |r| &mut r.id, |i| &file["runners"][i]);
+    separate_ids(&mut s.snippets, |x| &mut x.id, |i| &file["snippets"][i]);
+    separate_ids(&mut s.loops, |l| &mut l.id, |i| &file["loops"][i]);
+    separate_ids(&mut s.remotes, |h| &mut h.id, |i| &file["remotes"][i]);
+    separate_ids(&mut s.identities, |x| &mut x.id, |i| &file["identities"][i]);
+    Ok(settings)
+}
+
+/// Copying an item in `config.toml` by hand copies its id too, and muxel goes by
+/// ids. The first one keeps it, with the password saved under it and whatever
+/// refers to it. A later one gets an id made from the old one and from what the file
+/// has `written` for it. That is the same at every read, so where the file can't be
+/// saved, muxel Cloud doesn't see a new item each time. And a new copy doesn't get
+/// the id, and with it the password, of a different one that was deleted.
+fn separate_ids<'a, T>(
+    items: &mut [T],
+    id_of: fn(&mut T) -> &mut Uuid,
+    written: impl Fn(usize) -> &'a serde_json::Value,
+) {
+    let mut used: HashSet<Uuid> = items.iter_mut().map(|item| *id_of(item)).collect();
+    if used.len() == items.len() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    for (i, item) in items.iter_mut().enumerate() {
+        let id = id_of(item);
+        let shared = *id;
+        if seen.insert(shared) {
+            continue;
+        }
+        // Copies with the same contents still need an id each.
+        let mut nth = 0;
+        while !used.insert(*id) {
+            *id = Uuid::new_v5(&shared, format!("{nth} {}", written(i)).as_bytes());
+            nth += 1;
+        }
+    }
 }
 
 /// Where parsing `text` stopped, and why, without anything from the file. toml
@@ -760,8 +808,8 @@ fn migrate_workspaces_at(base: &Path) -> WorkspacesIndex {
 mod tests {
     use super::*;
     use muxel_core::{
-        AgentPreset, EnvVar, Instance, InstanceKind, PaneNode, Project, Settings, Uuid, WindowGeom,
-        WorkspaceMeta, WorkspacesIndex,
+        AgentPreset, EnvVar, Identity, Instance, InstanceKind, Loop, PaneNode, Project, RemoteHost,
+        Settings, Uuid, WindowGeom, WorkspaceMeta, WorkspacesIndex,
     };
 
     #[test]
@@ -823,6 +871,59 @@ mod tests {
         assert_eq!(legacy.kind, InstanceKind::Terminal);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copied_item_gets_an_id_of_its_own_that_stays() {
+        fn ids(s: &Settings) -> [Vec<Uuid>; 6] {
+            [
+                s.presets.iter().map(|p| p.id).collect(),
+                s.runners.iter().map(|r| r.id).collect(),
+                s.snippets.iter().map(|x| x.id).collect(),
+                s.loops.iter().map(|l| l.id).collect(),
+                s.remotes.iter().map(|h| h.id).collect(),
+                s.identities.iter().map(|i| i.id).collect(),
+            ]
+        }
+        let text = |s: &Settings| toml::to_string_pretty(s).unwrap();
+        let first = Settings::default();
+        let copied = Settings {
+            presets: vec![first.presets[0].clone(); 3],
+            runners: vec![first.runners[0].clone(); 3],
+            snippets: vec![first.snippets[0].clone(); 3],
+            loops: vec![Loop::new("Tidy", Uuid::new_v4()); 3],
+            remotes: vec![RemoteHost::new("box", "box.example"); 3],
+            identities: vec![Identity::new("me"); 3],
+            ..first
+        };
+        let read = parse_settings(&text(&copied)).unwrap();
+        for (written, read) in ids(&copied).iter().zip(ids(&read)) {
+            assert_eq!(read[0], written[0], "the first keeps its id");
+            assert!(read[1] != read[0] && read[2] != read[0] && read[2] != read[1]);
+        }
+        // The same at the next read, whether or not it was saved in between.
+        assert_eq!(ids(&parse_settings(&text(&copied)).unwrap()), ids(&read));
+        assert_eq!(ids(&parse_settings(&text(&read)).unwrap()), ids(&read));
+
+        // That copy of the host is deleted, and the first is copied again for another
+        // address. It must not find the password saved for the deleted one.
+        let mut again = copied.clone();
+        again.remotes[1].hostname = "else.example".into();
+        let again = parse_settings(&text(&again)).unwrap();
+        assert_eq!(again.remotes[0].id, read.remotes[0].id);
+        assert!(read.remotes.iter().all(|h| h.id != again.remotes[1].id));
+    }
+
+    #[test]
+    fn the_id_of_a_copied_item_is_the_same_in_every_build() {
+        // From Python: uuid5(UUID(first), '0 {"id":"<first>","name":"Go","text":"go"}')
+        let first = "00000000-0000-0000-0000-000000000001";
+        let item = |name| format!("[[snippets]]\nname = '{name}'\nid = '{first}'\ntext = 'go'\n");
+        let read = parse_settings(&(item("First") + &item("Go"))).unwrap();
+        assert_eq!(
+            read.snippets[1].id.to_string(),
+            "38438360-f85f-5fda-812f-0e5f1850a430"
+        );
     }
 
     #[test]

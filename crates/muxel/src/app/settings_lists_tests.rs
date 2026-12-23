@@ -2,10 +2,10 @@
 //! is open on one of their items.
 
 use super::default_preset_tests::with_app;
-use super::{ConfirmAction, MuxelApp, PaletteCommand};
+use super::{ConfirmAction, MuxelApp, PaletteCommand, SshRetry};
 use crate::settings_view::RemoteTestState;
 use gpui::{Context, Window};
-use muxel_core::{Loop, Project, RemoteHost, Runner, Settings, SshAuth};
+use muxel_core::{Loop, LoopSchedule, Project, RemoteHost, Runner, Settings, SshAuth};
 use uuid::Uuid;
 
 /// Three runners, and the id of the second.
@@ -108,31 +108,106 @@ fn a_typed_password_never_tests_another_host() {
 }
 
 #[test]
-fn a_loop_that_starts_does_not_start_one_that_is_off() {
+fn a_password_is_not_tried_on_a_host_that_changed_meanwhile() {
+    with_app(&Settings::default(), |app, window, cx| {
+        for after_new_key in [false, true] {
+            let mut host = RemoteHost::new("box", "box.example");
+            host.auth = SshAuth::Password;
+            let id = host.id;
+            app.remotes = vec![host.clone()];
+            app.settings_ui.selected_remote = Some(id);
+            app.test_remote_connection(id, window, cx);
+            app.password_prompt_input
+                .update(cx, |s, cx| s.set_value("typed", window, cx));
+
+            let mut synced = app.settings_base();
+            synced.remotes[0].hostname = "elsewhere.example".into();
+            app.cloud_adopt_fields(&synced);
+            if after_new_key {
+                let (host, password) = (Box::new(host), Some("typed".into()));
+                app.retry_after_trust(SshRetry::VerifyHost { host, password }, window, cx);
+            } else {
+                app.confirm_password_prompt(window, cx);
+            }
+            let state = &app.settings_ui.s_test;
+            assert!(matches!(state, RemoteTestState::Failed(_)));
+            app.settings_ui.s_test = RemoteTestState::Idle;
+        }
+    });
+}
+
+#[test]
+fn the_first_sync_keeps_what_was_typed_in_an_open_editor() {
+    with_app(&Settings::default(), |app, window, cx| {
+        app.open_snippet_editor(app.snippets[0].id, window, cx);
+        app.settings_ui
+            .sn_text
+            .update(cx, |s, cx| s.set_value("Changed", window, cx));
+        // The account has the same built-in snippet under an id of its own.
+        let mut synced = app.settings_base();
+        synced.snippets[0].id = Uuid::new_v4();
+        app.cloud_adopt_fields(&synced);
+        app.save_snippet(cx);
+        let first = &app.snippets[0];
+        assert_eq!((first.id, &*first.text), (synced.snippets[0].id, "Changed"));
+    });
+}
+
+/// Three loops that are due, but the last is off. The first has no agent, so
+/// starting it only turns it off and says so. The save that goes with that takes in
+/// `change`, what another window has saved.
+fn with_due_loops(change: impl FnOnce(&mut Vec<Loop>), check: impl FnOnce(&mut MuxelApp)) {
     with_app(&Settings::default(), |app, window, cx| {
         let root = muxel_store::data_dir().unwrap();
         let pid = app.workspace.add_project(Project::new("Loops", root));
-        // With no agent to run, starting a loop only turns it off and says so.
         app.loops = ["First", "Second", "Off"].map(|n| Loop::new(n, pid)).into();
+        app.presets[0].program = Some("no-such-agent".into());
+        app.loops[1].preset_id = Some(app.presets[0].id);
         app.loops[2].enabled = false;
         for lp in &mut app.loops {
             lp.last_run = Some(1);
         }
         app.persist_settings();
 
-        // Signed in, a save takes in that another window deleted the second.
+        // A save takes in other windows' changes while signed in.
         let account = app.cloud.dir().unwrap().root().join("account.json");
         std::fs::create_dir_all(account.parent().unwrap()).unwrap();
         std::fs::write(account, "{}").unwrap();
         let mut theirs = app.settings_base();
-        theirs.loops.remove(1);
+        change(&mut theirs.loops);
         muxel_store::save_settings(&theirs).unwrap();
         app.tick_loops(window, cx);
-
-        assert_eq!(app.loops.len(), 2, "the deletion was taken in");
-        let said = |name: &str| app.notifications.iter().any(|n| n.title.contains(name));
-        assert_eq!((said("First"), said("“Off”")), (true, false));
+        assert!(said(app, "First"));
+        // Neither of the others was started.
+        assert!(app.loops[1..].iter().all(|l| l.last_run == Some(1)) && !said(app, "“Off”"));
+        check(app);
     });
+}
+
+fn said(app: &MuxelApp, name: &str) -> bool {
+    app.notifications.iter().any(|n| n.title.contains(name))
+}
+
+#[test]
+fn a_loop_that_starts_does_not_start_one_that_is_off() {
+    let delete_second = |loops: &mut Vec<Loop>| drop(loops.remove(1));
+    with_due_loops(delete_second, |app| {
+        assert_eq!(app.loops.len(), 2, "the deletion was taken in");
+    });
+}
+
+#[test]
+fn a_due_loop_that_another_window_moved_is_not_started() {
+    let elsewhere = Uuid::new_v4();
+    let later = LoopSchedule::EveryHours { hours: u32::MAX };
+    with_due_loops(
+        |loops| loops[1].project_id = elsewhere,
+        |app| assert_eq!(app.loops[1].project_id, elsewhere),
+    );
+    with_due_loops(
+        |loops| loops[1].schedule = later,
+        |app| assert_eq!(app.loops[1].schedule, later),
+    );
 }
 
 #[test]

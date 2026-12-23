@@ -8447,9 +8447,13 @@ enum SshRetry {
     None,
     /// Re-run the project connect pre-flight (spawns its panes on success).
     ConnectProject(Uuid),
-    /// Re-run the settings "Test connection" for host `id` (the one-shot verify
-    /// password rides along in memory, same trust level as `session_passwords`).
-    VerifyHost { id: Uuid, password: Option<String> },
+    /// Re-run the settings "Test connection" for `host`, as it was then (the
+    /// one-shot verify password rides along in memory, same trust level as
+    /// `session_passwords`).
+    VerifyHost {
+        host: Box<RemoteHost>,
+        password: Option<String>,
+    },
     /// Re-run the remote-project wizard's directory verify.
     VerifyRemoteDir,
     /// Re-run the remote-project wizard's host scan.
@@ -8551,8 +8555,9 @@ struct PasswordPrompt {
 enum PasswordAction {
     /// Store the password for the session, then spawn this project's terminals.
     Connect(Uuid),
-    /// Test the host once, without storing the password.
-    Verify,
+    /// Test the host once, as it was when the prompt opened, without storing the
+    /// password.
+    Verify(Box<RemoteHost>),
 }
 
 /// A file answer waiting on its worktree's panes. It runs only once the close it
@@ -10968,9 +10973,9 @@ impl MuxelApp {
                 self.session_passwords.insert(p.owner_id, pw);
                 self.ensure_project_terminals_deferred(pid, window, cx);
             }
-            PasswordAction::Verify => {
+            PasswordAction::Verify(host) => {
                 // Test once with the entered password; do not store it.
-                self.run_ssh_check(p.host_id, Some(pw), window, cx);
+                self.run_ssh_check(*host, Some(pw), window, cx);
             }
         }
         cx.notify();
@@ -18175,21 +18180,21 @@ impl MuxelApp {
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
+        let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
         let due: Vec<Uuid> = self
             .loops
             .iter()
             .filter_map(|lp| {
-                (lp.enabled
+                (is_due(lp)
                     && !active.contains(&lp.id)
-                    && self.workspace.project(lp.project_id).is_some()
-                    && lp.schedule.is_due(lp.last_run, now_epoch, now_tod))
+                    && self.workspace.project(lp.project_id).is_some())
                 .then_some(lp.id)
             })
             .collect();
         for id in due {
             // Firing saves the settings, which can take in what another window
             // did to the loops still waiting here.
-            if let Some(i) = self.loops.iter().position(|l| l.id == id && l.enabled) {
+            if let Some(i) = self.loops.iter().position(|l| l.id == id && is_due(l)) {
                 self.fire_loop(i, now_epoch, window, cx);
             }
         }
@@ -18292,6 +18297,11 @@ impl MuxelApp {
         let Some(lp) = self.loops.get(idx).cloned() else {
             return;
         };
+        // Another window can have moved the loop to a project that isn't in this
+        // workspace. It stays due, for a window that has the project.
+        if self.workspace.project(lp.project_id).is_none() {
+            return;
+        }
         // A loop runs unattended, so it only ever runs the agent it names. One
         // saved as "Current" (before loops had to name one) or whose preset was
         // deleted is switched off and says why, rather than running whatever the
@@ -24868,7 +24878,7 @@ impl MuxelApp {
                 t("Connect"),
                 t("Kept in memory for this session only — not saved to the keychain."),
             ),
-            PasswordAction::Verify => (t("Test"), t("Used once to test, then forgotten.")),
+            PasswordAction::Verify(_) => (t("Test"), t("Used once to test, then forgotten.")),
         };
         modal_backdrop()
             .on_mouse_down(
@@ -26804,7 +26814,9 @@ impl MuxelApp {
             SshRetry::ConnectProject(pid) => {
                 self.ensure_project_terminals_deferred(pid, window, cx)
             }
-            SshRetry::VerifyHost { id, password } => self.run_ssh_check(id, password, window, cx),
+            SshRetry::VerifyHost { host, password } => {
+                self.run_ssh_check(*host, password, window, cx)
+            }
             SshRetry::VerifyRemoteDir => self.verify_remote_dir(window, cx),
             SshRetry::ScanRemoteDirs => self.scan_remote_dirs(window, cx),
         }
@@ -36074,24 +36086,38 @@ impl MuxelApp {
         // Password auth: always prompt for a password to test with (forgotten
         // afterward), so a connection can be verified before saving anything.
         if host.auth == SshAuth::Password {
-            self.prompt_password(id, PasswordAction::Verify, window, cx);
+            let action = PasswordAction::Verify(Box::new(host));
+            self.prompt_password(id, action, window, cx);
         } else {
-            self.run_ssh_check(id, None, window, cx);
+            self.run_ssh_check(host, None, window, cx);
         }
     }
 
-    /// Run the connection test for host `id` with an optional password (used once
-    /// for the test — not stored).
+    /// Run the connection test for `host` with an optional password (used once
+    /// for the test — not stored). A question can have been open since the test was
+    /// started, and a sync can have changed the host. The password was typed for the
+    /// old settings, so it isn't tried on the new ones.
     fn run_ssh_check(
         &mut self,
-        id: Uuid,
+        host: RemoteHost,
         password: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.remotes.iter().find(|h| h.id == id).cloned() else {
+        let id = host.id;
+        let Some(now) = self.remotes.iter().find(|h| h.id == id) else {
             return;
         };
+        let connection = |h: &RemoteHost| (h.auth, ssh::target(h), ssh::base_args(h));
+        if connection(now) != connection(&host) {
+            if self.settings_ui.selected_remote == Some(id) {
+                let why =
+                    t("This host's settings have changed, so it wasn't tested. Test it again.");
+                self.settings_ui.s_test = RemoteTestState::Failed(why.into());
+            }
+            cx.notify();
+            return;
+        }
         // Inline result in the editor (not a toast). A fresh, auth-forcing check
         // (`ssh_verify`) so a warm ControlMaster / a working key can't make a bad
         // password report success.
@@ -36113,7 +36139,7 @@ impl MuxelApp {
                     Err(e) => {
                         let msg = format!("{e}");
                         let retry = SshRetry::VerifyHost {
-                            id,
+                            host: Box::new(host_for_err.clone()),
                             password: password_retry,
                         };
                         if this.handle_ssh_error(&msg, Some(&host_for_err), retry, cx) {
