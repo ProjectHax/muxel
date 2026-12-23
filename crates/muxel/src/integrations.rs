@@ -1899,16 +1899,24 @@ pub fn git_diff_for(loc: &RepoLoc, path: &str) -> String {
         )
     };
     let answer = diff("HEAD").and_then(|head| {
-        // HEAD has nothing for a new, staged file, and before the first commit
-        // there is no HEAD, which git refuses with 128: the staged diff has it.
-        // ssh's own failure is another code, so a dead host isn't asked twice.
-        let nothing = head.status.success() && head.stdout.trim_ascii().is_empty();
-        if !nothing && head.status.code() != Some(128) {
-            return Ok(head);
+        // HEAD has nothing for a new, staged file, and there is no HEAD before
+        // the first commit: the staged diff has it. Git refuses a missing HEAD
+        // with 128, but also a file it can't read, where an empty staged diff
+        // would pass for no changes. ssh's own failure is another code, so a
+        // dead host isn't asked twice.
+        let ask_staged = match head.status.code() {
+            Some(0) => head.stdout.trim_ascii().is_empty(),
+            Some(128) => {
+                let first = git_output(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+                first.status.code() == Some(1)
+            }
+            _ => false,
+        };
+        if ask_staged {
+            diff("--cached")
+        } else {
+            Ok(head)
         }
-        let staged = diff("--cached")?;
-        let ok = nothing || staged.status.success();
-        Ok(if ok { staged } else { head })
     });
     match answer {
         Ok(out) if out.status.success() => {
@@ -7820,6 +7828,21 @@ mod tests {
         repo.git(&["add", "-A"]);
         let diff = git_diff_for(&RepoLoc::Local(repo.path().to_path_buf()), "notes.txt");
         assert!(diff.contains("+first"), "{diff}");
+    }
+
+    /// A changed file whose clean filter is missing or broken has nothing
+    /// staged, which can't read as a file without changes.
+    #[test]
+    fn a_file_diff_says_when_git_cant_read_the_file() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("cover.psd", "first\n")], "seed");
+        repo.git(&["config", "filter.broken.clean", "exit 1"]);
+        repo.git(&["config", "filter.broken.required", "true"]);
+        let write = |name: &str, text: &str| std::fs::write(repo.path().join(name), text).unwrap();
+        write(".gitattributes", "*.psd filter=broken\n");
+        write("cover.psd", "first\nsecond\n");
+        let diff = git_diff_for(&RepoLoc::Local(repo.path().to_path_buf()), "cover.psd");
+        assert!(diff.contains("Git couldn't read this diff."), "{diff}");
     }
 
     /// The Worktrees tab lists what a worktree committed since it left its
