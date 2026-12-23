@@ -2103,7 +2103,8 @@ feature is added or changed, update the matching entry here in the same change**
   right-side panel with two tabs:
   - **Files** — the active project's changed files (added / modified / deleted /
     renamed / untracked, color-coded). Click a file to open its diff in a dedicated
-    OS window with its own title bar and a **Split / Unified toggle** (remembered):
+    OS window, which opens at once and shows the diff when git answers, or why it
+    couldn't. It has its own title bar and a **Split / Unified toggle** (remembered):
     **Unified** is a colored diff (green additions / red deletions) whose text is
     selectable + copyable (read-only); **Split** is a side-by-side view (old left /
     new right, aligned, changed rows tinted green/red with line numbers) for quick

@@ -8920,10 +8920,14 @@ impl Render for DevConsoleView {
 
 /// A read-only per-file git diff shown in its own OS window. Self-contained: the
 /// diff text lives in a "diff"-grammar editor (green additions / red deletions).
-/// v1 shows the diff as of when the window was opened — re-clicking the file in
-/// the panel reopens/refocuses it with the latest.
+/// It shows the diff as of when the window was opened; re-clicking the file in
+/// the panel brings an open window forward as it is.
 struct FileDiffView {
     title: SharedString,
+    /// Git hasn't answered yet, and the diff below is empty.
+    loading: bool,
+    /// What lands git's answer. Closing the window drops it, and the answer.
+    _read: Task<()>,
     unified_src: SharedString,
     rows: std::rc::Rc<Vec<muxel_core::SplitRow>>,
     split: bool,
@@ -8937,13 +8941,35 @@ impl FileDiffView {
     /// Build both layouts so the in-window toggle switches instantly: the unified
     /// `diff`-grammar block (colored, selectable, read-only) for copying, and the
     /// side-by-side colored rows (green added / red removed, line numbers) for
-    /// clear at-a-glance viewing. `split` is the initial mode.
-    fn new(title: String, content: String, split: bool, cx: &mut Context<Self>) -> Self {
-        let rows = muxel_core::split_diff(&content);
+    /// clear at-a-glance viewing. `split` is the initial mode. `read` returns the
+    /// diff, and runs off the UI thread: git can take a while, and a remote
+    /// project's host may never answer.
+    fn new(
+        title: String,
+        read: impl FnOnce() -> String + Send + 'static,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let read = cx.background_executor().spawn(async move {
+            let _git = ui_profile::git_caller("file-diff");
+            let content = read();
+            (diff_block(&content), muxel_core::split_diff(&content))
+        });
+        let read = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let (unified_src, rows) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                this.unified_src = unified_src.into();
+                this.rows = std::rc::Rc::new(rows);
+                cx.notify();
+            });
+        });
         Self {
             title: title.into(),
-            unified_src: SharedString::from(diff_block(&content)),
-            rows: std::rc::Rc::new(rows),
+            loading: true,
+            _read: read,
+            unified_src: SharedString::default(),
+            rows: std::rc::Rc::default(),
             split,
             last_size: None,
             focus_handle: cx.focus_handle(),
@@ -9075,7 +9101,16 @@ impl Render for FileDiffView {
         self.last_size = Some(size);
         // Without lines to lay out (a binary file, a rename, a diff git couldn't
         // read), either mode shows the text as it is.
-        let body: AnyElement = if self.split && !self.rows.is_empty() {
+        let body: AnyElement = if self.loading {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("Loading…"))
+                .into_any_element()
+        } else if self.split && !self.rows.is_empty() {
             // Side-by-side: colored rows (green added / red removed, line numbers).
             // Non-selectable on purpose — the columns stay aligned, the change
             // colors read clearly, and dragging/resizing can't start a selection.
@@ -15370,6 +15405,12 @@ impl MuxelApp {
             Some((base, _)) => format!("diff — {fname} ({base}...HEAD)"),
             None => format!("diff — {fname}"),
         };
+        let read = move || match &committed {
+            Some((base, orig)) => {
+                integrations::git_committed_diff_for(&loc, base, &path, orig.as_deref())
+            }
+            None => integrations::git_diff_for(&loc, &path),
+        };
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_min_size: Some(size(px(400.0), px(300.0))),
@@ -15381,13 +15422,7 @@ impl MuxelApp {
                     window,
                 );
                 window.set_window_title(&title);
-                let content = match &committed {
-                    Some((base, orig)) => {
-                        integrations::git_committed_diff_for(&loc, base, &path, orig.as_deref())
-                    }
-                    None => integrations::git_diff_for(&loc, &path),
-                };
-                let view = cx.new(|cx| FileDiffView::new(title.clone(), content, split, cx));
+                let view = cx.new(|cx| FileDiffView::new(title, read, split, cx));
                 let fh = view.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
                 cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))

@@ -1374,3 +1374,32 @@ fn a_markdown_files_diff_stays_in_one_code_block() {
         );
     });
 }
+
+/// A slow git, or a host that doesn't answer, can't hold up the app.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_window_opens_before_git_answers() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        let src = GitSource::Project(fx.pid);
+        let launches = git_launches();
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        assert_eq!(git_launches(), launches, "the window waited for git");
+        let open = cx.windows().len();
+        let again = click_changed_file(cx, main, src, "notes.txt");
+        assert_eq!(again.window_id(), window.window_id());
+        assert_eq!(cx.windows().len(), open, "a second click opened another");
+
+        // Closed before git answered, and opened again.
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("+second"), "{text}");
+    });
+}
