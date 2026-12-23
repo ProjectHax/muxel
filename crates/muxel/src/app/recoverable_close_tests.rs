@@ -4150,7 +4150,7 @@ fn workspace_departure_waits_for_local_tmux_close_tasks_before_draining_processe
 fn delayed_transcript_refuses_retired_epoch_and_replaced_session_without_changing_focus() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (pane, view, child) = terminal(cx, window, pid);
+        let (pane, _, child) = terminal(cx, window, pid);
         let (other, other_view, other_child) = terminal(cx, window, pid);
         let (replacement_id, replacement_view, replacement_child) = terminal(cx, window, pid);
         window
@@ -4182,8 +4182,9 @@ fn delayed_transcript_refuses_retired_epoch_and_replaced_session_without_changin
                     child.session.input_rev() > original_rev,
                     "fresh production callback did not type"
                 );
-                assert_eq!(app.active_instance, Some(pane));
-                assert!(view.read(cx).focus_handle(cx).is_focused(window));
+                // Its tab is behind the one you went on to, which stays in front.
+                assert_eq!(app.active_instance, Some(other));
+                assert!(other_view.read(cx).focus_handle(cx).is_focused(window));
 
                 // Both sessions have epoch zero: an epoch-only comparison would
                 // wrongly admit this callback into a replacement with the same iid.
@@ -4210,8 +4211,8 @@ fn delayed_transcript_refuses_retired_epoch_and_replaced_session_without_changin
                 assert_eq!(child.session.input_rev(), current_rev);
                 assert_eq!(other_child.session.input_rev(), abandoned_rev);
                 assert_eq!(replacement_child.session.input_rev(), replacement_rev);
-                assert_eq!(app.active_instance, Some(pane));
-                assert!(view.read(cx).focus_handle(cx).is_focused(window));
+                assert_eq!(app.active_instance, Some(other));
+                assert!(other_view.read(cx).focus_handle(cx).is_focused(window));
                 assert!(!child.exited());
                 assert!(!other_child.exited());
                 assert!(!replacement_child.exited());
