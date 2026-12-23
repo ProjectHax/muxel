@@ -2113,8 +2113,8 @@ feature is added or changed, update the matching entry here in the same change**
     was made from (its diffs run from where the two meet; View diff and Open file
     only), then what it hasn't committed. Per worktree: **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
-    work is in that branch), and **Delete** the worktree + its branch (enabled only
-    when no instance is loaded in it).
+    work is in that branch and it has no submodules set up), and **Delete** the
+    worktree + its branch (enabled only when no instance is loaded in it).
   Works for local and remote (SSH) projects; panel width persists per workspace.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
   directory. From a pane's diff button it opens as a tab beside that pane; from

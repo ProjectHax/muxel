@@ -157,6 +157,74 @@ fn merge_and_close(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &Work
     });
 }
 
+/// Set up a submodule in the worktree. The project's own copy isn't.
+fn set_up_submodule(fx: &Fixture, wt: &WorktreeOfA) {
+    let lib = fx.b.path().to_string_lossy().replace('\\', "/");
+    let allow = "protocol.file.allow=always";
+    git_out(
+        &wt.path,
+        &["-c", allow, "submodule", "--quiet", "add", &lib, "lib"],
+    );
+    git_out(&wt.path, &["commit", "-q", "-m", "add lib"]);
+    assert!(wt.path.join("lib").join(".git").exists());
+}
+
+/// Git refuses to remove such a worktree, and by then its panes are closed. The
+/// submodule can also hold commits that are nowhere else.
+#[test]
+fn a_worktree_with_a_submodule_is_kept_and_says_how_to_remove_it() {
+    let merges: [fn(&mut TestAppContext, &Main, &Fixture, &WorktreeOfA); 2] = [
+        |cx, main, fx, wt| merge_into(cx, main, fx, wt, "main"),
+        merge_and_close,
+    ];
+    for merge in merges {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            set_up_submodule(fx, &wt);
+            let work = git_out(&wt.path, &["rev-parse", "HEAD"]);
+            merge(cx, main, fx, &wt);
+            assert!(holding(fx, &work).contains("refs/heads/main"), "it merged");
+            assert!(!asks_to_remove(cx, main));
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            let said = main.update(cx, |app, _, _| {
+                app.notifications.last().unwrap().subtitle.clone()
+            });
+            assert!(said.contains("Discard worktree"), "{said}");
+        });
+    }
+}
+
+/// Git lets go of a worktree even when it can't delete all of its folder, and
+/// then nothing has the merged branch checked out.
+#[cfg(unix)]
+#[test]
+fn the_branch_goes_even_if_some_of_the_folder_cannot() {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let exclude = fx.a.path().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(exclude, "held/\n").unwrap();
+        let held = wt.path.join("held");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::write(held.join("out.log"), "ignored\n").unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&held, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        // Root deletes anything, so there is nothing to see.
+        let root = std::fs::write(held.join("probe"), "").is_ok();
+        merge_into(cx, main, fx, &wt, "main");
+        choose_remove(cx, main);
+        let found = there(cx, main, fx, &wt);
+        if !root {
+            allow(0o755);
+            std::fs::remove_dir_all(&wt.path).unwrap();
+            assert_eq!(found, [true, false, false]);
+        }
+    });
+}
+
 /// With no branch checked out in the project, a merge would be on none, and
 /// deleting the worktree's branch would leave its commits on none either.
 #[test]

@@ -28,7 +28,7 @@ const _: () = assert!(SOON.as_millis() < POLL.as_millis());
 pub(super) struct Fixture {
     pub(super) pid: Uuid,
     pub(super) a: TestRepo,
-    b: TestRepo,
+    pub(super) b: TestRepo,
 }
 
 /// The main window as muxel opens it: the app inside a `Root`.

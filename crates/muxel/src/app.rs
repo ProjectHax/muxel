@@ -22232,10 +22232,15 @@ impl MuxelApp {
                 on_branch: true,
                 files: 0,
                 commits: 0,
+                submodules: false,
             }) => return true,
             Ok(left) if !left.on_branch => tf(
                 "{name} has another branch checked out, or none, so muxel can't tell whether all of its work is in {target}.",
                 &[("name", name), ("target", target)],
+            ),
+            Ok(left) if left.files == 0 && left.commits == 0 => tf(
+                "{name} has submodules, which can hold commits of their own, so muxel didn't remove it. To remove it with whatever is in them, right-click it in the sidebar and choose Discard worktree.",
+                &[("name", name)],
             ),
             Ok(left) => tf(
                 "{name} holds work that isn't in {target}. Files not committed: {files}. Commits: {commits}.",
@@ -22292,8 +22297,9 @@ impl MuxelApp {
         if !keep {
             let removed = integrations::remove_clean_worktree(&root, &w.path);
             keep = removed.as_ref().is_err_and(|e| e.registered != Some(false));
-            let branch_gone =
-                removed.is_ok() && integrations::delete_landed_branch(&root, &w.branch, target);
+            // Also when only the folder is left: git no longer has the branch
+            // checked out there.
+            let branch_gone = !keep && integrations::delete_landed_branch(&root, &w.branch, target);
             self.report_worktree_removal(&w.path, removed, Some((&w.branch, branch_gone)));
         }
         if keep {

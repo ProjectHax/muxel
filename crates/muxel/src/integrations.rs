@@ -2070,10 +2070,31 @@ pub fn git_discard_path(loc: &RepoLoc, path: &str) -> Result<String> {
 /// with what somebody resolved by hand, and `git checkout` ends it unsaid, even
 /// on the branch that is already checked out.
 fn refuse_mid_merge(loc: &RepoLoc) -> Result<()> {
-    if git_name(loc, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_some() {
+    if verified_ref(loc, &["MERGE_HEAD"])?.is_some() {
         bail!("the project is in the middle of a merge: commit it or abort it first");
     }
     Ok(())
+}
+
+/// What `git rev-parse --verify <args>` prints for a ref, or `None` where there is
+/// no such ref, which is exit 1. Anything else is an error, with what was printed:
+/// ssh failing to connect must not read as a missing branch, and its message is
+/// how a changed host key is recognized.
+fn verified_ref(loc: &RepoLoc, args: &[&str]) -> Result<Option<String>> {
+    let args = [&["rev-parse", "--verify", "--quiet"], args].concat();
+    let out = git_output(loc, &args)?;
+    match out.status.code() {
+        Some(0) => {
+            // A name can end in a no-break space, so only the line's end comes off.
+            let name = String::from_utf8_lossy(&out.stdout);
+            Ok(Some(name.trim_end_matches(['\r', '\n']).to_string()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git rev-parse: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 /// Merge local branch `branch` into whatever is checked out at `loc` (the base).
@@ -2083,11 +2104,8 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     // Git's own spelling: `heads/<branch>` where a tag shares the name, since
     // git would merge the tag.
     let full = branch_ref(branch);
-    let name = git_name(
-        loc,
-        &["rev-parse", "--verify", "--quiet", "--abbrev-ref", &full],
-    )
-    .with_context(|| format!("there is no branch called {branch}"))?;
+    let name = verified_ref(loc, &["--abbrev-ref", &full])?
+        .with_context(|| format!("there is no branch called {branch}"))?;
     let out =
         git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
     if !out.status.success() {
@@ -2106,6 +2124,9 @@ pub struct LeftBehind {
     /// Files changed or never added, as `git status` lists them.
     pub files: usize,
     pub commits: usize,
+    /// Whether a submodule is set up in it. One can hold commits of its own that
+    /// nothing here counts, and git won't remove the worktree unless forced.
+    pub submodules: bool,
 }
 
 /// What [`merge_into`] did.
@@ -2155,7 +2176,18 @@ pub fn left_behind(path: &Path, branch: &str, target: &str) -> Result<LeftBehind
         on_branch: checked_out_branch(&loc).as_deref() == Some(branch),
         files: status.lines().count(),
         commits: commits_not_in(&loc, branch, target)?,
+        submodules: has_submodules(path)?,
     })
+}
+
+/// Whether a submodule has been set up in the worktree at `path`, which is what
+/// git looks at before it refuses to remove one: its repository is in the
+/// worktree's own git directory.
+fn has_submodules(path: &Path) -> Result<bool> {
+    let loc = RepoLoc::Local(path.to_path_buf());
+    let git_dir = git_read(&loc, &["rev-parse", "--git-dir"])?;
+    let git_dir = path.join(git_dir.trim_end_matches(['\r', '\n']));
+    Ok(git_dir.join("modules").is_dir())
 }
 
 /// How many commits local branch `branch` has that `target` doesn't.
@@ -5384,8 +5416,7 @@ fn parse_branches(stdout: &[u8]) -> (Option<String>, Vec<String>) {
 pub fn checkout_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     refuse_mid_merge(loc)?;
     let full = branch_ref(branch);
-    git_line_loc(loc, &["rev-parse", "--verify", "--quiet", &full])
-        .with_context(|| format!("there is no branch called {branch}"))?;
+    verified_ref(loc, &[&full])?.with_context(|| format!("there is no branch called {branch}"))?;
     // `--`: a file can share the name too.
     let out = git_run_loc(loc, &["checkout", branch, "--"])?;
     let points_at = |name: &str| git_name(loc, &["symbolic-ref", "--quiet", name]);
@@ -6507,6 +6538,19 @@ mod tests {
             checkout_branch(&loc, listed).unwrap();
             let refs = repo.git(&["for-each-ref", "--format=%(HEAD)%(refname)|", "refs/heads"]);
             assert!(refs.contains(&format!("*{head}|")), "{listed:?}: {refs}");
+        }
+    }
+
+    /// Git failing isn't a missing branch: over ssh it can be the host's changed
+    /// key, which is recognized by the message.
+    #[test]
+    fn a_failure_to_look_for_a_branch_is_passed_on() {
+        let gone = std::env::temp_dir().join(format!("muxel-no-repo-{}", uuid::Uuid::new_v4()));
+        let loc = RepoLoc::Local(gone.clone());
+        for result in [checkout_branch(&loc, "main"), merge_branch(&loc, "main")] {
+            let error = format!("{:#}", result.unwrap_err());
+            let name = gone.file_name().unwrap().to_str().unwrap();
+            assert!(error.contains(name), "git's own message: {error}");
         }
     }
 
