@@ -823,6 +823,12 @@ impl EditorView {
         })
     }
 
+    /// Whether a save would do anything: a diff, or a file that can't be saved
+    /// over, has no Save button.
+    pub(crate) fn can_save(&self) -> bool {
+        !self.is_diff() && self.save_block().is_none()
+    }
+
     /// `reason`, said of this editor's file.
     pub(crate) fn unreadable_message(&self, reason: &Unreadable) -> String {
         reason.message(&self.file_name())

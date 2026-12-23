@@ -2057,12 +2057,13 @@ feature is added or changed, update the matching entry here in the same change**
 
 ## Editor & tools
 
-- **Code editor pane** — open and edit files in a pane (save / save-as). What a
-  file holds decides, not its name: UTF-8 text up to 8 MB can be edited. Anything
-  else (a photo, a program, text in another encoding such as Big5) is never saved
-  over, and its pane says why it can't be edited. A file over 8 MB also says so in a
-  dialog when it's opened or saved. A save that fails is reported in the
-  notifications feed and leaves the pane unsaved.
+- **Code editor pane** — open and edit files in a pane. The pane's Save button or
+  `Ctrl+S` (rebindable; also `Cmd+S` on macOS) saves, docked or popped out, and
+  `Ctrl+Shift+S` saves as. What a file holds decides, not its name: UTF-8 text up to
+  8 MB can be edited. Anything else (a photo, a program, text in another encoding
+  such as Big5) is never saved over, and its pane says why it can't be edited. A
+  file over 8 MB also says so in a dialog when it's opened or saved. A save that
+  fails is reported in the notifications feed and leaves the pane unsaved.
 - **File browser** — a second, toggleable sidebar (the project row's **files**
   button) showing the project's files as an expandable, gitignore-aware folder
   tree with a search box; click a file to open it in an editor. Resizable; width

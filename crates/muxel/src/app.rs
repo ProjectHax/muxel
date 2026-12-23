@@ -4635,6 +4635,8 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         // The Mac's standard New Window chord, beside the rebindable one.
         bindings.push(KeyBinding::new("cmd-n", NewWindow, None));
         bindings.push(KeyBinding::new("alt-cmd-h", HideOtherApps, None));
+        // Its Save chord too. First, so a shortcut the user put on it wins.
+        bindings.insert(0, KeyBinding::new("cmd-s", SaveFile, Some("!Terminal")));
     }
     cx.bind_keys(bindings);
 }
@@ -8079,6 +8081,15 @@ impl PopoutView {
         }
     }
 
+    fn save(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(app) = cx
+            .try_global::<MuxelHandle>()
+            .and_then(|handle| handle.0.upgrade())
+        {
+            app.update(cx, |app, cx| app.save_editor(self.iid, window, cx));
+        }
+    }
+
     fn content(&self, cx: &App) -> AnyElement {
         match &self.view {
             PaneView::Terminal(v) => terminal_pane_element(v, false, &self.shown, cx),
@@ -8743,6 +8754,7 @@ impl Render for PopoutView {
         self.shown.advance();
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
+        let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -8776,6 +8788,7 @@ impl Render for PopoutView {
                     app.update(cx, |app, cx| app.undo_latest_close(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
                 if let PaneView::Terminal(v) = &this.view {
                     v.read(cx).session().write_user_input(b"\t");
@@ -8841,9 +8854,20 @@ impl Render for PopoutView {
                             )
                             .child(
                                 div()
+                                    .flex()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
+                                    .children(can_save.then(|| {
+                                        Button::new("save")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::empty().path("icons/save.svg"))
+                                            .tooltip(t("Save"))
+                                            .on_click(cx.listener(|this, _e, window, cx| {
+                                                this.save(window, cx)
+                                            }))
+                                    }))
                                     .child(
                                         Button::new("dock-back")
                                             .ghost()
@@ -21141,13 +21165,15 @@ impl MuxelApp {
 
     // ===== Editor save / save-as =====
 
-    fn active_editor(&self) -> Option<(Uuid, Entity<EditorView>)> {
-        let iid = self.active_instance?;
-        self.editors.get(&iid).map(|e| (iid, e.clone()))
+    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(iid) = self.active_instance {
+            self.save_editor(iid, window, cx);
+        }
     }
 
-    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((iid, ed)) = self.active_editor() else {
+    /// Save the file in editor pane `iid`, docked or popped out.
+    fn save_editor(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.open_editor_view(iid) else {
             return;
         };
         if ed.read(cx).is_diff() {
@@ -21233,12 +21259,18 @@ impl MuxelApp {
                 }
                 cx.notify();
             }
-            None => self.save_as_active_editor(window, cx),
+            None => self.save_editor_as(iid, cx),
         }
     }
 
     fn save_as_active_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((iid, ed)) = self.active_editor() else {
+        if let Some(iid) = self.active_instance {
+            self.save_editor_as(iid, cx);
+        }
+    }
+
+    fn save_editor_as(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        let Some(ed) = self.open_editor_view(iid) else {
             return;
         };
         if ed.read(cx).is_diff() {
@@ -21249,7 +21281,8 @@ impl MuxelApp {
         }
         let dir = self
             .workspace
-            .active()
+            .instance(iid)
+            .and_then(|i| self.workspace.project(i.project_id))
             .map(|p| p.root_path.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let suggested = ed
@@ -21266,7 +21299,7 @@ impl MuxelApp {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
-                let Some(ed) = this.editors.get(&iid).cloned() else {
+                let Some(ed) = this.open_editor_view(iid) else {
                     return;
                 };
                 let text = ed.read(cx).text(cx);
@@ -30027,6 +30060,21 @@ impl MuxelApp {
                                 this.request_diff(iid, cx)
                             }))
                     }))
+                    .children(
+                        self.editors
+                            .get(&iid)
+                            .filter(|e| e.read(cx).can_save())
+                            .map(|_| {
+                                StripIconButton::new(
+                                    SharedString::from(format!("save-{sid}")),
+                                    Icon::empty().path("icons/save.svg"),
+                                    t("Save"),
+                                )
+                                .on_click(cx.listener(move |this, _e, window, cx| {
+                                    this.save_editor(iid, window, cx)
+                                }))
+                            }),
+                    )
                     // Image/markdown editors get a rendered/raw toggle.
                     .children(
                         self.editors

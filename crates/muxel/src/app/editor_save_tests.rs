@@ -1,10 +1,16 @@
 //! Saving an editor pane never replaces a file whose text the pane doesn't
-//! have, and says why it didn't save.
+//! have, and says why it didn't save. Its button and the save keys save that
+//! pane, docked or popped out.
 
 use super::default_preset_tests::with_app;
-use super::{ConfirmAction, EditorSnapshot, MuxelApp, OpenFocus, ResourceOrigin};
+use super::{
+    ConfirmAction, EditorSnapshot, MuxelApp, OpenFocus, ResourceOrigin, install_keybindings,
+};
 use crate::editor::{EditorView, MAX_EDITOR_BYTES, Unreadable};
-use gpui::{Context, Entity, EntityInputHandler, Window};
+use crate::theme;
+use gpui::{
+    AppContext as _, Context, Entity, EntityInputHandler, TestAppContext, VisualTestContext, Window,
+};
 use muxel_core::{Project, Settings};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -50,6 +56,7 @@ fn no_save_touches_a_file_the_pane_cant_show_as_text() {
             std::fs::write(&path, bytes).unwrap();
             let (iid, editor) = open(app, path.clone(), window, cx);
             assert_eq!(editor.read(cx).unreadable(), Some(&reason), "{name}");
+            assert!(!editor.read(cx).can_save(), "{name} has a Save button");
 
             let too_large = reason == Unreadable::TooLarge;
             let said = |app: &mut MuxelApp, when: &str| {
@@ -114,4 +121,124 @@ fn a_failed_save_says_so_and_keeps_the_edits() {
         assert!(editor.read(cx).is_dirty(cx));
         assert_eq!(editor.read(cx).text(cx), "typed");
     });
+}
+
+#[test]
+fn a_panes_save_button_saves_that_pane_only() {
+    in_project(|app, root, window, cx| {
+        let panes = ["a.txt", "b.txt"].map(|name| {
+            let (iid, editor) = open(app, root.join(name), window, cx);
+            editor.read(cx).input_for_test().update(cx, |input, cx| {
+                input.replace_text_in_range(None, name, window, cx);
+            });
+            assert!(editor.read(cx).can_save(), "{name}");
+            (iid, editor)
+        });
+        assert_eq!(app.active_instance, Some(panes[1].0));
+        app.save_editor(panes[0].0, window, cx);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "a.txt"
+        );
+        assert!(!root.join("b.txt").exists());
+        assert!(panes[1].1.read(cx).is_dirty(cx));
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_save_keys_save_a_pane_docked_and_popped_out() {
+    let root = std::env::temp_dir().join(format!("muxel-editor-keys-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let storage = muxel_store::test_support::set_root(root.clone());
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        theme::register_bundled_themes(cx);
+        cx.set_global(theme::UiScale(1.0));
+        cx.set_global(theme::UiFontSize(14.0));
+        theme::apply_initial_theme("", cx);
+        install_keybindings(&Settings::default(), cx);
+    });
+    let mut app = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| MuxelApp::new(window, cx));
+        app = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let app = app.unwrap();
+    let mut docked = VisualTestContext::from_window(window.into(), &cx);
+    let path = root.join("notes.txt");
+    let iid = docked.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.show_terms = false;
+            app.show_workspace_selector = false;
+            app.current_workspace = Some(Uuid::new_v4());
+            let pid = app.workspace.add_project(Project::new("project", &root));
+            app.workspace.active_project = Some(pid);
+            let (iid, _) = open(app, path.clone(), window, cx);
+            app.focus_instance(iid, window, cx);
+            iid
+        })
+    });
+    let types_and_saves = |visual: &mut VisualTestContext, shown: &str| {
+        let keys = [
+            "ctrl-s",
+            #[cfg(target_os = "macos")]
+            "cmd-s",
+        ];
+        for key in keys {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            visual.simulate_input("x");
+            visual.simulate_keystrokes(key);
+            let after = std::fs::read_to_string(&path).unwrap_or_default();
+            assert_eq!(after.len(), before.len() + 1, "{key}, {shown}");
+        }
+    };
+    types_and_saves(&mut docked, "docked");
+    let popped_out = docked.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.pop_out_instance(iid, window, cx);
+            app.popouts[&iid].window
+        })
+    });
+    let mut popped_out = VisualTestContext::from_window(popped_out.into(), &cx);
+    types_and_saves(&mut popped_out, "popped out");
+    // The app and its tasks go first, then its files, then the lease.
+    drop((app, docked, popped_out, cx));
+    std::fs::remove_dir_all(root).unwrap();
+    drop(storage);
+}
+
+/// Cmd+S is the Mac's own, so nobody asked for it here: it gives way to a
+/// shortcut the user put there, and to a terminal.
+#[cfg(target_os = "macos")]
+#[test]
+fn cmd_s_saves_unless_the_user_or_a_terminal_has_it() {
+    let bound = |settings: &Settings, context: &str| {
+        let cx = TestAppContext::single();
+        cx.update(|cx| {
+            install_keybindings(settings, cx);
+            let keys = [gpui::Keystroke::parse("cmd-s").unwrap()];
+            let context = [gpui::KeyContext::parse(context).unwrap()];
+            let keymap = cx.key_bindings();
+            let (found, _) = keymap.borrow().bindings_for_input(&keys, &context);
+            found.first().map(|binding| binding.action().name())
+        })
+    };
+    let mut settings = Settings::default();
+    assert_eq!(bound(&settings, "Input"), Some("muxel::SaveFile"));
+    assert_eq!(bound(&settings, "Terminal"), None);
+    settings.keybindings.push(muxel_core::KeyBindingCfg {
+        action: "SplitRight".into(),
+        keystroke: "cmd-s".into(),
+    });
+    assert_eq!(bound(&settings, "Input"), Some("muxel::SplitRight"));
 }

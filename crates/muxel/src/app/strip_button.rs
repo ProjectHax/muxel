@@ -1,5 +1,5 @@
-//! The pane strip's icon buttons: split, diff, maximize, pop out and close per
-//! pane, close per tab, and `+` for a new tab.
+//! The pane strip's icon buttons: split, diff, save, maximize, pop out and close
+//! per pane, close per tab, and `+` for a new tab.
 //!
 //! The strips draw every frame, one of these per tab plus up to seven per pane.
 //! gpui-component's `Button` builds a nested label element and a managed tooltip
