@@ -36,6 +36,15 @@ impl InputState {
     }
 }
 
+/// What the agent asked when startup automation gave up on its task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupQuestion {
+    /// Whether to trust the folder.
+    FolderTrust,
+    /// Something muxel can't name.
+    Other,
+}
+
 /// Owned by the automation while it can still write.
 pub(crate) struct PendingInput {
     state: Arc<InputState>,

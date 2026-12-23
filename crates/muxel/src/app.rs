@@ -17917,7 +17917,7 @@ impl MuxelApp {
                 let memory_hits = session.take_memory_limit_hits();
                 (iid, memory_hits, session.take_task_not_started())
             })
-            .filter(|(_, memory_hits, given_up)| *given_up || !memory_hits.is_empty())
+            .filter(|(_, memory_hits, given_up)| given_up.is_some() || !memory_hits.is_empty())
             .collect();
         for (iid, memory_hits, given_up) in &notices {
             let inst = self.workspace.instance(*iid);
@@ -17931,13 +17931,19 @@ impl MuxelApp {
             for hit in memory_hits {
                 self.report_memory_limit_hit(hit, &title, &project);
             }
-            if *given_up {
+            if let Some(question) = given_up {
+                let asked = match question {
+                    muxel_terminal::StartupQuestion::FolderTrust => t(
+                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                    ),
+                    muxel_terminal::StartupQuestion::Other => t(
+                        "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                    ),
+                };
                 self.add_event(
                     NotifKind::Error,
                     tf("{title}: its task wasn't started", &[("title", &title)]),
-                    t(
-                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
-                    ),
+                    asked,
                 );
             }
         }

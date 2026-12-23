@@ -56,6 +56,7 @@ pub use session::{
     ShellCloseReading, TerminalSession, TitleSource, literal_program_for_spawn,
     muse_config_supported, sanitize_appimage_command_env,
 };
+pub use startup::StartupQuestion;
 pub use view::{
     AgentStatus, DisplayEpoch, LocalPaste, LocalPasteHandler, OpenLink, OpenLinkBackground,
     PathPasteErrorHandler, PromptSubmission, PromptSubmissionState, TerminalCursorShape,

@@ -2035,8 +2035,8 @@ pub struct TerminalSession {
     output_seen: AtomicBool,
     /// Whether the view holds a batch back before parsing it.
     output_held: AtomicBool,
-    /// Whether startup automation gave up on its task, until the app reports it.
-    pub(crate) task_not_started: AtomicBool,
+    /// The question startup automation gave its task up at, until the app reports it.
+    pub(crate) task_not_started: Mutex<Option<crate::startup::StartupQuestion>>,
     /// Whether this terminal currently has keyboard focus (UI thread + drain).
     focused: AtomicBool,
     /// Set once Muxel deliberately submits a turn with Enter, for this whole
@@ -2695,7 +2695,7 @@ impl TerminalSession {
             last_output: Mutex::new(Instant::now()),
             output_seen: AtomicBool::new(false),
             output_held: AtomicBool::new(false),
-            task_not_started: AtomicBool::new(false),
+            task_not_started: Mutex::new(None),
             focused: AtomicBool::new(false),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
@@ -3312,9 +3312,9 @@ impl TerminalSession {
         self.pending_startup.interrupt();
     }
 
-    /// Whether startup gave up on its task at a folder-trust question. True once.
-    pub fn take_task_not_started(&self) -> bool {
-        self.task_not_started.swap(false, Ordering::Relaxed)
+    /// The question startup gave its task up at, once.
+    pub fn take_task_not_started(&self) -> Option<crate::startup::StartupQuestion> {
+        self.task_not_started.lock().take()
     }
 
     /// Reopen tmux admission after an abandoned departure.

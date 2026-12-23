@@ -927,7 +927,10 @@ feature is added or changed, update the matching entry here in the same change**
   Codex, Grok or Antigravity is asking whether to trust the folder, muxel types
   nothing more, leaves the question to you, and a notification says the task
   wasn't started. Answer it, close that pane, then run the task again. A loop
-  starts no new run until that pane is closed or 30 minutes have passed.
+  starts no new run until that pane is closed or 30 minutes have passed. Any
+  other question Claude has up stops the task the same way, told by the hints
+  under it (`Enter to confirm · Esc to cancel`). The exception is a question
+  that muxel's own Shift+Tab opened, which its next Enter answers.
   A `ctl new --prompt` task is stricter: it waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
