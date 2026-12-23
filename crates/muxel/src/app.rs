@@ -25666,9 +25666,13 @@ impl MuxelApp {
             && !self.confirm_in_settings()
     }
 
-    /// Whether the main window is currently drawing the Quit modal.
+    /// Whether the main window is currently drawing the Quit modal. The terms
+    /// draw it too: a launch straight into a workspace runs it behind them. The
+    /// workspace selector does with no workspace to go back to.
     fn main_draws_quit(&self) -> bool {
-        !self.show_terms && !self.show_workspace_selector && self.show_quit_confirm
+        let on_top =
+            self.show_terms || !self.show_workspace_selector || self.current_workspace.is_none();
+        self.show_quit_confirm && on_top
     }
 
     /// Whether project window `pid` is currently drawing the confirm modal.
@@ -28097,7 +28101,7 @@ impl MuxelApp {
                     return;
                 }
                 if self.restart_question.is_some() {
-                    self.open_quit_dialog(cx);
+                    self.quit_or_ask(cx);
                     window.activate_window();
                 } else if self.show_quit_confirm {
                     window.activate_window();
@@ -28105,7 +28109,7 @@ impl MuxelApp {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
                 } else {
-                    self.open_quit_dialog(cx);
+                    self.quit_or_ask(cx);
                     window.activate_window();
                 }
             }
@@ -30521,9 +30525,7 @@ impl MuxelApp {
                                     .tooltip(t("Open in new window"))
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.open_new_window(Some(id));
-                                        this.workspace_busy = None;
-                                        this.show_workspace_selector = false;
-                                        cx.notify();
+                                        this.leave_workspace_selector(cx);
                                     })),
                                 )
                         }))
@@ -30658,12 +30660,9 @@ impl MuxelApp {
                     Button::new("cancel-selector")
                         .ghost()
                         .label(t("Cancel"))
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.workspace_busy = None;
-                            this.cancel_close_departure();
-                            this.show_workspace_selector = false;
-                            cx.notify();
-                        }))
+                        .on_click(
+                            cx.listener(|this, _e, _w, cx| this.leave_workspace_selector(cx)),
+                        )
                 })),
         );
 
@@ -33137,12 +33136,15 @@ impl MuxelApp {
     }
 
     /// A minimal draggable title bar for the first-run screens, which otherwise
-    /// have no bar to move the window. **Its close button quits the app** — only
-    /// use it where that's right. A popped-out project window wants
-    /// [`Self::render_secondary_titlebar`] instead.
+    /// have no bar to move the window. **Its close button quits the app** (asking
+    /// first over an open workspace), or minimizes it to the tray when that's on
+    /// — only use it where that's right.
+    /// A popped-out project window wants [`Self::render_secondary_titlebar`]
+    /// instead.
     fn render_minimal_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Self::minimal_titlebar()
-            .on_close_window(cx.listener(|this, _ev, _window, cx| this.request_quit(cx)))
+        Self::minimal_titlebar().on_close_window(
+            cx.listener(|this, _ev, window, cx| this.request_window_close(window, cx)),
+        )
     }
 
     /// The title bar for a popped-out project window: a sidebar toggle plus the app
@@ -36573,7 +36575,7 @@ impl MuxelApp {
         } else if self.minimize_to_tray_active() {
             window.minimize_window();
         } else {
-            self.open_quit_dialog(cx);
+            self.quit_or_ask(cx);
         }
     }
 
@@ -36581,19 +36583,63 @@ impl MuxelApp {
         if self.restart_in_progress() {
             return;
         }
-        if self.show_quit_confirm && self.restart_question.is_none() {
+        // Only a question that can be seen is answered by asking again: not one
+        // under a confirm or the list of closing terminals, nor one in a window
+        // that isn't the active one, such as a minimized window.
+        let covered = self.main_draws_confirm()
+            || self.show_close_list
+            || cx.active_window() != self.main_window;
+        if self.main_draws_quit() && self.restart_question.is_none() && !covered {
             self.confirm_quit_dialog(cx);
-        } else if self.show_terms || self.show_workspace_selector {
+            return;
+        }
+        self.quit_or_ask(cx);
+        // The confirmation is drawn in the main window even when the user
+        // asks from the menu bar or a pop-out.
+        if self.show_quit_confirm
+            && let Some(main) = self.main_window
+        {
+            let _ = main.update(cx, |_, window, _| window.activate_window());
+        }
+    }
+
+    /// Quit at once from the terms or the workspace selector when no workspace
+    /// is open and nothing runs. Otherwise ask, with the selector closed so the
+    /// question shows over the workspace that would stop. Deleting the open
+    /// workspace leaves its panes running with none to go back to: the selector
+    /// stays then, and shows the question.
+    fn quit_or_ask(&mut self, cx: &mut Context<Self>) {
+        let no_workspace = self.current_workspace.is_none();
+        // A workflow can be running a command and have no pane yet.
+        let workflow_runs = self
+            .workflow_engine
+            .as_ref()
+            .is_some_and(|engine| engine.running().next().is_some());
+        let idle =
+            self.workspace.instances.is_empty() && self.terminals.is_empty() && !workflow_runs;
+        if no_workspace && idle && (self.show_terms || self.show_workspace_selector) {
             self.confirm_quit = true;
             self.quit_after_closes(cx);
-        } else {
-            self.open_quit_dialog(cx);
-            // The confirmation is drawn in the main window even when the user
-            // asks from the menu bar or a pop-out.
-            if let Some(main) = self.main_window {
-                let _ = main.update(cx, |_, window, _| window.activate_window());
-            }
+            return;
         }
+        if self.show_workspace_selector {
+            self.leave_workspace_selector(cx);
+            self.show_workspace_selector = no_workspace;
+        }
+        // These two draw above the question.
+        if self.main_draws_confirm() {
+            self.cancel_confirm(cx);
+        }
+        self.show_close_list = false;
+        self.open_quit_dialog(cx);
+    }
+
+    /// Go back to the workspace the selector was opened over.
+    fn leave_workspace_selector(&mut self, cx: &mut Context<Self>) {
+        self.workspace_busy = None;
+        self.cancel_close_departure();
+        self.show_workspace_selector = false;
+        cx.notify();
     }
 
     fn open_quit_dialog(&mut self, cx: &mut Context<Self>) {
@@ -37415,7 +37461,8 @@ impl Render for MuxelApp {
                         .flex_1()
                         .min_h_0()
                         .relative()
-                        .child(self.render_terms_screen(cx)),
+                        .child(self.render_terms_screen(cx))
+                        .children(self.main_draws_quit().then(|| self.render_quit_modal(cx))),
                 )
                 .into_any_element();
             return ui_profile::finish_render(ui_profile::RenderView::Main, _render, root);
@@ -37443,7 +37490,8 @@ impl Render for MuxelApp {
                         .children(
                             self.main_draws_confirm()
                                 .then(|| self.render_confirm_modal(cx)),
-                        ),
+                        )
+                        .children(self.main_draws_quit().then(|| self.render_quit_modal(cx))),
                 )
                 .into_any_element();
             return ui_profile::finish_render(ui_profile::RenderView::Main, _render, root);

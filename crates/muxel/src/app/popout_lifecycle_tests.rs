@@ -1522,8 +1522,9 @@ fn clicking_a_dialogs_backdrop_leaves_the_terminal_its_keys() {
     });
 }
 
-/// A window's keys go to what it draws on top. The first-run screens draw no
-/// Quit question, so they keep no keys for one. An input drawn above a dialog
+/// A window's keys go to what it draws on top. A first-run screen that draws the
+/// Quit question leaves it the keys; the workspace selector over an open
+/// workspace draws none, so it keeps its own. An input drawn above a dialog
 /// takes them while it holds the keyboard, and leaves them with the dialog
 /// when it doesn't.
 #[test]
@@ -1539,18 +1540,32 @@ fn keys_go_to_what_the_window_draws_on_top() {
             .unwrap()
         };
 
-        // An OS close on the Terms screen or the workspace selector asks the
-        // Quit question, which neither draws.
+        // The Terms screen, and the workspace selector with no workspace to go
+        // back to, draw the question: Enter and Tab do nothing behind it, and
+        // Escape cancels it.
+        for terms in [true, false] {
+            window.update_app(cx, |app, _, cx| {
+                app.show_terms = terms;
+                app.show_workspace_selector = !terms;
+                app.show_quit_confirm = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(shows_dialog(cx), "the question lost its keys: {terms}");
+            cx.simulate_keystrokes(main, "tab enter");
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                assert!(app.show_quit_confirm && !app.confirm_quit);
+                assert_eq!(app.show_terms, terms);
+                assert_eq!(app.show_workspace_selector, !terms);
+            });
+            cx.simulate_keystrokes(main, "escape");
+            cx.run_until_parked();
+            assert!(!app.read_with(cx, |app, _| app.show_quit_confirm));
+        }
         window.update_app(cx, |app, _, cx| {
-            app.show_terms = true;
+            app.current_workspace = Some(Uuid::new_v4());
             app.show_quit_confirm = true;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(!shows_dialog(cx), "the Terms screen kept keys for Quit");
-        window.update_app(cx, |app, _, cx| {
-            app.show_terms = false;
-            app.show_workspace_selector = true;
             cx.notify();
         });
         cx.run_until_parked();
@@ -1559,6 +1574,7 @@ fn keys_go_to_what_the_window_draws_on_top() {
             "the workspace selector kept keys for Quit"
         );
         window.update_app(cx, |app, _, cx| {
+            app.current_workspace = None;
             app.show_quit_confirm = false;
             cx.notify();
         });
@@ -1820,6 +1836,7 @@ fn a_shortcut_row_records_the_quit_chord_when_the_selector_draws_no_question() {
         window.update_app(cx, |app, _, cx| {
             app.show_terms = false;
             app.show_workspace_selector = true;
+            app.current_workspace = Some(Uuid::new_v4());
             app.settings.settings_floating = true;
             app.show_settings = true;
             app.float_settings(cx);

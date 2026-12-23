@@ -2503,7 +2503,9 @@ feature is added or changed, update the matching entry here in the same change**
 ## Workspaces & persistence
 
 - **Workspaces** — multiple workspaces, each with its own projects + layout; a startup workspace
-  selector.
+  selector. Closing the window there, or its Quit button, quits at once when no
+  workspace is open and nothing is running. Otherwise muxel asks first, back in
+  the open workspace if there is one.
 - **Multiple windows** — **New Window** (`Ctrl+Shift+N`, rebindable; also `Cmd+N`
   on macOS, the macOS **File** and Dock menus, the command palette and the
   workspace selector) opens another muxel window, so two workspaces can be worked
