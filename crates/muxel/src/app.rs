@@ -726,6 +726,9 @@ const TERMINAL_LAUNCH_DEADLINE: Duration = Duration::from_secs(20);
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
 const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long after its launch a program that hasn't drawn anything still counts
+/// as starting. One that never draws reads as itself after this.
+const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 
 /// A pane's launch in flight: its owner token, admitted reason, and reservation
 /// time. Lookup and preparation count toward its bounded restore admission.
@@ -29162,13 +29165,11 @@ impl MuxelApp {
     /// this as presentation state: startup must not manufacture lifecycle edges
     /// or overwrite a completion restored from disk.
     fn terminal_is_loading(&self, iid: Uuid, cx: &App) -> bool {
-        const STARTUP_WINDOW: Duration = Duration::from_secs(60);
         if self.terminal_launching.contains_key(&iid) {
             return true;
         }
-        self.terminal_launches
-            .get(&iid)
-            .is_some_and(|&(at, _)| at.elapsed() <= STARTUP_WINDOW)
+        self.launch_elapsed(iid)
+            .is_some_and(|elapsed| elapsed <= STARTUP_WINDOW)
             && self.terminals.get(&iid).is_some_and(|view| {
                 let view = view.read(cx);
                 !view.exited() && !view.has_visible_content()

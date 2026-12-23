@@ -889,7 +889,7 @@ fn control_new_policy_write_entry_points_recheck_permission() {
                 "control_program_writable(inst,self.settings.control_allow_shells,fallback_shell)?"
             )
             .unwrap()
-            < write_boundary.find("self.control_state(").unwrap()
+            < write_boundary.find("self.control_program_state(").unwrap()
     );
     for (method, next) in [
         ("control_send", "control_answer"),

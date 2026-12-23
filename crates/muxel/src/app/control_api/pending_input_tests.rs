@@ -162,6 +162,100 @@ fn ask(
     response
 }
 
+#[test]
+fn a_pane_reads_starting_until_its_program_draws() {
+    with_app_drawing(true, |cx, window| {
+        // Silent for about two seconds, then one line.
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            [
+                "/D",
+                "/Q",
+                "/C",
+                "ping -n 3 127.0.0.1 >nul & echo ready & ping -n 60 127.0.0.1 >nul",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let (pane, session) = add_terminal(cx, window, spec);
+        let launched = |cx: &mut TestAppContext, seconds| {
+            let at = Instant::now()
+                .checked_sub(Duration::from_secs(seconds))
+                .unwrap();
+            window
+                .update(cx, |app, _, _| {
+                    app.terminal_launches.insert(pane, (at, false))
+                })
+                .unwrap();
+        };
+        let status = |cx: &TestAppContext| {
+            window
+                .read_with(cx, |app, cx| {
+                    let info = app.control_info_of(pane, 0, cx).unwrap();
+                    assert_eq!(info.launch_id, Some(session.id));
+                    info.status.unwrap()
+                })
+                .unwrap()
+        };
+        let send = |force| Command::Send {
+            agent: pane.to_string(),
+            text: "echo submitted".into(),
+            force,
+            launch_id: None,
+        };
+        let keys = |force| Command::Keys {
+            agent: pane.to_string(),
+            keys: vec!["x".into()],
+            force,
+        };
+        let answer = |force| Command::Answer {
+            agent: pane.to_string(),
+            option: "1".into(),
+            force,
+        };
+
+        launched(cx, 0);
+        assert_eq!(status(cx), ctl::AgentState::Starting);
+        let before = session.input_rev();
+        // With nothing drawn there is no question, so `answer` has nothing to force.
+        for command in [send(false), keys(false), answer(false), answer(true)] {
+            let refused = ask(cx, window, command).try_recv().unwrap();
+            assert_eq!(refused.code, Some(ErrorCode::Starting), "{refused:?}");
+        }
+        assert_eq!(session.input_rev(), before);
+        // The program is there to type into, so `--force` does.
+        for command in [keys(true), send(true)] {
+            let before = session.input_rev();
+            let _reply = ask(cx, window, command);
+            poll_app(cx, |_| session.input_rev() != before);
+            assert_eq!(status(cx), ctl::AgentState::Starting);
+        }
+        // Closing it still asks about the program itself.
+        let closing = window
+            .read_with(cx, |app, cx| app.close_facts(pane, cx).status)
+            .unwrap();
+        assert_ne!(closing, ctl::AgentState::Starting);
+
+        // A program that never draws isn't held back for good.
+        launched(cx, 61);
+        assert_ne!(status(cx), ctl::AgentState::Starting);
+
+        launched(cx, 0);
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            status(cx) != ctl::AgentState::Starting
+        });
+        let view = window
+            .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
+            .unwrap();
+        let screen = view.read_with(cx, |view, _| view.visible_text());
+        assert!(screen.contains("ready"), "{screen}");
+        let before = session.input_rev();
+        let _reply = ask(cx, window, keys(false));
+        poll_app(cx, |_| session.input_rev() != before);
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Departure {
     ConfirmQuit,
