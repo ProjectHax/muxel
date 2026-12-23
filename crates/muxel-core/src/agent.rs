@@ -1786,6 +1786,27 @@ pub fn codex_prompt_argument_is_free(args: &[String]) -> bool {
     true
 }
 
+/// The folder that a Codex launched in `cwd` with `args` works in, which is the
+/// one its session file names. `None` with `--worktree`: Codex makes that folder
+/// itself.
+pub fn codex_launch_folder(args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let mut folder = cwd.to_path_buf();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next().filter(|arg| *arg != "--") {
+        let moved = match arg {
+            "--worktree" => return None,
+            "-C" | "--cd" => args.next(),
+            _ => ["--cd=", "-C=", "-C"]
+                .into_iter()
+                .find_map(|flag| arg.strip_prefix(flag)),
+        };
+        if let Some(moved) = moved {
+            folder = cwd.join(moved);
+        }
+    }
+    Some(folder)
+}
+
 /// Whether `task` opens with a command for Codex: `!` and a shell command,
 /// which leaves no user message in its session, or a slash command, which only
 /// its composer runs. The composer takes the first word for one unless the word
@@ -1938,6 +1959,29 @@ mod tests {
         ] {
             assert!(!free(args), "{args:?}");
         }
+    }
+
+    /// Taken for the pane's folder, these would leave every task unconfirmed.
+    #[test]
+    fn a_preset_can_move_codex_to_another_folder() {
+        let folder = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+            codex_launch_folder(&args, Path::new("/work"))
+        };
+        for args in [
+            &["--cd", "app", "--", "--cd elsewhere"][..],
+            &["--search", "-C", "app"],
+            &["--cd=app"],
+            &["-Capp"],
+        ] {
+            assert_eq!(folder(args), Some("/work/app".into()), "{args:?}");
+        }
+        assert_eq!(
+            folder(&["-c", "a=b", "--", "--worktree"]),
+            Some("/work".into())
+        );
+        assert_eq!(folder(&["-C", "/other"]), Some("/other".into()));
+        assert_eq!(folder(&["--worktree"]), None);
     }
 
     #[test]

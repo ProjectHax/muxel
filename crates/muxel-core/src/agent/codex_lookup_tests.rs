@@ -113,7 +113,9 @@ fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
     let created = 0x01a2_9ddc_8000;
     let launched = SystemTime::UNIX_EPOCH + Duration::from_millis(created - 1_000);
     let sessions = root.join(".codex/sessions");
-    let mut codex = CodexLaunchRollout::new(sessions.clone(), launched);
+    // As the recording has it.
+    let folder = Some("/work/project".into());
+    let mut codex = CodexLaunchRollout::new(sessions.clone(), launched, folder.clone());
     assert_eq!(codex.first_message(&hint), None, "no turn yet");
 
     // The turn has started, and AGENTS.md is in the file.
@@ -131,16 +133,22 @@ fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
     let completed = rollout[..message].rfind('\n').unwrap() + 1;
     let older = r#"{"timestamp":"2026-12-22T12:00:03.431Z","type":"event_msg","payload":{"type":"user_message","message":"Reply with READY.","local_images":[],"local_audio":[],"text_elements":[]}}"#;
     std::fs::write(&path, format!("{}{older}\n", &rollout[..completed])).unwrap();
-    let mut codex = CodexLaunchRollout::new(sessions.clone(), launched);
-    assert_eq!(
-        codex.first_message(&hint).as_deref(),
-        Some("Reply with READY.")
-    );
+    // Where Codex makes its own folder, any will do.
+    for folder in [folder.clone(), None] {
+        let mut codex = CodexLaunchRollout::new(sessions.clone(), launched, folder);
+        assert_eq!(
+            codex.first_message(&hint).as_deref(),
+            Some("Reply with READY.")
+        );
+    }
 
-    // An older conversation that someone opened in the pane.
+    // An older conversation that someone opened in the pane, and one from
+    // another folder.
     let later = launched + Duration::from_secs(60);
-    let mut other = CodexLaunchRollout::new(sessions, later);
-    assert_eq!(other.first_message(&hint), None);
+    for (launched, folder) in [(later, folder), (launched, Some("/work/other".into()))] {
+        let mut other = CodexLaunchRollout::new(sessions.clone(), launched, folder);
+        assert_eq!(other.first_message(&hint), None);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

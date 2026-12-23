@@ -1350,10 +1350,13 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
             ["No, exit", "Yes, I trust this "],
             "enter to confirm · esc to cancel",
         ),
-        TitleProvider::Codex => screen.trust_card(
-            ["1. Trust and continue", "2. "],
-            "enter continue · esc back",
-        ),
+        TitleProvider::Codex => {
+            screen.codex_folder_card()
+                || screen.trust_card(
+                    ["1. Trust and continue", "2. "],
+                    "enter continue · esc back",
+                )
+        }
         // Full screen, or `--minimal`.
         TitleProvider::Grok => {
             screen.trust_card(["Yes, proceed", "No, quit"], "Grok Build ")
@@ -3796,6 +3799,10 @@ impl TerminalView {
         } = launch;
         let startup_input = spec.startup_input.clone();
         let startup_argument = spec.startup_argument.clone();
+        let codex_folder = spec
+            .cwd
+            .as_deref()
+            .and_then(|cwd| muxel_core::codex_launch_folder(&spec.args, cwd.as_ref()));
         let startup_owner = spec.startup_turn.clone();
         let title_source = spec.title_source.clone();
         let startup_turn = startup_owner
@@ -3869,7 +3876,11 @@ impl TerminalView {
                 let session = session.clone();
                 let task: Arc<str> = task.into();
                 let mut rollout = session.codex_sessions().map(|sessions| {
-                    muxel_core::CodexLaunchRollout::new(sessions.into(), session.launched_at())
+                    muxel_core::CodexLaunchRollout::new(
+                        sessions.into(),
+                        session.launched_at(),
+                        codex_folder,
+                    )
                 });
                 cx.spawn(async move |view: WeakEntity<Self>, cx| {
                     let started = Instant::now();
@@ -5775,15 +5786,27 @@ mod working_report_receipt_tests {
         let (program, args) = (std::env::var("ComSpec").unwrap(), ["/d", "/q", "/k", "rem"]);
         #[cfg(unix)]
         let (program, args) = ("/bin/sh".to_string(), ["-c", "cat"]);
-        // Someone who declined the trust card can start another conversation.
-        for (first, outcome) in [
-            ("Reply with READY.", PromptOutcome::Submitted),
-            ("Something else.", PromptOutcome::Unconfirmed),
+        let here = std::env::temp_dir().to_string_lossy().into_owned();
+        // Someone who declined the trust card can start another conversation, or
+        // open one from another folder.
+        for (first, folder, outcome) in [
+            (
+                "Reply with READY.",
+                here.as_str(),
+                Some(PromptOutcome::Submitted),
+            ),
+            (
+                "Something else.",
+                here.as_str(),
+                Some(PromptOutcome::Unconfirmed),
+            ),
+            ("Reply with READY.", "/work/project", None),
         ] {
             let codex_home =
                 std::env::temp_dir().join(format!("muxel-rollout-{}", uuid::Uuid::new_v4()));
             let mut spec = CommandSpec::program(program.clone(), args.map(String::from).to_vec())
                 .with_status_program(Some("codex".into()));
+            spec.cwd = Some(here.clone());
             let home = codex_home.to_string_lossy().into_owned();
             spec.env.push(("CODEX_HOME".into(), home));
             let turn = StartupTurn::default();
@@ -5820,9 +5843,11 @@ mod working_report_receipt_tests {
             let rollout = include_str!(
                 "../../muxel-core/src/agent/fixtures/codex-0.179-launched-with-a-task.jsonl"
             );
-            let rollout = rollout.replace("Reply with READY.", first);
+            let rollout = rollout
+                .replace("Reply with READY.", first)
+                .replace("/work/project", &folder.replace('\\', "\\\\"));
             std::fs::write(day.join(format!("rollout-{id}.jsonl")), rollout).unwrap();
-            assert_eq!(a_second_later().outcome, Some(outcome), "{first}");
+            assert_eq!(a_second_later().outcome, outcome, "{first} {folder}");
             session.kill();
             std::fs::remove_dir_all(codex_home).unwrap();
         }
@@ -9023,16 +9048,91 @@ mod provider_switch_tests {
         assert_eq!(asked(composer), None);
     }
 
-    /// A recording with the last answer wrapped by hand, as below 34 columns.
-    #[test]
-    fn a_codex_trust_question_is_live_with_its_last_answer_on_two_rows() {
-        let wrapped = trust_question("codex").replace("Command Center", "Command\n     Center");
-        for bar in ["", TMUX_BAR] {
-            let codex = TitleProvider::from_program("codex");
-            assert!(asks_trust(codex, format!("{wrapped}\n{bar}")), "{bar}");
-            let quoted = format!("{wrapped}\n\n› \n\n  hint\n{bar}");
-            assert!(!asks_trust(codex, quoted), "{bar}");
+    /// `screen` as a pane `columns` wide wraps it: between words, or inside one
+    /// that is wider than the pane.
+    fn wrapped(screen: &str, columns: usize) -> String {
+        let mut rows = Vec::new();
+        for row in screen.lines() {
+            let indent = &row[..row.len() - row.trim_start().len()];
+            let room = columns - indent.len();
+            let mut line = String::new();
+            for word in row.split_whitespace() {
+                let mut word: Vec<char> = word.chars().collect();
+                if !line.is_empty() && line.chars().count() + 1 + word.len() > room {
+                    rows.push(format!("{indent}{line}"));
+                    line.clear();
+                }
+                while word.len() > room {
+                    rows.push(format!(
+                        "{indent}{}",
+                        word.drain(..room).collect::<String>()
+                    ));
+                }
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.extend(word);
+            }
+            rows.push(format!("{indent}{line}"));
         }
+        rows.join("\n")
+    }
+
+    /// Enter trusts the folder at these, so a pane too small to show the
+    /// question as it was recorded must not hide it from what types the Enter,
+    /// nor from what reports a task as waiting there.
+    #[test]
+    fn a_trust_question_is_seen_in_a_pane_of_any_size() {
+        use muxel_core::control::StartupBlockerKind::FolderTrust;
+        let seen = |name: &str, screen: String| {
+            let blocker = drawn(screen.clone()).startup_blocker();
+            let named = blocker.is_some_and(|blocker| blocker.kind == FolderTrust);
+            (asks_trust(asking(name), screen), named)
+        };
+        let mut missed = vec![];
+        for name in [
+            "codex",
+            "claude",
+            "claude_2_1_356",
+            "claude_2_1_356_repository",
+        ] {
+            let question = trust_question(name);
+            for columns in 10..=80 {
+                // From here on the heading doesn't matter: Codex may reword it.
+                let question = wrapped(&question.replace("Folder access", "Folder"), columns);
+                for bar in ["", TMUX_BAR] {
+                    if seen(name, format!("{question}\n{bar}")) != (true, true) {
+                        missed.push((name, columns, 0));
+                    }
+                    let quoted = format!("{question}\n\n› \n\n  hint\n{bar}");
+                    assert!(!asks_trust(asking(name), quoted), "{name} {columns} {bar}");
+                }
+            }
+        }
+        // Codex draws from the top, and leaves out what the pane has no rows for.
+        let question = trust_question("codex");
+        let (heading, rest) = question.split_once('\n').unwrap();
+        for columns in 10..=80 {
+            let heading: String = heading.chars().take(columns).collect();
+            let question = format!("{heading}\n{}", wrapped(rest, columns));
+            for rows in 2..=question.lines().count() {
+                let shown: Vec<&str> = question.lines().take(rows).collect();
+                let shown = shown.join("\n");
+                for bar in ["", TMUX_BAR] {
+                    if seen("codex", format!("{shown}\n{bar}")) != (true, true) {
+                        missed.push(("codex", columns, rows));
+                    }
+                }
+                let quoted = format!("{shown}\n› \n\n  hint");
+                assert!(!asks_trust(asking("codex"), quoted), "{columns} {rows}");
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{} missed: {:?}",
+            missed.len(),
+            &missed[..missed.len().min(12)]
+        );
     }
 
     /// Recorded from agy 1.6.2, or a recording with one row changed.

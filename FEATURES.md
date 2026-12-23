@@ -970,7 +970,7 @@ feature is added or changed, update the matching entry here in the same change**
   task. Where an administrator's managed config sets Codex's title, it names none,
   and the task stays unconfirmed. Declining trust makes Codex drop the task, which
   muxel then reports as unconfirmed. A first message with other words never counts
-  as the task. A task passed this way is part of
+  as the task, nor does one in another folder. A task passed this way is part of
   the command line, which other programs on the computer can read while Codex runs.
   Codex still has its task typed under tmux or SSH, through a Windows batch
   wrapper, when muxel can't find its program file on Windows, with a permission

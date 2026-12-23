@@ -204,27 +204,33 @@ const LAUNCH_READ_MAX: u64 = 4 << 20;
 pub struct CodexLaunchRollout {
     sessions: PathBuf,
     launched_at: SystemTime,
+    folder: Option<PathBuf>,
     thread: String,
     path: Option<PathBuf>,
     read: u64,
+    /// Whether the conversation is in `folder`, once its first record is read.
+    here: Option<bool>,
 }
 
 impl CodexLaunchRollout {
-    /// `sessions` is Codex's rollout store.
-    pub fn new(sessions: PathBuf, launched_at: SystemTime) -> Self {
+    /// `sessions` is Codex's rollout store, and `folder` where Codex was launched,
+    /// if that is known ([`super::codex_launch_folder`]).
+    pub fn new(sessions: PathBuf, launched_at: SystemTime, folder: Option<PathBuf>) -> Self {
         Self {
             sessions,
             launched_at,
+            folder,
             thread: String::new(),
             path: None,
             read: 0,
+            here: None,
         }
     }
 
     /// The first message in conversation `thread`, named as in Codex's title,
-    /// once Codex has saved it. A conversation older than the launch has none:
-    /// someone opened it in the pane. Only a background worker may call this. It
-    /// reads on from where the last call stopped.
+    /// once Codex has saved it. A conversation older than the launch, or one in
+    /// another folder, has none: someone opened it in the pane. Only a background
+    /// worker may call this. It reads on from where the last call stopped.
     pub fn first_message(&mut self, thread: &str) -> Option<String> {
         if SystemTime::from(creation_time(thread)?) < self.launched_at {
             return None;
@@ -233,6 +239,7 @@ impl CodexLaunchRollout {
             self.thread = thread.to_owned();
             self.path = None;
             self.read = 0;
+            self.here = None;
         }
         if self.path.is_none() {
             self.path = directories_in(&self.sessions, thread)
@@ -251,8 +258,17 @@ impl CodexLaunchRollout {
                 return None;
             }
             self.read += line.len() as u64;
+            let Ok(line) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if self.here.is_none() && line["type"] == "session_meta" {
+                let recorded = line["payload"]["cwd"].as_str().map(Path::new);
+                self.here = Some(self.folder.as_deref().is_none_or(|folder| {
+                    recorded.is_some_and(|recorded| paths_loosely_equal(recorded, folder))
+                }));
+            }
             if let Some(message) = user_message(&line) {
-                return Some(message);
+                return (self.here == Some(true)).then_some(message);
             }
         }
     }
@@ -271,8 +287,7 @@ fn rollout_in(day: &Path, thread: &str) -> Option<PathBuf> {
 /// The text of the message a rollout line completes, if it is the user's. Codex
 /// also sends AGENTS.md and the like in the user's role, but only as response
 /// items.
-fn user_message(line: &[u8]) -> Option<String> {
-    let line: serde_json::Value = serde_json::from_slice(line).ok()?;
+fn user_message(line: &serde_json::Value) -> Option<String> {
     if line["type"] != "event_msg" {
         return None;
     }
