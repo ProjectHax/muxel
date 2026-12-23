@@ -10199,6 +10199,19 @@ impl MuxelApp {
             let weak = weak.clone();
             cx.defer(move |cx| {
                 if let Some(app) = weak.upgrade() {
+                    // The status tick, like all that goes through `update_in`,
+                    // runs in the window that drew the app last. gpui forgets
+                    // that one as it closes, and a minimized main window draws
+                    // no frame to take over, so all of it would stop.
+                    // `defer_in` makes it the main window's, unless another has
+                    // drawn the app since. That is all it is here for: its
+                    // callback has nothing to do.
+                    let main = app.read(cx).main_window;
+                    if let Some(main) = main {
+                        let _ = main.update(cx, |_, window, cx| {
+                            app.update(cx, |_, cx| cx.defer_in(window, |_, _, _| {}))
+                        });
+                    }
                     app.update(cx, |this, cx| {
                         if this.restart_committed {
                             return;

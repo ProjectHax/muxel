@@ -304,6 +304,46 @@ fn the_main_window_ends_on_an_unpinned_project_when_a_workspace_reopens() {
     });
 }
 
+/// The last window on screen closes while the main one is minimized and draws
+/// nothing. The status tick goes on: it picks up a click on a notification,
+/// shows its agent and raises the main window.
+#[test]
+fn the_status_tick_goes_on_after_the_last_window_on_screen_closes() {
+    with_app_drawing(true, |cx, main| {
+        let home = project(cx, main, "main window");
+        let pid = project(cx, main, "second window");
+        let agent = main
+            .update(cx, |app, window, cx| {
+                let display = cx.displays().into_iter().next().expect("a test display");
+                app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+                pane(app, home, None)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        let second = app.read_with(cx, |app, _| app.secondary_windows[0].handle);
+
+        // The last frame is the second window's.
+        cx.update_window(second, |_, window, _| window.refresh())
+            .unwrap();
+        cx.skip_drawing();
+        cx.update_window(second, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+        assert_ne!(active(cx), Some(agent));
+
+        *super::PENDING_NOTIFICATION_FOCUS.lock().unwrap() = Some(agent);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(active(cx), Some(agent), "nothing picked up the click");
+        let raised = main
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap();
+        assert!(raised, "the main window stayed where it was");
+    });
+}
+
 #[test]
 fn toolbar_and_shortcut_agents_open_in_the_window_they_came_from() {
     with_app(|cx, main| {
