@@ -1916,14 +1916,20 @@ pub fn git_diff_for(loc: &RepoLoc, path: &str) -> String {
 /// A file's diff as its window shows it: cut at [`MAX_DIFF_BYTES`], or a
 /// short message when there's nothing to show.
 fn file_diff_display(mut out: String, path: &str) -> String {
-    if out.len() > MAX_DIFF_BYTES {
-        out.truncate(MAX_DIFF_BYTES);
-        out.push_str(&t("\n… diff truncated …\n"));
-    }
+    cut_diff(&mut out);
     if out.trim().is_empty() {
         tf("# {path}\n\nNo diff available.\n", &[("path", path)])
     } else {
         out
+    }
+}
+
+/// Cut `diff` at [`MAX_DIFF_BYTES`], between two characters, and say so.
+fn cut_diff(diff: &mut String) {
+    if diff.len() > MAX_DIFF_BYTES {
+        let end = diff.floor_char_boundary(MAX_DIFF_BYTES);
+        diff.truncate(end);
+        diff.push_str(&t("\n… diff truncated …\n"));
     }
 }
 
@@ -2753,10 +2759,7 @@ pub fn git_diff(dir: &Path, toplevel: Option<&str>, base: Option<&str>) -> Strin
         }
     }
 
-    if out.len() > MAX_DIFF_BYTES {
-        out.truncate(MAX_DIFF_BYTES);
-        out.push_str(&t("\n… diff truncated …\n"));
-    }
+    cut_diff(&mut out);
     if out.trim().is_empty() {
         format!("{header}{}", t("No changes."))
     } else {
@@ -7749,6 +7752,33 @@ mod tests {
         assert_eq!(base_branch_ref(&"a".repeat(40)), None);
         assert_eq!(base_branch_ref("../../config"), None);
         assert_eq!(base_branch_ref("/etc"), None);
+    }
+
+    /// Reads two diffs longer than the limit. An "é" is two bytes, so in one of
+    /// them the limit falls inside a character.
+    fn read_long_diffs(read: impl Fn(&Path) -> String) {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("notes.txt", "first\n")], "seed");
+        for start in ["", "a"] {
+            let line = format!("{start}{}\n", "é".repeat(MAX_DIFF_BYTES / 2));
+            std::fs::write(repo.path().join("notes.txt"), line).unwrap();
+            let diff = read(repo.path());
+            assert!(diff.contains("+"), "no added line");
+            assert!(
+                diff.ends_with("é\n… diff truncated …\n"),
+                "the cut isn't marked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_file_diff_is_cut_between_characters() {
+        read_long_diffs(|dir| git_diff_for(&RepoLoc::Local(dir.to_path_buf()), "notes.txt"));
+    }
+
+    #[test]
+    fn a_long_folder_diff_is_cut_between_characters() {
+        read_long_diffs(|dir| git_diff(dir, None, None));
     }
 
     /// The Worktrees tab lists what a worktree committed since it left its
