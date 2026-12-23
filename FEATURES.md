@@ -2752,11 +2752,14 @@ feature is added or changed, update the matching entry here in the same change**
   `Alt+1–9` (jump to a pane's Nth tab), `Ctrl+1–9` (switch to the Nth project)
   and `Ctrl+Alt+1–9` (open the Nth agent preset as a tab in the focused pane)
   ranges each show as one row and take their modifiers from any number chord. A
-  filter narrows the list by action or key. Also: a cheat-sheet overlay
-  (`Ctrl+Shift+/`), `Ctrl+Shift+G` to toggle the "new agents get a git worktree"
-  switch, `Ctrl+Shift+A` to focus the next agent needing attention (blocked, then
-  done) in whichever project it's in, even behind a full view such as the
-  Dashboard, and `Cmd+Q` (`Ctrl+Q` elsewhere) to quit from any focus.
+  filter narrows the list by action or key. Next and previous pane are on
+  `Ctrl+}` and `Ctrl+{` and go through every tab of the project, and Settings is
+  on `Ctrl+<`: Ctrl with the keys that type that character, if they need no
+  `AltGr`. Also: a cheat-sheet overlay (`Ctrl+?`), `Ctrl+Shift+G` to toggle the
+  "new agents get a git worktree" switch, `Ctrl+Shift+A` to focus the next agent
+  needing attention (blocked, then done) in whichever project it's in, even
+  behind a full view such as the Dashboard, and `Cmd+Q` (`Ctrl+Q` elsewhere) to
+  quit from any focus.
 - **Behavior** — immediate-save appearance, confirm destructive actions, quit
   confirmation, "Ask before closing a busy terminal" (on by default; see
   Recoverable terminal close), and auto-close a pane when its process exits

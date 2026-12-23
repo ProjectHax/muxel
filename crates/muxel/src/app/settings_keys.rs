@@ -477,3 +477,28 @@ impl MuxelApp {
         col.into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::app::default_preset_tests::with_app;
+    use gpui::Keystroke;
+    use muxel_core::Settings;
+
+    /// Pressing Ctrl+Shift+/ on a US keyboard is reported as `ctrl-?`.
+    #[test]
+    fn a_default_with_a_symbol_can_be_recorded_and_clashes_with_another() {
+        with_app(&Settings::default(), |app, _, cx| {
+            app.show_settings = true;
+            let mut record = |action: &str, cx: &mut gpui::Context<_>| {
+                app.start_key_recording(action.into(), cx);
+                assert!(app.record_keystroke(&Keystroke::parse("ctrl-?").unwrap(), cx));
+                let mut lines = app.key_lines().into_iter();
+                let line = lines.find(|line| line.id == "ShowKeys").unwrap();
+                (line.caps, line.default_caps, line.clashes.len())
+            };
+            let shown = vec!["Ctrl".to_string(), "?".to_string()];
+            assert_eq!(record("ShowKeys", cx), (shown.clone(), None, 0));
+            assert_eq!(record("ToggleSidebar", cx), (shown, None, 1));
+        });
+    }
+}

@@ -151,6 +151,8 @@ mod settings_kit;
 mod settings_lists;
 mod settings_pages;
 mod settings_shell;
+#[cfg(test)]
+mod shifted_shortcut_tests;
 mod skills_ui;
 mod sound_alerts;
 mod strip_button;
@@ -4602,7 +4604,14 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut bindings: Vec<KeyBinding> = settings_view::DEFAULT_KEYBINDINGS
+    // The last of two bindings on the same keys wins. The defaults on a symbol typed
+    // with Shift go in first, because they used to name keys gpui never reports: what
+    // somebody recorded on their real keys meanwhile still runs.
+    let mut table = settings_view::DEFAULT_KEYBINDINGS.to_vec();
+    table.sort_by_key(|(name, default, _)| {
+        overrides.contains_key(name) || !default.ends_with(['}', '{', '<', '?'])
+    });
+    let mut bindings: Vec<KeyBinding> = table
         .iter()
         .filter_map(|(name, default, context)| {
             let ks = overrides.get(name).copied().unwrap_or(default);
