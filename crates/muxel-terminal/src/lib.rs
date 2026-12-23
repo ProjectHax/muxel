@@ -26,6 +26,7 @@ mod profile;
 mod profile_idle;
 pub mod profile_log;
 mod program_status;
+mod pty_spawn;
 mod replies;
 mod search;
 mod session;

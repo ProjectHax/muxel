@@ -14,6 +14,7 @@ use crate::profile;
 use crate::program_status::{
     Event as ProgramStatusEvent, Observer, ProgramStatusSnapshot, ThreadKey,
 };
+use crate::pty_spawn::spawn_on_pty;
 use crate::replies::{GridSize, ImmediateReplies, Replies, ReplyPeer};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::test::TermSize;
@@ -2278,14 +2279,16 @@ impl TerminalSession {
         let program_name = spec.program.clone();
         let pty_system = native_pty_system();
         let phase = std::time::Instant::now();
-        let pair = pty_system
-            .openpty(PtySize {
+        let open_pty = || {
+            let size = PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
-            })
-            .context("open pty")?;
+            };
+            pty_system.openpty(size).context("open pty")
+        };
+        let pair = open_pty()?;
         if let Some(instance_id) = instance_id {
             crate::profile::startup_event(
                 instance_id,
@@ -2407,16 +2410,17 @@ impl TerminalSession {
 
         let phase = std::time::Instant::now();
         let task_in_argv = spec.materialize_startup_argument(&program, &mut builder)?;
-        let child = pair.slave.spawn_command(builder);
+        let spawned = spawn_on_pty(pair, builder, open_pty);
         if task_in_argv && let Some(owner) = &spec.startup_turn {
-            owner.argument_finished(child.as_ref().ok().map(|_| {
+            owner.argument_finished(spawned.as_ref().ok().map(|_| {
                 SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64
             }));
         }
-        let child = child.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
+        let (pair, child) =
+            spawned.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
         // portable-pty retries without a job Windows refused; only a child
         // really inside it is limited.
         #[cfg(windows)]
