@@ -1124,7 +1124,8 @@ impl MuxelApp {
         let work = integrations::work_only_there(&root, &made.path, branch, base);
         if work.as_ref().is_ok_and(|work| work.is_none()) {
             self.discard_worktree(wid, cx);
-            return true;
+            // Git refuses a locked one.
+            return self.workspace.worktree(wid).is_none();
         }
         self.note_worktree_kept(&made.name, &root, work);
         false

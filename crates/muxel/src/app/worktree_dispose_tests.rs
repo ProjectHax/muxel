@@ -387,3 +387,20 @@ fn a_run_keeps_a_worktree_git_cannot_read() {
         assert_eq!(found, [true; 3]);
     });
 }
+
+/// Git won't remove a locked one even when forced to.
+#[test]
+fn a_run_keeps_a_worktree_that_is_locked() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let path = wt.path.to_string_lossy().into_owned();
+        fx.a.git(&["worktree", "lock", &path]);
+        let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        let found = there(cx, main, fx, &wt);
+        // Before a check can fail: the fixture couldn't clean up a locked one.
+        fx.a.git(&["worktree", "unlock", &path]);
+        assert!(!gone);
+        assert_eq!(found, [true; 3]);
+    });
+}

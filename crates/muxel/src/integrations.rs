@@ -1807,7 +1807,7 @@ fn work_outside(
 ) -> Result<UnlandedWork> {
     let mut work = UnlandedWork::default();
     let mut tips = Vec::new();
-    if path.try_exists()? {
+    if worktree_folder_exists(path)? {
         let loc = RepoLoc::Local(path.to_path_buf());
         work.files = uncommitted_files(&loc)?;
         work.submodules = has_submodules(path)?;
@@ -1833,7 +1833,7 @@ fn work_outside(
 
 /// How many files at `loc` were changed or never added, whatever the config there
 /// would hide.
-fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
+pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
     let status = git_read(
         loc,
         &[
@@ -1846,15 +1846,21 @@ fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
     Ok(status.lines().count())
 }
 
-/// Commit everything in the worktree at `path` to the branch checked out there.
-/// On no branch, as in a paused rebase, nothing would hold the commit once the
-/// worktree is gone, so nothing is committed and this returns `false`.
-pub fn commit_worktree(path: &Path, msg: &str) -> Result<bool> {
-    let loc = RepoLoc::Local(path.to_path_buf());
-    if checked_out_branch(&loc).is_none() {
-        return Ok(false);
+/// Whether a merge or rebase at `loc` left files in conflict that nobody has marked
+/// resolved.
+pub fn has_conflicts(loc: &RepoLoc) -> Result<bool> {
+    Ok(!git_read(loc, &["diff", "--name-only", "--diff-filter=U"])?.is_empty())
+}
+
+/// Whether the folder of the worktree at `path` is there. An error when that can't
+/// be said: with the folder around it gone too, as on a drive that is away, it may
+/// still hold work.
+fn worktree_folder_exists(path: &Path) -> Result<bool> {
+    let there = path.try_exists()?;
+    if !there && !path.parent().is_some_and(Path::exists) {
+        bail!("its folder can't be reached");
     }
-    git_commit(&loc, msg).map(|_| true)
+    Ok(there)
 }
 
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
@@ -2274,7 +2280,7 @@ pub fn merge_into(
 /// doesn't. An error means git couldn't tell, never that there is nothing.
 pub fn left_behind(repo: &RepoLoc, path: &Path, branch: &str, target: &str) -> Result<LeftBehind> {
     if let RepoLoc::Local(root) = repo
-        && !path.try_exists()?
+        && !worktree_folder_exists(path)?
     {
         // No files are left. Commits made on no branch can be.
         let listed = listed_worktree(root, path)?;
@@ -2455,8 +2461,17 @@ pub struct WorktreeLeft {
     /// the worktree and only its folder is left. `None`: git can't be asked,
     /// or the folder can't be checked, so neither is known.
     pub registered: Option<bool>,
+    /// Whether git was to remove it whatever it holds.
+    pub forced: bool,
     /// Git's error, or why the folder is still there.
     pub error: String,
+}
+
+/// Whether a removal left a worktree, as far as git can say: it refused, or can't be
+/// asked. When only the folder is left, there is none.
+pub fn removal_refused(left: &Result<(), WorktreeLeft>) -> bool {
+    left.as_ref()
+        .is_err_and(|left| left.registered != Some(false))
 }
 
 /// Remove a worktree (force) and prune stale entries. Fails when the folder is
@@ -2514,6 +2529,7 @@ fn remove_worktree_with(
         registered: exists
             .ok()
             .and_then(|_| worktree_registered(repo, worktree_path)),
+        forced: remove.contains(&"--force"),
         error,
     })
 }

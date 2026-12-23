@@ -1595,44 +1595,21 @@ impl MuxelApp {
             {
                 continue;
             }
-            let root = self
-                .workspace
-                .project(worktree.project_id)
-                .map(|project| project.root_path.clone())
-                .unwrap_or_default();
-            let path = worktree.path.clone();
-            let work = integrations::unlanded_work(
-                &root,
-                &path,
-                Some(&worktree.branch),
-                worktree.base.as_deref(),
-            );
-            let Some(work) = work.ok().filter(|work| !work.is_none()) else {
+            let question = self.worktree_question(worktree);
+            let Some((question, _)) = question.ok().filter(|(_, work)| !work.is_none()) else {
                 // There is no disposal question to authorize killing a busy
                 // terminal. Use the usual confirmation and recoverable hold. If
                 // git couldn't say, the worktree is kept once its panes are gone.
                 continue;
             };
             self.pending_worktree_dispose.push_back(WorktreeDispose {
-                project_id: worktree.project_id,
-                wid,
-                name: worktree.name.clone(),
-                color: worktree.color,
-                path,
-                branch: worktree.branch.clone(),
-                changed: work.files,
-                unmerged: work.commits,
-                base_label: integrations::repo_current_branch(&integrations::RepoLoc::Local(
-                    root.clone(),
-                ))
-                .unwrap_or_else(|| "base".into()),
-                root,
                 close_rest: ids
                     .iter()
                     .copied()
                     .filter(|iid| !member_ids.contains(iid))
                     .collect(),
                 close_after: members,
+                ..question
             });
             if let Some(main) = self.main_window {
                 let _ = main.update(cx, |_, window, _| window.activate_window());
