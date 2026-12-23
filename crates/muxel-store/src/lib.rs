@@ -585,8 +585,16 @@ pub fn save_window_geom(geom: &WindowGeom) -> Result<()> {
             .with_context(|| format!("creating data dir {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(geom).context("serializing window geometry")?;
-    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    // Not written in place: that can wait for the disk to finish the save before
+    // it, and this runs on the UI thread. Every window saves this file, each
+    // through a temporary file of its own.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 // ---- Workspaces: each owns its own projects + layout; settings stay global. ----

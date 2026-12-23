@@ -10,6 +10,9 @@ All notable changes to muxel are documented here. This project adheres to
   sync rewrote its files and waited for the disk each time, even when nothing
   had changed. During a heavy build that could stop muxel for seconds. A sync
   now writes only what changed.
+- **Moving or resizing the window no longer freezes it while the disk is busy** —
+  saving where the window is could wait for the disk to finish the save before
+  it.
 
 ## [0.4.6] — 2026-12-23
 
