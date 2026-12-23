@@ -506,11 +506,16 @@ pub(crate) fn create_item(loc: &RepoLoc, path: &Path, folder: bool) -> std::io::
             // A file standing where a folder should be isn't `path` existing.
             std::fs::create_dir_all(parent).map_err(Error::other)?;
         }
-        return if folder {
+        let made = if folder {
             std::fs::create_dir(path)
         } else {
             std::fs::File::create_new(path).map(drop)
         };
+        // Windows answers a new file where a folder is with "access denied".
+        return made.map_err(|e| match path.symlink_metadata() {
+            Ok(_) => ErrorKind::AlreadyExists.into(),
+            Err(_) => e,
+        });
     };
     let cmd = remote_ops::create_item(c.host.os, &path.to_string_lossy(), folder);
     let out = ssh_output(c.host.auth, &mut remote_ssh_command(c, cmd))
