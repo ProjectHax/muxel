@@ -3,7 +3,7 @@
 //! flat search result. No GPUI here, so it's unit-testable on its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// One renderable row in the file browser.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,16 +19,17 @@ pub struct Row {
     pub expanded: bool,
 }
 
-/// Immediate children of `dir` derived from the flat file list: `(name, is_dir,
-/// path)` (a name is a directory if some file lies deeper under it), directories
-/// first then files, each case-insensitively alphabetical.
+/// Immediate children of `dir` derived from the flat lists: `(name, is_dir, path)`
+/// (a name is a directory if it's one of `folders` or some file lies deeper under
+/// it), directories first then files, each case-insensitively alphabetical.
 ///
 /// The path is cut from a listed path rather than built with `dir.join(name)`:
 /// a remote project lists `/` paths, and on Windows `join` would add a `\` that
 /// the remote host reads as part of the file's name.
-fn children_of(dir: &Path, files: &[PathBuf]) -> Vec<(String, bool, PathBuf)> {
+fn children_of(dir: &Path, files: &[PathBuf], folders: &[PathBuf]) -> Vec<(String, bool, PathBuf)> {
     let mut map: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
-    for f in files {
+    let files = files.iter().map(|file| (file, false));
+    for (f, is_folder) in files.chain(folders.iter().map(|folder| (folder, true))) {
         let Ok(rel) = f.strip_prefix(dir) else {
             continue;
         };
@@ -37,7 +38,8 @@ fn children_of(dir: &Path, files: &[PathBuf]) -> Vec<(String, bool, PathBuf)> {
             continue;
         };
         let name = first.as_os_str().to_string_lossy().to_string();
-        let is_dir = comps.next().is_some(); // more components below → it's a directory
+        // More components below → it's a directory.
+        let is_dir = is_folder || comps.next().is_some();
         map.entry(name)
             .and_modify(|(d, _)| *d = *d || is_dir)
             .or_insert_with(|| {
@@ -58,10 +60,11 @@ fn emit(
     dir: &Path,
     depth: usize,
     files: &[PathBuf],
+    folders: &[PathBuf],
     expanded: &HashSet<PathBuf>,
     out: &mut Vec<Row>,
 ) {
-    for (name, is_dir, abs) in children_of(dir, files) {
+    for (name, is_dir, abs) in children_of(dir, files, folders) {
         let expand = is_dir && expanded.contains(&abs);
         out.push(Row {
             abs_path: abs.clone(),
@@ -71,17 +74,65 @@ fn emit(
             expanded: expand,
         });
         if expand {
-            emit(&abs, depth + 1, files, expanded, out);
+            emit(&abs, depth + 1, files, folders, expanded, out);
         }
     }
 }
 
 /// The visible tree rows for the browser: top-down, descending into a directory
-/// only when it's in `expanded`.
-pub fn visible_rows(files: &[PathBuf], root: &Path, expanded: &HashSet<PathBuf>) -> Vec<Row> {
+/// only when it's in `expanded`. `folders` adds the ones with no file in them.
+pub fn visible_rows(
+    files: &[PathBuf],
+    folders: &[PathBuf],
+    root: &Path,
+    expanded: &HashSet<PathBuf>,
+) -> Vec<Row> {
     let mut out = Vec::new();
-    emit(root, 0, files, expanded, &mut out);
+    emit(root, 0, files, folders, expanded, &mut out);
     out
+}
+
+impl Row {
+    /// Whether this is the row from [`insert_draft`]: no listed one lacks a path.
+    pub fn is_draft(&self) -> bool {
+        self.abs_path.as_os_str().is_empty()
+    }
+}
+
+/// Add the row where a new item's name is typed, as the first one in `folder`: at
+/// the top of the tree when that's the root, which has no row of its own.
+pub fn insert_draft(rows: &mut Vec<Row>, folder: &Path, is_dir: bool) {
+    let parent = rows.iter().position(|row| row.abs_path == folder);
+    let (at, depth) = parent.map_or((0, 0), |i| (i + 1, rows[i].depth + 1));
+    let draft = Row {
+        abs_path: PathBuf::new(),
+        name: String::new(),
+        depth,
+        is_dir,
+        expanded: false,
+    };
+    rows.insert(at, draft);
+}
+
+/// The path of an item typed as `typed` in `folder`: a name, or a path such as
+/// `docs/a.md`. `None` when that names nothing below the folder. A `remote` path
+/// keeps its `/`, as in [`children_of`].
+pub fn new_item_path(folder: &Path, typed: &str, remote: bool) -> Option<PathBuf> {
+    let names = Path::new(typed)
+        .components()
+        .map(|part| match part {
+            // On Windows `a:b` would write into a hidden stream of the file `a`.
+            Component::Normal(name) => name.to_str().filter(|n| !cfg!(windows) || !n.contains(':')),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|names| !names.is_empty())?;
+    Some(if remote {
+        let folder = folder.to_string_lossy();
+        format!("{}/{}", folder.trim_end_matches('/'), names.join("/")).into()
+    } else {
+        folder.join(names.iter().collect::<PathBuf>())
+    })
 }
 
 /// How loudly a git status wants to be seen, when one row has to stand for many.
@@ -163,7 +214,7 @@ pub fn filter(files: &[PathBuf], root: &Path, query: &str) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, filter, visible_rows};
+    use super::{Row, filter, insert_draft, new_item_path, visible_rows};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -187,7 +238,7 @@ mod tests {
 
     #[test]
     fn collapsed_shows_top_level_dirs_first() {
-        let rows = visible_rows(&files(), Path::new("/proj"), &HashSet::new());
+        let rows = visible_rows(&files(), &[], Path::new("/proj"), &HashSet::new());
         assert_eq!(
             names(&rows),
             vec![
@@ -202,7 +253,7 @@ mod tests {
     fn expanding_a_dir_reveals_its_children() {
         let mut expanded = HashSet::new();
         expanded.insert(PathBuf::from("/proj/src"));
-        let rows = visible_rows(&files(), Path::new("/proj"), &expanded);
+        let rows = visible_rows(&files(), &[], Path::new("/proj"), &expanded);
         assert_eq!(
             names(&rows),
             vec![
@@ -224,9 +275,43 @@ mod tests {
             PathBuf::from("/proj/README.md"),
         ];
         let expanded: HashSet<PathBuf> = [PathBuf::from("/proj/src")].into_iter().collect();
-        let rows = visible_rows(&files, Path::new("/proj"), &expanded);
+        let rows = visible_rows(&files, &[], Path::new("/proj"), &expanded);
         let paths: Vec<&str> = rows.iter().filter_map(|r| r.abs_path.to_str()).collect();
         assert_eq!(paths, ["/proj/src", "/proj/src/main.rs", "/proj/README.md"]);
+    }
+
+    #[test]
+    fn an_empty_folder_shows_and_a_new_item_is_typed_first_in_its_folder() {
+        let folders = ["/proj/src", "/proj/src/new"].map(PathBuf::from);
+        let expanded = [PathBuf::from("/proj/src")].into_iter().collect();
+        let mut rows = visible_rows(&files(), &folders, Path::new("/proj"), &expanded);
+        let shown: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            shown,
+            ["docs", "src", "new", "app.rs", "editor.rs", "FEATURES.md"]
+        );
+        assert!(rows[2].is_dir);
+        assert!(!rows.iter().any(Row::is_draft));
+
+        insert_draft(&mut rows, Path::new("/proj/src"), false);
+        assert!(rows[2].is_draft() && rows[2].depth == 1 && !rows[2].is_dir);
+        insert_draft(&mut rows, Path::new("/proj"), true);
+        assert!(rows[0].is_draft() && rows[0].depth == 0 && rows[0].is_dir);
+    }
+
+    #[test]
+    fn a_new_item_lands_below_the_folder_it_is_typed_in() {
+        for remote in [false, true] {
+            let path = |typed| new_item_path(Path::new("/proj/docs"), typed, remote);
+            assert_eq!(path("a b.md"), Some(PathBuf::from("/proj/docs/a b.md")));
+            assert_eq!(path("x/y/.env"), Some(PathBuf::from("/proj/docs/x/y/.env")));
+            for typed in ["", ".", "..", "../a.md", "x/../../a.md", "/etc/a.md"] {
+                assert_eq!(path(typed), None, "{typed:?}");
+            }
+        }
+        // Spelled with `/` on a Windows client too.
+        let remote = new_item_path(Path::new("/proj/"), "x/a.md", true).unwrap();
+        assert_eq!(remote.to_str(), Some("/proj/x/a.md"));
     }
 
     #[test]

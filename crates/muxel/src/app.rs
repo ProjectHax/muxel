@@ -20,7 +20,7 @@ use gpui::*;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Input, InputEvent, InputState, Position};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_component::spinner::Spinner;
 use gpui_component::tag::Tag;
@@ -99,6 +99,8 @@ mod libraries_ui;
 mod markdown_copy_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod merge_into_tests;
+#[cfg(test)]
+mod new_item_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
 mod pane_grid;
@@ -5418,6 +5420,11 @@ enum RenameTarget {
     Worktree(Uuid),
     /// Rename a file/dir on disk (file browser).
     File(PathBuf),
+    /// Name a file or folder to make in `folder` (file browser).
+    NewItem {
+        folder: PathBuf,
+        is_dir: bool,
+    },
 }
 
 /// The view which owns the shared inline rename input. A GPUI entity must not
@@ -7178,7 +7185,12 @@ pub struct MuxelApp {
     show_file_browser: bool,
     file_browser_pid: Option<Uuid>,
     file_browser_files: Vec<PathBuf>,
+    /// Its folders, for the ones with no file in them.
+    /// shortcut: a remote project lists files only, so just the folders made here
+    /// are known, until another project's tree shows; list them over SSH if missed.
+    file_browser_folders: Vec<PathBuf>,
     file_browser_expanded: HashSet<PathBuf>,
+    file_browser_scroll: UniformListScrollHandle,
     file_browser_input: Entity<InputState>,
     /// Cached browser rows (recomputed only on change, not per render).
     file_browser_rows: Arc<Vec<crate::filetree::Row>>,
@@ -9766,7 +9778,13 @@ impl MuxelApp {
                         cx,
                     );
                 }
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(cx),
+                InputEvent::Blur if matches!(this.rename, Some(RenameTarget::NewItem { .. })) => {
+                    // Switching to another app, to copy the name say, keeps it.
+                    if window.is_window_active() {
+                        this.cancel_rename(cx)
+                    }
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
                 _ => {}
             },
         )
@@ -10093,7 +10111,9 @@ impl MuxelApp {
             show_file_browser: false,
             file_browser_pid: None,
             file_browser_files: Vec::new(),
+            file_browser_folders: Vec::new(),
             file_browser_expanded: HashSet::new(),
+            file_browser_scroll: UniformListScrollHandle::new(),
             file_browser_input,
             file_browser_rows: Arc::new(Vec::new()),
             file_browser_status: Arc::new(HashMap::new()),
@@ -21029,9 +21049,13 @@ impl MuxelApp {
             && issue.is_none()
             && !issue_pending
             && looks_like_path(&query)
-            && let Some(root) = self.workspace.active().map(|p| p.root_path.clone())
+            && let Some(project) = self.workspace.active()
         {
-            results.push(SearchItem::CreateFile(root.join(query.trim())));
+            let (root, typed) = (self.browser_root(project.id), query.trim());
+            let path = crate::filetree::new_item_path(&root, typed, project.is_remote());
+            // Outside the project nothing is made: the file is opened, if it's there.
+            let outside = || SearchItem::OpenFile(root.join(typed));
+            results.push(path.map_or_else(outside, SearchItem::CreateFile));
         }
 
         self.search_results = results;
@@ -21125,7 +21149,13 @@ impl MuxelApp {
                 self.focus_instance(iid, window, cx);
                 self.reveal_in_strip(iid, cx);
             }
-            SearchItem::OpenFile(path) | SearchItem::CreateFile(path) => {
+            // Files git ignores aren't listed, so one may be there already.
+            SearchItem::CreateFile(path) => {
+                if let Some(pid) = self.workspace.active_project {
+                    self.create_item(pid, path, false, true, window, cx);
+                }
+            }
+            SearchItem::OpenFile(path) => {
                 if let Some(pid) = self.workspace.active_project {
                     let origin = ResourceOrigin::Chrome {
                         near: self.active_instance,
@@ -28405,7 +28435,7 @@ impl MuxelApp {
         window.defer(cx, move |window, cx| handle.focus(window, cx));
     }
 
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.rename.take() else {
             return;
         };
@@ -28436,6 +28466,10 @@ impl MuxelApp {
                     self.rename_file_on_disk(&old, &value, cx);
                 }
             }
+            RenameTarget::NewItem { folder, is_dir } => {
+                self.rebuild_file_browser_rows(cx);
+                self.create_typed_item(&folder, &value, is_dir, window, cx);
+            }
         }
         self.persist();
         cx.notify();
@@ -28457,7 +28491,8 @@ impl MuxelApp {
                 p.strip_prefix(old).ok().map(|rest| new.join(rest))
             }
         };
-        for p in self.file_browser_files.iter_mut() {
+        let folders = self.file_browser_folders.iter_mut();
+        for p in self.file_browser_files.iter_mut().chain(folders) {
             if let Some(np) = remap(p) {
                 *p = np;
             }
@@ -28481,7 +28516,195 @@ impl MuxelApp {
     fn cancel_rename(&mut self, cx: &mut Context<Self>) {
         self.rename = None;
         self.rename_origin = None;
+        self.rebuild_file_browser_rows(cx);
         cx.notify();
+    }
+
+    /// Type the name of a new file, or folder, in the tree: the first row in
+    /// `folder`.
+    fn start_new_item(
+        &mut self,
+        folder: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The row goes in the tree, which a search replaces.
+        self.file_browser_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.expand_browser_to(&folder);
+        self.start_rename(
+            RenameTarget::NewItem { folder, is_dir },
+            RenameOrigin::FileBrowser,
+            String::new(),
+            window,
+            cx,
+        );
+        self.rebuild_file_browser_rows(cx);
+        // An input that isn't drawn can't take focus.
+        if let Some(row) = self.file_browser_rows.iter().position(|row| row.is_draft()) {
+            self.file_browser_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// `menu` with **New file…** and **New folder…**, which make one in `folder`.
+    fn new_item_menu(
+        menu: PopupMenu,
+        folder: PathBuf,
+        app: &Entity<Self>,
+        window: &Window,
+    ) -> PopupMenu {
+        let new_item = |label, icon, is_dir| {
+            let folder = folder.clone();
+            PopupMenuItem::new(label)
+                .icon(Icon::empty().path(icon))
+                .on_click(window.listener_for(app, move |this, _e, window, cx| {
+                    this.start_new_item(folder.clone(), is_dir, window, cx)
+                }))
+        };
+        menu.item(new_item(t("New file…"), "icons/file-plus.svg", false))
+            .item(new_item(t("New folder…"), "icons/folder-plus.svg", true))
+    }
+
+    /// Expand `folder` and the folders above it in the tree.
+    fn expand_browser_to(&mut self, folder: &Path) {
+        if let Some(root) = self.file_browser_pid.map(|pid| self.browser_root(pid)) {
+            let folders = folder.ancestors().take_while(|dir| *dir != root);
+            self.file_browser_expanded
+                .extend(folders.map(Path::to_path_buf));
+        }
+    }
+
+    fn create_typed_item(
+        &mut self,
+        folder: &Path,
+        typed: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.file_browser_pid.filter(|_| !typed.is_empty()) else {
+            return;
+        };
+        let remote = self.workspace.project(pid).is_some_and(|p| p.is_remote());
+        match crate::filetree::new_item_path(folder, typed, remote) {
+            Some(path) => self.create_item(pid, path, is_dir, false, window, cx),
+            None => self.report_not_created(
+                typed,
+                t("Type a name, or a path in this folder such as docs/notes.md."),
+                cx,
+            ),
+        }
+    }
+
+    /// Make an empty file, or a folder, at `path` in project `pid`, with any folder
+    /// missing above it, and open a file for editing. What's already there is never
+    /// replaced: `or_open` opens it as it is, otherwise the feed says it exists.
+    fn create_item(
+        &mut self,
+        pid: Uuid,
+        path: PathBuf,
+        is_dir: bool,
+        or_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(loc) = self.repo_loc(pid) else {
+            let reason = t("The remote host for this project is not configured.");
+            return self.report_not_created(&name, reason, cx);
+        };
+        let name = name.into_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let at = path.clone();
+            let made = cx
+                .background_executor()
+                .spawn(async move { integrations::create_item(&loc, &at, is_dir) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let new = made.is_ok();
+                match made {
+                    Ok(()) => this.show_new_item(pid, &path, is_dir, cx),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !or_open {
+                            let reason = t("There is already a file or folder with that name.");
+                            return this.report_not_created(&name, reason, cx);
+                        }
+                    }
+                    Err(e) => {
+                        let reason = e.to_string();
+                        if !this.handle_ssh_error(&reason, None, SshRetry::None, cx) {
+                            this.report_not_created(&name, reason, cx);
+                        }
+                        return;
+                    }
+                }
+                if !is_dir {
+                    this.open_created_file(pid, path, new, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn report_not_created(
+        &mut self,
+        name: &str,
+        reason: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = tf("Couldn't create “{name}”", &[("name", name)]);
+        self.add_event(NotifKind::Error, title, reason);
+        cx.notify();
+    }
+
+    /// List the tree again, open down to the item just made at `path`.
+    fn show_new_item(&mut self, pid: Uuid, path: &Path, is_dir: bool, cx: &mut Context<Self>) {
+        if self.file_browser_pid != Some(pid) {
+            return;
+        }
+        if let Some(folder) = path.parent() {
+            self.expand_browser_to(folder);
+        }
+        if is_dir {
+            self.file_browser_folders.push(path.to_path_buf());
+        }
+        self.load_file_browser(pid, cx);
+    }
+
+    fn open_created_file(
+        &mut self,
+        pid: Uuid,
+        path: PathBuf,
+        new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = ResourceOrigin::Chrome {
+            near: self.active_instance,
+        };
+        let opened = self.open_editor_at(pid, Some(path), origin, OpenFocus::Focus, window, cx);
+        let Some((iid, editor)) = opened
+            .filter(|_| new)
+            .and_then(|iid| Some((iid, self.open_editor_view(iid)?)))
+        else {
+            return;
+        };
+        let owner = self.editor_secondary_window(iid).or(self.main_window);
+        in_window(owner, window, cx, |window, cx| {
+            editor.update(cx, |editor, cx| {
+                // Known to be empty, so what's typed before a remote read ends
+                // can be saved.
+                if !editor.is_dirty(cx) {
+                    editor.set_content(String::new(), window, cx);
+                }
+                // Nothing to render yet.
+                if editor.show_rendered() {
+                    editor.toggle_rendered(window, cx);
+                }
+            });
+        });
     }
 
     fn reorder_projects(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
@@ -29075,14 +29298,19 @@ impl MuxelApp {
     /// it and whenever the active project changes while it's open.
     fn load_file_browser(&mut self, pid: Uuid, cx: &mut Context<Self>) {
         let _phase = ui_profile::phase("workspace", "load-file-browser", None);
-        // A different project: drop the old project's expansion/files.
+        // A different project: drop the old project's expansion/files. The same
+        // one's tree stays, scrolled where it was, until it has been listed again.
         if self.file_browser_pid != Some(pid) {
             self.file_browser_expanded.clear();
+            self.file_browser_files.clear();
+            self.file_browser_folders.clear();
+            self.file_browser_status = Arc::new(HashMap::new());
+            if matches!(self.rename, Some(RenameTarget::NewItem { .. })) {
+                self.cancel_rename(cx);
+            }
         }
         self.file_browser_pid = Some(pid);
-        self.file_browser_files = Vec::new();
-        self.file_browser_rows = Arc::new(Vec::new());
-        self.file_browser_status = Arc::new(HashMap::new());
+        self.rebuild_file_browser_rows(cx);
         let root = self.browser_root(pid);
         // Remote projects list over SSH (`git ls-files`/`find`); local walk otherwise.
         let remote_loc = self
@@ -29095,23 +29323,30 @@ impl MuxelApp {
         let git_loc = self.repo_loc(pid);
         let status_root = root.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let files: Vec<PathBuf> = if let Some(loc) = remote_loc {
+            let (files, folders) = if let Some(loc) = remote_loc {
                 cx.background_executor()
                     .spawn(async move {
-                        integrations::list_remote_files(&loc)
+                        let files = integrations::list_remote_files(&loc)
                             .into_iter()
                             .map(PathBuf::from)
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (files, None)
                     })
                     .await
             } else {
                 cx.background_executor()
-                    .spawn(async move { list_project_files(&root) })
+                    .spawn(async move {
+                        let (files, folders) = list_project_tree(&root);
+                        (files, Some(folders))
+                    })
                     .await
             };
             let _ = this.update(cx, |this, cx| {
                 if this.file_browser_pid == Some(pid) {
                     this.file_browser_files = files;
+                    if let Some(folders) = folders {
+                        this.file_browser_folders = folders;
+                    }
                     this.rebuild_file_browser_rows(cx);
                     cx.notify();
                 }
@@ -29203,15 +29438,19 @@ impl MuxelApp {
             return;
         };
         let query = self.file_browser_input.read(cx).value().to_string();
-        let rows = if query.trim().is_empty() {
+        let mut rows = if query.trim().is_empty() {
             crate::filetree::visible_rows(
                 &self.file_browser_files,
+                &self.file_browser_folders,
                 &root,
                 &self.file_browser_expanded,
             )
         } else {
             crate::filetree::filter(&self.file_browser_files, &root, query.trim())
         };
+        if let Some(RenameTarget::NewItem { folder, is_dir }) = &self.rename {
+            crate::filetree::insert_draft(&mut rows, folder, *is_dir);
+        }
         self.file_browser_rows = Arc::new(rows);
     }
 
@@ -29305,6 +29544,8 @@ impl MuxelApp {
             })
             .collect();
 
+        // The row being typed in is taller than the ones it would set the height of.
+        let measured = rows.iter().position(|row| !row.is_draft());
         let list = uniform_list("fb-rows", rows.len(), move |range, window, _cx| {
             range
                 .map(|i| {
@@ -29330,10 +29571,13 @@ impl MuxelApp {
                         .items_center()
                         .gap_1()
                         .rounded(radius)
-                        .text_sm();
-                    // Inline rename for this row.
-                    if renaming.as_deref() == Some(abs.as_path()) {
+                        .text_sm()
+                        // The blank space behind has a menu too: open only the row's.
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                    // Inline rename for this row, or a new item's name.
+                    if row.is_draft() || renaming.as_deref() == Some(abs.as_path()) {
                         return base
+                            .w_full()
                             .on_key_down(window.listener_for(
                                 &entity,
                                 |this, ev: &KeyDownEvent, _w, cx| {
@@ -29342,11 +29586,19 @@ impl MuxelApp {
                                     }
                                 },
                             ))
+                            .children(row.is_draft().then(|| {
+                                Icon::new(if is_dir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::File
+                                })
+                                .small()
+                            }))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&rename_input).w_full().min_w_0()),
+                                    .child(Input::new(&rename_input).small().w_full().min_w_0()),
                             )
                             .into_any_element();
                     }
@@ -29419,7 +29671,10 @@ impl MuxelApp {
                                 let term_dir = term_dir.clone();
                                 let ren = abs.clone();
                                 let row_name = row_name.clone();
+                                let menu =
+                                    Self::new_item_menu(menu, term_dir.clone(), &entity, window);
                                 let mut menu = menu
+                                    .separator()
                                     .item(
                                         PopupMenuItem::new(t("Copy path"))
                                             .icon(IconName::Copy)
@@ -29509,7 +29764,21 @@ impl MuxelApp {
                         .into_any_element()
                 })
                 .collect::<Vec<_>>()
-        });
+        })
+        .with_width_from_item(measured)
+        .track_scroll(&self.file_browser_scroll);
+        let root = self.browser_root(pid);
+        let new_item = |id, label, icon, is_dir| {
+            let root = root.clone();
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(Icon::empty().path(icon))
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _e, window, cx| {
+                    this.start_new_item(root.clone(), is_dir, window, cx)
+                }))
+        };
 
         v_flex()
             .size_full()
@@ -29541,6 +29810,18 @@ impl MuxelApp {
                                 &[("proj_name", &proj_name.to_string())],
                             )),
                     )
+                    .child(new_item(
+                        "fb-new-file",
+                        t("New file…"),
+                        "icons/file-plus.svg",
+                        false,
+                    ))
+                    .child(new_item(
+                        "fb-new-folder",
+                        t("New folder…"),
+                        "icons/folder-plus.svg",
+                        true,
+                    ))
                     .child(
                         Button::new("fb-close")
                             .ghost()
@@ -29563,7 +29844,21 @@ impl MuxelApp {
                     .py_1()
                     .child(Input::new(&self.file_browser_input).w_full()),
             )
-            .child(div().flex_1().min_h_0().px_1().child(list.size_full()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .px_1()
+                    // The blank space beside and below the rows, which are drawn over it.
+                    .child(div().id("fb-blank").absolute().inset_0().context_menu({
+                        let entity = cx.entity();
+                        move |menu, window, _cx| {
+                            Self::new_item_menu(menu, root.clone(), &entity, window)
+                        }
+                    }))
+                    .child(list.size_full()),
+            )
             .into_any_element()
     }
 
@@ -38099,7 +38394,13 @@ pub(crate) const MAX_PROJECT_FILES: usize = 100_000;
 /// lists with `git ls-files`, showed them all along. `.git` stays out: it's plumbing,
 /// and it's enormous.
 fn list_project_files(root: &std::path::Path) -> Vec<PathBuf> {
+    list_project_tree(root).0
+}
+
+/// [`list_project_files`] and the folders: no file's path has an empty one.
+fn list_project_tree(root: &std::path::Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = Vec::new();
+    let mut folders = Vec::new();
     let walk = ignore::WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(|e| e.file_name() != ".git")
@@ -38110,9 +38411,11 @@ fn list_project_files(root: &std::path::Path) -> Vec<PathBuf> {
             if out.len() >= MAX_PROJECT_FILES {
                 break;
             }
+        } else if entry.file_type().is_some_and(|t| t.is_dir()) {
+            folders.push(entry.into_path());
         }
     }
-    out
+    (out, folders)
 }
 
 /// Read the active project's text files (gitignore-aware) into memory for live

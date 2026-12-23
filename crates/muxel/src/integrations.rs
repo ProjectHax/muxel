@@ -570,6 +570,36 @@ pub fn upload_paste(loc: &RepoLoc, name: &str, bytes: &[u8]) -> Result<String> {
     Ok(path)
 }
 
+/// Make an empty file, or a folder, at `path` where `loc`'s files are, and any
+/// folder missing above it. Whatever has that path stays: `AlreadyExists`.
+pub(crate) fn create_item(loc: &RepoLoc, path: &Path, folder: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let RepoLoc::Remote(c) = loc else {
+        if let Some(parent) = path.parent() {
+            // A file standing where a folder should be isn't `path` existing.
+            std::fs::create_dir_all(parent).map_err(Error::other)?;
+        }
+        let made = if folder {
+            std::fs::create_dir(path)
+        } else {
+            std::fs::File::create_new(path).map(drop)
+        };
+        // Windows answers a new file where a folder is with "access denied".
+        return made.map_err(|e| match path.symlink_metadata() {
+            Ok(_) => ErrorKind::AlreadyExists.into(),
+            Err(_) => e,
+        });
+    };
+    let cmd = remote_ops::create_item(c.host.os, &path.to_string_lossy(), folder);
+    let out = ssh_output(c.host.auth, &mut remote_ssh_command(c, cmd))
+        .map_err(|e| Error::other(ssh_spawn_error(c.host.auth, e)))?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(remote_ops::ITEM_EXISTS) => Err(ErrorKind::AlreadyExists.into()),
+        _ => Err(Error::other(ssh_error_message(&out))),
+    }
+}
+
 /// Run `cmd` on the host with `input` piped to its stdin. `Err` with ssh's stderr
 /// (or `failed` when it said nothing) unless the command succeeds.
 pub(crate) fn pipe_to_remote(
@@ -6773,6 +6803,46 @@ fn clear_read_only(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made here, and by the script a Unix host runs: what's there is never replaced.
+    #[test]
+    fn making_a_file_or_folder_adds_its_parents_and_replaces_nothing() {
+        for remote in [false, true] {
+            let root = std::env::temp_dir().join(format!("muxel-make-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            // `Err(true)`: it's there already.
+            let make = |path: &Path, folder: bool| {
+                if !remote {
+                    let made = create_item(&RepoLoc::Local(root.clone()), path, folder);
+                    return made.map_err(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+                }
+                let spelled = path.to_string_lossy().replace('\\', "/");
+                let os = muxel_core::RemoteOs::Unix;
+                let script = remote_ops::create_item(os, &spelled, folder);
+                let out = host_sh().arg("-c").arg(script).output().unwrap();
+                match out.status.code() {
+                    Some(0) => Ok(()),
+                    code => Err(code == Some(remote_ops::ITEM_EXISTS)),
+                }
+            };
+            let file = root.join("it's new/a/b.md");
+            assert_eq!(make(&file, false), Ok(()));
+            assert_eq!(std::fs::read(&file).unwrap(), b"");
+
+            std::fs::write(&file, "kept").unwrap();
+            for folder in [false, true] {
+                assert_eq!(make(&file, folder), Err(true));
+                assert_eq!(make(file.parent().unwrap(), folder), Err(true));
+                // Below a file, where it can't be: another failure.
+                assert_eq!(make(&file.join("c"), folder), Err(false));
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+
+            assert_eq!(make(&file.with_file_name("x"), true), Ok(()));
+            assert!(file.with_file_name("x").is_dir());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 
     /// A remote file's local copy keeps its name for the tab title, and only the
     /// same file of the same project lands on the same path.
