@@ -10720,7 +10720,7 @@ impl MuxelApp {
         // `tmux::session_for`.
         let session = inst.map(|i| integrations::profile_tmux_target(&i.tmux_target(&host.name)));
         let tag = Self::tmux_client_tag(host);
-        let ssh_argv = muxel_core::ssh::ssh_args(&muxel_core::ssh::SshSpec {
+        let spec = muxel_core::ssh::SshSpec {
             host,
             control_path,
             remote_cwd: Some(remote_cwd),
@@ -10730,7 +10730,19 @@ impl MuxelApp {
             tmux_session: session.as_ref().map(|session| session.name.as_str()),
             tmux_socket: session.as_ref().and_then(|session| session.socket.clone()),
             tmux_client_tag: Some(&tag),
-        });
+        };
+        // A dropped pane may have been closed on another machine meanwhile.
+        let layout = inst
+            .filter(|i| self.reconnecting.contains_key(&i.id))
+            .and_then(|i| self.workspace.project(i.project_id)?.remote.as_ref())
+            .map(|r| integrations::remote_layout_abs(&r.remote_root));
+        let ssh_argv = match (inst, &layout) {
+            (Some(i), Some(layout)) => muxel_core::ssh::ssh_reattach_args(
+                &spec,
+                &muxel_core::ssh::PaneListing { layout, pane: i.id },
+            ),
+            _ => muxel_core::ssh::ssh_args(&spec),
+        };
         // sshpass -e reads the password from $SSHPASS (kept off the command line /
         // process list). Without a password, never use `sshpass -e` (it would
         // error); plain ssh can prompt interactively in the pane instead.

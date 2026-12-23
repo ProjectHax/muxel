@@ -844,7 +844,7 @@ const REMOTE_LAYOUT_FILE: &str = "workspace.json";
 const REMOTE_LAYOUT_BAK: &str = "workspace.bak.json";
 
 /// Absolute path of the synced layout file on the remote host.
-fn remote_layout_abs(root: &str) -> String {
+pub fn remote_layout_abs(root: &str) -> String {
     format!(
         "{}/{MEMORY_DIR}/{REMOTE_LAYOUT_FILE}",
         root.trim_end_matches('/')
@@ -4590,6 +4590,175 @@ mod pane_title_tests {
         assert_eq!(pane_title_from(server.tmux(), "muxel_title_1234567"), None);
         let gone = Server(format!("mxltest-{}", uuid::Uuid::new_v4().simple()));
         assert_eq!(pane_title_from(gone.tmux(), session), None);
+    }
+}
+
+/// A dropped pane's reattach as its host runs it: the real command, by a real
+/// shell, against a real tmux on a throwaway socket that no muxel profile uses.
+/// Skipped where tmux isn't installed.
+#[cfg(all(test, unix))]
+mod reattach_tests {
+    use muxel_core::RemoteHost;
+    use muxel_core::ssh::{PANE_UNLISTED_EXIT, PaneListing, SshSpec, ssh_reattach_args};
+    use muxel_core::tmux::Socket;
+    use muxel_terminal::{CommandSpec, PtyChunk, TerminalSession};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    const SESSION: &str = "muxel_reattach_12345678";
+
+    struct Host {
+        socket: String,
+        root: PathBuf,
+    }
+
+    fn wait(failure: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "{failure}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// How a reattach ended.
+    #[derive(Debug, PartialEq)]
+    enum Reattached {
+        /// The client is on the session.
+        Attached,
+        Exited(Option<i32>),
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let id = Uuid::new_v4().simple().to_string();
+            let root = std::env::temp_dir().join(format!("muxel reattach's {id}"));
+            std::fs::create_dir_all(root.join(".muxel")).unwrap();
+            Self {
+                socket: format!("mxltest-{id}"),
+                root,
+            }
+        }
+
+        fn tmux(&self, args: &[&str]) -> std::process::Output {
+            Command::new("tmux")
+                .args(["-L", &self.socket, "-f", "/dev/null"])
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        }
+
+        fn has_session(&self) -> bool {
+            self.tmux(&["has-session", "-t", &format!("={SESSION}")])
+                .status
+                .success()
+        }
+
+        fn layout(&self) -> PathBuf {
+            self.root.join(".muxel").join("workspace.json")
+        }
+
+        /// Run `pane`'s reattach until its client attaches or gives up, then hang
+        /// the client up, as a dropped connection does.
+        fn reattach(&self, pane: Uuid) -> Reattached {
+            let remote = RemoteHost::new("fixture", "unused.invalid");
+            let root = self.root.to_str().unwrap();
+            let args = ssh_reattach_args(
+                &SshSpec {
+                    host: &remote,
+                    control_path: "/unused",
+                    remote_cwd: Some(root),
+                    program: None,
+                    args: &[],
+                    use_tmux: true,
+                    tmux_session: Some(SESSION),
+                    tmux_socket: Some(Socket::Named(self.socket.clone())),
+                    tmux_client_tag: Some("ab12"),
+                },
+                &PaneListing {
+                    layout: &super::remote_layout_abs(root),
+                    pane,
+                },
+            );
+            let command = args.last().unwrap().clone();
+            let mut spec = CommandSpec::program("sh", vec!["-c".into(), command]);
+            spec.env_remove.push("TMUX".into());
+            // Not the developer's own tmux settings and shell startup files.
+            spec.env.push(("HOME".into(), root.into()));
+            spec.env.push(("SHELL".into(), "/bin/sh".into()));
+            let (client, output) = TerminalSession::spawn(spec, 80, 24).unwrap();
+            let mut exited = None;
+            wait("the reattach never settled", || {
+                while let Ok(chunk) = output.try_recv() {
+                    if let PtyChunk::Exit { code, .. } = chunk {
+                        exited = Some(code);
+                    }
+                }
+                exited.is_some() || self.has_client()
+            });
+            if let Some(code) = exited {
+                return Reattached::Exited(code);
+            }
+            client.kill();
+            // Or the next reattach could take this client for its own.
+            wait("the client never left", || !self.has_client());
+            Reattached::Attached
+        }
+
+        fn has_client(&self) -> bool {
+            let clients = self.tmux(&["list-clients", "-t", &format!("={SESSION}")]);
+            clients.status.success() && !clients.stdout.is_empty()
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let out = self.tmux(&["display-message", "-p", "#{socket_path}"]);
+            let socket = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+            self.tmux(&["kill-server"]);
+            if socket.ends_with(&self.socket) {
+                let _ = std::fs::remove_file(socket);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_reattach_brings_back_a_lost_session_but_not_a_closed_one() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let host = Host::new();
+        let pane = Uuid::new_v4();
+        let lists = |id: String| format!("{{\"instances\":[{{\"id\":\"{id}\"}}]}}");
+        let refused = Reattached::Exited(Some(PANE_UNLISTED_EXIT));
+
+        // Closed on another machine: its session is gone and the layout has moved on.
+        std::fs::write(host.layout(), lists(Uuid::new_v4().to_string())).unwrap();
+        assert_eq!(host.reattach(pane), refused);
+        assert!(!host.has_session(), "a closed agent was started again");
+
+        // A host that rebooted lost the session too, but still lists the pane. The
+        // iOS app writes ids in capitals.
+        std::fs::write(host.layout(), lists(pane.to_string().to_uppercase())).unwrap();
+        assert_eq!(host.reattach(pane), Reattached::Attached);
+        assert!(host.has_session());
+
+        // A session still running is always attached, whatever the layout says.
+        std::fs::write(host.layout(), lists(Uuid::new_v4().to_string())).unwrap();
+        assert_eq!(host.reattach(pane), Reattached::Attached);
+
+        // Then it is closed, and stays closed.
+        host.tmux(&["kill-session", "-t", &format!("={SESSION}")]);
+        assert_eq!(host.reattach(pane), refused);
+        assert!(!host.has_session(), "a closed agent was started again");
+
+        // With no layout to go by, the session is all there is.
+        std::fs::remove_file(host.layout()).unwrap();
+        assert_eq!(host.reattach(pane), Reattached::Attached);
     }
 }
 

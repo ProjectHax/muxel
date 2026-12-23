@@ -890,6 +890,48 @@ fn restore_shows_unused_registered_worktrees_and_leaves_used_ones() {
     });
 }
 
+/// A laptop that slept while its pane was closed on the host used to start the
+/// closed agent again on waking, then drop the pane and leave the agent running.
+#[test]
+fn a_dropped_remote_pane_checks_the_shared_layout_and_goes_once_it_is_unlisted() {
+    with_app(|cx, window, pid, iid| {
+        window
+            .update(cx, |app, window, cx| {
+                let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                app.workspace.project_mut(pid).unwrap().remote = Some(muxel_core::RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/srv/app/".into(),
+                });
+                app.remotes.push(host);
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                pane.use_tmux = true;
+                pane.tmux_session = Some("fixture-session".into());
+                pane.tmux_socket = Some(fixture_socket());
+
+                let check = format!("grep -qiF -- {iid} /srv/app/.muxel/workspace.json");
+                let checks = |app: &mut MuxelApp| {
+                    let (command, _) = app.command_for(iid, None).unwrap();
+                    command.args.last().unwrap().contains(&check)
+                };
+                // A pane opened here isn't in the shared layout until it is pushed.
+                assert!(!checks(app), "a new pane's launch waits on the layout");
+                app.reconnecting.insert(iid, 1);
+                assert!(checks(app), "a dropped pane starts without asking");
+
+                // Refused, it keeps retrying until the layout is read here.
+                let mut peer = app.sync_capture(pid, 0).unwrap();
+                peer.layout = None;
+                peer.instances.clear();
+                peer.updated_at = u64::from(u32::MAX);
+                let json = peer.to_json();
+                assert!(app.poll_peer_layout(pid, &json, window, cx));
+                assert!(app.workspace.instance(iid).is_none());
+                assert!(app.workspace.project(pid).unwrap().instances().is_empty());
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn an_unconfirmed_remote_close_cannot_stop_a_project_being_removed() {
     with_app(|cx, window, pid, iid| {

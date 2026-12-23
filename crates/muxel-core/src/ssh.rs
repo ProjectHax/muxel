@@ -953,8 +953,45 @@ fn cmd_remote_command(spec: &SshSpec) -> String {
     format!("cmd.exe {flag} {inner}")
 }
 
+/// Where a dropped pane's reattach checks that the pane still exists.
+pub struct PaneListing<'a> {
+    /// The project's shared layout file on the host.
+    pub layout: &'a str,
+    pub pane: Uuid,
+}
+
+/// How a reattach ends when its pane is no longer in the shared layout and its
+/// session is gone (`EX_TEMPFAIL`). Not 0, which would read as the agent quitting:
+/// the pane keeps retrying until this machine has read the layout for itself.
+pub const PANE_UNLISTED_EXIT: i32 = 75;
+
+/// The part of a reattach that refuses to start a closed pane's session again.
+/// Must follow [`select_session_socket`].
+///
+/// `new-session -A` creates a session that isn't there. After a host reboot that is
+/// how an agent comes back, but a machine that was asleep while another one closed
+/// the pane would start the closed agent again, before it could read the layout
+/// that says so. Then it read it and dropped the pane, leaving the agent running
+/// with no pane, for a later connect to adopt.
+///
+/// So a missing session is only created for a pane the layout lists. A running one
+/// is always attached, and a layout that can't be read refuses nothing. One caught
+/// half written, or a pane this machine hasn't pushed yet, is refused only until a
+/// retry finds it listed. The case is ignored because the iOS app writes ids in
+/// capitals.
+fn refuse_unlisted(listing: &PaneListing, session: &str) -> String {
+    let layout = sh_quote(listing.layout);
+    format!(
+        "if [ -r {layout} ] && ! grep -qiF -- {} {layout} \
+         && ! {SELECTED_TMUX} has-session -t {} 2>/dev/null; \
+         then exit {PANE_UNLISTED_EXIT}; fi; ",
+        listing.pane,
+        sh_quote(&format!("={session}")),
+    )
+}
+
 /// The remote command string a pane runs (the single argument after `--`).
-fn remote_command(spec: &SshSpec) -> String {
+fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
     if spec.host.os == RemoteOs::Windows {
         return windows_remote_command(spec);
     }
@@ -1009,6 +1046,9 @@ fn remote_command(spec: &SshSpec) -> String {
         cmd.push_str("; ");
         cmd.push_str(&select_session_socket(&target));
         cmd.push_str("; ");
+        if let Some(listing) = listing {
+            cmd.push_str(&refuse_unlisted(listing, session));
+        }
         // Keep owned servers alive between sessions, without changing the user's
         // default server's exit-empty policy when reattaching a legacy pane.
         cmd.push_str("if [ \"$#\" -gt 0 ]; then ");
@@ -1091,12 +1131,23 @@ fn remote_command(spec: &SshSpec) -> String {
 /// The full argv after `ssh` for a remote pane: `-t`, connection opts, the
 /// target, `--`, and the single remote command string.
 pub fn ssh_args(spec: &SshSpec) -> Vec<String> {
+    pane_args(spec, None)
+}
+
+/// [`ssh_args`] for a pane whose connection dropped: its tmux session is reattached,
+/// but one that is gone is only started again if `listing` still has the pane. See
+/// [`PANE_UNLISTED_EXIT`].
+pub fn ssh_reattach_args(spec: &SshSpec, listing: &PaneListing) -> Vec<String> {
+    pane_args(spec, Some(listing))
+}
+
+fn pane_args(spec: &SshSpec, listing: Option<&PaneListing>) -> Vec<String> {
     // `-t` forces a remote PTY so the shell/agent is fully interactive.
     let mut v = vec!["-t".to_string()];
     v.extend(connection_args(spec.host, spec.control_path));
     v.push(target(spec.host));
     v.push("--".into());
-    v.push(remote_command(spec));
+    v.push(pane_command(spec, listing));
     v
 }
 
@@ -1117,6 +1168,10 @@ mod tests {
 
     fn host() -> RemoteHost {
         RemoteHost::new("dev", "example.com")
+    }
+
+    fn remote_command(spec: &SshSpec) -> String {
+        pane_command(spec, None)
     }
 
     fn win_host() -> RemoteHost {
@@ -2448,6 +2503,58 @@ mod tests {
         assert_eq!(cmd.matches("refresh-client").count(), 2);
         // Separated by `;`, not `&&`: an unclaimable first session can't skip the second.
         assert!(!one.ends_with("&&") && !two.starts_with("&&"));
+    }
+
+    /// A machine that slept while another one closed the pane must not start the
+    /// closed agent again when it reconnects. What the check does on a host is
+    /// tested in `integrations::reattach_tests`.
+    #[test]
+    fn a_reattach_starts_nothing_before_checking_the_shared_layout() {
+        let h = host();
+        let w = win_host();
+        let pane = Uuid::new_v4();
+        let listing = PaneListing {
+            layout: "/srv/my app/.muxel/workspace.json",
+            pane,
+        };
+        let spec = |host, use_tmux| SshSpec {
+            host,
+            control_path: "/s",
+            remote_cwd: Some("/srv/my app"),
+            program: Some("claude"),
+            args: &[],
+            use_tmux,
+            tmux_session: Some("s"),
+            tmux_socket: Some(Socket::Private),
+            tmux_client_tag: Some("ab12"),
+        };
+        let command = |args: Vec<String>| args.last().unwrap().clone();
+
+        let guarded = command(ssh_reattach_args(&spec(&h, true), &listing));
+        let check = format!(
+            "if [ -r '/srv/my app/.muxel/workspace.json' ] \
+             && ! grep -qiF -- {pane} '/srv/my app/.muxel/workspace.json' \
+             && ! tmux \"$@\" has-session -t '=s' 2>/dev/null; then exit 75; fi; "
+        );
+        let (before, after) = guarded.split_once(&check).expect("checks the layout");
+        // On the server holding the session, before a server, folder or session of
+        // the closed pane's can be made.
+        assert!(before.ends_with("set -- -L mxl; "), "{before}");
+        assert!(after.contains("start-server") && after.contains("mkdir -p"));
+        // Otherwise it is the ordinary launch, which never checks: a new pane isn't
+        // in the shared layout yet.
+        assert_eq!(
+            format!("{before}{after}"),
+            command(ssh_args(&spec(&h, true)))
+        );
+
+        // Without tmux there is no session to tell a closed pane by.
+        for (host, use_tmux) in [(&h, false), (&w, true)] {
+            assert_eq!(
+                ssh_reattach_args(&spec(host, use_tmux), &listing),
+                ssh_args(&spec(host, use_tmux))
+            );
+        }
     }
 
     /// Both attach paths clear the server id before creating a session. Existing

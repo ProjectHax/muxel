@@ -2415,7 +2415,12 @@ feature is added or changed, update the matching entry here in the same change**
   and muxel keeps retrying on its own — backing off to one attempt every 30s, for as
   long as the outage lasts — until the host is reachable and reattaches the agent
   right where it left off. Resuming a laptop whose Wi-Fi isn't up yet just costs a
-  retry or two. An owner lookup or terminal launch already recovering a pane keeps
+  retry or two. If another machine closed the pane during the outage, reconnecting
+  doesn't start its agent again: when the session is gone, the host checks that the
+  shared layout still lists the pane before creating a new one, and a pane no longer
+  listed goes away at the next layout sync. A session lost to a host reboot is still
+  listed, so its agent starts again and resumes its conversation.
+  An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
   to a new attempt so a hung worker cannot stall recovery forever.
   The notification feed reports an outage once per host, not per pane:
