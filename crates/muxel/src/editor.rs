@@ -869,14 +869,21 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Point the editor at a new on-disk path (after Save As), re-detecting the
-    /// syntax language, and clear the dirty flag.
-    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// The file is called `path` now. What's unsaved, and what is known of the
+    /// file on disk, stays as it was.
+    pub(crate) fn file_renamed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let lang = language_for_path(&path).to_string();
-        let stamp = disk_stamp(&path);
         self.input.update(cx, |s, cx| s.set_highlighter(lang, cx));
-        self.clean_text = self.input.read(cx).text().clone();
         self.path = Some(path);
+        cx.notify();
+    }
+
+    /// Point the editor at a new on-disk path that has just been given its text
+    /// (after Save As), re-detecting the syntax language, and clear the dirty flag.
+    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let stamp = disk_stamp(&path);
+        self.file_renamed(path, cx);
+        self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
         self.remote_pending = false;
         self.external_change = None;

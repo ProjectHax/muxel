@@ -28745,7 +28745,7 @@ impl MuxelApp {
                 }
             }
             RenameTarget::File(old) => {
-                if !value.is_empty() && !value.contains('/') {
+                if !value.is_empty() {
                     self.rename_file_on_disk(&old, &value, cx);
                 }
             }
@@ -28758,21 +28758,53 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Rename `old` to a sibling named `name` on disk, then remap the browser
-    /// file list, expanded set, and any open editors under `old` (file or dir).
-    fn rename_file_on_disk(&mut self, old: &Path, name: &str, cx: &mut Context<Self>) {
-        let new = old.with_file_name(name);
-        if let Err(e) = std::fs::rename(old, &new) {
-            log::warn!("rename {} failed: {e}", old.display());
+    /// Give `old` the name `typed` on disk, then remap the browser file list,
+    /// expanded set, and any editor panes under `old` (file or dir). It stays in
+    /// its folder, and a name that another file or folder has is refused.
+    fn rename_file_on_disk(&mut self, old: &Path, typed: &str, cx: &mut Context<Self>) {
+        let (Some(folder), Some(was)) = (old.parent(), old.file_name()) else {
             return;
+        };
+        let name = typed_file_name(typed);
+        if name.is_some_and(|name| was == name) {
+            return;
+        }
+        let renamed = match name {
+            Some(name) => rename_in(folder, was, name)
+                .map(|()| name)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        t("There is already a file or folder with that name.").to_string()
+                    }
+                    _ => error.to_string(),
+                }),
+            None => Err(t("Type a name, not a path. A rename doesn't move it.").to_string()),
+        };
+        let name = match renamed {
+            Ok(name) => name,
+            Err(reason) => {
+                let title = tf(
+                    "Couldn't rename “{name}” to “{new}”",
+                    &[("name", &was.to_string_lossy()), ("new", typed)],
+                );
+                return self.add_event(NotifKind::Error, title, reason);
+            }
+        };
+        // The browser has the project folder's path as it was picked. An editor
+        // has its file's real one, which on Windows is always spelled another way.
+        let mut moves = vec![(old.to_path_buf(), folder.join(name))];
+        if let Ok(folder) = folder.canonicalize() {
+            moves.push((folder.join(was), folder.join(name)));
         }
         // Replace `old` (or any path under `old/`) with the new prefix.
         let remap = |p: &Path| -> Option<PathBuf> {
-            if p == old {
-                Some(new.clone())
-            } else {
-                p.strip_prefix(old).ok().map(|rest| new.join(rest))
-            }
+            moves.iter().find_map(|(old, new)| {
+                if p == old {
+                    Some(new.clone())
+                } else {
+                    p.strip_prefix(old).ok().map(|rest| new.join(rest))
+                }
+            })
         };
         let folders = self.file_browser_folders.iter_mut();
         let folders = folders.chain(&mut self.file_browser_made);
@@ -28786,12 +28818,30 @@ impl MuxelApp {
             .iter()
             .map(|p| remap(p).unwrap_or_else(|| p.clone()))
             .collect();
-        // Repoint any open editor whose file moved.
-        let editors: Vec<_> = self.editors.iter().map(|(i, e)| (*i, e.clone())).collect();
-        for (_iid, ed) in editors {
-            let moved = ed.read(cx).path().and_then(remap);
-            if let Some(np) = moved {
-                ed.update(cx, |e, cx| e.set_path(np, cx));
+        // Repoint every editor pane whose file moved, popped out ones too. A
+        // remote project's file can have the same path.
+        let panes = self.workspace.instances.iter();
+        let panes: Vec<_> = panes
+            .filter(|pane| pane.kind == InstanceKind::Editor && self.shows_files_of(pane.id, None))
+            .map(|pane| pane.id)
+            .collect();
+        for iid in panes {
+            // Another desktop can have pointed the pane at a file that the editor
+            // here doesn't show, so each of the two follows its own.
+            if let Some(editor) = self.open_editor_view(iid)
+                && let Some(path) = editor.read(cx).path().and_then(remap)
+            {
+                editor.update(cx, |editor, cx| editor.file_renamed(path, cx));
+            }
+            if let Some(pane) = self.workspace.instance_mut(iid)
+                && let Some(path) = pane.editor_path.as_deref().and_then(remap)
+            {
+                pane.title = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                pane.editor_path = Some(path);
             }
         }
         self.rebuild_file_browser_rows(cx);
@@ -38710,6 +38760,71 @@ impl MuxelApp {
 /// off — a folder whose files all fell past the cut simply vanished from the tree,
 /// which reads as "the browser is missing things" rather than "it stopped counting".
 pub(crate) const MAX_PROJECT_FILES: usize = 100_000;
+
+/// The name that `typed` gives a file in its folder. `None` for a path, and on
+/// Windows for `a:b`, a hidden part of `a`. Windows drops dots and spaces at the
+/// end of a name.
+fn typed_file_name(typed: &str) -> Option<&str> {
+    let in_path = |c: char| c == '/' || (cfg!(windows) && matches!(c, '\\' | ':'));
+    if matches!(typed, "." | "..") || typed.contains(in_path) {
+        return None;
+    }
+    let dropped = |c: char| cfg!(windows) && matches!(c, '.' | ' ');
+    let name = typed.trim_end_matches(dropped);
+    (!name.is_empty()).then_some(name)
+}
+
+/// `path` for a call to Windows. One past the old limit has to be in the long
+/// spelling, which Rust's own calls see to themselves.
+#[cfg(windows)]
+fn long_spelling(path: &Path) -> std::io::Result<windows::core::HSTRING> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    if path.as_os_str().encode_wide().count() < 248 {
+        return Ok(path.into());
+    }
+    let path = std::path::absolute(path)?.into_os_string();
+    let (front, skip) = match path.as_encoded_bytes() {
+        [b'\\', b'\\', b'?', ..] => ("", 0),
+        // `\\server` is `\\?\UNC\server`.
+        [b'\\', b'\\', ..] => (r"\\?\UNC", 1),
+        _ => (r"\\?\", 0),
+    };
+    let long = front.encode_utf16().chain(path.encode_wide().skip(skip));
+    Ok(std::ffi::OsString::from_wide(&long.collect::<Vec<_>>()).into())
+}
+
+/// Rename `old` in `folder` to `new`, unless something else has that name. Only
+/// the system knows which spellings are one name, so it's the one to say.
+#[cfg(windows)]
+fn rename_in(folder: &Path, old: &std::ffi::OsStr, new: &str) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    let (old, new) = (folder.join(old), folder.join(new));
+    let (old, new) = (long_spelling(&old)?, long_spelling(&new)?);
+    // SAFETY: both strings end in a NUL and outlive the call. Without
+    // MOVEFILE_REPLACE_EXISTING it fails where the name is taken.
+    unsafe { MoveFileExW(&old, &new, MOVE_FILE_FLAGS(0)) }
+        .map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+/// Rename `old` in `folder` to `new`, unless something else has that name. The
+/// two can be one entry under two spellings, such as another case on a Mac.
+#[cfg(unix)]
+fn rename_in(folder: &Path, old: &std::ffi::OsStr, new: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (old, new) = (folder.join(old), folder.join(new));
+    match new.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        there => {
+            let (there, was) = (there?, old.symlink_metadata()?);
+            // Renaming one link of a file to another does nothing and succeeds.
+            let one_name = was.is_dir() || was.nlink() == 1;
+            if !one_name || (was.dev(), was.ino()) != (there.dev(), there.ino()) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+        }
+    }
+    std::fs::rename(old, new)
+}
 
 /// List files under `root`, gitignore-aware, capped to keep the palette snappy.
 ///

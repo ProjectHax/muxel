@@ -2116,7 +2116,9 @@ feature is added or changed, update the matching entry here in the same change**
   button) showing the project's files as an expandable, gitignore-aware folder
   tree with a search box; click a file to open it in an editor. Resizable; width
   persists. Right-click a row for: copy path, copy relative path, reveal in the OS
-  file manager, rename on disk, and open a terminal in that directory.
+  file manager, rename on disk, and open a terminal in that directory. A name
+  that another file or folder has is refused, and a file open in the editor keeps
+  its unsaved edits under its new name.
 - **New files and folders** — two buttons at the top of the file browser, or a
   right-click on its blank space, add one to the project's folder; right-clicking a
   folder, or a file for the folder it's in, adds one there. Its name is typed in the
