@@ -2175,8 +2175,9 @@ feature is added or changed, update the matching entry here in the same change**
   local edits, including any active composition. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning; saving over one that can no longer be read as text waits for its
-  **Keep open**. The same behavior works in
-  main, secondary, and popped-out editor windows.
+  **Keep open**. On an empty pane without edits, **Keep open** shows why the file can't
+  be read instead, and saving stays refused. The same behavior works in main,
+  secondary, and popped-out editor windows.
 - **Resources open beside their pane** — a file, diff or web page opened from a
   pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
   new-window link) opens as a tab in the pane next to it, whatever that pane

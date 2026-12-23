@@ -280,11 +280,12 @@ impl EditorView {
         editor.external_change = external_change;
         editor.disk_stamp = disk_stamp;
         editor.remote_pending = remote_pending;
-        editor.unreadable = unreadable;
         editor.remote_text = remote_text;
         if editor.is_renderable() {
             editor.show_rendered = show_rendered;
         }
+        // After the view, which is the one its text comes back in.
+        editor.unreadable = unreadable;
         editor
     }
 
@@ -906,6 +907,13 @@ impl EditorView {
                 self.remote_text = Arc::new(Mutex::new(content));
                 self.dirty = true;
             }
+            // An empty page nobody typed in is no text to keep: saving it would
+            // empty the file. It says why the file can't be shown instead.
+            Some(ExternalChange::Unavailable(reason))
+                if !self.is_dirty(cx) && self.input.read(cx).text().len() == 0 =>
+            {
+                self.unreadable = Some(reason);
+            }
             Some(ExternalChange::Unavailable(reason)) => {
                 self.external_change = Some(ExternalChange::KeptOver(reason));
             }
@@ -944,7 +952,14 @@ impl EditorView {
                 } else {
                     t("Keep mine")
                 })
-                .on_click(cx.listener(|this, _event, _window, cx| this.keep_mine(cx))),
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    let focused = this.focus_handle(cx).contains_focused(window, cx);
+                    this.keep_mine(cx);
+                    // The text field may have given way to a message.
+                    if focused {
+                        window.focus(&this.focus_handle(cx), cx);
+                    }
+                })),
         );
 
         Some(
@@ -1416,23 +1431,30 @@ mod tests {
 
     #[test]
     fn a_file_turned_unreadable_under_its_text_blocks_saving_until_kept() {
-        let mut reload = Reload::new("turned-unreadable");
-        let editor = reload.editor.clone();
-        let stamp = editor.read_with(&reload.cx, |e, _| e.disk_stamp());
-        std::fs::write(&reload.path, b"\xff\xfe\xfd").unwrap();
-        let change = read_disk_change(&reload.path, stamp).unwrap();
-        reload
-            .window
-            .update(&mut reload.cx, |_, window, cx| {
-                editor.update(cx, |e, cx| {
-                    e.apply_disk_change(change, window, cx);
-                    assert_eq!(e.text(cx), "one\n", "the text it had is gone");
-                    assert_eq!(e.save_block(), Some(&Unreadable::NotText));
-                    e.keep_mine(cx);
-                    assert_eq!(e.save_block(), None);
+        for text in ["one\n", ""] {
+            let mut reload = Reload::new("turned-unreadable");
+            if text.is_empty() {
+                reload.poll(text);
+            }
+            let editor = reload.editor.clone();
+            let stamp = editor.read_with(&reload.cx, |e, _| e.disk_stamp());
+            // Windows PowerShell's `>` writes UTF-16.
+            std::fs::write(&reload.path, b"\xff\xfeh\0i\0").unwrap();
+            let change = read_disk_change(&reload.path, stamp).unwrap();
+            reload
+                .window
+                .update(&mut reload.cx, |_, window, cx| {
+                    editor.update(cx, |e, cx| {
+                        e.apply_disk_change(change, window, cx);
+                        assert_eq!(e.text(cx), text, "the text it had is gone");
+                        assert_eq!(e.save_block(), Some(&Unreadable::NotText));
+                        e.keep_mine(cx);
+                        let blocked = text.is_empty().then_some(&Unreadable::NotText);
+                        assert_eq!(e.save_block(), blocked, "after Keep open, over {text:?}");
+                    })
                 })
-            })
-            .unwrap();
+                .unwrap();
+        }
     }
 
     #[test]
