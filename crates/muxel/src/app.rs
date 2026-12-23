@@ -7137,6 +7137,8 @@ pub struct MuxelApp {
     /// Cached changed-file list for the active project's git-diff panel
     /// (refreshed off the UI thread). `None` = not yet loaded / no git repo.
     git_diff_files: Option<Vec<integrations::GitChange>>,
+    /// Why git couldn't read `git_diff_files`, which is then `None`.
+    git_diff_error: Option<SharedString>,
     /// The project `git_diff_files` was read for, with that project's folder
     /// then. The panel shows the list only while both still hold.
     git_diff_files_from: Option<(Uuid, PathBuf)>,
@@ -8426,6 +8428,11 @@ struct GitModal {
     /// the commit (parallel to `files`). Empty otherwise.
     files: Vec<integrations::GitChange>,
     selected: Vec<bool>,
+    /// Commit only: shown where the files will be, while there are none: that git
+    /// is still reading them, that nothing changed, or why git failed.
+    note: Option<SharedString>,
+    /// Commit only: what fills in `files`. Closing the dialog drops it.
+    _read: Option<Task<()>>,
     /// Command only: the latest run, shown under the input.
     command: Option<GitCommandShown>,
 }
@@ -8992,13 +8999,16 @@ impl Render for DevConsoleView {
 
 /// A read-only per-file git diff shown in its own OS window. Self-contained: the
 /// diff text lives in a "diff"-grammar editor (green additions / red deletions).
-/// v1 shows the diff as of when the window was opened — re-clicking the file in
-/// the panel reopens/refocuses it with the latest.
+/// It shows the diff as of when the window was opened; re-clicking the file in
+/// the panel brings an open window forward as it is.
 struct FileDiffView {
     title: SharedString,
+    /// Git hasn't answered yet, and the diff below is empty.
+    loading: bool,
+    /// What lands git's answer. Closing the window drops it, and the answer.
+    _read: Task<()>,
     unified_src: SharedString,
     rows: std::rc::Rc<Vec<muxel_core::SplitRow>>,
-    empty: bool,
     split: bool,
     /// Last seen viewport size, to detect a window resize (which would otherwise
     /// start a stray text selection in the unified view).
@@ -9010,14 +9020,35 @@ impl FileDiffView {
     /// Build both layouts so the in-window toggle switches instantly: the unified
     /// `diff`-grammar block (colored, selectable, read-only) for copying, and the
     /// side-by-side colored rows (green added / red removed, line numbers) for
-    /// clear at-a-glance viewing. `split` is the initial mode.
-    fn new(title: String, content: String, split: bool, cx: &mut Context<Self>) -> Self {
-        let rows = muxel_core::split_diff(&content);
+    /// clear at-a-glance viewing. `split` is the initial mode. `read` returns the
+    /// diff, and runs off the UI thread: git can take a while, and a remote
+    /// project's host may never answer.
+    fn new(
+        title: String,
+        read: impl FnOnce() -> String + Send + 'static,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let read = cx.background_executor().spawn(async move {
+            let _git = ui_profile::git_caller("file-diff");
+            let content = read();
+            (diff_block(&content), muxel_core::split_diff(&content))
+        });
+        let read = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let (unified_src, rows) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                this.unified_src = unified_src.into();
+                this.rows = std::rc::Rc::new(rows);
+                cx.notify();
+            });
+        });
         Self {
             title: title.into(),
-            unified_src: SharedString::from(format!("```diff\n{content}\n```")),
-            empty: rows.is_empty(),
-            rows: std::rc::Rc::new(rows),
+            loading: true,
+            _read: read,
+            unified_src: SharedString::default(),
+            rows: std::rc::Rc::default(),
             split,
             last_size: None,
             focus_handle: cx.focus_handle(),
@@ -9039,6 +9070,14 @@ impl Focusable for FileDiffView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// `diff` as a Markdown code block, fenced with more backticks than `diff` has in
+/// a row: a Markdown file's own fences would end the block early.
+fn diff_block(diff: &str) -> String {
+    let longest = diff.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}diff\n{diff}\n{fence}")
 }
 
 /// Render one side-by-side diff row (old line left, new line right). Removed cells
@@ -9139,16 +9178,18 @@ impl Render for FileDiffView {
             });
         }
         self.last_size = Some(size);
-        let body: AnyElement = if self.empty {
+        // Without lines to lay out (a binary file, a rename, a diff git couldn't
+        // read), either mode shows the text as it is.
+        let body: AnyElement = if self.loading {
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child(t("No changes."))
+                .child(t("Loading…"))
                 .into_any_element()
-        } else if self.split {
+        } else if self.split && !self.rows.is_empty() {
             // Side-by-side: colored rows (green added / red removed, line numbers).
             // Non-selectable on purpose — the columns stay aligned, the change
             // colors read clearly, and dragging/resizing can't start a selection.
@@ -9167,6 +9208,7 @@ impl Render for FileDiffView {
             // Unified: the `diff`-grammar block, colored green/red.
             div()
                 .id("diff-scroll")
+                .debug_selector(|| "file-diff-text".into())
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -10124,6 +10166,7 @@ impl MuxelApp {
             tasks_ui: tasks_ui::TasksUi::new(window, cx),
             git_diff_tab: GitDiffTab::Files,
             git_diff_files: None,
+            git_diff_error: None,
             git_diff_files_from: None,
             git_diff_files_place: None,
             git_diff_worktree_files: HashMap::new(),
@@ -15270,7 +15313,7 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Kick off a background `git_status_files` for the active project, caching the
+    /// Kick off a background `git_status` for the active project, caching the
     /// result in `git_diff_files`. Guarded so refreshes never pile up (matters for
     /// remote/SSH projects, where each call is an SSH round-trip).
     fn refresh_git_diff_panel(&mut self, cx: &mut Context<Self>) {
@@ -15293,7 +15336,7 @@ impl MuxelApp {
                 .spawn(async move {
                     let _git = ui_profile::git_caller("git-panel");
                     (
-                        integrations::git_status_files(&loc),
+                        integrations::git_status(&loc),
                         integrations::git_place(&loc),
                     )
                 })
@@ -15303,7 +15346,10 @@ impl MuxelApp {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    this.git_diff_files = Some(files);
+                    (this.git_diff_files, this.git_diff_error) = match files {
+                        Ok(files) => (Some(files), None),
+                        Err(e) => (None, Some(format!("{e:#}").into())),
+                    };
                     this.git_diff_files_from = source;
                     this.git_diff_files_place = place;
                 }
@@ -15386,6 +15432,13 @@ impl MuxelApp {
             return None;
         }
         self.git_diff_files.as_deref()
+    }
+
+    /// Why the panel has no list of changed files to show, when git failed.
+    fn shown_git_diff_error(&self) -> Option<SharedString> {
+        self.git_diff_error
+            .clone()
+            .filter(|_| self.changes_shown_from(self.git_diff_files_from.as_ref()))
     }
 
     /// The branches the Worktrees tab offers under "Merge into…": those read
@@ -15479,6 +15532,12 @@ impl MuxelApp {
             Some((base, _)) => format!("diff — {fname} ({base}...HEAD)"),
             None => format!("diff — {fname}"),
         };
+        let read = move || match &committed {
+            Some((base, orig)) => {
+                integrations::git_committed_diff_for(&loc, base, &path, orig.as_deref())
+            }
+            None => integrations::git_diff_for(&loc, &path),
+        };
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_min_size: Some(size(px(400.0), px(300.0))),
@@ -15490,13 +15549,7 @@ impl MuxelApp {
                     window,
                 );
                 window.set_window_title(&title);
-                let content = match &committed {
-                    Some((base, orig)) => {
-                        integrations::git_committed_diff_for(&loc, base, &path, orig.as_deref())
-                    }
-                    None => integrations::git_diff_for(&loc, &path),
-                };
-                let view = cx.new(|cx| FileDiffView::new(title.clone(), content, split, cx));
+                let view = cx.new(|cx| FileDiffView::new(title, read, split, cx));
                 let fh = view.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
                 cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))
@@ -23777,9 +23830,10 @@ impl MuxelApp {
     }
 
     /// Open the single-input git modal (commit message / new branch name / git
-    /// command). For a commit it first lists every changed/untracked file (all
-    /// checked by default) so the user can review and uncheck before committing;
-    /// if the tree is clean it shows a toast and opens nothing.
+    /// command). For a commit it lists every changed/untracked file (all checked
+    /// by default) so the user can review and uncheck before committing. It opens
+    /// before git has read them, and takes a message once they're listed: Enter
+    /// must not commit files nobody has seen.
     fn open_git_modal(
         &mut self,
         pid: Uuid,
@@ -23787,27 +23841,22 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (files, selected) = match kind {
+        let (note, read) = match kind {
             GitModalKind::Commit => {
-                let files = self
-                    .repo_loc(pid)
-                    .map(|loc| integrations::git_status_files(&loc))
-                    .unwrap_or_default();
-                if files.is_empty() {
-                    self.add_event(NotifKind::Success, t("Nothing to commit"), "");
-                    cx.notify();
+                let Some(loc) = self.repo_loc(pid) else {
                     return;
-                }
-                let n = files.len();
-                (files, vec![true; n])
+                };
+                (Some(t("Loading…")), Some(Self::read_commit_files(loc, cx)))
             }
-            GitModalKind::NewBranch | GitModalKind::Command => (Vec::new(), Vec::new()),
+            GitModalKind::NewBranch | GitModalKind::Command => (None, None),
         };
         self.git_modal = Some(GitModal {
             pid,
             kind,
-            files,
-            selected,
+            files: Vec::new(),
+            selected: Vec::new(),
+            note,
+            _read: read,
             command: None,
         });
         let placeholder = match kind {
@@ -23822,6 +23871,32 @@ impl MuxelApp {
         let handle = self.git_action_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// Read what can be committed at `loc` off the UI thread, and list it in the
+    /// commit modal that holds this task.
+    fn read_commit_files(loc: integrations::RepoLoc, cx: &mut Context<Self>) -> Task<()> {
+        let read = cx.background_executor().spawn(async move {
+            let _git = ui_profile::git_caller("commit-dialog");
+            integrations::git_status(&loc)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let files = read.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(m) = this.git_modal.as_mut() else {
+                    return;
+                };
+                match files {
+                    Ok(files) => {
+                        m.note = files.is_empty().then(|| t("Nothing to commit"));
+                        m.selected = vec![true; files.len()];
+                        m.files = files;
+                    }
+                    Err(e) => m.note = Some(format!("{e:#}").into()),
+                }
+                cx.notify();
+            });
+        })
     }
 
     /// Toggle whether the file at `idx` in the open commit modal is included.
@@ -24589,6 +24664,15 @@ impl MuxelApp {
                 .gap_1()
                 .max_h(px(220.0))
                 .overflow_y_scroll();
+            if let Some(note) = &m.note {
+                list = list.child(
+                    div()
+                        .debug_selector(|| "commit-note".into())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.clone()),
+                );
+            }
             for (i, f) in m.files.iter().enumerate() {
                 let checked = m.selected.get(i).copied().unwrap_or(false);
                 let row = match &f.orig {
@@ -24642,7 +24726,11 @@ impl MuxelApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(label),
                     )
-                    .child(Input::new(&self.git_action_input).w_full())
+                    .child(
+                        Input::new(&self.git_action_input)
+                            .disabled(m.note.is_some())
+                            .w_full(),
+                    )
                     .children(file_list)
                     .child(
                         div()
@@ -31597,7 +31685,13 @@ impl MuxelApp {
             .p_4()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(msg.into())
+            .child(
+                div()
+                    .debug_selector(|| "changes-note".into())
+                    // What git said can be wider than the panel: wrap it.
+                    .min_w_0()
+                    .child(msg.into()),
+            )
             .into_any_element()
     }
 
@@ -31687,7 +31781,10 @@ impl MuxelApp {
             self.gitdiff_empty(t("Not a git repository."), cx)
         } else {
             match self.shown_git_diff_files() {
-                None => self.gitdiff_empty(t("Loading…"), cx),
+                None => {
+                    let error = self.shown_git_diff_error();
+                    self.gitdiff_empty(error.unwrap_or_else(|| t("Loading…")), cx)
+                }
                 Some([]) => self.gitdiff_empty(t("Clean — no changes."), cx),
                 Some(files) => {
                     let mut list = div()

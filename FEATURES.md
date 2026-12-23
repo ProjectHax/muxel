@@ -2145,7 +2145,8 @@ feature is added or changed, update the matching entry here in the same change**
   right-side panel with two tabs:
   - **Files** — the active project's changed files (added / modified / deleted /
     renamed / untracked, color-coded). Click a file to open its diff in a dedicated
-    OS window with its own title bar and a **Split / Unified toggle** (remembered):
+    OS window, which opens at once and shows the diff when git answers, or why it
+    couldn't. It has its own title bar and a **Split / Unified toggle** (remembered):
     **Unified** is a colored diff (green additions / red deletions) whose text is
     selectable + copyable (read-only); **Split** is a side-by-side view (old left /
     new right, aligned, changed rows tinted green/red with line numbers) for quick
@@ -2209,7 +2210,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Project git** — right-click a git project for: git diff (opens the diff pane;
   local projects), switch branch (submenu), new branch, commit, pull, push, fetch,
   and stash / pop / drop stash; each runs off the main thread and toasts its
-  result. Destructive actions (switching with a dirty tree, pop/drop stash) ask
+  result. **Commit…** opens at once, lists the changed files when git has read
+  them, and says so when git can't. Destructive actions (switching with a dirty tree, pop/drop stash) ask
   first.
 - **Git command** — the project git menu's **Git command…** runs any git command
   you type (`log --oneline -10`, `rebase --continue`, …; a leading `git` is

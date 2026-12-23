@@ -1917,16 +1917,18 @@ pub struct GitChange {
 }
 
 /// List every changed/untracked file at `loc` — exactly what `git add -A` would
-/// stage — from `git status --porcelain=v1 -z`. Empty on git failure or a clean
-/// tree. The `-z` (NUL-separated) form sidesteps the path quoting `git status`
-/// otherwise applies to names with spaces or non-ASCII characters. Paths are
-/// from the repository's root, whatever folder of it `loc` is.
+/// stage — from `git status --porcelain=v1 -z`. The `-z` (NUL-separated) form
+/// sidesteps the path quoting `git status` otherwise applies to names with
+/// spaces or non-ASCII characters. Paths are from the repository's root,
+/// whatever folder of it `loc` is.
+pub fn git_status(loc: &RepoLoc) -> Result<Vec<GitChange>> {
+    let status = git_read(loc, &["status", "--porcelain=v1", "-z"])?;
+    Ok(parse_status_z(status.as_bytes()))
+}
+
+/// [`git_status`]'s files, or none when git failed: for a list that can't say so.
 pub fn git_status_files(loc: &RepoLoc) -> Vec<GitChange> {
-    git_output(loc, &["status", "--porcelain=v1", "-z"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_status_z(&o.stdout))
-        .unwrap_or_default()
+    git_status(loc).unwrap_or_default()
 }
 
 /// Where a folder sits in its repository, as `git rev-parse` reports it.
@@ -1996,52 +1998,78 @@ fn parse_status_z(bytes: &[u8]) -> Vec<GitChange> {
 /// `path` is the repo-relative path from [`git_status_files`]. For a brand-new
 /// staged file (empty `diff HEAD`) it falls back to the staged (`--cached`) diff.
 /// Returns display-ready diff text, truncated at [`MAX_DIFF_BYTES`], or a short
-/// message when there's nothing to show. Works for local and remote `loc`.
+/// message when there's nothing to show or git failed. Works for local and
+/// remote `loc`.
 pub fn git_diff_for(loc: &RepoLoc, path: &str) -> String {
-    let run = |args: &[&str]| {
-        git_output(loc, args)
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
     let spec = from_root(path);
-    let mut out = run(&[
-        "-c",
-        "diff.relative=false",
-        "diff",
-        "HEAD",
-        "--no-color",
-        "--",
-        &spec,
-    ])
-    .unwrap_or_default();
-    if out.trim().is_empty() {
-        // New/staged file: HEAD has nothing for it, so show the staged diff.
-        out = run(&[
-            "-c",
-            "diff.relative=false",
-            "diff",
-            "--cached",
-            "--no-color",
-            "--",
-            &spec,
-        ])
-        .unwrap_or_default();
+    let diff = |against: &str| {
+        git_output(
+            loc,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                against,
+                "--no-color",
+                "--",
+                &spec,
+            ],
+        )
+    };
+    let answer = diff("HEAD").and_then(|head| {
+        // HEAD has nothing for a new, staged file, and there is no HEAD before
+        // the first commit: the staged diff has it. Git refuses a missing HEAD
+        // with 128, but also a file it can't read, where an empty staged diff
+        // would pass for no changes. ssh's own failure is another code, so a
+        // dead host isn't asked twice.
+        let ask_staged = match head.status.code() {
+            Some(0) => head.stdout.trim_ascii().is_empty(),
+            Some(128) => {
+                let first = git_output(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+                first.status.code() == Some(1)
+            }
+            _ => false,
+        };
+        if ask_staged {
+            diff("--cached")
+        } else {
+            Ok(head)
+        }
+    });
+    match answer {
+        Ok(out) if out.status.success() => {
+            file_diff_display(String::from_utf8_lossy(&out.stdout).into_owned(), path)
+        }
+        Ok(out) => diff_failed(path, String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => diff_failed(path, &e.to_string()),
     }
-    file_diff_display(out, path)
+}
+
+/// What a file's diff window shows when git, or ssh on the way to it, failed.
+fn diff_failed(path: &str, error: &str) -> String {
+    tf(
+        "# {path}\n\nGit couldn't read this diff.\n\n{error}\n",
+        &[("path", path), ("error", error)],
+    )
 }
 
 /// A file's diff as its window shows it: cut at [`MAX_DIFF_BYTES`], or a
 /// short message when there's nothing to show.
 fn file_diff_display(mut out: String, path: &str) -> String {
-    if out.len() > MAX_DIFF_BYTES {
-        out.truncate(MAX_DIFF_BYTES);
-        out.push_str(&t("\n… diff truncated …\n"));
-    }
+    cut_diff(&mut out);
     if out.trim().is_empty() {
         tf("# {path}\n\nNo diff available.\n", &[("path", path)])
     } else {
         out
+    }
+}
+
+/// Cut `diff` at [`MAX_DIFF_BYTES`], between two characters, and say so.
+fn cut_diff(diff: &mut String) {
+    if diff.len() > MAX_DIFF_BYTES {
+        let end = diff.floor_char_boundary(MAX_DIFF_BYTES);
+        diff.truncate(end);
+        diff.push_str(&t("\n… diff truncated …\n"));
     }
 }
 
@@ -2915,10 +2943,7 @@ pub fn git_diff(dir: &Path, toplevel: Option<&str>, base: Option<&str>) -> Strin
         }
     }
 
-    if out.len() > MAX_DIFF_BYTES {
-        out.truncate(MAX_DIFF_BYTES);
-        out.push_str(&t("\n… diff truncated …\n"));
-    }
+    cut_diff(&mut out);
     if out.trim().is_empty() {
         format!("{header}{}", t("No changes."))
     } else {
@@ -8081,6 +8106,75 @@ mod tests {
         assert_eq!(base_branch_ref(&"a".repeat(40)), None);
         assert_eq!(base_branch_ref("../../config"), None);
         assert_eq!(base_branch_ref("/etc"), None);
+    }
+
+    /// Reads two diffs longer than the limit. An "é" is two bytes, so in one of
+    /// them the limit falls inside a character.
+    fn read_long_diffs(read: impl Fn(&Path) -> String) {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("notes.txt", "first\n")], "seed");
+        for start in ["", "a"] {
+            let line = format!("{start}{}\n", "é".repeat(MAX_DIFF_BYTES / 2));
+            std::fs::write(repo.path().join("notes.txt"), line).unwrap();
+            let diff = read(repo.path());
+            assert!(diff.contains("+"), "no added line");
+            assert!(
+                diff.ends_with("é\n… diff truncated …\n"),
+                "the cut isn't marked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_file_diff_is_cut_between_characters() {
+        read_long_diffs(|dir| git_diff_for(&RepoLoc::Local(dir.to_path_buf()), "notes.txt"));
+    }
+
+    #[test]
+    fn a_long_folder_diff_is_cut_between_characters() {
+        read_long_diffs(|dir| git_diff(dir, None, None));
+    }
+
+    /// The window waits out one connection to a host that's gone, not two, and
+    /// what it then shows can't read as a file without changes.
+    #[test]
+    fn a_file_diff_says_when_its_host_cant_be_reached() {
+        // Nothing listens on port 1, so ssh is refused at once.
+        let mut host = muxel_core::RemoteHost::new("gone", "127.0.0.1");
+        host.port = Some(1);
+        let control = std::env::temp_dir().join("muxel-no-such-host");
+        let control = control.to_string_lossy().into_owned();
+        let loc = RepoLoc::remote(host, "/srv/project".into(), control, None);
+        let launches = git_launches();
+        let diff = git_diff_for(&loc, "notes.txt");
+        assert_eq!(git_launches() - launches, 1, "{diff}");
+        assert!(diff.contains("Git couldn't read this diff."), "{diff}");
+    }
+
+    /// Before the first commit git can't compare with HEAD at all, and what is
+    /// staged still shows.
+    #[test]
+    fn a_file_staged_before_the_first_commit_shows_its_diff() {
+        let repo = crate::test_support::TestRepo::init();
+        std::fs::write(repo.path().join("notes.txt"), "first\n").unwrap();
+        repo.git(&["add", "-A"]);
+        let diff = git_diff_for(&RepoLoc::Local(repo.path().to_path_buf()), "notes.txt");
+        assert!(diff.contains("+first"), "{diff}");
+    }
+
+    /// A changed file whose clean filter is missing or broken has nothing
+    /// staged, which can't read as a file without changes.
+    #[test]
+    fn a_file_diff_says_when_git_cant_read_the_file() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("cover.psd", "first\n")], "seed");
+        repo.git(&["config", "filter.broken.clean", "exit 1"]);
+        repo.git(&["config", "filter.broken.required", "true"]);
+        let write = |name: &str, text: &str| std::fs::write(repo.path().join(name), text).unwrap();
+        write(".gitattributes", "*.psd filter=broken\n");
+        write("cover.psd", "first\nsecond\n");
+        let diff = git_diff_for(&RepoLoc::Local(repo.path().to_path_buf()), "cover.psd");
+        assert!(diff.contains("Git couldn't read this diff."), "{diff}");
     }
 
     /// The Worktrees tab lists what a worktree committed since it left its

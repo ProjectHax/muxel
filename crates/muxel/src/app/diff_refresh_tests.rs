@@ -3,14 +3,19 @@
 //! gpui-component `Root`, as muxel opens it, since an editor needs one to
 //! paint; on macOS that `Root` asks gpui's test window for an NSView it can't
 //! give, so these run on Windows and Linux.
-use super::{GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow};
+use super::{
+    GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow,
+};
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
 use crate::file_watch::test_backend::TestBackend;
 use crate::integrations::git_launches;
 use crate::test_support::TestRepo;
 use crate::theme;
-use gpui::{AnyWindowHandle, AppContext, Context, Entity, TestAppContext, Window, WindowHandle};
+use gpui::{
+    AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext, Window,
+    WindowHandle,
+};
 use gpui_component::Root;
 use muxel_core::diff_schedule::{BACKSTOP, MIN_GAP, POLL};
 use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
@@ -1255,19 +1260,8 @@ fn the_worktrees_tab_lists_a_worktrees_commits() {
         // window of its own beside the uncommitted one.
         let committed = GitSource::WorktreeCommits(wid);
         let window_text = |cx: &mut TestAppContext, src: GitSource| {
-            let handle = main.update(cx, |app, _, cx| {
-                app.open_file_diff_window(src, "notes.txt".into(), cx);
-                app.diff_file_windows
-                    .get(&(src, "notes.txt".to_string()))
-                    .copied()
-                    .expect("a diff window opened")
-            });
-            handle
-                .update(cx, |root, _, cx| {
-                    let view = root.view().clone().downcast::<super::FileDiffView>();
-                    view.expect("a file diff").read(cx).unified_src.to_string()
-                })
-                .unwrap()
+            let window = click_changed_file(cx, main, src, "notes.txt");
+            file_diff_text(cx, window)
         };
         let text = window_text(cx, committed);
         assert!(
@@ -1293,5 +1287,209 @@ fn the_worktrees_tab_lists_a_worktrees_commits() {
         assert_eq!(changes.base, None);
         assert!(changes.committed.is_empty(), "{:?}", changes.committed);
         assert_eq!(listed(&changes.uncommitted), [" Mnotes.txt"]);
+    });
+}
+
+// A changed file's own diff window.
+
+/// As a click on `path`'s row does: its diff window, opened or brought forward.
+fn click_changed_file(
+    cx: &mut TestAppContext,
+    main: &Main,
+    src: GitSource,
+    path: &str,
+) -> WindowHandle<Root> {
+    main.update(cx, |app, _, cx| {
+        app.open_file_diff_window(src, path.into(), cx);
+        app.diff_file_windows[&(src, path.to_string())]
+    })
+}
+
+/// What a diff window holds once git has answered.
+fn file_diff_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    cx.run_until_parked();
+    window
+        .update(cx, |root, _, cx| {
+            let view = root.view().clone().downcast::<super::FileDiffView>();
+            view.expect("a file diff").read(cx).unified_src.to_string()
+        })
+        .unwrap()
+}
+
+/// Whether `window` draws the element marked `selector`.
+fn draws(cx: &TestAppContext, window: impl Into<AnyWindowHandle>, selector: &'static str) -> bool {
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.debug_bounds(selector).is_some()
+}
+
+/// Every git command that compares files fails in `repo` from here on.
+fn break_index(repo: &TestRepo) {
+    std::fs::write(repo.path().join(".git").join("index"), "not an index").unwrap();
+}
+
+/// A diff with no lines to lay out is still a change, or a failure.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_window_shows_what_git_said_when_there_are_no_lines() {
+    with_app(|cx, main, fx| {
+        let src = GitSource::Project(fx.pid);
+        fx.a.commit(&[("logo.png", "\0one")], "a binary file");
+        std::fs::write(fx.a.path().join("logo.png"), "\0two").unwrap();
+        let window = click_changed_file(cx, main, src, "logo.png");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("Binary files"), "{text}");
+        assert!(draws(cx, window, "file-diff-text"), "it isn't shown");
+
+        break_index(&fx.a);
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("Git couldn't read this diff."), "{text}");
+        assert!(draws(cx, window, "file-diff-text"), "it isn't shown");
+    });
+}
+
+/// A code block ends at the first line that is a fence as long as its own. A
+/// Markdown file has such lines, and a diff only puts a space before them.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_markdown_files_diff_stays_in_one_code_block() {
+    with_app(|cx, main, fx| {
+        let guide = |end: &str| format!("# Use\n\n```sh\nrun\n```\n\n{end}\n");
+        fx.a.commit(&[("guide.md", &guide("The end"))], "a guide");
+        std::fs::write(fx.a.path().join("guide.md"), guide("The new end")).unwrap();
+        let src = GitSource::Project(fx.pid);
+        let window = click_changed_file(cx, main, src, "guide.md");
+        let text = file_diff_text(cx, window);
+        let (fence, diff) = text.split_once("diff\n").unwrap();
+        let diff = diff.strip_suffix(fence).unwrap();
+        assert!(diff.contains("\n ```\n"), "no fence in the diff:\n{diff}");
+        assert!(
+            !diff.lines().any(|line| line.trim().starts_with(fence)),
+            "the file's fence ends the block:\n{text}"
+        );
+    });
+}
+
+/// A slow git, or a host that doesn't answer, can't hold up the app.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_window_opens_before_git_answers() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        let src = GitSource::Project(fx.pid);
+        let launches = git_launches();
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        assert_eq!(git_launches(), launches, "the window waited for git");
+        let open = cx.windows().len();
+        let again = click_changed_file(cx, main, src, "notes.txt");
+        assert_eq!(again.window_id(), window.window_id());
+        assert_eq!(cx.windows().len(), open, "a second click opened another");
+
+        // Closed before git answered, and opened again.
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("+second"), "{text}");
+    });
+}
+
+// The Commit dialog.
+
+/// As the project menu's **Commit…** does.
+fn open_commit(cx: &mut TestAppContext, main: &Main, fx: &Fixture) {
+    main.update(cx, |app, window, cx| {
+        app.open_git_modal(fx.pid, GitModalKind::Commit, window, cx)
+    });
+}
+
+/// The files the open Commit dialog lists, and whether each is checked, or
+/// `None` with no dialog open.
+fn commit_files(cx: &mut TestAppContext, main: &Main) -> Option<Vec<(String, bool)>> {
+    main.update(cx, |app, _, _| {
+        let modal = app.git_modal.as_ref()?;
+        let files = modal.files.iter().map(|file| file.path.clone());
+        Some(files.zip(modal.selected.iter().copied()).collect())
+    })
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_commit_dialog_opens_before_git_answers() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        let launches = git_launches();
+        open_commit(cx, main, fx);
+        assert_eq!(git_launches(), launches, "the dialog waited for git");
+        assert_eq!(commit_files(cx, main), Some(Vec::new()));
+        cx.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![("notes.txt".to_string(), true)])
+        );
+
+        // Closed before git answered: the list has no dialog to land in.
+        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        open_commit(cx, main, fx);
+        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        cx.run_until_parked();
+        assert_eq!(commit_files(cx, main), None);
+    });
+}
+
+/// A project git can't read isn't one with nothing to commit.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_failed_git_status_doesnt_look_like_a_clean_project() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        break_index(&fx.a);
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(commit_files(cx, main), Some(Vec::new()), "no dialog");
+        assert!(draws(cx, main.window, "commit-note"), "it doesn't say why");
+
+        main.update(cx, |app, _, cx| app.refresh_git_diff_panel(cx));
+        cx.run_until_parked();
+        assert_eq!(changes_shown(cx, main), None, "the panel says it's clean");
+    });
+}
+
+/// What git says is often wider than the Changes panel.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn what_git_said_wraps_in_the_changes_panel() {
+    with_app(|cx, main, fx| {
+        break_index(&fx.a);
+        main.update(cx, |app, _, cx| {
+            app.workspace.gitdiff_panel_width = Some(200.0);
+            app.project_branches.insert(fx.pid, Some("main".into()));
+            app.toggle_git_diff(cx);
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+        let note = visual.debug_bounds("changes-note").expect("no note");
+        assert!(note.size.width <= gpui::px(200.0), "{note:?}");
     });
 }
