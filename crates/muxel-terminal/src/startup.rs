@@ -689,7 +689,8 @@ impl Screen {
             && (lower.contains("no,")
                 || lower.contains("exit")
                 || lower.contains("quit")
-                || lower.contains("back to agent command center"))
+                // Codex wraps its other answer in a pane under 34 columns.
+                || lower.contains("trust and continue"))
         {
             (StartupBlockerKind::FolderTrust, "trust")
         } else if lower.contains("update available")
@@ -1487,6 +1488,10 @@ mod tests {
             ),
             (
                 "Folder access\nTrust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\nenter continue · esc back",
+                StartupBlockerKind::FolderTrust,
+            ),
+            (
+                "Folder access\nTrust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command\n     Center\nenter continue · esc back",
                 StartupBlockerKind::FolderTrust,
             ),
             (
