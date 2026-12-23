@@ -4,7 +4,8 @@
 //! grace period. Enter admission is not provider acceptance.
 
 use super::{
-    AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, awaiting_reply,
+    ANSWER_GRACE_MS, AgentState, PromptDelivery, PromptOutcome, REPLY_GRACE_MS, StartupBlocker,
+    awaiting_reply,
 };
 use crate::AgentActivity;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -72,6 +73,9 @@ struct Tracked {
     slash_command: bool,
     guard: Option<(uuid::Uuid, u64)>,
     blocker: Option<StartupBlocker>,
+    /// When `ctl` answered the card in `blocker`, which can stay on the screen
+    /// for a moment after that.
+    answered: Option<i64>,
     write_error: Option<String>,
 }
 
@@ -93,6 +97,7 @@ impl Default for StartupTurn {
             slash_command: false,
             guard: None,
             blocker: None,
+            answered: None,
             write_error: None,
         })))
     }
@@ -127,6 +132,19 @@ impl StartupTurn {
     pub fn with_the_agent(&self) -> bool {
         let tracked = self.lock();
         tracked.argument_dispatched && tracked.state.is_pending()
+    }
+
+    /// `ctl` has pressed keys that answer the card on the screen, if any.
+    pub fn card_answered(&self, at: i64) {
+        let mut tracked = self.lock();
+        tracked.answered = tracked.blocker.is_some().then_some(at);
+    }
+
+    /// Whether the card on the screen is one `ctl` has only just answered.
+    pub fn card_just_answered(&self, now: i64) -> bool {
+        self.lock()
+            .answered
+            .is_some_and(|at| now < at.saturating_add(ANSWER_GRACE_MS))
     }
 
     /// One launch generation may own this task. Its reservation, command and
@@ -298,13 +316,21 @@ impl StartupTurnOwner {
         self.0.0.lock().write_error = Some(error);
     }
 
+    /// A card the agent asks before it takes the task. One that differs from the
+    /// card already there is a new question, which nobody has answered.
     pub fn blocked(&self, blocker: StartupBlocker) {
-        self.0.0.lock().blocker = Some(blocker);
+        let mut tracked = self.0.0.lock();
+        if tracked.blocker.as_ref().map(|card| card.kind) != Some(blocker.kind) {
+            tracked.answered = None;
+        }
+        tracked.blocker = Some(blocker);
     }
 
     /// The card an agent was holding its launch argument behind has gone.
     pub fn unblocked(&self) {
-        self.0.0.lock().blocker = None;
+        let mut tracked = self.0.0.lock();
+        tracked.blocker = None;
+        tracked.answered = None;
     }
 
     pub fn typed_into_codex(&self) -> bool {

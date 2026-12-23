@@ -125,6 +125,13 @@ impl ControlTurn {
             .and_then(|startup| startup.delivery("", false).blocked_by)
     }
 
+    /// Whether an agent was launched with the startup task and hasn't begun it.
+    pub(super) fn with_the_agent(&self) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(ctl::StartupTurn::with_the_agent)
+    }
+
     /// What became of the startup task. A card stays on the screen for a moment
     /// after `keys` or `answer` has answered it, and a `wait` that starts then
     /// must not end at it.
@@ -134,8 +141,9 @@ impl ControlTurn {
         exact_draft: bool,
         now: i64,
     ) -> Option<ctl::PromptDelivery> {
-        let mut delivery = self.startup.as_ref()?.delivery(agent, exact_draft);
-        if now < self.sent_at.saturating_add(ctl::ANSWER_GRACE_MS) {
+        let startup = self.startup.as_ref()?;
+        let mut delivery = startup.delivery(agent, exact_draft);
+        if startup.card_just_answered(now) {
             delivery.blocked_by = None;
             delivery.screen_excerpt = None;
         }
@@ -2294,12 +2302,10 @@ impl MuxelApp {
         // Keys can answer the card an agent holds its launch task behind. The
         // turn that follows is the task's.
         if turn.prompt.is_none()
-            && entry
-                .startup
-                .as_ref()
-                .is_some_and(ctl::StartupTurn::with_the_agent)
+            && let Some(startup) = &entry.startup
+            && startup.with_the_agent()
         {
-            entry.sent_at = sent_at;
+            startup.card_answered(sent_at);
             return;
         }
         if let Some(startup) = entry.startup.take() {

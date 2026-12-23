@@ -57,11 +57,17 @@ fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
                 assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
             }
 
+            assert!(app.quit_pending_input_rows(cx).is_empty());
             app.undo_close(group, window, cx);
             let info = app.control_info_of(iid, 0, cx).unwrap();
             assert_eq!(info.startup_error, None);
             assert!(info.prompt_delivery.unwrap().prompt_pending);
+            // Quitting now would lose the task, so it has to ask.
+            let name = app.workspace.instance(iid).unwrap().display_name();
+            let row = format!("Startup prompt: {name}");
+            assert_eq!(app.quit_pending_input_rows(cx), [row]);
             held.argument_accepted(2);
+            assert!(app.quit_pending_input_rows(cx).is_empty());
             let info = app.control_info_of(iid, 3, cx).unwrap();
             assert_eq!(
                 info.prompt_delivery.unwrap().outcome,
@@ -107,6 +113,13 @@ fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
             assert_eq!(answered.blocked_by, None, "a wait starting now ends at it");
             let unmoved = delivery(&*app, AT + ANSWER_GRACE_MS);
             assert_eq!(unmoved.blocked_by, card, "the answer didn't take");
+            // The login that follows it is another question.
+            let login = StartupBlockerKind::Login;
+            owner.blocked(StartupBlocker {
+                kind: login,
+                excerpt: "Sign in with ChatGPT".into(),
+            });
+            assert_eq!(delivery(&*app, AT).blocked_by, Some(login));
             owner.unblocked();
             owner.argument_accepted(AT + 1);
             let ran = delivery(&*app, AT + 1);

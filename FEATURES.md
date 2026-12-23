@@ -961,10 +961,9 @@ feature is added or changed, update the matching entry here in the same change**
   types nothing, and `prompt_delivery` stays `prompt_pending` with `blocked_by`
   until someone does. Restarting the pane before then loses the task, and
   `startup_error` says so. Closing the pane loses it too, unless Undo brings the
-  pane back. So does quitting muxel, and the restored pane doesn't mention it:
-  Quit asks first but doesn't name the task, Tray Quit doesn't count it as
-  pending input, and an update's **Restart now** lists the pane.
-  A task that quotes such a menu isn't taken for
+  pane back. So does quitting muxel, and the restored pane doesn't mention it, so
+  Quit, Tray Quit and an update's **Restart now** ask first and list the pane's
+  startup prompt. A task that quotes such a menu isn't taken for
   one once Codex has named its conversation in the title, which it does before it shows the
   task. Declining trust makes Codex drop the task, which muxel then
   reports as unconfirmed, as it does when someone types, clicks or scrolls in the
