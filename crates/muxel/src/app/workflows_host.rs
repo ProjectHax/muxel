@@ -1184,6 +1184,9 @@ impl MuxelApp {
         if stamp_moved || config_moved {
             self.reload_workflows_from_config();
         }
+        if config_moved && !self.settings_replaced() {
+            self.put_settings_back();
+        }
         let view_stale = std::mem::take(&mut self.workflow_sync.view_stale);
         let gone = std::mem::take(&mut self.workflow_sync.gone);
         if self.workflow_inbox.is_empty()
@@ -1317,6 +1320,11 @@ impl MuxelApp {
             if !self.workflow_sync.unsure && self.settings.workflows_saved {
                 self.persist_workflows();
             }
+            return false;
+        }
+        // Another window's defaults don't say that the workflows were deleted, and
+        // a window on defaults starts again to get those that are back.
+        if disk.defaults_since != self.settings.defaults_since {
             return false;
         }
         // A change of this window's own that is not saved yet, to either list, is

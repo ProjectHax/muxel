@@ -1011,8 +1011,8 @@ impl MuxelApp {
         // The save below writes every setting: write the workflows another
         // window may have saved since this one last looked, not an old copy.
         self.reload_workflows_from_config();
+        let loaded = settings_file().is_ok_and(|path| self.loaded_for_save(&path));
         let base = self.settings_base();
-        let loaded = self.settings_loaded;
         let mut kept = None;
         let added =
             crate::libraries::add_library(&mut self.library_hub, &url, &branch, &name, |hub| {

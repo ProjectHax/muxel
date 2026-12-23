@@ -3059,6 +3059,13 @@ pub struct Settings {
     /// see them. A new profile, and [`Settings::default`], are `true`.
     #[serde(default)]
     pub workflows_saved: bool,
+    /// When muxel started these settings from the defaults because it had none it
+    /// could load, in Unix milliseconds. Older settings read as 0. A file with a
+    /// later time than a window's own holds defaults that were put in place of the
+    /// settings the window has: what it lacks was lost, not deleted. For the same
+    /// reason muxel Cloud compares it with the time its records were made for.
+    #[serde(default)]
+    pub defaults_since: u64,
     /// Extra key chords that, while a terminal is focused, are sent to the PTY
     /// instead of muxel's shortcut. Plain `ctrl-<letter>` app bindings already
     /// yield to the terminal by default (see `install_keybindings`); use this
@@ -3610,6 +3617,7 @@ impl Default for Settings {
             loops: Vec::new(),
             workflows: Vec::new(),
             workflows_saved: true,
+            defaults_since: 0,
             terminal_passthrough_keys: default_passthrough_keys(),
             remotes: Vec::new(),
             identities: Vec::new(),

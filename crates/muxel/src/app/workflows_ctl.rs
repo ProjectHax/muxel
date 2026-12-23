@@ -77,17 +77,18 @@ impl Facts {
 /// and marked as written by a muxel that knows them
 /// ([`muxel_core::Settings::workflows_saved`]) when this window does (`known`;
 /// see `claim_workflows_mark`, which holds it back until the sync has been asked
-/// to look first). A missing file is the defaults; one that cannot be read,
+/// to look first). `base` stands in for a missing file; one that cannot be read,
 /// parsed or is blank is an error and is left as it is, as is one this window
 /// never `loaded` ([`muxel_store::save_settings_over`]).
 pub(super) fn save_workflow_fields_to(
     path: &Path,
+    base: impl FnOnce() -> muxel_core::Settings,
     workflows: &[Workflow],
     shared: &[SharedWorkflowState],
     known: bool,
     loaded: bool,
 ) -> anyhow::Result<()> {
-    let mut settings = libraries_ui::load_for_background_save(path)?.unwrap_or_default();
+    let mut settings = libraries_ui::load_for_background_save(path)?.unwrap_or_else(base);
     settings.workflows = workflows.to_vec();
     settings.shared_workflows = shared.to_vec();
     settings.workflows_saved |= known;
@@ -141,12 +142,14 @@ impl MuxelApp {
     pub(super) fn persist_workflows(&mut self) {
         let saved = super::settings_file()
             .and_then(|path| {
+                let loaded = self.loaded_for_save(&path);
                 save_workflow_fields_to(
                     &path,
+                    || libraries_ui::settings_for_save(self.settings_base(), &self.library_hub),
                     &self.workflows,
                     &self.library_hub.shared_workflows,
                     self.settings.workflows_saved,
-                    self.settings_loaded,
+                    loaded,
                 )
             })
             .map_err(|e| self.settings_not_saved(e));
@@ -161,6 +164,7 @@ impl MuxelApp {
                 );
             }
             Err(e) => {
+                self.cloud.unsaved = true;
                 log::warn!("failed to save workflows: {e}");
                 self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
             }

@@ -96,6 +96,14 @@ impl ScopeState {
         });
         before - self.items.len()
     }
+
+    /// Forget everything recorded for the items of `collection`, deletions too, as
+    /// on a device that never synced it. The next pull applies what the server has,
+    /// and removes what was deleted there.
+    pub fn forget_all(&mut self, collection: Collection) {
+        let of = |key: &str| key.split_once(':').and_then(|(c, _)| Collection::parse(c));
+        self.items.retain(|key, _| of(key) != Some(collection));
+    }
 }
 
 /// Everything the device persists about sync (in the data dir, not config).

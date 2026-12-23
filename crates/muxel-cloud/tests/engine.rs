@@ -3428,3 +3428,177 @@ fn a_member_who_may_not_write_team_settings_cannot_share_a_workflow() {
     );
     assert!(team_library(&out.teams[0].items).workflows.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Settings that couldn't be loaded, with defaults saved in their place.
+// ---------------------------------------------------------------------------
+
+/// Two devices of one account with the same settings, and B's then replaced by
+/// the defaults. B still has what it recorded.
+fn pair_where_b_starts_from_defaults(fake: &Fake) -> (Dev, Dev) {
+    let acct = user(fake);
+    let (mut a, mut b) = (device(fake, &acct), device(fake, &acct));
+    a.settings.remotes = vec![
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "box", "hostname": "box.example",
+        }))
+        .unwrap(),
+    ];
+    a.settings.theme = "Nord".into();
+    a.settings.terminal_passthrough_keys = vec!["ctrl-b".into()];
+    // A built-in snippet that the user made their own.
+    a.settings.snippets[0].text = "keep going".into();
+    a.settings.snippets.pop();
+    let all = every_category();
+    cycle_with(&mut a, &all, &[]);
+    cycle_with(&mut b, &all, &[]);
+    cycle_with(&mut a, &all, &[]);
+    assert_eq!(b.settings.remotes.len(), 1);
+    assert_eq!(b.settings.theme, "Nord");
+    assert_eq!(b.settings.terminal_passthrough_keys, vec!["ctrl-b"]);
+    b.settings = Settings {
+        defaults_since: 5,
+        ..Settings::default()
+    };
+    (a, b)
+}
+
+/// The keybindings too, which aren't synced by default.
+fn every_category() -> CloudSettings {
+    let mut cloud = cloud_on();
+    cloud.categories.keybindings = SyncMode::TwoWay;
+    cloud
+}
+
+fn deletions(fake: &Fake) -> usize {
+    put_log(fake).iter().filter(|(_, deleted)| *deleted).count()
+}
+
+#[test]
+fn defaults_in_place_of_lost_settings_delete_nothing_and_the_settings_come_back() {
+    let fake = Fake::default();
+    let (mut a, mut b) = pair_where_b_starts_from_defaults(&fake);
+    let deleted = deletions(&fake);
+    // Something the user added before the sync ran again.
+    let mut added = b.settings.snippets[0].clone();
+    added.id = Uuid::new_v4();
+    added.name = "Added meanwhile".into();
+    b.settings.snippets.push(added);
+
+    // The defaults don't sync the keybindings, until the user has them do so.
+    cycle_with(&mut b, &cloud_on(), &[]);
+    for _ in 0..2 {
+        cycle_with(&mut b, &every_category(), &[]);
+        cycle_with(&mut a, &every_category(), &[]);
+    }
+    assert_eq!(deletions(&fake), deleted, "nothing was deleted");
+    for d in [&a, &b] {
+        assert_eq!(d.settings.remotes.len(), 1);
+        assert_eq!(d.settings.theme, "Nord");
+        assert_eq!(d.settings.terminal_passthrough_keys, vec!["ctrl-b"]);
+        let texts = |name: &str| -> Vec<&str> {
+            let named = d.settings.snippets.iter().filter(|s| s.name == name);
+            named.map(|s| s.text.as_str()).collect()
+        };
+        // As on a new device, the built-in one it was made from is there too.
+        assert!(texts("Continue").contains(&"keep going"));
+        assert_eq!(texts("Added meanwhile").len(), 1);
+    }
+}
+
+/// What the time is for.
+#[test]
+fn the_same_defaults_without_their_time_delete_the_settings_everywhere() {
+    let fake = Fake::default();
+    let (mut a, mut b) = pair_where_b_starts_from_defaults(&fake);
+    let deleted = deletions(&fake);
+    b.settings.defaults_since = 0;
+    cycle(&mut b, &[]);
+    assert!(deletions(&fake) > deleted);
+    cycle(&mut a, &[]);
+    assert!(a.settings.remotes.is_empty() && a.settings.theme.is_empty());
+}
+
+/// Once it is over, B deletes and edits like any device.
+#[test]
+fn a_device_that_got_its_settings_back_can_delete_again() {
+    let fake = Fake::default();
+    let (mut a, mut b) = pair_where_b_starts_from_defaults(&fake);
+    cycle(&mut b, &[]);
+    assert_eq!(b.settings.remotes.len(), 1);
+    b.settings.remotes.clear();
+    b.settings.theme = "Dusk".into();
+    cycle(&mut b, &[]);
+    cycle(&mut a, &[]);
+    assert!(a.settings.remotes.is_empty());
+    assert_eq!(a.settings.theme, "Dusk");
+}
+
+/// The user repairs the old file and puts it back over the settings that have
+/// been synced since.
+#[test]
+fn an_older_file_put_back_neither_deletes_nor_reverts_what_came_after_it() {
+    let fake = Fake::default();
+    let (mut a, mut b) = pair_where_b_starts_from_defaults(&fake);
+    let old = a.settings.clone();
+    cycle(&mut b, &[]);
+    let mut newer = a.settings.remotes[0].clone();
+    newer.id = Uuid::new_v4();
+    newer.name = "newer".into();
+    a.settings.remotes[0].hostname = "moved.example".into();
+    a.settings.remotes.push(newer);
+    a.settings.theme = "Dusk".into();
+    // One snippet is deleted on each of them.
+    let gone = [old.snippets[0].id, old.snippets[1].id];
+    a.settings.snippets.retain(|s| s.id != gone[0]);
+    cycle(&mut a, &[]);
+    cycle(&mut b, &[]);
+    assert_eq!(b.settings.remotes.len(), 2);
+    b.settings.snippets.retain(|s| s.id != gone[1]);
+    cycle(&mut b, &[]);
+
+    let deleted = deletions(&fake);
+    b.settings = old;
+    for _ in 0..2 {
+        cycle(&mut b, &[]);
+        cycle(&mut a, &[]);
+    }
+    assert_eq!(deletions(&fake), deleted);
+    for d in [&a, &b] {
+        let mut hosts: Vec<_> = d.settings.remotes.iter().map(|h| &h.hostname).collect();
+        hosts.sort();
+        assert_eq!(hosts, ["box.example", "moved.example"]);
+        assert_eq!(d.settings.theme, "Dusk");
+        let back = d.settings.snippets.iter().filter(|s| gone.contains(&s.id));
+        assert_eq!(back.count(), 0, "what was deleted stays deleted");
+    }
+}
+
+/// A category that is only uploaded can't be read back, and still isn't deleted.
+#[test]
+fn defaults_delete_nothing_from_a_category_that_is_only_uploaded() {
+    let fake = Fake::default();
+    let (_, mut b) = pair_where_b_starts_from_defaults(&fake);
+    let mut upload = cloud_on();
+    upload.categories.hosts = SyncMode::Push;
+    let deleted = deletions(&fake);
+    for _ in 0..2 {
+        cycle_with(&mut b, &upload, &[]);
+    }
+    assert_eq!(deletions(&fake), deleted);
+    assert!(b.settings.remotes.is_empty());
+}
+
+/// A window that still has the settings can run the cycle after one that had the
+/// defaults did.
+#[test]
+fn another_time_with_the_settings_all_there_changes_nothing() {
+    let fake = Fake::default();
+    let (mut a, _) = pair_where_b_starts_from_defaults(&fake);
+    a.settings.defaults_since = 5;
+    let all = |d: &Dev| serde_json::to_value(&d.settings).unwrap();
+    let (before, writes) = (all(&a), puts(&fake));
+    cycle(&mut a, &[]);
+    assert_eq!(all(&a), before);
+    assert_eq!(puts(&fake), writes);
+}

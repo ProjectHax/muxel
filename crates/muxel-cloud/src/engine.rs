@@ -62,6 +62,9 @@ pub struct EngineState {
     /// and reads everything again.
     #[serde(default)]
     pub workflow_item_version: u32,
+    /// `Settings::defaults_since` of the settings `sync` was recorded for.
+    #[serde(default)]
+    pub defaults_since: u64,
     /// Teams this device's last cycle published activity to. One that drops
     /// out (sharing turned off, workspace made private) gets an empty
     /// presence, so teammates stop seeing the old one.
@@ -566,6 +569,32 @@ impl<T: Transport> Engine<'_, T> {
                 state.sync.cursor = 0;
             }
             out.workflows_rechecked = true;
+        }
+        // The records are of other settings than these: defaults took their place,
+        // or an older file was put back. What is missing was not deleted here, and
+        // what differs may be old. Start over as a new device does, which reads what
+        // the server has. What is only sent from here is sent as it is now.
+        if state.defaults_since != input.settings.defaults_since
+            && let Some(personal) = ctx.scope(Role::Personal)
+        {
+            let scope = state.sync.scope(personal.id);
+            let carry = scope.carry.clone();
+            let resolver = Resolver {
+                presets: &input.settings.presets,
+                projects: input.projects,
+                carry: &carry,
+            };
+            for c in Collection::SETTINGS {
+                let mode = input.cloud.categories.mode(c);
+                if mode.pushes() && !mode.pulls() {
+                    let here = items::extract(input.settings, &resolver, &[c]);
+                    scope.forget_missing(c, &here.iter().map(|item| item.id).collect());
+                } else {
+                    scope.forget_all(c);
+                }
+            }
+            state.sync.cursor = 0;
+            state.defaults_since = input.settings.defaults_since;
         }
 
         // --- pull ---

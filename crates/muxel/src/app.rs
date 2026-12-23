@@ -9587,6 +9587,17 @@ impl MuxelApp {
                 .as_ref(),
         );
         settings.workflows_saved &= knows_workflows;
+        if !settings_loaded {
+            // After what was synced here, even if the clock has gone back.
+            let synced = muxel_store::data_dir()
+                .map(|d| {
+                    muxel_cloud::store::CloudDir::new(&d)
+                        .load_state()
+                        .defaults_since
+                })
+                .unwrap_or_default();
+            settings.defaults_since = cloud_ui::now_ms().max(synced + 1);
+        }
         // Merge in any new built-in presets (e.g. Hermes/Ollama) once. A failed
         // save is reported after construction, once the feed exists.
         let seed_save_error = if settings.seed_builtin_presets() {
@@ -15739,8 +15750,8 @@ impl MuxelApp {
         self.reload_workflows_from_config();
         let saved = settings_file()
             .and_then(|path| {
+                let loaded = self.loaded_for_save(&path);
                 let base = self.settings_base();
-                let loaded = self.settings_loaded;
                 libraries_ui::save_library_state_to(&path, base, &self.library_hub, loaded)
             })
             .map_err(|e| self.settings_not_saved(e));
@@ -15776,6 +15787,58 @@ impl MuxelApp {
         anyhow::anyhow!(what_to_do)
     }
 
+    /// Whether the settings came from the file at `path`, for
+    /// [`muxel_store::save_settings_over`].
+    fn loaded_for_save(&mut self, path: &Path) -> bool {
+        // Those that these stood in for are back.
+        if self.settings_loaded
+            && self.settings.defaults_since > 0
+            && let Ok(Some(disk)) = muxel_store::try_load_settings_from(path)
+            && disk.defaults_since < self.settings.defaults_since
+        {
+            self.settings_loaded = false;
+        }
+        self.settings_loaded
+    }
+
+    /// Whether this window runs on defaults that stood in for settings which are
+    /// back now, because another window had them or somebody repaired the file.
+    /// From then on it saves and syncs nothing. The first time, the feed says so.
+    fn settings_replaced(&mut self) -> bool {
+        if self.on_replaced_settings() {
+            return true;
+        }
+        let Ok(path) = settings_file() else {
+            return false;
+        };
+        if self.loaded_for_save(&path)
+            || !matches!(muxel_store::try_load_settings_from(&path), Ok(Some(_)))
+        {
+            return false;
+        }
+        let what_to_do = self.settings_not_saved(muxel_store::NeverLoaded.into());
+        log::warn!("the settings this window's defaults stood in for are back");
+        self.report_save_error(SaveTarget::Settings, format!("{what_to_do:#}"));
+        true
+    }
+
+    /// Whether [`Self::settings_replaced`] or a save has found that out.
+    fn on_replaced_settings(&self) -> bool {
+        matches!(self.settings_problem, Some(SettingsProblem::NeverLoaded(_)))
+    }
+
+    /// Save this window's settings if another window, which couldn't load them, put
+    /// defaults in their place. Returns whether it had.
+    fn put_settings_back(&mut self) -> bool {
+        let theirs = muxel_store::try_load_settings().ok().flatten();
+        let replaced = self.settings_loaded
+            && theirs.is_some_and(|disk| disk.defaults_since > self.settings.defaults_since);
+        if replaced {
+            self.persist_settings();
+        }
+        replaced
+    }
+
     /// The settings were saved. If a damaged file was copied to `kept` first, say so.
     fn settings_saved(&mut self, kept: Option<PathBuf>) {
         self.settings_loaded = true;
@@ -15807,8 +15870,10 @@ impl MuxelApp {
         self.reload_workflows_from_config();
         self.cloud_merge_before_save();
         let settings = libraries_ui::settings_for_save(self.settings_base(), &self.library_hub);
-        let kept = muxel_store::save_settings_over(&path, &settings, self.settings_loaded)
-            .map_err(|e| self.settings_not_saved(e))?;
+        let loaded = self.loaded_for_save(&path);
+        let saved = muxel_store::save_settings_over(&path, &settings, loaded);
+        self.cloud.unsaved = saved.is_err();
+        let kept = saved.map_err(|e| self.settings_not_saved(e))?;
         self.settings_saved(kept);
         self.workflow_sync.saved(
             &self.workflows,
@@ -15844,7 +15909,7 @@ impl MuxelApp {
     fn accept_terms(&mut self, cx: &mut Context<Self>) {
         self.settings.accepted_terms_version = muxel_core::CURRENT_TERMS_VERSION;
         self.persist_settings();
-        self.show_terms = matches!(self.settings_problem, Some(SettingsProblem::NeverLoaded(_)));
+        self.show_terms = self.on_replaced_settings();
         cx.notify();
     }
 

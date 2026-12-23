@@ -87,6 +87,9 @@ pub(super) struct CloudRuntime {
     /// The synced settings fields as this window last loaded or saved them.
     window: WindowSync,
     seen_stamp: Option<String>,
+    /// A save of the settings failed, so `config.toml` lacks some of what this
+    /// window has.
+    pub(super) unsaved: bool,
     /// A merge in `persist_settings` changed appearance: reapply it on tick.
     reapply_appearance: bool,
     project_keys: Option<(Instant, Vec<(Uuid, String)>)>,
@@ -139,6 +142,7 @@ impl CloudRuntime {
             state: None,
             window: WindowSync::default(),
             seen_stamp,
+            unsaved: false,
             reapply_appearance: false,
             project_keys: None,
             new_recovery: None,
@@ -279,7 +283,7 @@ fn project_key_of(p: &muxel_core::Project) -> String {
     project_key(remote.as_deref(), &sub, &p.name)
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -340,7 +344,7 @@ impl MuxelApp {
         if std::mem::take(&mut self.cloud.reapply_appearance) {
             self.cloud_apply_appearance(cx);
         }
-        if !self.settings.cloud.enabled {
+        if !self.cloud_may_sync() {
             // Paused, here or in another window: stop a running cycle before
             // its next request, and let another window take over when it's
             // switched back on.
@@ -375,7 +379,7 @@ impl MuxelApp {
                     self.cloud_poll_sign_in(cx);
                 }
             }
-            CloudPhase::Ready if self.settings.cloud.enabled => {
+            CloudPhase::Ready if self.cloud_may_sync() => {
                 if self.cloud.lock.is_none()
                     && self
                         .cloud
@@ -434,6 +438,11 @@ impl MuxelApp {
         self.cloud.window.has_base() && self.cloud.has_account()
     }
 
+    /// Whether sync is on, and this window has the settings to sync.
+    pub(super) fn cloud_may_sync(&self) -> bool {
+        self.settings.cloud.enabled && !self.on_replaced_settings()
+    }
+
     /// Before saving: fold in what other windows (or the coordinator) saved
     /// since this window last read `config.toml`. Called from
     /// `persist_settings_checked`.
@@ -445,7 +454,15 @@ impl MuxelApp {
             return;
         };
         let mut live = self.settings_base();
-        let (changed, appearance) = self.cloud.window.merge_disk(&mut live, &disk);
+        let (changed, appearance) = match disk.defaults_since.cmp(&live.defaults_since) {
+            std::cmp::Ordering::Equal => self.cloud.window.merge_disk(&mut live, &disk),
+            std::cmp::Ordering::Greater => {
+                log::warn!("another window saved default settings: keeping this window's");
+                self.cloud.window.merge_stand_in(&mut live, &disk)
+            }
+            // The settings are back, and this window must not save over them.
+            std::cmp::Ordering::Less => return,
+        };
         if changed {
             self.cloud_adopt_fields(&live);
         }
@@ -474,6 +491,10 @@ impl MuxelApp {
             if let Some(me) = dir.load_me() {
                 self.cloud.me = Some(me);
             }
+        }
+        if self.settings_replaced() || self.put_settings_back() {
+            cx.notify();
+            return;
         }
         if self.cloud.window.has_base()
             && let Ok(Some(disk)) = muxel_store::try_load_settings()
@@ -952,7 +973,7 @@ impl MuxelApp {
         };
         // Start from what every window has saved.
         self.cloud_reload_from_disk(cx);
-        if !self.settings.cloud.enabled {
+        if !self.cloud_may_sync() {
             // Another window paused sync since this tick checked.
             self.cloud.lock = None;
             return;
@@ -1111,13 +1132,17 @@ impl MuxelApp {
         }
         let mut live = self.settings_base();
         let before = muxel_core::cloud::items::Appearance::from_settings(&live);
-        if engine::apply_deltas(&mut live, &out.settings_changes, &projects, &state) {
+        let applied = engine::apply_deltas(&mut live, &out.settings_changes, &projects, &state);
+        if applied {
             let after = muxel_core::cloud::items::Appearance::from_settings(&live);
             self.cloud_adopt_fields(&live);
             self.persist_settings();
             if serde_json::to_value(&before).ok() != serde_json::to_value(&after).ok() {
                 self.cloud_apply_appearance(cx);
             }
+        }
+        if self.cloud.unsaved && !applied {
+            self.persist_settings();
         }
         // Other windows may have edited tasks while the cycle ran.
         if let Some(dir) = &self.cloud.dir {
@@ -1140,11 +1165,24 @@ impl MuxelApp {
         }
         if let Some(dir) = dir {
             let _ = dir.save_teams(&out.teams);
-            match dir.save_state(&state) {
+            let mut record = std::borrow::Cow::Borrowed(&state);
+            if self.cloud.unsaved {
+                // An item recorded as synced but missing from `config.toml` would
+                // be taken for deleted at the next start. Whom the user approved
+                // is no such record, and the approval was sent.
+                log::warn!("cloud: the settings aren't saved, so neither is what was synced");
+                record = std::borrow::Cow::Owned(EngineState {
+                    trust: state.trust.clone(),
+                    ..dir.load_state()
+                });
+            }
+            match dir.save_state(&record) {
                 // What the check forgot is on disk now: the request is met. Not
                 // before, and not by a cycle that failed or was dropped, which
                 // return above.
-                Ok(()) if out.workflows_rechecked => dir.clear_workflow_recheck(),
+                Ok(()) if out.workflows_rechecked && !self.cloud.unsaved => {
+                    dir.clear_workflow_recheck();
+                }
                 Ok(()) => {}
                 Err(e) => log::warn!("cloud: couldn't save sync state: {e}"),
             }
@@ -1174,9 +1212,20 @@ impl MuxelApp {
     /// The end of a cycle that produced `out`, as its thread hands it back.
     #[cfg(test)]
     pub(super) fn finish_cycle_with(&mut self, out: Output, cx: &mut Context<Self>) {
+        self.finish_cycle_from(EngineState::default(), out, cx);
+    }
+
+    /// [`Self::finish_cycle_with`], for a cycle that recorded `state`.
+    #[cfg(test)]
+    pub(super) fn finish_cycle_from(
+        &mut self,
+        state: EngineState,
+        out: Output,
+        cx: &mut Context<Self>,
+    ) {
         let done = CycleDone {
             out: Ok(out),
-            state: EngineState::default(),
+            state,
             projects: Vec::new(),
             tasks: TaskStore::default(),
             first_pull: true,

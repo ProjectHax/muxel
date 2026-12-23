@@ -1,14 +1,16 @@
 //! A workspace file or `config.toml` that muxel can't read still holds somebody's
 //! layout or settings, so nothing is saved over it until a copy is safe.
 
+use super::cloud_ui::CloudPhase;
 use super::default_preset_tests::with_app;
 use super::workflows_host_tests::with_app_started;
 use super::{MuxelApp, NotifKind, Project, Workspace};
-use gpui::{TestAppContext, WindowHandle};
+use gpui::{Context, TestAppContext, Window, WindowHandle};
+use muxel_cloud::engine::{EngineState, Output};
 use muxel_cloud::store::CloudDir;
 use muxel_core::cloud::WorkspaceCloud;
 use muxel_core::workflow::Workflow;
-use muxel_core::{CURRENT_TERMS_VERSION, Settings};
+use muxel_core::{CURRENT_TERMS_VERSION, Settings, Snippet};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -326,5 +328,275 @@ fn defaults_saved_over_a_file_that_did_not_load_do_not_speak_for_its_workflows()
                 })
                 .unwrap();
         });
+    }
+}
+
+/// muxel Cloud's folder, with an account in it.
+fn signed_in() -> CloudDir {
+    let dir = CloudDir::new(&muxel_store::data_dir().unwrap());
+    std::fs::create_dir_all(dir.root()).unwrap();
+    std::fs::write(dir.root().join("account.json"), "{}").unwrap();
+    dir
+}
+
+fn on_disk() -> Settings {
+    muxel_store::try_load_settings().unwrap().unwrap()
+}
+
+/// To the sync, what defaults lack would be deleted: on the server and then on
+/// every other computer. The time tells it that they aren't the settings it knew.
+#[test]
+fn defaults_saved_without_the_settings_carry_the_time_and_loaded_ones_keep_theirs() {
+    for contents in [Some("theme = Dusk\n"), Some("\n"), None] {
+        let started = || {
+            if let Some(contents) = contents {
+                write_config(contents);
+            }
+        };
+        with_app_started(started, |cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_terms(cx);
+                    let since = on_disk().defaults_since;
+                    assert!(since > 0, "{contents:?}");
+                    app.persist_settings();
+                    app.persist_library_state();
+                    app.persist_workflows();
+                    assert_eq!(on_disk().defaults_since, since, "{contents:?}");
+                })
+                .unwrap();
+        });
+    }
+    for (contents, since) in [
+        ("theme = \"Dusk\"\n", 0),
+        ("theme = \"Dusk\"\ndefaults_since = 5\n", 5),
+    ] {
+        let started = || {
+            write_config(contents);
+        };
+        with_app_started(started, |cx, window| {
+            window
+                .update(cx, |app, _, _| {
+                    app.persist_settings();
+                    assert_eq!(on_disk().defaults_since, since);
+                    assert_eq!(on_disk().theme, "Dusk");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The clock can have been set back since.
+#[test]
+fn the_time_of_defaults_is_after_that_of_what_was_synced() {
+    let ahead = 1 << 60;
+    let started = || {
+        write_config("theme = Dusk\n");
+        let state = EngineState {
+            defaults_since: ahead,
+            ..EngineState::default()
+        };
+        signed_in().save_state(&state).unwrap();
+    };
+    with_app_started(started, |cx, window| {
+        window
+            .update(cx, |app, _, cx| {
+                app.accept_terms(cx);
+                assert_eq!(on_disk().defaults_since, ahead + 1);
+            })
+            .unwrap();
+    });
+}
+
+/// A host, a workflow and a theme.
+fn some_settings() -> Settings {
+    let host = serde_json::json!({
+        "id": Uuid::new_v4(), "name": "box", "hostname": "box.example",
+    });
+    Settings {
+        accepted_terms_version: CURRENT_TERMS_VERSION,
+        theme: "Nord".into(),
+        remotes: vec![serde_json::from_value(host).unwrap()],
+        workflows: vec![Workflow::new("Mine", Uuid::new_v4())],
+        ..Settings::default()
+    }
+}
+
+type Look = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+
+/// Another window couldn't load the settings and saves defaults. This one has
+/// them, keeps them, and puts them back, whether it looks or saves first.
+#[test]
+fn a_window_with_the_settings_puts_them_back_over_another_windows_defaults() {
+    let observes: Look = |app, window, cx| app.observe_workflows(window, cx);
+    let syncs: Look = |app, _, cx| app.tick_cloud(cx);
+    let saves: Look = |app, _, _| app.persist_settings();
+    for (account, look) in [
+        (true, observes),
+        (true, syncs),
+        (true, saves),
+        (false, observes),
+        (false, saves),
+    ] {
+        // A settings file that is missing, and not damaged, leaves the mark on.
+        for workflows_saved in [false, true] {
+            let started = || {
+                write_config("");
+                muxel_store::save_settings(&some_settings()).unwrap();
+                if account {
+                    signed_in();
+                }
+            };
+            with_app_started(started, |cx, window| {
+                window
+                    .update(cx, |app, window, cx| {
+                        app.current_workspace = Some(Uuid::new_v4());
+                        app.tick_cloud(cx);
+                        let mut defaults = Settings {
+                            workflows_saved,
+                            defaults_since: 5,
+                            ..Settings::default()
+                        };
+                        defaults.snippets[0].name = "Theirs".into();
+                        muxel_store::save_settings(&defaults).unwrap();
+                        let dir = CloudDir::new(&muxel_store::data_dir().unwrap());
+                        if account {
+                            dir.bump_stamp();
+                        }
+
+                        look(app, window, cx);
+                        let saved = on_disk();
+                        let case = format!("mark: {workflows_saved}, account: {account}");
+                        assert_eq!(saved.defaults_since, 0, "{case}");
+                        assert_eq!(saved.theme, "Nord", "{case}");
+                        assert_eq!(saved.remotes.len(), 1, "{case}");
+                        assert_eq!(saved.workflows.len(), 1, "{case}");
+                        assert!(saved.workflows_saved, "{case}");
+                        assert_eq!(app.remotes.len(), 1, "{case}");
+                        assert_eq!(app.workflows.len(), 1, "{case}");
+                        if account {
+                            let theirs = |s: &Snippet| s.name == "Theirs";
+                            assert!(saved.snippets.iter().any(theirs), "{case}");
+                            // From here another window's saves are like any other.
+                            let mut saved = saved;
+                            saved.remotes.clear();
+                            muxel_store::save_settings(&saved).unwrap();
+                            dir.bump_stamp();
+                            app.tick_cloud(cx);
+                            assert!(app.remotes.is_empty(), "{case}");
+                        }
+                    })
+                    .unwrap();
+            });
+        }
+    }
+}
+
+/// The other side of it: the window with the defaults finds the settings back, and
+/// neither saves over them nor syncs what it has.
+#[test]
+fn a_window_on_defaults_stops_once_the_settings_are_back() {
+    let looks: [Look; 5] = [
+        |app, window, cx| app.observe_workflows(window, cx),
+        |app, _, cx| app.tick_cloud(cx),
+        |app, _, _| app.persist_settings(),
+        |app, _, _| app.persist_library_state(),
+        |app, _, _| app.persist_workflows(),
+    ];
+    for (nr, look) in looks.into_iter().enumerate() {
+        for accepted in [true, false] {
+            let damaged = || {
+                write_config("theme = Dusk\n");
+                signed_in();
+            };
+            with_app_started(damaged, |cx, window| {
+                window
+                    .update(cx, |app, window, cx| {
+                        app.current_workspace = Some(Uuid::new_v4());
+                        if accepted {
+                            app.accept_terms(cx);
+                        }
+                        app.tick_cloud(cx);
+                        app.settings.cloud.enabled = true;
+                        muxel_store::save_settings(&some_settings()).unwrap();
+                        signed_in().bump_stamp();
+                        let config = muxel_store::settings_path().unwrap();
+                        let back = std::fs::read(&config).unwrap();
+
+                        look(app, window, cx);
+                        let case = format!("look {nr}, accepted: {accepted}");
+                        assert!(app.on_replaced_settings(), "{case}");
+                        assert!(!app.cloud_may_sync(), "{case}");
+                        assert!(feed_names(app, &config), "{case}");
+                        app.persist_settings();
+                        app.persist_library_state();
+                        app.persist_workflows();
+                        assert_eq!(std::fs::read(&config).unwrap(), back, "{case}");
+                    })
+                    .unwrap();
+            });
+        }
+    }
+}
+
+/// Only the workflows change, but the rest of the file is gone too.
+#[test]
+fn saving_a_workflow_into_a_missing_file_saves_all_the_settings() {
+    let started = || {
+        write_config("");
+        muxel_store::save_settings(&some_settings()).unwrap();
+    };
+    with_app_started(started, |cx, window| {
+        window
+            .update(cx, |app, _, _| {
+                std::fs::remove_file(muxel_store::settings_path().unwrap()).unwrap();
+                app.persist_workflows();
+                let saved = on_disk();
+                assert_eq!((saved.remotes.len(), saved.workflows.len()), (1, 1));
+                assert_eq!(saved.theme, "Nord");
+            })
+            .unwrap();
+    });
+}
+
+/// An item that is recorded as synced and isn't in `config.toml` reads as deleted
+/// at the next start. Whom the user approved is no such item.
+#[test]
+fn what_was_synced_is_recorded_only_once_the_settings_are_saved() {
+    let saves: [fn(&mut MuxelApp); 2] =
+        [|app| app.persist_settings(), |app| app.persist_workflows()];
+    for save in saves {
+        with_app_started(
+            || (),
+            |cx, window| {
+                window
+                    .update(cx, |app, _, cx| {
+                        app.persist_settings();
+                        let dir = signed_in();
+                        let team = Uuid::new_v4();
+                        let finish = |app: &mut MuxelApp, cx: &mut Context<MuxelApp>| {
+                            app.cloud.phase = CloudPhase::Ready;
+                            app.settings.cloud.enabled = true;
+                            let mut state = EngineState::default();
+                            state.sync.cursor = 9;
+                            state.trust.insert(team, Default::default());
+                            app.finish_cycle_from(state, Output::default(), cx);
+                            let saved = dir.load_state();
+                            (saved.sync.cursor, saved.trust.contains_key(&team))
+                        };
+                        // A folder where the file should be: no save can succeed.
+                        let config = muxel_store::settings_path().unwrap();
+                        std::fs::remove_file(&config).unwrap();
+                        std::fs::create_dir_all(config.join("x")).unwrap();
+                        save(app);
+                        assert_eq!(finish(app, cx), (0, true));
+
+                        std::fs::remove_dir_all(&config).unwrap();
+                        assert_eq!(finish(app, cx), (9, true));
+                        assert!(config.is_file(), "the settings were saved first");
+                    })
+                    .unwrap();
+            },
+        );
     }
 }

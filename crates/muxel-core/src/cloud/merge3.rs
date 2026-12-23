@@ -220,6 +220,101 @@ impl WindowSync {
         self.base = Some(disk_fields);
         (changed, appearance)
     }
+
+    /// [`Self::merge_disk`], for a `disk` that another window started from the
+    /// defaults (see [`Settings::defaults_since`]). What it lacks, and what is
+    /// still as the defaults have it, says nothing about the settings here, and
+    /// every item this window has stays as it is. What was added there, and an
+    /// option that was changed there, is taken. The file is left for this window to
+    /// save over.
+    pub fn merge_stand_in(&mut self, live: &mut Settings, disk: &Settings) -> (bool, bool) {
+        let local = SyncedFields::of(live);
+        let base = self.base.take().unwrap_or_else(|| local.clone());
+        let settings = Settings::default();
+        let defaults = SyncedFields::of(&settings);
+        let mut told = SyncedFields::of(disk);
+        // Every start makes the built-in ones with ids of their own.
+        told.snippets.retain(|s| {
+            let built_in = |d: &Snippet| {
+                same(
+                    &Snippet {
+                        id: s.id,
+                        ..d.clone()
+                    },
+                    s,
+                )
+            };
+            !defaults.snippets.iter().any(built_in)
+        });
+        told.runners.retain(|r| {
+            let built_in = |d: &Runner| {
+                same(
+                    &Runner {
+                        id: r.id,
+                        ..d.clone()
+                    },
+                    r,
+                )
+            };
+            !defaults.runners.iter().any(built_in)
+        });
+        // The presets too, so one from there is found here by its name.
+        let own_preset = |id: &mut Option<Uuid>| {
+            let theirs = disk.presets.iter().find(|p| Some(p.id) == *id);
+            if let Some(theirs) = theirs
+                && let Some(own) = live.presets.iter().find(|p| p.name == theirs.name)
+            {
+                *id = Some(own.id);
+            }
+        };
+        told.runners
+            .iter_mut()
+            .for_each(|r| own_preset(&mut r.preset_id));
+        told.loops
+            .iter_mut()
+            .for_each(|l| own_preset(&mut l.preset_id));
+        for w in &mut told.workflows {
+            own_preset(&mut w.author.preset_id);
+            for review in &mut w.reviews {
+                own_preset(&mut review.agent.preset_id);
+            }
+        }
+        let told = SyncedFields {
+            cloud: merge_value(&defaults.cloud, &told.cloud, &base.cloud),
+            runners: with_added(&base.runners, told.runners, |x| x.id),
+            snippets: with_added(&base.snippets, told.snippets, |x| x.id),
+            loops: with_added(&base.loops, told.loops, |x| x.id),
+            workflows: with_added(&base.workflows, told.workflows, |x| x.id),
+            remotes: with_added(&base.remotes, told.remotes, |x| x.id),
+            identities: with_added(&base.identities, told.identities, |x| x.id),
+            appearance: merge_value(&defaults.appearance, &told.appearance, &base.appearance),
+            keybindings: Keybindings {
+                keybindings: merge_value(
+                    &defaults.keybindings.keybindings,
+                    &told.keybindings.keybindings,
+                    &base.keybindings.keybindings,
+                ),
+                terminal_passthrough_keys: merge_value(
+                    &defaults.keybindings.terminal_passthrough_keys,
+                    &told.keybindings.terminal_passthrough_keys,
+                    &base.keybindings.terminal_passthrough_keys,
+                ),
+            },
+        };
+        let merged = merge3(&base, &local, &told);
+        let changed = !same_fields(&local, &merged);
+        let appearance = !same(&local.appearance, &merged.appearance);
+        merged.write_to(live);
+        // Until it is saved, this window's own are still what it last saw.
+        self.base = Some(base);
+        (changed, appearance)
+    }
+}
+
+/// `base`, then the items only `told` has.
+fn with_added<T: Clone>(base: &[T], mut told: Vec<T>, id: impl Fn(&T) -> Uuid) -> Vec<T> {
+    told.retain(|t| !base.iter().any(|b| id(b) == id(t)));
+    [base.to_vec(), told].concat()
 }
 
 fn same_fields(a: &SyncedFields, b: &SyncedFields) -> bool {
@@ -320,6 +415,108 @@ mod tests {
         );
         let names: Vec<_> = m.snippets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["b"]);
+    }
+
+    #[test]
+    fn defaults_saved_by_another_window_delete_nothing_here() {
+        let host: RemoteHost = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "box", "hostname": "box.example",
+        }))
+        .unwrap();
+        let mine = Settings {
+            snippets: vec![snip("a", "1"), snip("b", "2")],
+            remotes: vec![host],
+            keybindings: vec![KeyBindingCfg {
+                action: "split".into(),
+                keystroke: "ctrl-d".into(),
+            }],
+            theme: "Nord".into(),
+            cloud: CloudSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut sync = WindowSync::default();
+        sync.saw(&mine);
+        // The other window's own additions, made on top of the defaults.
+        let mut disk = Settings::default();
+        assert!(!disk.snippets.is_empty() && !disk.runners.is_empty());
+        disk.snippets.push(snip("c", "3"));
+        disk.theme_mode = "light".into();
+
+        let mut live = mine.clone();
+        assert_eq!(sync.merge_stand_in(&mut live, &disk), (true, true));
+        let names: Vec<_> = live.snippets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"], "no second set of built-in ones");
+        assert_eq!(live.runners.len(), mine.runners.len());
+        assert_eq!((live.remotes.len(), live.keybindings.len()), (1, 1));
+        assert_eq!(
+            (live.theme.as_str(), live.theme_mode.as_str()),
+            ("Nord", "light")
+        );
+        assert!(live.cloud.enabled);
+
+        // Again, as when saving it failed, takes nothing away.
+        let kept = live.clone();
+        assert_eq!(sync.merge_stand_in(&mut live, &disk), (false, false));
+        assert!(super::same(&live.snippets, &kept.snippets));
+
+        // The other window takes it in as any save, its built-in ones included.
+        let mut other = WindowSync::default();
+        other.saw(&disk);
+        let mut theirs = disk.clone();
+        other.merge_disk(&mut theirs, &live);
+        assert!(super::same(&theirs.snippets, &live.snippets));
+        assert_eq!(theirs.remotes.len(), 1);
+    }
+
+    /// What this window has stays its own, saved or not, whatever a sync made of it
+    /// in the other window. A preset that has another id there is found by its name.
+    #[test]
+    fn a_stand_in_changes_nothing_that_is_here_and_adds_what_is_new() {
+        let mine = Settings {
+            snippets: vec![snip("a", "1"), snip("b", "2"), snip("c", "3")],
+            loops: vec![Loop::new("nightly", Uuid::new_v4())],
+            workflows: vec![Workflow::new("review", Uuid::new_v4())],
+            theme: "Nord".into(),
+            ..Default::default()
+        };
+        let mut sync = WindowSync::default();
+        sync.saw(&mine);
+        let mut disk = Settings {
+            snippets: mine.snippets.clone(),
+            loops: mine.loops.clone(),
+            workflows: mine.workflows.clone(),
+            ..Default::default()
+        };
+        let preset = |s: &Settings, name: &str| {
+            let preset = s.presets.iter().find(|p| p.name == name);
+            Some(preset.expect("a built-in preset").id)
+        };
+        assert_ne!(preset(&disk, "Codex"), preset(&mine, "Codex"));
+        disk.loops[0].enabled = false;
+        disk.loops[0].preset_id = preset(&disk, "Codex");
+        disk.snippets[2].text = "4".into();
+        let mut added = Loop::new("added", Uuid::new_v4());
+        added.preset_id = preset(&disk, "Codex");
+        disk.loops.push(added);
+        let mut added = Workflow::new("added", Uuid::new_v4());
+        added.author.preset_id = preset(&disk, "Codex");
+        disk.workflows.push(added);
+
+        let mut live = mine.clone();
+        live.snippets.remove(0);
+        live.snippets[0].text = "5".into();
+        live.theme = "Dusk".into();
+        sync.merge_stand_in(&mut live, &disk);
+        let texts: Vec<_> = live.snippets.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["5", "3"]);
+        assert_eq!(live.theme, "Dusk");
+        assert!(super::same(&live.loops[0], &mine.loops[0]));
+        assert!(super::same(&live.workflows[0], &mine.workflows[0]));
+        assert_eq!(live.loops[1].preset_id, preset(&mine, "Codex"));
+        assert_eq!(live.workflows[1].author.preset_id, preset(&mine, "Codex"));
     }
 
     /// Two windows of one profile sharing `config.toml` (`disk`). A window

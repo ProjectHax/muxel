@@ -111,6 +111,8 @@ fn set_up(app: &mut MuxelApp, policy: CreationPolicy) -> Workflow {
     app.current_workspace = Some(Uuid::new_v4());
     app.settings.control_enabled = true;
     app.settings.control_allow_new = policy;
+    // As settings that were loaded, which the files written below stand for too.
+    app.settings.defaults_since = 0;
     let preset = AgentPreset::claude();
     let mut workflow = Workflow::new("Nightly test fixer", pid);
     workflow.prompt = "Fix the flaky test.".into();
@@ -4358,6 +4360,7 @@ mod sync_tests {
         // A window whose request is not on disk leaves the mark as it found it.
         crate::app::workflows_ctl::save_workflow_fields_to(
             &path,
+            Settings::default,
             std::slice::from_ref(&workflow),
             &[],
             false,
@@ -4368,6 +4371,7 @@ mod sync_tests {
         assert_eq!(load().workflows, vec![workflow.clone()]);
         crate::app::workflows_ctl::save_workflow_fields_to(
             &path,
+            Settings::default,
             std::slice::from_ref(&workflow),
             &[],
             true,
@@ -4376,7 +4380,15 @@ mod sync_tests {
         .unwrap();
         assert!(load().workflows_saved);
         // And never takes one away from a file that has it.
-        crate::app::workflows_ctl::save_workflow_fields_to(&path, &[], &[], false, true).unwrap();
+        crate::app::workflows_ctl::save_workflow_fields_to(
+            &path,
+            Settings::default,
+            &[],
+            &[],
+            false,
+            true,
+        )
+        .unwrap();
         assert!(load().workflows_saved);
         let _ = std::fs::remove_dir_all(dir);
     }

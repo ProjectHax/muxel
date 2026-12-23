@@ -1209,6 +1209,14 @@ feature is added or changed, update the matching entry here in the same change**
   sync back on. Workflows are picked up between windows with or without an
   account: one saved or pulled in a window appears in the others within a
   second, and a window never writes an older list over it.
+- **Lost settings aren't deletions** — when `config.toml` is damaged or missing
+  and muxel saves default settings in its place, sync doesn't delete what they
+  lack from your account or your other computers. The next sync reads it back, as
+  on a new computer: loops and workflows arrive switched off, and a synced option
+  replaces one you changed meanwhile. If you put the repaired file back after such a
+  sync, it neither deletes nor reverts what was synced since. Another window that still has the settings keeps them and
+  saves them again, and a window left on the defaults then saves and syncs nothing
+  until you start it again, which the feed tells you.
 - **Teams** — the Cloud page lists your teams and your role in each. It says
   when you're waiting for a team admin to approve you and share the team's
   keys. When a member loses a role's access, the next admin sync rotates that
