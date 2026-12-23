@@ -1799,16 +1799,18 @@ pub struct GitChange {
 }
 
 /// List every changed/untracked file at `loc` — exactly what `git add -A` would
-/// stage — from `git status --porcelain=v1 -z`. Empty on git failure or a clean
-/// tree. The `-z` (NUL-separated) form sidesteps the path quoting `git status`
-/// otherwise applies to names with spaces or non-ASCII characters. Paths are
-/// from the repository's root, whatever folder of it `loc` is.
+/// stage — from `git status --porcelain=v1 -z`. The `-z` (NUL-separated) form
+/// sidesteps the path quoting `git status` otherwise applies to names with
+/// spaces or non-ASCII characters. Paths are from the repository's root,
+/// whatever folder of it `loc` is.
+pub fn git_status(loc: &RepoLoc) -> Result<Vec<GitChange>> {
+    let status = git_read(loc, &["status", "--porcelain=v1", "-z"])?;
+    Ok(parse_status_z(status.as_bytes()))
+}
+
+/// [`git_status`]'s files, or none when git failed: for a list that can't say so.
 pub fn git_status_files(loc: &RepoLoc) -> Vec<GitChange> {
-    git_output(loc, &["status", "--porcelain=v1", "-z"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_status_z(&o.stdout))
-        .unwrap_or_default()
+    git_status(loc).unwrap_or_default()
 }
 
 /// Where a folder sits in its repository, as `git rev-parse` reports it.

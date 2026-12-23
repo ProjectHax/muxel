@@ -2168,7 +2168,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Project git** — right-click a git project for: git diff (opens the diff pane;
   local projects), switch branch (submenu), new branch, commit, pull, push, fetch,
   and stash / pop / drop stash; each runs off the main thread and toasts its
-  result. Destructive actions (switching with a dirty tree, pop/drop stash) ask
+  result. **Commit…** opens at once, lists the changed files when git has read
+  them, and says so when git can't. Destructive actions (switching with a dirty tree, pop/drop stash) ask
   first.
 - **Git command** — the project git menu's **Git command…** runs any git command
   you type (`log --oneline -10`, `rebase --continue`, …; a leading `git` is

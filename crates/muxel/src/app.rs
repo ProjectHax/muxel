@@ -7104,6 +7104,8 @@ pub struct MuxelApp {
     /// Cached changed-file list for the active project's git-diff panel
     /// (refreshed off the UI thread). `None` = not yet loaded / no git repo.
     git_diff_files: Option<Vec<integrations::GitChange>>,
+    /// Why git couldn't read `git_diff_files`, which is then `None`.
+    git_diff_error: Option<SharedString>,
     /// The project `git_diff_files` was read for, with that project's folder
     /// then. The panel shows the list only while both still hold.
     git_diff_files_from: Option<(Uuid, PathBuf)>,
@@ -8388,6 +8390,11 @@ struct GitModal {
     /// the commit (parallel to `files`). Empty otherwise.
     files: Vec<integrations::GitChange>,
     selected: Vec<bool>,
+    /// Commit only: shown where the files will be, while there are none: that git
+    /// is still reading them, that nothing changed, or why git failed.
+    note: Option<SharedString>,
+    /// Commit only: what fills in `files`. Closing the dialog drops it.
+    _read: Option<Task<()>>,
     /// Command only: the latest run, shown under the input.
     command: Option<GitCommandShown>,
 }
@@ -10075,6 +10082,7 @@ impl MuxelApp {
             tasks_ui: tasks_ui::TasksUi::new(window, cx),
             git_diff_tab: GitDiffTab::Files,
             git_diff_files: None,
+            git_diff_error: None,
             git_diff_files_from: None,
             git_diff_files_place: None,
             git_diff_worktree_files: HashMap::new(),
@@ -15196,7 +15204,7 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Kick off a background `git_status_files` for the active project, caching the
+    /// Kick off a background `git_status` for the active project, caching the
     /// result in `git_diff_files`. Guarded so refreshes never pile up (matters for
     /// remote/SSH projects, where each call is an SSH round-trip).
     fn refresh_git_diff_panel(&mut self, cx: &mut Context<Self>) {
@@ -15219,7 +15227,7 @@ impl MuxelApp {
                 .spawn(async move {
                     let _git = ui_profile::git_caller("git-panel");
                     (
-                        integrations::git_status_files(&loc),
+                        integrations::git_status(&loc),
                         integrations::git_place(&loc),
                     )
                 })
@@ -15229,7 +15237,10 @@ impl MuxelApp {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    this.git_diff_files = Some(files);
+                    (this.git_diff_files, this.git_diff_error) = match files {
+                        Ok(files) => (Some(files), None),
+                        Err(e) => (None, Some(format!("{e:#}").into())),
+                    };
                     this.git_diff_files_from = source;
                     this.git_diff_files_place = place;
                 }
@@ -15312,6 +15323,13 @@ impl MuxelApp {
             return None;
         }
         self.git_diff_files.as_deref()
+    }
+
+    /// Why the panel has no list of changed files to show, when git failed.
+    fn shown_git_diff_error(&self) -> Option<SharedString> {
+        self.git_diff_error
+            .clone()
+            .filter(|_| self.changes_shown_from(self.git_diff_files_from.as_ref()))
     }
 
     /// The branches the Worktrees tab offers under "Merge into…": those read
@@ -23529,9 +23547,10 @@ impl MuxelApp {
     }
 
     /// Open the single-input git modal (commit message / new branch name / git
-    /// command). For a commit it first lists every changed/untracked file (all
-    /// checked by default) so the user can review and uncheck before committing;
-    /// if the tree is clean it shows a toast and opens nothing.
+    /// command). For a commit it lists every changed/untracked file (all checked
+    /// by default) so the user can review and uncheck before committing. It opens
+    /// before git has read them, and takes a message once they're listed: Enter
+    /// must not commit files nobody has seen.
     fn open_git_modal(
         &mut self,
         pid: Uuid,
@@ -23539,27 +23558,22 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (files, selected) = match kind {
+        let (note, read) = match kind {
             GitModalKind::Commit => {
-                let files = self
-                    .repo_loc(pid)
-                    .map(|loc| integrations::git_status_files(&loc))
-                    .unwrap_or_default();
-                if files.is_empty() {
-                    self.add_event(NotifKind::Success, t("Nothing to commit"), "");
-                    cx.notify();
+                let Some(loc) = self.repo_loc(pid) else {
                     return;
-                }
-                let n = files.len();
-                (files, vec![true; n])
+                };
+                (Some(t("Loading…")), Some(Self::read_commit_files(loc, cx)))
             }
-            GitModalKind::NewBranch | GitModalKind::Command => (Vec::new(), Vec::new()),
+            GitModalKind::NewBranch | GitModalKind::Command => (None, None),
         };
         self.git_modal = Some(GitModal {
             pid,
             kind,
-            files,
-            selected,
+            files: Vec::new(),
+            selected: Vec::new(),
+            note,
+            _read: read,
             command: None,
         });
         let placeholder = match kind {
@@ -23574,6 +23588,32 @@ impl MuxelApp {
         let handle = self.git_action_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// Read what can be committed at `loc` off the UI thread, and list it in the
+    /// commit modal that holds this task.
+    fn read_commit_files(loc: integrations::RepoLoc, cx: &mut Context<Self>) -> Task<()> {
+        let read = cx.background_executor().spawn(async move {
+            let _git = ui_profile::git_caller("commit-dialog");
+            integrations::git_status(&loc)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let files = read.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(m) = this.git_modal.as_mut() else {
+                    return;
+                };
+                match files {
+                    Ok(files) => {
+                        m.note = files.is_empty().then(|| t("Nothing to commit"));
+                        m.selected = vec![true; files.len()];
+                        m.files = files;
+                    }
+                    Err(e) => m.note = Some(format!("{e:#}").into()),
+                }
+                cx.notify();
+            });
+        })
     }
 
     /// Toggle whether the file at `idx` in the open commit modal is included.
@@ -24341,6 +24381,15 @@ impl MuxelApp {
                 .gap_1()
                 .max_h(px(220.0))
                 .overflow_y_scroll();
+            if let Some(note) = &m.note {
+                list = list.child(
+                    div()
+                        .debug_selector(|| "commit-note".into())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.clone()),
+                );
+            }
             for (i, f) in m.files.iter().enumerate() {
                 let checked = m.selected.get(i).copied().unwrap_or(false);
                 let row = match &f.orig {
@@ -24394,7 +24443,11 @@ impl MuxelApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(label),
                     )
-                    .child(Input::new(&self.git_action_input).w_full())
+                    .child(
+                        Input::new(&self.git_action_input)
+                            .disabled(m.note.is_some())
+                            .w_full(),
+                    )
                     .children(file_list)
                     .child(
                         div()
@@ -31431,7 +31484,10 @@ impl MuxelApp {
             self.gitdiff_empty(t("Not a git repository."), cx)
         } else {
             match self.shown_git_diff_files() {
-                None => self.gitdiff_empty(t("Loading…"), cx),
+                None => {
+                    let error = self.shown_git_diff_error();
+                    self.gitdiff_empty(error.unwrap_or_else(|| t("Loading…")), cx)
+                }
                 Some([]) => self.gitdiff_empty(t("Clean — no changes."), cx),
                 Some(files) => {
                     let mut list = div()

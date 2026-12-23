@@ -3,7 +3,9 @@
 //! gpui-component `Root`, as muxel opens it, since an editor needs one to
 //! paint; on macOS that `Root` asks gpui's test window for an NSView it can't
 //! give, so these run on Windows and Linux.
-use super::{GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow};
+use super::{
+    GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow,
+};
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
 use crate::file_watch::test_backend::TestBackend;
@@ -1401,5 +1403,72 @@ fn a_diff_window_opens_before_git_answers() {
         let window = click_changed_file(cx, main, src, "notes.txt");
         let text = file_diff_text(cx, window);
         assert!(text.contains("+second"), "{text}");
+    });
+}
+
+// The Commit dialog.
+
+/// As the project menu's **Commit…** does.
+fn open_commit(cx: &mut TestAppContext, main: &Main, fx: &Fixture) {
+    main.update(cx, |app, window, cx| {
+        app.open_git_modal(fx.pid, GitModalKind::Commit, window, cx)
+    });
+}
+
+/// The files the open Commit dialog lists, and whether each is checked, or
+/// `None` with no dialog open.
+fn commit_files(cx: &mut TestAppContext, main: &Main) -> Option<Vec<(String, bool)>> {
+    main.update(cx, |app, _, _| {
+        let modal = app.git_modal.as_ref()?;
+        let files = modal.files.iter().map(|file| file.path.clone());
+        Some(files.zip(modal.selected.iter().copied()).collect())
+    })
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_commit_dialog_opens_before_git_answers() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        let launches = git_launches();
+        open_commit(cx, main, fx);
+        assert_eq!(git_launches(), launches, "the dialog waited for git");
+        assert_eq!(commit_files(cx, main), Some(Vec::new()));
+        cx.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![("notes.txt".to_string(), true)])
+        );
+
+        // Closed before git answered: the list has no dialog to land in.
+        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        open_commit(cx, main, fx);
+        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        cx.run_until_parked();
+        assert_eq!(commit_files(cx, main), None);
+    });
+}
+
+/// A project git can't read isn't one with nothing to commit.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_failed_git_status_doesnt_look_like_a_clean_project() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        break_index(&fx.a);
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(commit_files(cx, main), Some(Vec::new()), "no dialog");
+        assert!(draws(cx, main.window, "commit-note"), "it doesn't say why");
+
+        main.update(cx, |app, _, cx| app.refresh_git_diff_panel(cx));
+        cx.run_until_parked();
+        assert_eq!(changes_shown(cx, main), None, "the panel says it's clean");
     });
 }
