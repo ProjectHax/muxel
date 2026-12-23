@@ -1,10 +1,139 @@
-use super::ControlTurn;
+use super::{ControlTurn, Turn};
 use crate::app::LaunchTicket;
 use crate::app::restart_completion_tests::with_app;
-use muxel_core::control::StartupTurnState;
-use muxel_core::{AgentPreset, Instance, Project, TerminalLaunchReason};
+use gpui::AppContext as _;
+use muxel_core::control::{
+    ANSWER_GRACE_MS, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
+    StartupTurnOwner, StartupTurnState,
+};
+use muxel_core::{AgentPreset, Instance, PaneNode, Project, TerminalLaunchReason};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::time::Instant;
 use uuid::Uuid;
+
+/// A startup task, and the launch that holds it, which was started with it
+/// when `launched`.
+fn owned_task(launched: bool) -> (ControlTurn, StartupTurnOwner) {
+    let turn = ControlTurn::startup("exact first task".into());
+    let owner = turn.startup.as_ref().unwrap().claim().unwrap();
+    if launched {
+        assert!(owner.argument_admitted());
+        owner.argument_finished(Some(1));
+    }
+    (turn, owner)
+}
+
+/// Undo brings back the same agent, which can still run the task it was
+/// launched with. Called lost, the task would be sent again and run twice.
+#[test]
+fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let project = app
+                .workspace
+                .add_project(Project::new("startup", muxel_store::data_dir().unwrap()));
+            let mut pane = |launched: bool, running: bool| {
+                let instance = Instance::shell(project);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(project).unwrap().layout = Some(PaneNode::leaf(iid));
+                if running {
+                    let args = ["/d", "/q", "/c", "more"].map(String::from).to_vec();
+                    let spec = CommandSpec::program("cmd.exe", args);
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    app.terminals.insert(iid, view);
+                }
+                let (turn, owner) = owned_task(launched);
+                app.control_turns.insert(iid, turn);
+                let group = app.hold_closes(vec![(iid, false)], None, cx).unwrap();
+                (iid, group, owner)
+            };
+            let (iid, group, held) = pane(true, true);
+            let (_, _, untyped) = pane(false, true);
+            let (_, _, launching) = pane(true, false);
+            for owner in [&untyped, &launching] {
+                assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
+            }
+
+            app.undo_close(group, window, cx);
+            let info = app.control_info_of(iid, 0, cx).unwrap();
+            assert_eq!(info.startup_error, None);
+            assert!(info.prompt_delivery.unwrap().prompt_pending);
+            held.argument_accepted(2);
+            let info = app.control_info_of(iid, 3, cx).unwrap();
+            assert_eq!(
+                info.prompt_delivery.unwrap().outcome,
+                Some(PromptOutcome::Submitted)
+            );
+        })
+        .unwrap();
+    });
+}
+
+/// `keys` and `answer` can answer the card an agent holds its launch task
+/// behind. The task then runs, so its record has to outlive them.
+#[test]
+fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
+    with_app(|cx, main| {
+        main.update(cx, |app, _, _| {
+            const AT: i64 = 1_000_000;
+            let answer = || {
+                Some(Turn {
+                    prompt: None,
+                    grace_ms: ANSWER_GRACE_MS,
+                    lead_ms: 0,
+                })
+            };
+            let iid = Uuid::new_v4();
+            let (turn, owner) = owned_task(true);
+            app.control_turns.insert(iid, turn);
+            owner.blocked(StartupBlocker {
+                kind: StartupBlockerKind::FolderTrust,
+                excerpt: "Trust this folder?".into(),
+            });
+            let delivery = |app: &crate::app::MuxelApp, now| {
+                app.control_turns[&iid]
+                    .prompt_delivery("pane", false, now)
+                    .unwrap()
+            };
+            let card = Some(StartupBlockerKind::FolderTrust);
+            assert_eq!(delivery(&*app, AT).blocked_by, card);
+
+            app.note_control_turn(iid, answer(), AT);
+            let answered = delivery(&*app, AT);
+            assert!(answered.prompt_pending && answered.launched_with_task);
+            assert_eq!(answered.blocked_by, None, "a wait starting now ends at it");
+            let unmoved = delivery(&*app, AT + ANSWER_GRACE_MS);
+            assert_eq!(unmoved.blocked_by, card, "the answer didn't take");
+            owner.unblocked();
+            owner.argument_accepted(AT + 1);
+            let ran = delivery(&*app, AT + 1);
+            assert_eq!(ran.outcome, Some(PromptOutcome::Submitted));
+
+            // Another prompt takes the record over, and so do keys pressed over
+            // a task muxel was still to type.
+            for launched in [true, false] {
+                let (turn, owner) = owned_task(launched);
+                app.control_turns.insert(iid, turn);
+                let turn = if launched {
+                    Some(Turn {
+                        prompt: Some("another prompt".into()),
+                        grace_ms: REPLY_GRACE_MS,
+                        lead_ms: 0,
+                    })
+                } else {
+                    answer()
+                };
+                app.note_control_turn(iid, turn, AT);
+                assert!(app.control_turns[&iid].startup.is_none());
+                assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
+            }
+        })
+        .unwrap();
+    });
+}
 
 #[test]
 fn quit_cancels_only_the_antigravity_startup_that_has_not_spawned() {

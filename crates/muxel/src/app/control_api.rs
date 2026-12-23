@@ -125,6 +125,23 @@ impl ControlTurn {
             .and_then(|startup| startup.delivery("", false).blocked_by)
     }
 
+    /// What became of the startup task. A card stays on the screen for a moment
+    /// after `keys` or `answer` has answered it, and a `wait` that starts then
+    /// must not end at it.
+    fn prompt_delivery(
+        &self,
+        agent: &str,
+        exact_draft: bool,
+        now: i64,
+    ) -> Option<ctl::PromptDelivery> {
+        let mut delivery = self.startup.as_ref()?.delivery(agent, exact_draft);
+        if now < self.sent_at.saturating_add(ctl::ANSWER_GRACE_MS) {
+            delivery.blocked_by = None;
+            delivery.screen_excerpt = None;
+        }
+        Some(delivery)
+    }
+
     pub(super) fn awaiting_reply(
         &self,
         status: Option<AgentState>,
@@ -555,9 +572,13 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
 }
 
 impl MuxelApp {
+    /// Closing a pane withholds a task still to be typed or launched. Undo
+    /// brings a running agent back with the one it was launched with, so that
+    /// one is lost only when the close is final and its view goes.
     pub(super) fn cancel_pending_control_startup(&mut self, iid: Uuid) {
         if let Some(turn) = self.control_turns.get(&iid)
             && let Some(startup) = &turn.startup
+            && !(startup.with_the_agent() && self.terminal_view(iid).is_some())
         {
             startup.cancel();
         }
@@ -1439,7 +1460,7 @@ impl MuxelApp {
                             .as_deref()
                             .is_some_and(|text| view.prompt_in_composer(text))
                 });
-                Some(startup.delivery(&inst.id.to_string(), exact_draft))
+                turn.prompt_delivery(&inst.id.to_string(), exact_draft, now)
             }),
             focused: self.active_instance == Some(inst.id),
             pane,
@@ -2270,6 +2291,17 @@ impl MuxelApp {
             grace_ms: turn.grace_ms,
             startup: None,
         });
+        // Keys can answer the card an agent holds its launch task behind. The
+        // turn that follows is the task's.
+        if turn.prompt.is_none()
+            && entry
+                .startup
+                .as_ref()
+                .is_some_and(ctl::StartupTurn::with_the_agent)
+        {
+            entry.sent_at = sent_at;
+            return;
+        }
         if let Some(startup) = entry.startup.take() {
             startup.cancel();
         }

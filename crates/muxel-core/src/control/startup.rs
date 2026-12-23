@@ -118,7 +118,15 @@ impl StartupTurn {
         let mut tracked = self.lock();
         if tracked.state.is_pending() {
             tracked.state = StartupTurnState::Cancelled;
+            tracked.blocker = None;
         }
+    }
+
+    /// Whether an agent was launched with the task and hasn't been seen to
+    /// begin it. It can still run it, so muxel can't take it back.
+    pub fn with_the_agent(&self) -> bool {
+        let tracked = self.lock();
+        tracked.argument_dispatched && tracked.state.is_pending()
     }
 
     /// One launch generation may own this task. Its reservation, command and
@@ -485,11 +493,16 @@ mod tests {
         let owner = turn.claim().unwrap();
         assert!(owner.argument_admitted());
         owner.argument_finished(Some(10));
+        owner.blocked(crate::control::StartupBlocker {
+            kind: crate::control::StartupBlockerKind::FolderTrust,
+            excerpt: "Trust this folder?".into(),
+        });
         turn.cancel();
         assert!(turn.startup_error().is_some());
         let dropped = turn.delivery("pane", false);
         assert!(!dropped.launched_with_task && !dropped.prompt_pending);
         assert_eq!(dropped.outcome, Some(PromptOutcome::Unconfirmed));
+        assert_eq!(dropped.blocked_by, None, "its card went with it");
 
         // One that never left muxel was withheld, not lost.
         let withheld = StartupTurn::default();
