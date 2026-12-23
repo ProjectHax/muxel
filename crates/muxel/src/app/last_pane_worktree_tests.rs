@@ -85,6 +85,8 @@ fn a_worktree_folder_deleted_by_hand_does_not_take_its_commits_along() {
         answer(cx, main, fx, &wt, merge);
         // Fails unless they were merged.
         fx.a.git(&["merge-base", "--is-ancestor", &work, "main"]);
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+        assert!(!said(cx, main, "Worktree kept"));
     });
 }
 
@@ -130,6 +132,43 @@ fn a_merged_worktree_with_a_submodule_stays_and_says_how_to_remove_it() {
             app.notifications.last().unwrap().subtitle.clone()
         });
         assert!(said.contains("Discard worktree"), "{said}");
+    });
+}
+
+/// `discard` a locked worktree, which git won't remove even when forced to. It has
+/// to stay in the sidebar, marked detached, as one with no pane is listed only then.
+/// Nor may its branch go: git would delete it here, with nothing checked out on it.
+fn discard_a_locked_worktree(discard: fn(&mut TestAppContext, &Main, &Fixture, &WorktreeOfA)) {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let path = wt.path.to_string_lossy().into_owned();
+        git_out(&wt.path, &["switch", "-q", "--detach"]);
+        fx.a.git(&["worktree", "lock", &path]);
+        discard(cx, main, fx, &wt);
+        let kept = there(cx, main, fx, &wt);
+        let listed = main.update(cx, |app, _, _| {
+            app.workspace.worktree(wt.wid).is_some_and(|w| w.detached)
+        });
+        // Before a check can fail: the fixture couldn't clean up a locked one.
+        fx.a.git(&["worktree", "unlock", &path]);
+        assert_eq!(kept, [true; 3]);
+        assert!(listed);
+        discard(cx, main, fx, &wt);
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
+}
+
+#[test]
+fn a_locked_worktree_discarded_in_the_sidebar_stays_there() {
+    discard_a_locked_worktree(|cx, main, _, wt| {
+        main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx));
+    });
+}
+
+#[test]
+fn a_locked_worktree_discarded_when_its_last_pane_closes_stays_in_the_sidebar() {
+    discard_a_locked_worktree(|cx, main, fx, wt| {
+        answer(cx, main, fx, wt, WorktreeDisposeAction::Discard);
     });
 }
 

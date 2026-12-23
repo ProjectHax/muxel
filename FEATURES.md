@@ -871,7 +871,8 @@ feature is added or changed, update the matching entry here in the same change**
   right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its
   diff), **Discard changes** (reset the worktree to its base, keeping it), or
-  **Discard worktree** (close its panes + delete the worktree and branch).
+  **Discard worktree** (close its panes + delete the worktree and branch, unless
+  git has the worktree locked).
 - **GitHub PRs** — when the `gh` CLI is installed, the worktree menu also offers
   **Push branch**, **Create PR…** (push + open the PR-create page), and **Open PR**
   (open the branch's PR in a browser); these run off the main thread and toast the

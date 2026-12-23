@@ -22389,16 +22389,47 @@ impl MuxelApp {
         else {
             return;
         };
-        let removed = integrations::remove_clean_worktree(&root, &w.path);
-        let refused = removed.as_ref().is_err_and(|e| e.registered != Some(false));
+        let left = integrations::remove_clean_worktree(&root, &w.path);
         // Also when only the folder is left: git no longer has the branch
         // checked out there.
-        let branch_gone = !refused && integrations::delete_landed_branch(&root, &w.branch, target);
-        self.report_worktree_removal(&w.path, removed, Some((&w.branch, branch_gone)));
+        let branch_gone = !integrations::removal_refused(&left)
+            && integrations::delete_landed_branch(&root, &w.branch, target);
+        self.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+    }
+
+    /// Remove worktree `wid`, at `path` in `root`, and its `branch`, whatever they
+    /// hold. Git refuses when the worktree is locked, and then both stay.
+    fn discard_worktree_and_branch(
+        &mut self,
+        wid: Uuid,
+        root: &Path,
+        path: &Path,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let left = integrations::remove_worktree(root, path);
+        let branch_gone =
+            !integrations::removal_refused(&left) && integrations::delete_branch(root, branch);
+        self.finish_worktree_removal(wid, path, left, Some((branch, branch_gone)), cx);
+    }
+
+    /// Say what removing worktree `wid` didn't do (see
+    /// [`Self::report_worktree_removal`]), and take it out of the sidebar unless
+    /// it is still a worktree.
+    fn finish_worktree_removal(
+        &mut self,
+        wid: Uuid,
+        path: &Path,
+        left: Result<(), integrations::WorktreeLeft>,
+        branch: Option<(&str, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let refused = integrations::removal_refused(&left);
+        self.report_worktree_removal(path, left, branch);
         if refused {
-            self.keep_worktree(w.id, cx);
+            self.keep_worktree(wid, cx);
         } else {
-            self.forget_worktree(w.id, cx);
+            self.forget_worktree(wid, cx);
         }
     }
 
@@ -22481,7 +22512,12 @@ impl MuxelApp {
             }
         };
         if let Some(target) = merged_into {
-            self.remove_landed_worktree(d.wid, &target, cx);
+            // With its folder deleted by hand, there is nothing to look at there.
+            if matches!(d.path.try_exists(), Ok(false)) {
+                self.settle_worktree(d.wid, cx);
+            } else {
+                self.remove_landed_worktree(d.wid, &target, cx);
+            }
             return;
         }
         let keep = matches!(action, WorktreeDisposeAction::Keep) || result.is_err();
@@ -22493,20 +22529,11 @@ impl MuxelApp {
             return self.keep_worktree(d.wid, cx);
         }
         if matches!(action, WorktreeDisposeAction::Discard) {
-            let left = integrations::remove_worktree(&d.root, &d.path);
-            let branch_gone = integrations::delete_branch(&d.root, &d.branch);
-            self.report_worktree_removal(&d.path, left, Some((&d.branch, branch_gone)));
-            return self.forget_worktree(d.wid, cx);
+            return self.discard_worktree_and_branch(d.wid, &d.root, &d.path, &d.branch, cx);
         }
         // All of it was committed, so anything git finds now came after that.
         let left = integrations::remove_clean_worktree(&d.root, &d.path);
-        let refused = left.as_ref().is_err_and(|e| e.registered != Some(false));
-        self.report_worktree_removal(&d.path, left, None);
-        if refused {
-            self.keep_worktree(d.wid, cx);
-        } else {
-            self.forget_worktree(d.wid, cx);
-        }
+        self.finish_worktree_removal(d.wid, &d.path, left, None, cx);
     }
 
     /// Say what removing the worktree at `path` (`left`) and its branch
@@ -24620,7 +24647,8 @@ impl MuxelApp {
     }
 
     /// Remove worktree `wid` entirely, with whatever is in it: close its panes,
-    /// delete the worktree + its branch, drop the registry entry.
+    /// delete the worktree + its branch, drop the registry entry. All but its panes
+    /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         self.close_worktree_panes(wid, cx);
         let Some(w) = self.workspace.worktree(wid) else {
@@ -24636,13 +24664,7 @@ impl MuxelApp {
             .unwrap_or_default();
         // An answer waiting on these panes has nothing left to act on.
         self.take_deferred_worktree_dispose(pid, wid);
-        self.workspace.remove_worktree_meta(wid);
-        let left = integrations::remove_worktree(&root, &path);
-        let branch_gone = integrations::delete_branch(&root, &branch);
-        self.report_worktree_removal(&path, left, Some((&branch, branch_gone)));
-        self.worktree_changes.remove(&wid);
-        self.persist();
-        cx.notify();
+        self.discard_worktree_and_branch(wid, &root, &path, &branch, cx);
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group

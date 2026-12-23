@@ -2381,6 +2381,13 @@ pub struct WorktreeLeft {
     pub error: String,
 }
 
+/// Whether a removal left a worktree, as far as git can say: it refused, or can't be
+/// asked. When only the folder is left, there is none.
+pub fn removal_refused(left: &Result<(), WorktreeLeft>) -> bool {
+    left.as_ref()
+        .is_err_and(|left| left.registered != Some(false))
+}
+
 /// Remove a worktree (force) and prune stale entries. Fails when the folder is
 /// still on disk afterwards, or can't be checked, with what git says of it.
 /// Git drops the worktree's registration even when it can't delete the folder
