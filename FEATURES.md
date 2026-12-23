@@ -967,8 +967,8 @@ feature is added or changed, update the matching entry here in the same change**
   Quit, Tray Quit and an update's **Restart now** ask first and list the pane's
   startup prompt. A task that quotes such a menu isn't taken for
   one once Codex has named its conversation in the title, which it does before it shows the
-  task. With a title of its own from the preset's arguments, Codex names none, and
-  the task stays unconfirmed. Declining trust makes Codex drop the task, which
+  task. Where an administrator's managed config sets Codex's title, it names none,
+  and the task stays unconfirmed. Declining trust makes Codex drop the task, which
   muxel then reports as unconfirmed. A task passed this way is part of
   the command line, which other programs on the computer can read while Codex runs.
   Codex still has its task typed under tmux or SSH, through a Windows batch

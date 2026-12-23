@@ -5737,7 +5737,7 @@ mod working_report_receipt_tests {
                     assert_eq!(waiting.blocked_by, None, "{state}: {task}");
                 }
             });
-            // A preset can set a title of its own, which names no thread.
+            // An administrator can set another title, which names no thread.
             watch_launched_codex(|show| {
                 let working = format!("{screen}\x1b]7501;state=working\x07");
                 assert_eq!(show(1, &working, false).0.blocked_by, None, "{task}");

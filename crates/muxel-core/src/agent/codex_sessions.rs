@@ -265,14 +265,20 @@ fn rollout_in(day: &Path, thread: &str) -> Option<PathBuf> {
 }
 
 /// The text of the message a rollout line completes, if it is the user's. Codex
-/// also sends AGENTS.md and the like in the user's role, but completes no item
-/// for them.
+/// also sends AGENTS.md and the like in the user's role, but only as response
+/// items.
 fn user_message(line: &[u8]) -> Option<String> {
     let line: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if line["type"] != "event_msg" {
+        return None;
+    }
     let payload = &line["payload"];
+    // Codex before 0.158 can still write its older history, without items.
+    if payload["type"] == "user_message" {
+        return payload["message"].as_str().map(str::to_owned);
+    }
     let item = &payload["item"];
-    let completed = line["type"] == "event_msg" && payload["type"] == "item_completed";
-    (completed && item["type"] == "UserMessage").then(|| {
+    (payload["type"] == "item_completed" && item["type"] == "UserMessage").then(|| {
         let content = item["content"].as_array().into_iter().flatten();
         let text: Vec<_> = content.filter_map(|part| part["text"].as_str()).collect();
         text.join("\n")

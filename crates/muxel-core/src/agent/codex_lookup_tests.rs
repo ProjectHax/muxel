@@ -100,7 +100,7 @@ fn b9_codex_hint_resolution_never_enumerates_other_days() {
 }
 
 /// The rollout is a recorded one from Codex 0.179, with its text made up and
-/// repeated lines dropped. Codex 0.146 saves the message in the same shape.
+/// repeated lines dropped. The older event follows Codex 0.146's own type.
 #[test]
 fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
     use std::time::{Duration, SystemTime};
@@ -122,6 +122,16 @@ fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
     std::fs::write(&path, &rollout[..message]).unwrap();
     assert_eq!(codex.first_message(&hint), None, "half a line");
     std::fs::write(&path, rollout).unwrap();
+    assert_eq!(
+        codex.first_message(&hint).as_deref(),
+        Some("Reply with READY.")
+    );
+
+    // The same turn in Codex's older history.
+    let completed = rollout[..message].rfind('\n').unwrap() + 1;
+    let older = r#"{"timestamp":"2026-12-22T12:00:03.431Z","type":"event_msg","payload":{"type":"user_message","message":"Reply with READY.","local_images":[],"local_audio":[],"text_elements":[]}}"#;
+    std::fs::write(&path, format!("{}{older}\n", &rollout[..completed])).unwrap();
+    let mut codex = CodexLaunchRollout::new(sessions.clone(), launched);
     assert_eq!(
         codex.first_message(&hint).as_deref(),
         Some("Reply with READY.")
