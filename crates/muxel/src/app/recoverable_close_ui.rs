@@ -42,7 +42,51 @@ pub(super) fn close_alternative_label(action: &ConfirmAction) -> Option<SharedSt
     }
 }
 
+pub(super) fn offers_stop_asking(action: &ConfirmAction) -> bool {
+    matches!(action, ConfirmAction::CloseBatch(_))
+}
+
+pub(super) fn stop_asking_row(
+    id: &'static str,
+    checked: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Checkbox::new(id).checked(checked).on_click(on_click))
+                .child(div().text_sm().child(t("Don't ask again"))),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(t(
+                    "Closed terminals still count down with Undo. Settings turns the question back on.",
+                )),
+        )
+}
+
 impl MuxelApp {
+    pub(super) fn set_confirm_stop_asking(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.confirm_stop_asking = on;
+        cx.notify();
+    }
+
+    pub(super) fn stop_asking_if_chosen(&mut self) {
+        if std::mem::take(&mut self.confirm_stop_asking) {
+            self.settings.confirm_close_terminal = false;
+            self.persist_settings();
+        }
+    }
+
     fn close_group_name(&self, group: &CloseGroup) -> SharedString {
         if group.members.len() == 1 {
             group
@@ -443,6 +487,7 @@ impl MuxelApp {
         match action {
             ConfirmAction::CloseBatch(ids) if ids.len() > 1 => {
                 self.confirm = None;
+                self.stop_asking_if_chosen();
                 self.accept_close_request(ids, true, cx);
             }
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
@@ -491,6 +536,11 @@ impl PopoutView {
     ) -> Option<AnyElement> {
         let pending = self.central_close_confirm(cx)?;
         let alternate = close_alternative_label(&pending.action);
+        let stop_asking = self
+            .app_state
+            .as_ref()
+            .and_then(|state| state.confirm.as_ref())
+            .and_then(|confirm| confirm.stop_asking);
         Some(
             modal_backdrop()
                 .on_mouse_down(
@@ -523,6 +573,24 @@ impl PopoutView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(pending.message),
                         )
+                        .children(stop_asking.map(|checked| {
+                            stop_asking_row(
+                                "popout-close-stop-asking",
+                                checked,
+                                cx.listener(|this, on: &bool, _, cx| {
+                                    if let Some(app) = main_app(cx) {
+                                        app.update(cx, |app, cx| {
+                                            if app.confirm.as_ref().is_some_and(|pending| {
+                                                pending.action.pane_instance() == Some(this.iid)
+                                            }) {
+                                                app.set_confirm_stop_asking(*on, cx);
+                                            }
+                                        });
+                                    }
+                                }),
+                                cx,
+                            )
+                        }))
                         .child(
                             div()
                                 .flex()

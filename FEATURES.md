@@ -179,7 +179,9 @@ feature is added or changed, update the matching entry here in the same change**
   startup report still says working, or a required process check still has no
   answer. Confirming Close all gives every
   member Undo and skips the work recheck. Turning off busy confirmation also
-  gives uncertain and busy closes a forced countdown.
+  gives uncertain and busy closes a forced countdown. The question itself has
+  a **Don't ask again** checkbox: answering Close or Close only the idle ones
+  with it ticked turns that setting off, and Settings turns it back on.
   On Linux and macOS, foreground ownership and an empty process tree can
   identify the direct default shell at its prompt. Background jobs and an
   `exec` into a program that isn't a shell ask before closing. On BSD, a
