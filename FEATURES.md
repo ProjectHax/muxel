@@ -1008,7 +1008,8 @@ feature is added or changed, update the matching entry here in the same change**
   as a launch argument) and the wait sees the pane working
   or blocked after the failure. That turn may be the task, so the wait follows
   it. It may also be another turn, so `startup_error` stays in the reply. A
-  turn seen while the task was still pending doesn't count. Providers without
+  turn seen while the task was still pending doesn't count, and restarting the
+  pane ends the wait, since the next agent never had the task. Providers without
   a verified input/acceptance protocol (including Muse) refuse controller
   startup tasks without typing.
   A task's input stops if the pane is replaced, someone types, the writer fails,

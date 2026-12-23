@@ -1156,7 +1156,8 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
 /// with `enter_admitted` or `launched_with_task`) once this wait has seen the pane
 /// working or blocked beside the failure (`seen_turn`): that turn may be the
 /// task, so the wait follows it. A turn seen while the task was pending
-/// doesn't count, since it didn't confirm the task. The client can't date the
+/// doesn't count, since it didn't confirm the task, and one seen before a restart
+/// stops counting, since that agent is gone. The client can't date the
 /// failure, so a turn it follows may be another one (the reply still carries
 /// `startup_error`), and a pane idle when the wait sees the failure still
 /// reads `submission_failed`.
@@ -1175,7 +1176,7 @@ fn wait_poll(
         let went_in = delivery["outcome"] == "unconfirmed"
             && (delivery["enter_admitted"] == true || delivery["launched_with_task"] == true);
         *seen_turn |= went_in && matches!(state, AgentState::Working | AgentState::Blocked);
-        if !*seen_turn {
+        if !(went_in && *seen_turn) {
             return Some(WaitOutcome::SubmissionFailed);
         }
     }
@@ -1282,19 +1283,21 @@ mod tests {
             Launched,
             /// Passed as a launch argument to an agent that a restart replaced.
             Dropped,
+            /// Failed after its Enter went in, and then the pane was restarted.
+            Restarted,
             /// Failed after its paste, before an Enter.
             Pasted,
             /// Failed before anything was typed.
             NotTyped,
         }
-        use Stage::{Dropped, Entered, Launched, NotTyped, Pasted, Pending};
+        use Stage::{Dropped, Entered, Launched, NotTyped, Pasted, Pending, Restarted};
         let reply = |state: &str, task: Stage| {
             let turn = StartupTurn::default();
             let owner = turn.claim().expect("a new task is unclaimed");
             if !matches!(task, NotTyped | Launched | Dropped) {
                 owner.record_paste(true);
             }
-            if matches!(task, Pending | Entered) {
+            if matches!(task, Pending | Entered | Restarted) {
                 owner.enter_admitted(1);
             }
             match task {
@@ -1309,6 +1312,10 @@ mod tests {
                     assert!(owner.argument_admitted());
                     owner.argument_finished(Some(1));
                     turn.cancel();
+                }
+                Restarted => {
+                    owner.fail(StartupFailure::NotAccepted);
+                    turn.retire();
                 }
                 Pasted | NotTyped => owner.fail(StartupFailure::NotReady),
             }
@@ -1341,6 +1348,10 @@ mod tests {
             (&[("idle", Launched)], Some(SubmissionFailed)),
             // Whatever the pane runs now is another agent's work.
             (&[("working", Dropped)], Some(SubmissionFailed)),
+            (
+                &[("working", Entered), ("idle", Restarted)],
+                Some(SubmissionFailed),
+            ),
             (&[("blocked", Entered)], Some(Blocked)),
             (&[("working", Entered)], None),
             (&[("idle", Entered)], Some(SubmissionFailed)),

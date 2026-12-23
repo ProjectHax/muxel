@@ -4,7 +4,7 @@ use crate::app::restart_completion_tests::with_app;
 use gpui::AppContext as _;
 use muxel_core::control::{
     ANSWER_GRACE_MS, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
-    StartupTurnOwner, StartupTurnState,
+    StartupFailure, StartupTurnOwner, StartupTurnState,
 };
 use muxel_core::{AgentPreset, Instance, PaneNode, Project, TerminalLaunchReason};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
@@ -142,6 +142,56 @@ fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
                 app.note_control_turn(iid, turn, AT);
                 assert!(app.control_turns[&iid].startup.is_none());
                 assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
+            }
+        })
+        .unwrap();
+    });
+}
+
+/// The next agent in a pane never had the last one's task. A record that still
+/// says the task went in lets a wait take the next agent's turn for it.
+#[test]
+fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let root = muxel_store::data_dir().unwrap();
+            let project = app.workspace.add_project(Project::new("startup", root));
+            for (launched, failure) in [
+                (true, Some(StartupFailure::ArgumentUnconfirmed)),
+                (false, Some(StartupFailure::NotAccepted)),
+                (false, None),
+            ] {
+                for immediate in [true, false] {
+                    let mut instance = Instance::shell(project);
+                    // Refused past the point that ends the task, so nothing runs.
+                    instance.literal_argv = immediate;
+                    let iid = instance.id;
+                    app.workspace.add_instance(instance);
+                    let (turn, owner) = owned_task(launched);
+                    app.control_turns.insert(iid, turn);
+                    if !launched {
+                        owner.record_paste(true);
+                        owner.enter_admitted(1);
+                    }
+                    if let Some(failure) = failure {
+                        owner.fail(failure);
+                    }
+                    let restart = TerminalLaunchReason::Restart;
+                    if immediate {
+                        app.spawn_terminal_for(iid, restart, window, cx);
+                    } else {
+                        let ticket = app.reserve_admitted_spawn(iid, restart, window, cx);
+                        assert!(ticket.is_some());
+                    }
+                    let turn = &app.control_turns[&iid];
+                    let case = format!("{launched} {failure:?} {immediate}");
+                    let error = turn.startup_error().expect(&case);
+                    assert!(error.contains("restarted"), "{case}: {error}");
+                    let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
+                    assert_eq!(delivery.outcome, Some(PromptOutcome::Unconfirmed));
+                    let went_in = delivery.enter_admitted || delivery.launched_with_task;
+                    assert!(!went_in, "{case}");
+                }
             }
         })
         .unwrap();

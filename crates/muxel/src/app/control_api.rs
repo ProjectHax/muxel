@@ -2328,6 +2328,17 @@ impl MuxelApp {
         }
     }
 
+    /// The pane is starting another agent, which never had the last one's task.
+    pub(super) fn retire_control_startup(&self, iid: Uuid) {
+        if let Some(startup) = self
+            .control_turns
+            .get(&iid)
+            .and_then(|turn| turn.startup.as_ref())
+        {
+            startup.retire();
+        }
+    }
+
     pub(super) fn claim_control_startup(&self, iid: Uuid) -> Option<ctl::StartupTurnOwner> {
         self.control_turns
             .get(&iid)

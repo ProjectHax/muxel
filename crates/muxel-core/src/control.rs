@@ -2284,9 +2284,9 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   `enter_admitted: true`, or `launched_with_task: true` for one passed as a
   launch argument), a wait that then sees the pane working or blocked
   follows that turn instead of returning submission_failed, since the task may
-  have started it. The turn may also be another, so inspect the pane after a
-  `finished` wait that still shows `startup_error`. Muse and other providers
-  without a verified startup protocol receive no task input.
+  have started it, until the pane is restarted. The turn may also be another, so
+  inspect the pane after a `finished` wait that still shows `startup_error`. Muse
+  and other providers without a verified startup protocol receive no task input.
   The `wait.outcome` values are finished, blocked, exited, not_running,
   submission_failed or timed_out. Default
   timeout 600 seconds.

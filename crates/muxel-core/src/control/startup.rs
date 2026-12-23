@@ -77,6 +77,23 @@ struct Tracked {
     /// for a moment after that.
     answered: Option<i64>,
     write_error: Option<String>,
+    /// The pane has started another agent since.
+    retired: bool,
+}
+
+impl Tracked {
+    /// Whether an agent that is gone had the task and was never seen to begin it.
+    fn lost(&self) -> bool {
+        match self.state {
+            StartupTurnState::Cancelled => {
+                self.argument_dispatched || (self.entered && self.retired)
+            }
+            StartupTurnState::Failed(_) => {
+                self.retired && (self.argument_dispatched || self.entered)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The controller's observation of a single startup task. Never persisted or
@@ -99,6 +116,7 @@ impl Default for StartupTurn {
             blocker: None,
             answered: None,
             write_error: None,
+            retired: false,
         })))
     }
 }
@@ -125,6 +143,15 @@ impl StartupTurn {
             tracked.state = StartupTurnState::Cancelled;
             tracked.blocker = None;
         }
+    }
+
+    /// The pane is starting another agent, so nothing it does from now on can be
+    /// this task. What became of the task stays on record.
+    pub fn retire(&self) {
+        self.cancel();
+        let mut tracked = self.lock();
+        tracked.retired = true;
+        tracked.blocker = None;
     }
 
     /// Whether an agent was launched with the task and hasn't been seen to
@@ -203,6 +230,9 @@ impl StartupTurn {
 
     pub fn startup_error(&self) -> Option<String> {
         let tracked = self.lock();
+        if tracked.lost() {
+            return Some("The startup task went to the agent, but the agent ended or its pane was restarted before muxel could confirm that it began the task. Look at the pane before sending the task again.".into());
+        }
         match (tracked.state, tracked.write_error.as_deref()) {
             (StartupTurnState::Failed(StartupFailure::WriteFailed), Some(error)) => Some(format!("Startup task input was refused or could not be confirmed: {error}")),
             (StartupTurnState::Failed(StartupFailure::NotReady), _) if tracked.may_have_pasted => Some(
@@ -217,9 +247,6 @@ impl StartupTurn {
                 ))
             }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
-            (StartupTurnState::Cancelled, _) if tracked.argument_dispatched => Some(
-                "The agent was launched with the startup task, but was restarted or closed before muxel could confirm that it began. Look at the pane before sending the task again.".into()
-            ),
             _ => None,
         }
     }
@@ -270,11 +297,9 @@ impl StartupTurn {
             }
         };
         PromptDelivery {
-            enter_admitted: tracked.entered,
-            // The agent that had a cancelled task is gone, so no turn in the
-            // pane from now on can be running it.
-            launched_with_task: tracked.argument_dispatched
-                && tracked.state != StartupTurnState::Cancelled,
+            // No turn in the pane from now on can be a lost task.
+            enter_admitted: tracked.entered && !tracked.lost(),
+            launched_with_task: tracked.argument_dispatched && !tracked.lost(),
             blocked_by,
             screen_excerpt,
             ..PromptDelivery::new(agent, outcome)

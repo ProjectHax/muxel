@@ -11581,7 +11581,7 @@ impl MuxelApp {
             return;
         }
         if reason != muxel_core::TerminalLaunchReason::NewPane {
-            self.cancel_control_startup(instance_id);
+            self.retire_control_startup(instance_id);
         }
         if !self.launch_permitted(instance_id, reason) {
             return;
@@ -11795,7 +11795,7 @@ impl MuxelApp {
             return None;
         }
         if reason != muxel_core::TerminalLaunchReason::NewPane {
-            self.cancel_control_startup(instance_id);
+            self.retire_control_startup(instance_id);
         }
         if let Some(host) = self.remote_host_for_instance(instance_id)
             && host.auth == SshAuth::Password
