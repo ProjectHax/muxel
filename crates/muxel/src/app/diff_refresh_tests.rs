@@ -10,7 +10,10 @@ use crate::file_watch::test_backend::TestBackend;
 use crate::integrations::git_launches;
 use crate::test_support::TestRepo;
 use crate::theme;
-use gpui::{AnyWindowHandle, AppContext, Context, Entity, TestAppContext, Window, WindowHandle};
+use gpui::{
+    AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext, Window,
+    WindowHandle,
+};
 use gpui_component::Root;
 use muxel_core::diff_schedule::{BACKSTOP, MIN_GAP, POLL};
 use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
@@ -1255,19 +1258,8 @@ fn the_worktrees_tab_lists_a_worktrees_commits() {
         // window of its own beside the uncommitted one.
         let committed = GitSource::WorktreeCommits(wid);
         let window_text = |cx: &mut TestAppContext, src: GitSource| {
-            let handle = main.update(cx, |app, _, cx| {
-                app.open_file_diff_window(src, "notes.txt".into(), cx);
-                app.diff_file_windows
-                    .get(&(src, "notes.txt".to_string()))
-                    .copied()
-                    .expect("a diff window opened")
-            });
-            handle
-                .update(cx, |root, _, cx| {
-                    let view = root.view().clone().downcast::<super::FileDiffView>();
-                    view.expect("a file diff").read(cx).unified_src.to_string()
-                })
-                .unwrap()
+            let window = click_changed_file(cx, main, src, "notes.txt");
+            file_diff_text(cx, window)
         };
         let text = window_text(cx, committed);
         assert!(
@@ -1293,5 +1285,67 @@ fn the_worktrees_tab_lists_a_worktrees_commits() {
         assert_eq!(changes.base, None);
         assert!(changes.committed.is_empty(), "{:?}", changes.committed);
         assert_eq!(listed(&changes.uncommitted), [" Mnotes.txt"]);
+    });
+}
+
+// A changed file's own diff window.
+
+/// As a click on `path`'s row does: its diff window, opened or brought forward.
+fn click_changed_file(
+    cx: &mut TestAppContext,
+    main: &Main,
+    src: GitSource,
+    path: &str,
+) -> WindowHandle<Root> {
+    main.update(cx, |app, _, cx| {
+        app.open_file_diff_window(src, path.into(), cx);
+        app.diff_file_windows[&(src, path.to_string())]
+    })
+}
+
+/// What a diff window holds once git has answered.
+fn file_diff_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    cx.run_until_parked();
+    window
+        .update(cx, |root, _, cx| {
+            let view = root.view().clone().downcast::<super::FileDiffView>();
+            view.expect("a file diff").read(cx).unified_src.to_string()
+        })
+        .unwrap()
+}
+
+/// Whether `window` draws the element marked `selector`.
+fn draws(cx: &TestAppContext, window: impl Into<AnyWindowHandle>, selector: &'static str) -> bool {
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.debug_bounds(selector).is_some()
+}
+
+/// Every git command that compares files fails in `repo` from here on.
+fn break_index(repo: &TestRepo) {
+    std::fs::write(repo.path().join(".git").join("index"), "not an index").unwrap();
+}
+
+/// A diff with no lines to lay out is still a change, or a failure.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_window_shows_what_git_said_when_there_are_no_lines() {
+    with_app(|cx, main, fx| {
+        let src = GitSource::Project(fx.pid);
+        fx.a.commit(&[("logo.png", "\0one")], "a binary file");
+        std::fs::write(fx.a.path().join("logo.png"), "\0two").unwrap();
+        let window = click_changed_file(cx, main, src, "logo.png");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("Binary files"), "{text}");
+        assert!(draws(cx, window, "file-diff-text"), "it isn't shown");
+
+        break_index(&fx.a);
+        let window = click_changed_file(cx, main, src, "notes.txt");
+        let text = file_diff_text(cx, window);
+        assert!(text.contains("Git couldn't read this diff."), "{text}");
+        assert!(draws(cx, window, "file-diff-text"), "it isn't shown");
     });
 }

@@ -8926,7 +8926,6 @@ struct FileDiffView {
     title: SharedString,
     unified_src: SharedString,
     rows: std::rc::Rc<Vec<muxel_core::SplitRow>>,
-    empty: bool,
     split: bool,
     /// Last seen viewport size, to detect a window resize (which would otherwise
     /// start a stray text selection in the unified view).
@@ -8944,7 +8943,6 @@ impl FileDiffView {
         Self {
             title: title.into(),
             unified_src: SharedString::from(format!("```diff\n{content}\n```")),
-            empty: rows.is_empty(),
             rows: std::rc::Rc::new(rows),
             split,
             last_size: None,
@@ -9067,16 +9065,9 @@ impl Render for FileDiffView {
             });
         }
         self.last_size = Some(size);
-        let body: AnyElement = if self.empty {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(t("No changes."))
-                .into_any_element()
-        } else if self.split {
+        // Without lines to lay out (a binary file, a rename, a diff git couldn't
+        // read), either mode shows the text as it is.
+        let body: AnyElement = if self.split && !self.rows.is_empty() {
             // Side-by-side: colored rows (green added / red removed, line numbers).
             // Non-selectable on purpose — the columns stay aligned, the change
             // colors read clearly, and dragging/resizing can't start a selection.
@@ -9095,6 +9086,7 @@ impl Render for FileDiffView {
             // Unified: the `diff`-grammar block, colored green/red.
             div()
                 .id("diff-scroll")
+                .debug_selector(|| "file-diff-text".into())
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()

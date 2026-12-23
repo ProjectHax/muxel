@@ -1878,39 +1878,51 @@ fn parse_status_z(bytes: &[u8]) -> Vec<GitChange> {
 /// `path` is the repo-relative path from [`git_status_files`]. For a brand-new
 /// staged file (empty `diff HEAD`) it falls back to the staged (`--cached`) diff.
 /// Returns display-ready diff text, truncated at [`MAX_DIFF_BYTES`], or a short
-/// message when there's nothing to show. Works for local and remote `loc`.
+/// message when there's nothing to show or git failed. Works for local and
+/// remote `loc`.
 pub fn git_diff_for(loc: &RepoLoc, path: &str) -> String {
-    let run = |args: &[&str]| {
-        git_output(loc, args)
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
     let spec = from_root(path);
-    let mut out = run(&[
-        "-c",
-        "diff.relative=false",
-        "diff",
-        "HEAD",
-        "--no-color",
-        "--",
-        &spec,
-    ])
-    .unwrap_or_default();
-    if out.trim().is_empty() {
-        // New/staged file: HEAD has nothing for it, so show the staged diff.
-        out = run(&[
-            "-c",
-            "diff.relative=false",
-            "diff",
-            "--cached",
-            "--no-color",
-            "--",
-            &spec,
-        ])
-        .unwrap_or_default();
+    let diff = |against: &str| {
+        git_output(
+            loc,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                against,
+                "--no-color",
+                "--",
+                &spec,
+            ],
+        )
+    };
+    let answer = diff("HEAD").and_then(|head| {
+        // HEAD has nothing for a new, staged file, and before the first commit
+        // there is no HEAD, which git refuses with 128: the staged diff has it.
+        // ssh's own failure is another code, so a dead host isn't asked twice.
+        let nothing = head.status.success() && head.stdout.trim_ascii().is_empty();
+        if !nothing && head.status.code() != Some(128) {
+            return Ok(head);
+        }
+        let staged = diff("--cached")?;
+        let ok = nothing || staged.status.success();
+        Ok(if ok { staged } else { head })
+    });
+    match answer {
+        Ok(out) if out.status.success() => {
+            file_diff_display(String::from_utf8_lossy(&out.stdout).into_owned(), path)
+        }
+        Ok(out) => diff_failed(path, String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => diff_failed(path, &e.to_string()),
     }
-    file_diff_display(out, path)
+}
+
+/// What a file's diff window shows when git, or ssh on the way to it, failed.
+fn diff_failed(path: &str, error: &str) -> String {
+    tf(
+        "# {path}\n\nGit couldn't read this diff.\n\n{error}\n",
+        &[("path", path), ("error", error)],
+    )
 }
 
 /// A file's diff as its window shows it: cut at [`MAX_DIFF_BYTES`], or a
@@ -7779,6 +7791,33 @@ mod tests {
     #[test]
     fn a_long_folder_diff_is_cut_between_characters() {
         read_long_diffs(|dir| git_diff(dir, None, None));
+    }
+
+    /// The window waits out one connection to a host that's gone, not two, and
+    /// what it then shows can't read as a file without changes.
+    #[test]
+    fn a_file_diff_says_when_its_host_cant_be_reached() {
+        // Nothing listens on port 1, so ssh is refused at once.
+        let mut host = muxel_core::RemoteHost::new("gone", "127.0.0.1");
+        host.port = Some(1);
+        let control = std::env::temp_dir().join("muxel-no-such-host");
+        let control = control.to_string_lossy().into_owned();
+        let loc = RepoLoc::remote(host, "/srv/project".into(), control, None);
+        let launches = git_launches();
+        let diff = git_diff_for(&loc, "notes.txt");
+        assert_eq!(git_launches() - launches, 1, "{diff}");
+        assert!(diff.contains("Git couldn't read this diff."), "{diff}");
+    }
+
+    /// Before the first commit git can't compare with HEAD at all, and what is
+    /// staged still shows.
+    #[test]
+    fn a_file_staged_before_the_first_commit_shows_its_diff() {
+        let repo = crate::test_support::TestRepo::init();
+        std::fs::write(repo.path().join("notes.txt"), "first\n").unwrap();
+        repo.git(&["add", "-A"]);
+        let diff = git_diff_for(&RepoLoc::Local(repo.path().to_path_buf()), "notes.txt");
+        assert!(diff.contains("+first"), "{diff}");
     }
 
     /// The Worktrees tab lists what a worktree committed since it left its
