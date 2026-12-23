@@ -974,6 +974,8 @@ feature is added or changed, update the matching entry here in the same change**
   muxel then reports as unconfirmed. A first message with other words never counts
   as the task, nor does one in another folder. A task passed this way is part of
   the command line, which other programs on the computer can read while Codex runs.
+  `pkill -f` matches those words too: with "restart npm run dev" as the task,
+  `pkill -f "npm run dev"` also stops that Codex.
   Codex still has its task typed under tmux or SSH, through a Windows batch
   wrapper, when muxel can't find its program file on Windows, with a permission
   mode picked by Shift+Tab, with preset arguments that bring a prompt, a
@@ -995,8 +997,9 @@ feature is added or changed, update the matching entry here in the same change**
   muxel reads the provider's title through tmux (`#{pane_title}`) while that
   task waits; it never changes tmux options. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
-  `startup_error` through `ctl status` and `show`. For a slash command or `!` it
-  adds that a word in front sends it as an ordinary task.
+  `startup_error` through `ctl status` and `show`. For a slash command or `!`
+  typed into a Codex that muxel started directly, it adds that a word in front
+  sends it as an ordinary task.
   Permission text inside Claude's pasted task does not block its submission.
   `ctl wait` keeps a newly created task pending through startup and paste, then
   confirms submission only from a fresh provider turn (a Working title, or an
