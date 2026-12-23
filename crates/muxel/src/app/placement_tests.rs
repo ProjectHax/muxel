@@ -827,23 +827,54 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
     });
 }
 
+/// A recording in which nobody speaks, started with the hold key or the button.
+fn record(app: &mut MuxelApp, held: bool) {
+    let pending = app
+        .pending_inputs
+        .begin(super::pending_input::PendingKind::Dictation, None)
+        .unwrap();
+    app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+    app.stt_state = super::SttState::Recording;
+    app.stt_hold = held;
+}
+
+/// Stop, and Quit, turn the microphone off in the same call. Here no background
+/// job has run yet, as when every worker is busy.
+#[test]
+fn stopping_a_dictation_turns_the_microphone_off_at_once() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        let on = main
+            .update(cx, |app, window, cx| {
+                let mut on = Vec::new();
+                for how in ["Stop", "Quit"] {
+                    record(app, false);
+                    let (recording, _) = app.stt_recording.as_ref().unwrap();
+                    let off = recording.off();
+                    if how == "Stop" {
+                        app.toggle_speech(window, cx);
+                    } else {
+                        app.interrupt_pending_input(cx);
+                    }
+                    if !off.load(std::sync::atomic::Ordering::Relaxed) {
+                        on.push(how);
+                    }
+                }
+                on
+            })
+            .unwrap();
+        assert!(on.is_empty(), "the microphone is still on after {on:?}");
+    });
+}
+
 /// The words are for an agent in the workspace they were spoken in, also while
-/// they are being transcribed. The selector doesn't see a held key come up, so
-/// opening it drops that key's recording.
+/// they are being transcribed. The selector doesn't show that the microphone is
+/// on, so there is no recording while it is up.
 #[test]
 fn a_dictation_ends_with_its_workspace() {
     with_app(|cx, main| {
         project(cx, main, "workspace A");
         let app = main.entity(cx).unwrap();
-        let record = |app: &mut MuxelApp, held: bool| {
-            let pending = app
-                .pending_inputs
-                .begin(super::pending_input::PendingKind::Dictation, None)
-                .unwrap();
-            app.stt_recording = Some((crate::stt::Recording::silent(), pending));
-            app.stt_state = super::SttState::Recording;
-            app.stt_hold = held;
-        };
         let ended = |cx: &mut TestAppContext| {
             app.read_with(cx, |app, _| {
                 app.stt_recording.is_none() && app.stt_state == super::SttState::Idle
@@ -894,12 +925,24 @@ fn a_dictation_ends_with_its_workspace() {
             }
         }
 
-        app.update(cx, |app, cx| {
-            record(app, true);
-            app.open_workspace_selector(cx);
-        });
+        for (held, how) in [(true, "held key"), (false, "button")] {
+            app.update(cx, |app, cx| {
+                record(app, held);
+                app.open_workspace_selector(cx);
+            });
+            if !ended(cx) {
+                kept.push(format!("the selector: {how}"));
+            }
+        }
+        // The shortcut in a project's window. With no agent to dictate to, a try
+        // ends in an error before it opens the microphone.
+        main.update(cx, |app, window, cx| {
+            app.drop_recording();
+            app.toggle_speech(window, cx);
+        })
+        .unwrap();
         if !ended(cx) {
-            kept.push("the selector: recording".into());
+            kept.push("the selector: a new try".into());
         }
         assert!(kept.is_empty(), "still there after {kept:?}");
     });
@@ -947,13 +990,39 @@ fn hold_to_talk_tries_once_per_press_after_an_error() {
         assert!(tries(cx), "the key came up");
 
         // Now it comes up in another app.
-        gpui::VisualTestContext::from_window(main.into(), cx).deactivate_window();
-        for _ in 0..4 {
-            cx.executor().advance_clock(Duration::from_millis(250));
-            cx.run_until_parked();
-        }
+        leave(cx, main.into());
         to_front(cx);
         assert!(tries(cx), "the key came up in another app");
+    });
+}
+
+/// Go from `window` to another app and stay there.
+fn leave(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    gpui::VisualTestContext::from_window(window, cx).deactivate_window();
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+}
+
+/// Started straight into a project's own window, on a desktop that won't bring
+/// the main one forward, the main window never has the keyboard.
+#[test]
+fn leaving_ends_a_hold_when_the_main_window_never_had_the_keyboard() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        let pid = project(cx, main, "second window");
+        let second: AnyWindowHandle = secondary_window(cx, main, pid).into();
+        cx.update_window(second, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        app.update(cx, |app, cx| app.start_hold(cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.stt_hold), "nobody left");
+        leave(cx, second);
+        assert!(!app.read_with(cx, |app, _| app.stt_hold), "still held");
     });
 }
 

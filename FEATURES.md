@@ -501,8 +501,8 @@ feature is added or changed, update the matching entry here in the same change**
   app while you hold the key ends the recording once you've been away for about
   half a second, and so does clicking Settings in its own window or a popped-out
   pane. Switching workspaces, or deleting the one you're in, drops what you said,
-  also while it's being transcribed. Opening the workspace selector with the key
-  held drops the recording. Two engines,
+  also while it's being transcribed. Opening the workspace selector drops a
+  recording, since nothing there shows that the microphone is on. Two engines,
   chosen in Settings → Dictation: **Local** runs whisper.cpp entirely on your
   machine (the model downloads once on first use), or a **Provider** — any
   OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI, Groq, a self-hosted
