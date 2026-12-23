@@ -6,8 +6,9 @@ license. The Windows change in `src/win/psuedocon.rs` removes
 The resize quirk and Win32 input mode flags remain intact. On Unix,
 `CommandBuilder::as_command` (`src/cmdbuilder.rs`) is `pub` instead of
 `pub(crate)`, so Muxel can resolve the executable a launch will run, with the
-PTY's own PATH and cwd resolution, before it spawns. Nothing else changes on
-Unix.
+PTY's own PATH and cwd resolution, before it spawns. An `openpty` that fails
+(`src/unix.rs`) returns its `io::Error`, not only the text of it, so Muxel can open
+another terminal when macOS took that one away. Nothing else changes on Unix.
 
 Muxel creates a fresh terminal with its cursor at the origin. Inheriting a
 parent cursor adds a startup query whose missing reply can deadlock console
@@ -29,7 +30,8 @@ job never keeps a program from starting; callers check `IsProcessInJob`. Muxel
 uses this for its per-pane memory limit.
 
 The workspace patch is local and pinned to the checked-in package. Remove it
-when portable-pty exposes creation flags, a job-list attribute and its Unix
-command resolution, so Muxel can select no cursor inheritance and a
-creation-time job, and know the launched executable, without changing the
-dependency. Keep source changes bounded to these three hooks and their tests.
+when portable-pty exposes creation flags, a job-list attribute, its Unix
+command resolution and why `openpty` failed, so Muxel can select no cursor
+inheritance and a creation-time job, know the launched executable, and retry,
+without changing the dependency. Keep source changes bounded to these four hooks
+and their tests.

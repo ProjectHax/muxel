@@ -2290,7 +2290,7 @@ impl TerminalSession {
                 pixel_width: 0,
                 pixel_height: 0,
             };
-            pty_system.openpty(size).context("open pty")
+            crate::pty_spawn::open_pty(|| pty_system.openpty(size).context("open pty"))
         };
         let pair = open_pty()?;
         if let Some(instance_id) = instance_id {
