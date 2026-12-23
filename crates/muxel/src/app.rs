@@ -6439,6 +6439,7 @@ struct SettingsSnapshot {
 }
 
 /// Why the selector couldn't open a workspace.
+#[derive(Debug)]
 enum BusyWorkspace {
     OpenElsewhere(Uuid),
     RestartTimedOut(Uuid),
@@ -7374,6 +7375,8 @@ pub struct MuxelApp {
     collapsed: HashSet<Uuid>,
     /// Scroll position for the settings content area (drives the scrollbar).
     settings_scroll: ScrollHandle,
+    /// Where the workspace selector's list is scrolled to. A new warning keeps it.
+    workspace_list_scroll: ScrollHandle,
     /// Horizontal scroll position of each project's pane area, keyed by project —
     /// a layout too wide for the window scrolls rather than losing its last panes
     /// off the right edge (see `render_pane_root`). Kept per project so switching
@@ -8582,6 +8585,7 @@ fn worktree_submodules_note(name: &str) -> String {
 }
 
 /// Why muxel runs on default settings although there is a `config.toml`.
+#[derive(Debug)]
 enum SettingsProblem {
     /// It couldn't be opened, and this is the error.
     Unopened(String),
@@ -10091,6 +10095,7 @@ impl MuxelApp {
             auto_name_save_due: None,
             collapsed: HashSet::new(),
             settings_scroll: ScrollHandle::new(),
+            workspace_list_scroll: ScrollHandle::new(),
             panes_scroll: HashMap::new(),
             pane_grids: Default::default(),
             settings_snapshot: None,
@@ -14513,6 +14518,8 @@ impl MuxelApp {
         self.refresh_workspace_selector();
         self.workspaces.current = self.current_workspace;
         self.workspace_busy = None;
+        self.workspace_list_scroll
+            .set_offset(point(px(0.0), px(0.0)));
         self.show_workspace_selector = true;
         cx.notify();
     }
@@ -30841,28 +30848,8 @@ impl MuxelApp {
                 )
         };
 
-        let card = v_flex()
+        let body = v_flex()
             .gap_3()
-            .w(px(520.0))
-            .p_5()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        img("muxel.svg")
-                            .size(px(44.0))
-                            .flex_none()
-                            .rounded(cx.theme().radius_lg),
-                    )
-                    .child(div().text_xl().font_semibold().child(t("Welcome to muxel"))),
-            )
             .children(self.settings_problem.as_ref().map(|problem| {
                 let (what_to_do, detail) = match problem {
                     SettingsProblem::Unopened(error) => (
@@ -30879,6 +30866,7 @@ impl MuxelApp {
                     ),
                 };
                 v_flex()
+                    .debug_selector(|| "settings-warning".into())
                     .gap_2()
                     .px_3()
                     .py_2()
@@ -30891,9 +30879,6 @@ impl MuxelApp {
                     .child(what_to_do)
                     .child(
                         div()
-                            .id("settings-problem")
-                            .max_h(px(160.0))
-                            .overflow_y_scroll()
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(detail.clone()),
                     )
@@ -30920,7 +30905,9 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .debug_selector(|| "terms-links".into())
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(
@@ -30941,18 +30928,64 @@ impl MuxelApp {
                                 )
                             })),
                     ),
-            )
+            );
+
+        let card = v_flex()
+            // Another warning makes another card, which starts at its top.
+            .id(SharedString::from(format!(
+                "terms {:?}",
+                self.settings_problem
+            )))
+            .gap_3()
+            .w(px(520.0))
+            .max_w_full()
+            // In a short window the buttons stay in view and the body scrolls.
+            // Once the body is down to a few lines, the whole card scrolls.
+            .max_h_full()
+            .overflow_y_scroll()
+            .p_5()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .shadow_lg()
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img("muxel.svg")
+                            .size(px(44.0))
+                            .flex_none()
+                            .rounded(cx.theme().radius_lg),
+                    )
+                    .child(div().text_xl().font_semibold().child(t("Welcome to muxel"))),
+            )
+            .child(
+                div()
+                    .id("terms-body")
+                    .debug_selector(|| "terms-body".into())
+                    .min_h(rems(6.0))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "terms-buttons".into())
+                    .flex()
+                    .flex_wrap()
                     .gap_2()
                     .justify_end()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(Button::new("terms-quit").ghost().label(t("Quit")).on_click(
-                        cx.listener(|this, _e, _w, cx| this.request_quit(cx)),
-                    ))
+                    .child(
+                        Button::new("terms-quit")
+                            .ghost()
+                            .label(t("Quit"))
+                            .on_click(cx.listener(|this, _e, _w, cx| this.request_quit(cx))),
+                    )
                     .child(
                         Button::new("terms-accept")
                             .primary()
@@ -30963,6 +30996,7 @@ impl MuxelApp {
 
         div()
             .size_full()
+            .p_2()
             .flex()
             .items_center()
             .justify_center()
@@ -30993,6 +31027,7 @@ impl MuxelApp {
                         .py_2()
                         .rounded(cx.theme().radius)
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .cursor_pointer()
@@ -31014,7 +31049,13 @@ impl MuxelApp {
                             }),
                         )
                         .child(Icon::new(IconName::Folder).small())
-                        .child(div().flex_1().text_sm().child(meta.name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(4.0))
+                                .text_sm()
+                                .child(meta.name.clone()),
+                        )
                         .children(in_use.then(|| {
                             div()
                                 .text_xs()
@@ -31072,8 +31113,18 @@ impl MuxelApp {
         }
 
         let mut card = v_flex()
+            // Another warning makes another card, which starts at its top.
+            .id(SharedString::from(format!(
+                "workspaces {:?}",
+                self.workspace_busy
+            )))
             .gap_3()
             .w(px(440.0))
+            .max_w_full()
+            // In a short window the warning and the list each scroll. Once they
+            // are down to a line or two, the whole card scrolls.
+            .max_h_full()
+            .overflow_y_scroll()
             .p_5()
             .rounded(cx.theme().radius_lg)
             .border_1()
@@ -31096,6 +31147,10 @@ impl MuxelApp {
             )
             .children(self.workspace_busy.as_ref().map(|busy| {
                 div()
+                    .id("workspace-warning")
+                    .debug_selector(|| "workspace-warning".into())
+                    .min_h(rems(3.5))
+                    .overflow_y_scroll()
                     .px_3()
                     .py_2()
                     .rounded(cx.theme().radius)
@@ -31104,19 +31159,29 @@ impl MuxelApp {
                     .border_color(cx.theme().warning.opacity(0.4))
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(match busy {
-                        BusyWorkspace::OpenElsewhere(_) => t("That workspace is already open in another muxel window. Pick a different one, or close the other window first."),
-                        BusyWorkspace::RestartTimedOut(_) => t("The previous workspace is still in use after 30 seconds, so try again when the other window closes."),
-                        BusyWorkspace::Unreadable(_, error) => tf(
-                            "That workspace wasn't opened, because its saved layout can't be read or copied right now and opening it could lose it. Nothing was changed, so try again. If it keeps failing, fix or move the file named here: {error}",
-                            &[("error", error)],
-                        )
-                        .into(),
-                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "workspace-warning-text".into())
+                            .child(match busy {
+                                BusyWorkspace::OpenElsewhere(_) => t("That workspace is already open in another muxel window. Pick a different one, or close the other window first."),
+                                BusyWorkspace::RestartTimedOut(_) => t("The previous workspace is still in use after 30 seconds, so try again when the other window closes."),
+                                BusyWorkspace::Unreadable(_, error) => tf(
+                                    "That workspace wasn't opened, because its saved layout can't be read or copied right now and opening it could lose it. Nothing was changed, so try again. If it keeps failing, fix or move the file named here: {error}",
+                                    &[("error", error)],
+                                )
+                                .into(),
+                            }),
+                    )
             }))
             .child(
                 div()
                     .id("workspaces-list")
+                    .debug_selector(|| "workspaces-list".into())
+                    .track_scroll(&self.workspace_list_scroll)
+                    // Room for one of them.
+                    .when(!self.workspaces.workspaces.is_empty(), |list| {
+                        list.min_h(rems(2.5))
+                    })
                     .max_h(px(320.0))
                     .overflow_y_scroll()
                     .child(list),
@@ -31124,12 +31189,18 @@ impl MuxelApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().child(Input::new(&self.workspace_name_input)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rems(6.0))
+                            .child(Input::new(&self.workspace_name_input)),
+                    )
                     .child(
                         Button::new("create-workspace")
                             .primary()
@@ -31144,11 +31215,14 @@ impl MuxelApp {
         // are trapped); when switching at runtime, also allow backing out.
         card = card.child(
             div()
+                .debug_selector(|| "workspace-buttons".into())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_1()
                         .child(
                             Button::new("quit-selector")
@@ -31179,6 +31253,7 @@ impl MuxelApp {
 
         div()
             .size_full()
+            .p_2()
             .flex()
             .items_center()
             .justify_center()
@@ -36972,7 +37047,12 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .id("quit-card")
                     .w(px(360.0))
+                    .max_w(relative(0.95))
+                    // The list shrinks to one row. After that the card scrolls.
+                    .max_h(relative(0.95))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -37059,6 +37139,7 @@ impl MuxelApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .justify_end()
                             .gap_2()
                             .pt_2()
@@ -37213,32 +37294,32 @@ impl MuxelApp {
         }
     }
 
-    fn render_exit_rows(&self, cx: &App) -> Option<impl IntoElement> {
+    fn render_exit_rows(&self, cx: &App) -> Vec<AnyElement> {
         let rows = self
             .restart_question
             .clone()
             .unwrap_or_else(|| self.quit_pending_input_rows(cx));
-        (!rows.is_empty()).then(|| {
-            div()
-                .debug_selector(|| "quit-pending-input".to_string())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_sm()
-                .when(self.restart_question.is_none(), |list| {
-                    list.child(t("Quitting will interrupt this input."))
-                })
-                .child(
-                    div()
-                        .id("quit-pending-input")
-                        .max_h(px(160.0))
-                        .overflow_y_scroll()
-                        .children(
-                            rows.into_iter()
-                                .map(|row| div().debug_selector(|| row.clone()).child(row)),
-                        ),
-                )
-        })
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut drawn = Vec::new();
+        if self.restart_question.is_none() {
+            let warning = t("Quitting will interrupt this input.");
+            drawn.push(div().text_sm().child(warning).into_any_element());
+        }
+        let list = div()
+            .id("quit-pending-input")
+            .debug_selector(|| "quit-pending-input".to_string())
+            .min_h(rems(1.5))
+            .max_h(px(160.0))
+            .overflow_y_scroll()
+            .text_sm()
+            .children(
+                rows.into_iter()
+                    .map(|row| div().debug_selector(|| row.clone()).child(row)),
+            );
+        drawn.push(list.into_any_element());
+        drawn
     }
 
     /// The floating terminal-search bar (shown while `term_search` is Some).
