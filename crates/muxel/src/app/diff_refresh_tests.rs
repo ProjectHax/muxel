@@ -1472,3 +1472,24 @@ fn a_failed_git_status_doesnt_look_like_a_clean_project() {
         assert_eq!(changes_shown(cx, main), None, "the panel says it's clean");
     });
 }
+
+/// What git says is often wider than the Changes panel.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn what_git_said_wraps_in_the_changes_panel() {
+    with_app(|cx, main, fx| {
+        break_index(&fx.a);
+        main.update(cx, |app, _, cx| {
+            app.workspace.gitdiff_panel_width = Some(200.0);
+            app.project_branches.insert(fx.pid, Some("main".into()));
+            app.toggle_git_diff(cx);
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+        let note = visual.debug_bounds("changes-note").expect("no note");
+        assert!(note.size.width <= gpui::px(200.0), "{note:?}");
+    });
+}

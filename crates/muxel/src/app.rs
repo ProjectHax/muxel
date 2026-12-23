@@ -31394,7 +31394,13 @@ impl MuxelApp {
             .p_4()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(msg.into())
+            .child(
+                div()
+                    .debug_selector(|| "changes-note".into())
+                    // What git said can be wider than the panel: wrap it.
+                    .min_w_0()
+                    .child(msg.into()),
+            )
             .into_any_element()
     }
 
