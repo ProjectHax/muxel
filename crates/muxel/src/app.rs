@@ -7362,7 +7362,7 @@ pub struct MuxelApp {
     /// (dropped — releasing it — when we switch workspaces or the process exits).
     /// Keeps two muxel processes from opening the same workspace and clobbering
     /// its `workspace.json`; different workspaces lock independently.
-    workspace_lock: Option<std::fs::File>,
+    workspace_lock: Option<muxel_store::FileLock>,
     /// A workspace the user tried to enter that another muxel process already
     /// holds open — surfaced as an inline note in the selector. Cleared on a
     /// successful entry or when the selector is dismissed.

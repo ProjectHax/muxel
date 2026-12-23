@@ -308,7 +308,7 @@ pub fn workspace_path() -> Option<PathBuf> {
 /// to open it and not clobber its `workspace.json`. Locking is per-workspace, so
 /// two muxel processes can run side by side on different workspaces. A lock the
 /// platform can't support is treated as "available" rather than blocking the user.
-pub fn try_lock_workspace(id: Uuid) -> Option<std::fs::File> {
+pub fn try_lock_workspace(id: Uuid) -> Option<FileLock> {
     let dir = workspaces_dir()?.join(id.to_string());
     try_lock_dir(&dir)
 }
@@ -316,7 +316,7 @@ pub fn try_lock_workspace(id: Uuid) -> Option<std::fs::File> {
 /// Lock core, parameterized by the workspace dir for testability. Creates the dir
 /// and takes an advisory lock on its `instance.lock`; `None` if another open file
 /// handle already holds it.
-fn try_lock_dir(dir: &Path) -> Option<std::fs::File> {
+fn try_lock_dir(dir: &Path) -> Option<FileLock> {
     let _ = std::fs::create_dir_all(dir);
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -324,14 +324,32 @@ fn try_lock_dir(dir: &Path) -> Option<std::fs::File> {
         .write(true)
         .open(dir.join(WORKSPACE_LOCK_FILE))
         .ok()?;
-    try_lock_file(&file).then_some(file)
+    FileLock::take(file).ok()
 }
 
 const WORKSPACE_LOCK_FILE: &str = "instance.lock";
 
-fn try_lock_file(file: &std::fs::File) -> bool {
-    // As with ordinary workspace entry, allow filesystems without advisory locks.
-    !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+/// An advisory lock on a file, until it is dropped.
+#[derive(Debug)]
+pub struct FileLock(std::fs::File);
+
+impl FileLock {
+    /// Lock `file`, or give it back while another handle has the lock. A lock the
+    /// filesystem can't support counts as taken.
+    fn take(file: std::fs::File) -> std::result::Result<Self, std::fs::File> {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => Err(file),
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => Ok(Self(file)),
+        }
+    }
+}
+
+impl Drop for FileLock {
+    /// Closing the file is not enough: a process that is just being started, for
+    /// anything at all, has a copy of it until it runs its program.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Wait until the old window releases this workspace, or return false at the
@@ -343,7 +361,7 @@ pub fn wait_for_workspace_lock(id: Uuid, limit: Duration) -> bool {
 fn wait_for_lock_dir(dir: &Path, limit: Duration) -> bool {
     // A workspace removed since the restart request has no lock to wait on.
     let path = dir.join(WORKSPACE_LOCK_FILE);
-    let file = match std::fs::File::options().write(true).open(&path) {
+    let mut file = match std::fs::File::options().write(true).open(&path) {
         Ok(file) => file,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -353,7 +371,8 @@ fn wait_for_lock_dir(dir: &Path, limit: Duration) -> bool {
         }
     };
     let start = Instant::now();
-    while !try_lock_file(&file) {
+    while let Err(busy) = FileLock::take(file) {
+        file = busy;
         let remaining = limit.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return false;
@@ -1087,6 +1106,19 @@ mod tests {
         assert!(wait_for_lock_dir(&dir, Duration::from_secs(5)));
         assert!(try_lock_dir(&dir).is_some());
         release.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_lock_ends_even_if_a_process_being_started_has_a_copy() {
+        let dir = std::env::temp_dir().join(format!("muxel-lock-copy-{}", Uuid::new_v4()));
+        let held = try_lock_dir(&dir).unwrap();
+        // What a process has of every open file until it runs its program.
+        let copy = held.0.try_clone().unwrap();
+        assert!(try_lock_dir(&dir).is_none());
+        drop(held);
+        assert!(try_lock_dir(&dir).is_some());
+        drop(copy);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -25,7 +25,7 @@ use muxel_core::Uuid;
 use muxel_core::chat::models::ChatModel;
 use muxel_core::chat::{CHAT_FILE_VERSION, ChatFile, ChatSummary, Harness};
 
-use crate::{data_dir, try_lock_file, write_atomic};
+use crate::{FileLock, data_dir, write_atomic};
 
 /// The chats under one root directory.
 #[derive(Clone, Debug)]
@@ -36,15 +36,7 @@ pub struct ChatStore {
 /// The right to answer in a chat, until it is dropped.
 #[derive(Debug)]
 pub struct ChatLock {
-    file: fs::File,
-}
-
-impl Drop for ChatLock {
-    /// Closing the file is not enough: a process that is just being started, for
-    /// anything at all, has a copy of it until it runs its program.
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
+    _held: FileLock,
 }
 
 /// `name` as a file of a folder: one plain name, and nothing that leads out of
@@ -218,7 +210,8 @@ impl ChatStore {
             .write(true)
             .open(self.lock_path(id))
             .ok()?;
-        try_lock_file(&file).then_some(ChatLock { file })
+        let held = FileLock::take(file).ok()?;
+        Some(ChatLock { _held: held })
     }
 
     /// The empty folder the CLIs run in.
@@ -358,7 +351,7 @@ mod tests {
         let id = Uuid::new_v4();
         let lock = store.lock(id).unwrap();
         // What a process has of every open file until it runs its program.
-        let copy = lock.file.try_clone().unwrap();
+        let copy = lock._held.0.try_clone().unwrap();
         assert!(store.lock(id).is_none());
         drop(lock);
         assert!(store.lock(id).is_some());
