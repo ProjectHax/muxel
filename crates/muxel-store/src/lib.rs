@@ -57,14 +57,15 @@ pub fn load_settings() -> Settings {
         .unwrap_or_default()
 }
 
-/// Save settings to the default location as TOML.
-pub fn save_settings(settings: &Settings) -> Result<()> {
+/// Save settings to the default location as TOML ([`save_settings_to`]).
+pub fn save_settings(settings: &Settings) -> Result<Option<PathBuf>> {
     let path = settings_path().context("could not determine config directory")?;
     save_settings_to(&path, settings)
 }
 
-/// Load settings from the default location: `Ok(None)` if missing (or the
-/// config dir can't be resolved), `Err` if unreadable or invalid.
+/// Load settings from the default location: `Ok(None)` if missing or blank (or
+/// the config dir can't be resolved), `Err` if unreadable or invalid. The error is
+/// an [`std::io::Error`] only when the file couldn't be read at all.
 pub fn try_load_settings() -> Result<Option<Settings>> {
     match settings_path() {
         Some(path) => try_load_settings_from(&path),
@@ -74,17 +75,46 @@ pub fn try_load_settings() -> Result<Option<Settings>> {
 
 /// [`try_load_settings`] from an explicit path.
 pub fn try_load_settings_from(path: &Path) -> Result<Option<Settings>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match read_with_retry(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let settings = parse_settings(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if is_blank(&bytes) {
+        return Ok(None);
+    }
+    let settings =
+        parse_settings_bytes(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     Ok(Some(settings))
 }
 
+fn parse_settings_bytes(bytes: &[u8]) -> Result<Settings> {
+    parse_settings(std::str::from_utf8(bytes).context("it isn't saved as UTF-8 text")?)
+}
+
 pub fn parse_settings(text: &str) -> Result<Settings> {
-    Ok(toml::from_str(text)?)
+    toml::from_str(text).map_err(|error| settings_error(text, &error))
+}
+
+/// Where parsing `text` stopped, and why, without anything from the file. toml
+/// prints the line, and a wrong value inside its message. Either can hold a key
+/// that a preset passes on.
+fn settings_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
+    let why = if text.parse::<toml::Table>().is_err() {
+        // Not TOML at all, so there's no value to quote.
+        error.message().to_string()
+    } else {
+        match error.message().rsplit_once(", expected ") {
+            Some((_, expected)) => format!("expected {expected}"),
+            None => "muxel can't use this value".to_string(),
+        }
+    };
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return anyhow::anyhow!(why);
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    anyhow::anyhow!("line {line}, column {column}: {why}")
 }
 
 /// Load settings from an explicit path (defaults on missing/invalid).
@@ -103,12 +133,47 @@ pub fn load_settings_from(path: &Path) -> Settings {
 /// to a temporary sibling, then renamed over the target, so a reader never sees
 /// a half-written file. A symlink (even broken) is written through to its real
 /// file; on Unix the old permissions are kept. On failure the target is untouched.
-pub fn save_settings_to(path: &Path, settings: &Settings) -> Result<()> {
+///
+/// A file there that can't be parsed, such as one with a typo, is copied beside
+/// `path` first, and the copy is returned. It's a failure when that file can't be
+/// read, or can't be copied.
+pub fn save_settings_to(path: &Path, settings: &Settings) -> Result<Option<PathBuf>> {
+    save_settings_over(path, settings, true)
+}
+
+/// Why [`save_settings_over`] saved nothing.
+#[derive(Debug)]
+pub struct NeverLoaded;
+
+impl std::fmt::Display for NeverLoaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this window didn't load the settings file: quit and start muxel again to use it",
+        )
+    }
+}
+
+impl std::error::Error for NeverLoaded {}
+
+/// [`save_settings_to`], where `loaded` says whether `settings` came from the
+/// file at `path`, at startup or by an earlier save. Without that they're the
+/// defaults with a change or two, and a file that can be read is left alone: the
+/// error is a [`NeverLoaded`].
+pub fn save_settings_over(
+    path: &Path,
+    settings: &Settings,
+    loaded: bool,
+) -> Result<Option<PathBuf>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating config dir {}", parent.display()))?;
     }
     let text = toml::to_string_pretty(settings).context("serializing settings")?;
+    let kept = match open_to_replace(path, parse_settings_bytes)? {
+        Opened::Saved(_) if !loaded => return Err(NeverLoaded.into()),
+        Opened::Unreadable { kept } => Some(kept),
+        Opened::New | Opened::Saved(_) | Opened::Blank => None,
+    };
     // Write through a symlink to its real file instead of replacing the link.
     let target = resolve_symlinks(path);
     let file_name = target
@@ -123,7 +188,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> Result<()> {
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written
+    written.map(|()| kept)
 }
 
 /// Most links followed when resolving a broken symlink chain.
@@ -319,44 +384,58 @@ pub fn load_workspace_from(path: &Path) -> Option<Workspace> {
     }
 }
 
-/// What [`open_workspace_from`] found.
+/// What [`open_to_replace`] found.
 #[derive(Debug)]
-pub enum OpenedWorkspace {
-    /// No file: a workspace that hasn't been saved yet.
+pub enum Opened<T> {
+    /// No file: nothing has been saved yet.
     New,
-    Saved(Box<Workspace>),
+    Saved(T),
     /// The file is there with nothing in it, as a power cut can leave it.
     Blank,
-    /// The file isn't a workspace this muxel can read: damaged, or written by a
-    /// newer one. `kept` is a copy of it, which no save touches.
+    /// The file isn't one this muxel can read: damaged, or written by a newer
+    /// one. `kept` is a copy of it, which no save touches.
     Unreadable {
         kept: PathBuf,
     },
 }
 
+pub type OpenedWorkspace = Opened<Box<Workspace>>;
+
 /// Read a workspace to open it, which means later saves will replace the file.
+/// Don't open the workspace on an `Err`, because its next save would destroy the
+/// only layout there is.
+pub fn open_workspace_from(path: &Path) -> Result<OpenedWorkspace> {
+    open_to_replace(path, |bytes| Ok(serde_json::from_slice(bytes)?))
+}
+
+/// Read the file at `path`, which a save is about to replace, now or later.
 ///
 /// `Err` when the file is there but its contents can't be kept safe: it can't be
-/// read, or it can't be parsed and the copy failed. Don't open the workspace
-/// then, because its next save would destroy the only layout there is.
-pub fn open_workspace_from(path: &Path) -> Result<OpenedWorkspace> {
+/// read, or it can't be parsed and the copy failed. Don't save over it then.
+fn open_to_replace<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<Opened<T>> {
     let bytes = match read_with_retry(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OpenedWorkspace::New),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::New),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
-        return Ok(OpenedWorkspace::Blank);
+    if is_blank(&bytes) {
+        return Ok(Opened::Blank);
     }
-    match serde_json::from_slice(&bytes) {
-        Ok(workspace) => Ok(OpenedWorkspace::Saved(workspace)),
+    match parse(&bytes) {
+        Ok(saved) => Ok(Opened::Saved(saved)),
         Err(e) => {
-            log::warn!("unreadable workspace at {}: {e}", path.display());
+            log::warn!("can't parse {}: {e:#}", path.display());
             let kept = keep_unreadable(path, &bytes)
                 .with_context(|| format!("copying {}", path.display()))?;
-            Ok(OpenedWorkspace::Unreadable { kept })
+            Ok(Opened::Unreadable { kept })
         }
     }
+}
+
+/// Whether a file has nothing in it: caught before its contents are written, or
+/// as a power cut can leave it.
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace())
 }
 
 /// Read a file another program may hold for a moment (on Windows, an antivirus
@@ -374,24 +453,28 @@ fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// How the copies of an unreadable `workspace.json` beside it are named.
-const UNREADABLE_PREFIX: &str = "workspace.unreadable-";
-
-/// Copy `bytes`, read from `path`, to a new file beside it. Opening the same
-/// file again finds the copy already made.
+/// Copy `bytes`, read from `path`, to a new file beside it, such as
+/// `workspace.unreadable-<id>.json`. Opening the same file again finds the copy
+/// already made.
 fn keep_unreadable(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let part = |name: Option<&std::ffi::OsStr>| {
+        name.map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let prefix = format!("{}.unreadable-", part(path.file_stem()));
     let dir = path.parent().unwrap_or(Path::new(""));
     let made = std::fs::read_dir(dir)?.flatten().find(|entry| {
-        entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(UNREADABLE_PREFIX)
+        entry.file_name().to_string_lossy().starts_with(&prefix)
             && std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes)
     });
     if let Some(made) = made {
         return Ok(made.path());
     }
-    let kept = dir.join(format!("{UNREADABLE_PREFIX}{}.json", Uuid::new_v4()));
+    let kept = dir.join(format!(
+        "{prefix}{}.{}",
+        Uuid::new_v4(),
+        part(path.extension())
+    ));
     // Some volumes refuse the flush after taking every byte (macOS's full sync
     // on a network drive), so a copy that reads back whole is good.
     if let Err(e) = write_synced(&kept, bytes, path)
@@ -522,12 +605,14 @@ pub fn load_workspaces_index() -> WorkspacesIndex {
 /// Every muxel window is its own process, and they share one index. Applying the
 /// change to a fresh read, under a lock, keeps one window's older copy from
 /// dropping a workspace another window has just created. `fallback` is used when
-/// the file is missing or unreadable, so a damaged index is replaced by what this
-/// window knows rather than by an empty one.
+/// the file is missing or damaged, so a damaged index is replaced by what this
+/// window knows rather than by an empty one. The damaged file is copied first,
+/// and the copy is returned with the index. One that can't be read or copied is
+/// left as it is, and that is an error.
 pub fn update_workspaces_index(
     fallback: &WorkspacesIndex,
     change: impl FnOnce(&mut WorkspacesIndex),
-) -> Result<WorkspacesIndex> {
+) -> Result<(WorkspacesIndex, Option<PathBuf>)> {
     let path = workspaces_index_path().context("could not determine data directory")?;
     update_workspaces_index_at(&path, fallback, change)
 }
@@ -536,7 +621,7 @@ fn update_workspaces_index_at(
     path: &Path,
     fallback: &WorkspacesIndex,
     change: impl FnOnce(&mut WorkspacesIndex),
-) -> Result<WorkspacesIndex> {
+) -> Result<(WorkspacesIndex, Option<PathBuf>)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating data dir {}", parent.display()))?;
@@ -550,15 +635,15 @@ fn update_workspaces_index_at(
     // Held until the save below is in place. A filesystem that can't lock still
     // gets the fresh read, which is most of the protection.
     let _ = lock.lock();
-    let mut index = try_load_workspaces_index_from(path).unwrap_or_else(|| fallback.clone());
+    let (mut index, kept) = match open_to_replace(path, |bytes| Ok(serde_json::from_slice(bytes)?))?
+    {
+        Opened::Saved(index) => (index, None),
+        Opened::New | Opened::Blank => (fallback.clone(), None),
+        Opened::Unreadable { kept } => (fallback.clone(), Some(kept)),
+    };
     change(&mut index);
     save_workspaces_index_to(path, &index)?;
-    Ok(index)
-}
-
-/// The index at `path`, or `None` when it is missing or can't be parsed.
-fn try_load_workspaces_index_from(path: &Path) -> Option<WorkspacesIndex> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    Ok((index, kept))
 }
 
 /// Whether another muxel window has workspace `id` open right now. Takes and
@@ -642,8 +727,7 @@ fn migrate_workspaces_at(base: &Path) -> WorkspacesIndex {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::rename(&legacy, &dest).is_err() {
-            let _ = std::fs::copy(&legacy, &dest);
+        if std::fs::rename(&legacy, &dest).is_err() && std::fs::copy(&legacy, &dest).is_ok() {
             let _ = std::fs::remove_file(&legacy);
         }
     }
@@ -968,17 +1052,20 @@ mod tests {
         update_workspaces_index_at(&path, &stale, |index| index.workspaces.push(meta(b, "B")))
             .unwrap();
         // This window adds C from its stale copy: B survives.
-        let merged =
+        let (merged, _) =
             update_workspaces_index_at(&path, &stale, |index| index.workspaces.push(meta(c, "C")))
                 .unwrap();
         let ids: Vec<Uuid> = merged.workspaces.iter().map(|w| w.id).collect();
         assert_eq!(ids, [a, b, c]);
         assert_eq!(load_workspaces_index_from(&path).workspaces.len(), 3);
 
-        // A damaged file is replaced by what this window knows, not by nothing.
+        // A damaged file is replaced by what this window knows, not by nothing,
+        // once a copy of it is safe.
         std::fs::write(&path, "{not json").unwrap();
-        let repaired =
+        let (repaired, kept) =
             update_workspaces_index_at(&path, &stale, |index| index.current = None).unwrap();
+        let kept = kept.expect("the damaged file is kept");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{not json");
         assert_eq!(repaired.workspaces.len(), 1);
         assert_eq!(repaired.current, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1089,6 +1176,18 @@ mod tests {
 
         // Re-running is idempotent (index already exists).
         assert_eq!(migrate_workspaces_at(&base).workspaces[0].id, id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file called `workspaces` leaves nowhere to move or copy it to.
+    #[test]
+    fn migration_leaves_a_legacy_workspace_it_cannot_move() {
+        let base = fresh_dir("muxel-store-test-migrate-blocked");
+        std::fs::write(base.join("workspaces"), "").unwrap();
+        let legacy = base.join("workspace.json");
+        std::fs::write(&legacy, "a layout").unwrap();
+        migrate_workspaces_at(&base);
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "a layout");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1465,6 +1564,20 @@ minute = 30
     }
 
     #[test]
+    fn try_load_settings_from_blank_is_ok_none() {
+        let dir = fresh_dir("muxel-store-test-try-blank");
+        let path = dir.join("config.toml");
+        for contents in ["", " \n", "\0\0"] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(
+                matches!(try_load_settings_from(&path), Ok(None)),
+                "{contents:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn try_load_settings_from_invalid_is_err_and_load_still_defaults() {
         let dir = fresh_dir("muxel-store-test-try-invalid");
         let path = dir.join("config.toml");
@@ -1474,6 +1587,21 @@ minute = 30
         assert!(s.notifications_enabled);
         assert!(s.libraries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Presets keep their environment in this file, so the line can hold a key.
+    #[test]
+    fn a_settings_error_says_where_and_quotes_nothing_from_the_file() {
+        for line in [
+            "theme = sk-key",
+            "font_size = \"sk-key\"",
+            "font_size = \", expected sk-key\"",
+        ] {
+            let error = parse_settings(&format!("zoom = 1.0\n{line}\n")).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("line 2"), "{error}");
+            assert!(!error.contains("sk-key"), "{error}");
+        }
     }
 
     #[test]

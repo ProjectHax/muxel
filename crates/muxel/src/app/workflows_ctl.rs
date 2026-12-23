@@ -78,18 +78,21 @@ impl Facts {
 /// ([`muxel_core::Settings::workflows_saved`]) when this window does (`known`;
 /// see `claim_workflows_mark`, which holds it back until the sync has been asked
 /// to look first). A missing file is the defaults; one that cannot be read,
-/// parsed or is blank is an error and is left as it is.
+/// parsed or is blank is an error and is left as it is, as is one this window
+/// never `loaded` ([`muxel_store::save_settings_over`]).
 pub(super) fn save_workflow_fields_to(
     path: &Path,
     workflows: &[Workflow],
     shared: &[SharedWorkflowState],
     known: bool,
+    loaded: bool,
 ) -> anyhow::Result<()> {
     let mut settings = libraries_ui::load_for_background_save(path)?.unwrap_or_default();
     settings.workflows = workflows.to_vec();
     settings.shared_workflows = shared.to_vec();
     settings.workflows_saved |= known;
-    muxel_store::save_settings_to(path, &settings)
+    muxel_store::save_settings_over(path, &settings, loaded)?;
+    Ok(())
 }
 
 impl MuxelApp {
@@ -136,23 +139,27 @@ impl MuxelApp {
     /// clear an earlier settings save error, since this process's other changes
     /// are unsaved.
     pub(super) fn persist_workflows(&mut self) {
-        let saved = muxel_store::settings_path()
-            .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))
+        let saved = super::settings_file()
             .and_then(|path| {
                 save_workflow_fields_to(
                     &path,
                     &self.workflows,
                     &self.library_hub.shared_workflows,
                     self.settings.workflows_saved,
+                    self.settings_loaded,
                 )
-            });
+            })
+            .map_err(|e| self.settings_not_saved(e));
         match saved {
             // Its own write: not to be read back as another window's.
-            Ok(()) => self.workflow_sync.saved(
-                &self.workflows,
-                &self.library_hub.shared_workflows,
-                self.settings.workflows_saved,
-            ),
+            Ok(()) => {
+                self.settings_saved(None);
+                self.workflow_sync.saved(
+                    &self.workflows,
+                    &self.library_hub.shared_workflows,
+                    self.settings.workflows_saved,
+                );
+            }
             Err(e) => {
                 log::warn!("failed to save workflows: {e}");
                 self.report_save_error(SaveTarget::Settings, format!("{e:#}"));

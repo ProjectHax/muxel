@@ -1,10 +1,14 @@
-//! A workspace file muxel can't read still holds somebody's layout, so nothing
-//! is saved over it until a copy is safe.
+//! A workspace file or `config.toml` that muxel can't read still holds somebody's
+//! layout or settings, so nothing is saved over it until a copy is safe.
 
 use super::default_preset_tests::with_app;
-use super::{NotifKind, Project, Workspace};
-use muxel_core::Settings;
+use super::workflows_host_tests::with_app_started;
+use super::{MuxelApp, NotifKind, Project, Workspace};
+use gpui::{TestAppContext, WindowHandle};
+use muxel_cloud::store::CloudDir;
 use muxel_core::cloud::WorkspaceCloud;
+use muxel_core::{CURRENT_TERMS_VERSION, Settings};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -22,15 +26,23 @@ fn write_doc(id: Uuid, contents: &str) -> PathBuf {
     doc
 }
 
-/// The saved layouts beside `doc` holding exactly `contents`. The workspace's lock
-/// file is there too, and it's empty.
+/// The files beside `doc`, of its kind, holding exactly `contents`. A workspace's
+/// lock file is there too, and it's empty.
 fn copies(doc: &Path, contents: &str) -> Vec<PathBuf> {
     std::fs::read_dir(doc.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path != doc && path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| path != doc && path.extension() == doc.extension())
         .filter(|path| std::fs::read(path).is_ok_and(|b| b == contents.as_bytes()))
         .collect()
+}
+
+/// Whether the feed has an error that names `path`.
+fn feed_names(app: &MuxelApp, path: &Path) -> bool {
+    let path = path.display().to_string();
+    app.notifications
+        .iter()
+        .any(|n| matches!(n.kind, NotifKind::Error) && n.subtitle.contains(&path))
 }
 
 /// Keeps `path` from being read until dropped, as a backup or an antivirus
@@ -43,7 +55,7 @@ fn block_reads(path: &Path) -> Option<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn block_reads(path: &Path) -> Option<impl Drop> {
+fn block_reads(path: &Path) -> Option<impl Drop + use<>> {
     use std::os::unix::fs::PermissionsExt as _;
     struct Held(PathBuf);
     impl Drop for Held {
@@ -174,4 +186,130 @@ fn a_layout_another_program_holds_is_left_alone_until_it_can_be_read() {
         assert_eq!(app.current_workspace, Some(id));
         assert_eq!(app.workspace.projects[0].name, "held");
     });
+}
+
+/// Write `contents` as the `config.toml` muxel is about to start with.
+fn write_config(contents: &str) -> PathBuf {
+    let config = muxel_store::settings_path().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, contents).unwrap();
+    config
+}
+
+/// Without its settings muxel shows the terms again, and agreeing to them is the
+/// first thing that saves.
+#[test]
+fn agreeing_to_the_terms_keeps_settings_with_a_typo() {
+    let typed = "theme = \"Dusk\"\nfont_size = big\n";
+    let started = || {
+        write_config(typed);
+    };
+    with_app_started(started, |cx, window| {
+        window
+            .update(cx, |app, _, cx| {
+                let config = muxel_store::settings_path().unwrap();
+                assert!(app.show_terms);
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), typed);
+
+                app.accept_terms(cx);
+                let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                assert_eq!(saved.accepted_terms_version, CURRENT_TERMS_VERSION);
+                let kept = copies(&config, typed);
+                assert_eq!(kept.len(), 1, "one copy of the old settings: {kept:?}");
+                assert!(feed_names(app, &kept[0]), "the feed says where it is");
+            })
+            .unwrap();
+    });
+}
+
+/// Put good settings in place while muxel runs on the defaults, and find that it
+/// saves nothing over them and says so where the user is looking.
+fn leaves_settings_it_never_loaded(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    let good = "theme = \"Dusk\"\n";
+    let config = write_config(good);
+    window
+        .update(cx, |app, _, cx| {
+            app.accept_terms(cx);
+            app.persist_library_state();
+            app.persist_workflows();
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), good);
+            assert!(feed_names(app, &config), "the feed says nothing is saved");
+            assert!(app.show_terms, "and so do the terms");
+        })
+        .unwrap();
+}
+
+#[test]
+fn settings_whose_typo_is_fixed_are_not_saved_over() {
+    let started = || {
+        write_config("theme = Dusk\n");
+    };
+    with_app_started(started, leaves_settings_it_never_loaded);
+}
+
+#[test]
+fn settings_another_program_lets_go_of_are_not_saved_over() {
+    let held = RefCell::new(None);
+    let started = || *held.borrow_mut() = block_reads(&write_config("theme = \"Dusk\"\n"));
+    with_app_started(started, |cx, window| {
+        if held.take().is_some() {
+            leaves_settings_it_never_loaded(cx, window);
+        }
+    });
+}
+
+/// As when somebody brings their settings to a new machine with the terms open.
+#[test]
+fn settings_that_arrive_after_the_start_are_not_saved_over() {
+    with_app_started(|| {}, leaves_settings_it_never_loaded);
+}
+
+/// As when a copy or an editor's save is caught before it has written anything.
+#[test]
+fn settings_that_fill_a_blank_file_are_not_saved_over() {
+    let started = || {
+        write_config("\n");
+    };
+    with_app_started(started, leaves_settings_it_never_loaded);
+}
+
+#[test]
+fn a_first_run_goes_on_saving_its_settings() {
+    with_app_started(
+        || {},
+        |cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_terms(cx);
+                    assert!(!app.show_terms);
+                    app.settings.cursor_shape = "underline".into();
+                    app.persist_settings();
+                    let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                    assert_eq!(saved.cursor_shape, "underline");
+                })
+                .unwrap();
+        },
+    );
+}
+
+/// Another open window still has the workflows that were in the file. Defaults
+/// saved as knowing all of them would delete them there.
+#[test]
+fn defaults_saved_over_a_file_that_did_not_load_do_not_speak_for_its_workflows() {
+    for contents in ["theme = Dusk\n", "\n"] {
+        let started = || {
+            write_config(contents);
+        };
+        with_app_started(started, |cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.accept_terms(cx);
+                    let saved = muxel_store::try_load_settings().unwrap().unwrap();
+                    assert!(!saved.workflows_saved, "{contents:?}");
+                    let cloud = CloudDir::new(&muxel_store::data_dir().unwrap());
+                    assert!(cloud.workflow_recheck_requested(), "{contents:?}");
+                })
+                .unwrap();
+        });
+    }
 }

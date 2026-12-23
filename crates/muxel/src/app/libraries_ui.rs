@@ -40,8 +40,8 @@ use muxel_core::library::{
 use muxel_core::workflow::{OnPass, StepRef, Workflow};
 
 /// Settings read at startup, plus whether `config.toml` existed and parsed:
-/// the only case in which `LIB_DIR` may be cleaned up. A missing or invalid
-/// file falls back to the defaults.
+/// the only case in which `LIB_DIR` may be cleaned up. A missing, blank or
+/// invalid file falls back to the defaults.
 pub(super) fn startup_settings(loaded: anyhow::Result<Option<Settings>>) -> (Settings, bool) {
     match loaded {
         Ok(Some(settings)) => (settings, true),
@@ -76,14 +76,16 @@ pub(super) fn settings_for_background_save(
 }
 
 /// Read `config.toml` at `path` and write it back with only the library fields
-/// replaced ([`settings_for_background_save`]).
+/// replaced ([`settings_for_background_save`]). `loaded`, and the copy returned,
+/// are as in [`muxel_store::save_settings_over`].
 pub(super) fn save_library_state_to(
     path: &std::path::Path,
     base: Settings,
     hub: &LibraryHub,
-) -> anyhow::Result<()> {
+    loaded: bool,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let settings = settings_for_background_save(load_for_background_save(path), base, hub);
-    muxel_store::save_settings_to(path, &settings)
+    muxel_store::save_settings_over(path, &settings, loaded)
 }
 
 /// `config.toml` as the background save reads it: `Ok(None)` if missing, `Err` if
@@ -1010,12 +1012,17 @@ impl MuxelApp {
         // window may have saved since this one last looked, not an old copy.
         self.reload_workflows_from_config();
         let base = self.settings_base();
+        let loaded = self.settings_loaded;
+        let mut kept = None;
         let added =
             crate::libraries::add_library(&mut self.library_hub, &url, &branch, &name, |hub| {
-                muxel_store::save_settings(&settings_for_save(base, hub))
+                let settings = settings_for_save(base, hub);
+                kept = muxel_store::save_settings_over(&settings_file()?, &settings, loaded)?;
+                Ok(())
             });
         match added {
             Ok(id) => {
+                self.settings_saved(kept);
                 self.clear_save_error(SaveTarget::Settings);
                 self.settings_ui.lib_add_error = None;
                 for input in [
@@ -2943,7 +2950,7 @@ mod tests {
             let path = dir.0.join("config.toml");
             std::fs::write(&path, content).unwrap();
             // Parsed as is, the blank file is the defaults.
-            let parsed = try_load_settings_from(&path).unwrap().unwrap();
+            let parsed = muxel_store::parse_settings(content).unwrap();
             let merged = settings_for_background_save(Ok(Some(parsed)), base.clone(), &hub);
             assert_ne!(merged.theme, "Ours", "{content:?}");
             assert!(
@@ -2951,7 +2958,7 @@ mod tests {
                 "{content:?}"
             );
 
-            save_library_state_to(&path, base.clone(), &hub).unwrap();
+            save_library_state_to(&path, base.clone(), &hub, true).unwrap();
             let saved = try_load_settings_from(&path).unwrap().unwrap();
             assert_eq!(saved.theme, "Ours", "{content:?}");
             let names: Vec<&str> = saved.snippets.iter().map(|s| s.name.as_str()).collect();
@@ -3028,7 +3035,7 @@ mod tests {
             let outcome = run_job(&env, &lib_dir, &spec);
             assert_eq!(outcome.git, Ok(()), "{case}");
             hub.finish(outcome, T1);
-            save_library_state_to(&path, base.clone(), &hub).unwrap();
+            save_library_state_to(&path, base.clone(), &hub, true).unwrap();
 
             let saved = try_load_settings_from(&path)
                 .expect("parses")

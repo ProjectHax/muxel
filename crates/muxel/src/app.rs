@@ -7569,6 +7569,11 @@ pub struct MuxelApp {
     runner_input: Entity<InputState>,
     /// Whether the first-run Terms acceptance screen is shown.
     show_terms: bool,
+    /// Shown on that screen, which starting with default settings brings up.
+    settings_problem: Option<SettingsProblem>,
+    /// Whether `config.toml` holds this window's settings, loaded from it at the
+    /// start or saved since. Until then no save replaces one that can be read.
+    settings_loaded: bool,
     /// How muxel was installed (decides whether updates self-apply).
     install_kind: crate::update::InstallKind,
     /// In-app updater state (title-bar button + update modal).
@@ -8495,6 +8500,33 @@ enum NotifKind {
     Done,
     Success,
     Error,
+}
+
+/// Why muxel runs on default settings although there is a `config.toml`.
+enum SettingsProblem {
+    /// It couldn't be opened, and this is the error.
+    Unopened(String),
+    /// It couldn't be parsed. The error says where, and nothing of what is there.
+    Damaged(String),
+    /// This window never loaded the file at this path, so nothing was saved over
+    /// it. Somebody fixed it or put it there, or another program let go of it.
+    NeverLoaded(String),
+}
+
+impl SettingsProblem {
+    fn new(error: &anyhow::Error) -> Self {
+        let text = format!("{error:#}");
+        if error.is::<std::io::Error>() {
+            Self::Unopened(text)
+        } else {
+            Self::Damaged(text)
+        }
+    }
+}
+
+/// Where the settings are saved.
+fn settings_file() -> anyhow::Result<PathBuf> {
+    muxel_store::settings_path().context("could not determine config directory")
 }
 
 /// Which local save failed — the dedup key for `MuxelApp::report_save_error`.
@@ -9501,8 +9533,16 @@ impl MuxelApp {
         })
         .detach();
 
-        let (mut settings, library_config_ok) =
-            libraries_ui::startup_settings(muxel_store::try_load_settings());
+        let loaded_settings = muxel_store::try_load_settings();
+        let settings_problem = loaded_settings.as_ref().err().map(SettingsProblem::new);
+        let settings_loaded = matches!(loaded_settings, Ok(Some(_)));
+        let (mut settings, library_config_ok) = libraries_ui::startup_settings(loaded_settings);
+        // Defaults standing in for a file that is blank or couldn't be loaded don't
+        // know its workflows. The sync is asked to look, as for a file without the
+        // mark, but the mark isn't claimed, so another open window puts its own back.
+        let no_file = || settings_file().is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
+        let knows_workflows = settings_loaded || no_file();
+        settings.workflows_saved &= knows_workflows;
         // Before the seed save below, the first that can write `workflows_saved`.
         let workflows_unsure = cloud_ui::claim_workflows_mark(
             &mut settings,
@@ -9510,6 +9550,7 @@ impl MuxelApp {
                 .map(|d| muxel_cloud::store::CloudDir::new(&d))
                 .as_ref(),
         );
+        settings.workflows_saved &= knows_workflows;
         // Merge in any new built-in presets (e.g. Hermes/Ollama) once. A failed
         // save is reported after construction, once the feed exists.
         let seed_save_error = if settings.seed_builtin_presets() {
@@ -10090,6 +10131,8 @@ impl MuxelApp {
             _resource_timer: resource_timer,
             bounds_save_task: None,
             show_terms,
+            settings_problem,
+            settings_loaded,
             install_kind,
             update_state: UpdateState::Idle,
             show_update_modal: false,
@@ -14360,9 +14403,13 @@ impl MuxelApp {
     /// adopt the merged result. On a failed save the change still applies here.
     fn update_workspaces_index(&mut self, change: impl Fn(&mut WorkspacesIndex)) {
         match muxel_store::update_workspaces_index(&self.workspaces, &change) {
-            Ok(index) => {
+            Ok((index, kept)) => {
                 self.workspaces = index;
                 self.clear_save_error(SaveTarget::WorkspaceIndex);
+                if let Some(kept) = kept {
+                    let title = t("Couldn't read the saved workspace list, so muxel replaced it");
+                    self.report_kept_file(title, &kept);
+                }
             }
             Err(e) => {
                 change(&mut self.workspaces);
@@ -15654,17 +15701,21 @@ impl MuxelApp {
         // on, which another window may have changed since this one last looked:
         // take its list in first, so that this save does not erase it.
         self.reload_workflows_from_config();
-        let saved = muxel_store::settings_path()
-            .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))
+        let saved = settings_file()
             .and_then(|path| {
-                libraries_ui::save_library_state_to(&path, self.settings_base(), &self.library_hub)
-            });
+                let base = self.settings_base();
+                let loaded = self.settings_loaded;
+                libraries_ui::save_library_state_to(&path, base, &self.library_hub, loaded)
+            })
+            .map_err(|e| self.settings_not_saved(e));
         match saved {
             // Only the team workflows are recorded: the file was not read for the
             // user's own, nor its stamp taken, so the next tick looks at it once.
-            Ok(()) => self
-                .workflow_sync
-                .library_saved(&self.library_hub.shared_workflows),
+            Ok(kept) => {
+                self.settings_saved(kept);
+                self.workflow_sync
+                    .library_saved(&self.library_hub.shared_workflows);
+            }
             Err(e) => {
                 log::warn!("failed to save settings: {e}");
                 self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
@@ -15672,12 +15723,57 @@ impl MuxelApp {
         }
     }
 
+    /// Say what to do about a save that would have put defaults over settings this
+    /// window never loaded, because somebody fixed the file, put it there, or let
+    /// go of it. Any other error is returned as it is.
+    fn settings_not_saved(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if !error.is::<muxel_store::NeverLoaded>() {
+            return error;
+        }
+        let path = muxel_store::settings_path().unwrap_or_default();
+        let path = path.display().to_string();
+        let what_to_do = tf(
+            "Quit and start muxel again to load your settings file. This window didn't load it, so nothing is saved over it: {path}",
+            &[("path", &path)],
+        );
+        self.settings_problem = Some(SettingsProblem::NeverLoaded(path));
+        anyhow::anyhow!(what_to_do)
+    }
+
+    /// The settings were saved. If a damaged file was copied to `kept` first, say so.
+    fn settings_saved(&mut self, kept: Option<PathBuf>) {
+        self.settings_loaded = true;
+        self.settings_problem = None;
+        if let Some(kept) = kept {
+            let title = t("Couldn't read your settings file, so muxel replaced it");
+            self.report_kept_file(title, &kept);
+        }
+    }
+
+    fn report_kept_file(&mut self, title: SharedString, kept: &Path) {
+        let path = kept.display().to_string();
+        muxel_store::append_event_log(&format!("unreadable file kept in {path}"));
+        // The feed is in the sidebar, and this must be seen.
+        self.sidebar_collapsed = false;
+        self.add_event(
+            NotifKind::Error,
+            title,
+            tf(
+                "A copy of the old file is kept in {path}",
+                &[("path", &path)],
+            ),
+        );
+    }
+
     /// Save the settings including the team library state.
     fn persist_settings_checked(&mut self) -> anyhow::Result<()> {
+        let path = settings_file()?;
         self.reload_workflows_from_config();
         self.cloud_merge_before_save();
         let settings = libraries_ui::settings_for_save(self.settings_base(), &self.library_hub);
-        muxel_store::save_settings(&settings)?;
+        let kept = muxel_store::save_settings_over(&path, &settings, self.settings_loaded)
+            .map_err(|e| self.settings_not_saved(e))?;
+        self.settings_saved(kept);
         self.workflow_sync.saved(
             &self.workflows,
             &self.library_hub.shared_workflows,
@@ -15707,11 +15803,12 @@ impl MuxelApp {
     }
 
     /// Record the user's acceptance of the current Terms/Privacy version and
-    /// dismiss the first-run screen.
+    /// dismiss the first-run screen. It stays when there are settings to load by
+    /// starting muxel again, and says so.
     fn accept_terms(&mut self, cx: &mut Context<Self>) {
         self.settings.accepted_terms_version = muxel_core::CURRENT_TERMS_VERSION;
         self.persist_settings();
-        self.show_terms = false;
+        self.show_terms = matches!(self.settings_problem, Some(SettingsProblem::NeverLoaded(_)));
         cx.notify();
     }
 
@@ -30388,6 +30485,41 @@ impl MuxelApp {
                     )
                     .child(div().text_xl().font_semibold().child(t("Welcome to muxel"))),
             )
+            .children(self.settings_problem.as_ref().map(|problem| {
+                let (what_to_do, detail) = match problem {
+                    SettingsProblem::Unopened(error) => (
+                        t("muxel couldn't open your settings file, so it started with default settings. Another program may have the file open, or you may not have permission to read it. To get your settings back, quit, sort that out, and start muxel again. If you continue, no settings are saved until muxel starts and can read the file."),
+                        error,
+                    ),
+                    SettingsProblem::Damaged(error) => (
+                        t("muxel couldn't read your settings file, so it started with default settings. Your file hasn't been changed yet. To get your settings back, quit, fix the file, and start muxel again. If you continue, muxel saves new settings and keeps a copy of this file beside them."),
+                        error,
+                    ),
+                    SettingsProblem::NeverLoaded(path) => (
+                        t("Your settings file has settings that this window didn't load, so nothing was saved over it. Quit and start muxel again to use them."),
+                        path,
+                    ),
+                };
+                v_flex()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().warning.opacity(0.15))
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.4))
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(what_to_do)
+                    .child(
+                        div()
+                            .id("settings-problem")
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(detail.clone()),
+                    )
+            }))
             .child(
                 div()
                     .text_sm()

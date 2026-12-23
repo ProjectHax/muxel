@@ -18,7 +18,7 @@ fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>)) {
 
 /// [`with_app`], with `prepare` run first, once the test root is set: for what the
 /// app should find when it starts, such as a `config.toml`.
-fn with_app_started(
+pub(super) fn with_app_started(
     prepare: impl FnOnce(),
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
@@ -4335,6 +4335,7 @@ mod sync_tests {
             window
                 .update(cx, |app, _, _| {
                     let first = set_up(app, CreationPolicy::Allow);
+                    app.persist_workflows();
                     older_muxel_saves(|_| {});
                     assert!(!mark_on_disk());
                     app.persist_workflows();
@@ -4360,6 +4361,7 @@ mod sync_tests {
             std::slice::from_ref(&workflow),
             &[],
             false,
+            true,
         )
         .unwrap();
         assert!(!load().workflows_saved);
@@ -4369,11 +4371,12 @@ mod sync_tests {
             std::slice::from_ref(&workflow),
             &[],
             true,
+            true,
         )
         .unwrap();
         assert!(load().workflows_saved);
         // And never takes one away from a file that has it.
-        crate::app::workflows_ctl::save_workflow_fields_to(&path, &[], &[], false).unwrap();
+        crate::app::workflows_ctl::save_workflow_fields_to(&path, &[], &[], false, true).unwrap();
         assert!(load().workflows_saved);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4472,6 +4475,7 @@ mod sync_tests {
                             &path,
                             app.settings_base(),
                             &app.library_hub,
+                            true,
                         )
                         .unwrap();
                     };
