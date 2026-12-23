@@ -6502,6 +6502,9 @@ enum UpdateState {
 /// How long the sweep dwells on each pane before moving to the next.
 const WAKE_STEP: Duration = Duration::from_millis(400);
 
+/// How long the keyboard has to be away before a held recording ends.
+const HOLD_AWAY: Duration = Duration::from_millis(500);
+
 /// The wake command's report, once every pane has been visited.
 fn wake_report(relaunched: usize) -> String {
     if relaunched == 0 {
@@ -7527,8 +7530,8 @@ pub struct MuxelApp {
     stt_state: SttState,
     /// The in-flight microphone capture, held while `stt_state == Recording`.
     stt_recording: Option<(crate::stt::Recording, pending_input::PendingInput)>,
-    /// True while a push-to-hold dictation is active (started on the hold chord's
-    /// key-down, stopped on the next key-up).
+    /// True from the hold chord's key-down to the next key-up, or until muxel is
+    /// no longer in front. It has had its one try, which may have failed.
     stt_hold: bool,
     /// Every pane's read-aloud, and which one the voice is on.
     readings: Readings,
@@ -9724,6 +9727,7 @@ impl MuxelApp {
         cx.observe_window_activation(window, |this, window, cx| {
             let _phase = ui_profile::phase("window", "activation-callback", None);
             this.window_active = window.is_window_active();
+            this.end_hold_if_away(cx);
             ui_profile::window_activation(
                 ui_profile::ProfileWindowKind::Main,
                 this.window_active,
@@ -14426,6 +14430,7 @@ impl MuxelApp {
         // The switch is certain. Runs belong to the workspace they started in, so
         // record them as interrupted while it is still the current one.
         self.interrupt_workflows(Some(&mut *window), cx);
+        self.drop_recording();
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
         self.workspace_lock = Some(lock);
@@ -14609,6 +14614,10 @@ impl MuxelApp {
 
     /// Reopen the selector to switch workspaces (pre-selects the current one).
     fn open_workspace_selector(&mut self, cx: &mut Context<Self>) {
+        if self.stt_hold {
+            // The key comes up there, where nothing sees it.
+            self.drop_recording();
+        }
         self.refresh_workspace_selector();
         self.workspaces.current = self.current_workspace;
         self.workspace_busy = None;
@@ -25411,6 +25420,7 @@ impl MuxelApp {
     ) {
         if let Some(sec) = self.secondary_windows.iter_mut().find(|s| s.pid == pid) {
             sec.active = active;
+            self.end_hold_if_away(cx);
         }
         self.follow_window_keyboard(window, cx);
         cx.notify();
@@ -25602,7 +25612,10 @@ impl MuxelApp {
                             window_id: any.window_id(),
                             handle: any,
                             view,
-                            active: true,
+                            // A desktop can open it without giving it the keyboard.
+                            active: any
+                                .update(cx, |_, window, _| window.is_window_active())
+                                .unwrap_or(false),
                         });
                     }
                     let prev_geom = this
@@ -25668,6 +25681,7 @@ impl MuxelApp {
             return;
         };
         let sec = self.secondary_windows.remove(ix);
+        self.end_hold_if_away(cx);
         for iid in self
             .workspace
             .project(sec.pid)
@@ -27685,20 +27699,57 @@ impl MuxelApp {
         match self.stt_state {
             SttState::Recording => self.stop_and_transcribe(window, cx),
             SttState::Busy(_) => {}
-            _ => self.start_recording(cx),
+            _ => {
+                // Not the hold key's recording, so no key-up ends it.
+                self.stt_hold = false;
+                self.start_recording(cx)
+            }
         }
     }
 
-    /// Push-to-hold key-down: begin a hold dictation if idle.
+    /// Push-to-hold key-down: begin a hold dictation, also after a failed one.
+    /// A held key repeats, and one press is one try.
     fn start_hold(&mut self, cx: &mut Context<Self>) {
-        if self.stt_state != SttState::Idle {
-            return; // ignore key-repeat / already recording
+        // The workspace selector doesn't see the key come up.
+        if self.stt_hold
+            || self.show_workspace_selector
+            || matches!(self.stt_state, SttState::Recording | SttState::Busy(_))
+        {
+            return;
         }
         self.stt_hold = true;
         self.start_recording(cx);
-        // If the device failed to open, don't leave the hold flag stuck.
-        if self.stt_state != SttState::Recording {
-            self.stt_hold = false;
+    }
+
+    /// The main or a project's window lost the keyboard, got it or closed. With
+    /// none of them having it, a held key comes up elsewhere and its key-up never
+    /// gets here, so the recording ends now.
+    fn end_hold_if_away(&mut self, cx: &mut Context<Self>) {
+        if !self.stt_hold {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            // Pressed in a project's window, the key brings the main one forward,
+            // and for a moment neither has the keyboard.
+            cx.background_executor().timer(HOLD_AWAY).await;
+            let away = this.read_with(cx, |this, _| {
+                !this.window_active && !this.secondary_windows.iter().any(|sec| sec.active)
+            });
+            if away.unwrap_or(false) {
+                Self::in_project_or_main(&this, None, cx, |this, window, cx| {
+                    this.stop_hold(window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Stop recording and forget what was said: its workspace is being left, and
+    /// the words were for an agent there.
+    fn drop_recording(&mut self) {
+        self.stt_hold = false;
+        if self.stt_recording.take().is_some() {
+            self.stt_state = SttState::Idle;
         }
     }
 

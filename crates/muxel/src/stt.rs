@@ -162,6 +162,13 @@ impl Recording {
     }
 }
 
+impl Drop for Recording {
+    /// The capture thread keeps the microphone on until it's told to stop.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Start capturing from the default input device. The device is opened on the
 /// calling thread, so a missing mic or a denied permission is reported here
 /// rather than after the user has spoken into a recording that never ran; the
@@ -502,6 +509,18 @@ fn download_to(url: &str, dest: &Path) -> Result<()> {
 mod tests {
     use super::{MicUnavailable, mic_settings_would_help};
     use anyhow::{Context, anyhow};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_recording_turns_the_microphone_off() {
+        let recording = super::Recording::silent();
+        let stop = recording.stop.clone();
+        drop(recording);
+        assert!(
+            stop.load(super::Ordering::Relaxed),
+            "the capture thread runs on"
+        );
+    }
 
     #[cfg(any(
         not(feature = "local-whisper"),

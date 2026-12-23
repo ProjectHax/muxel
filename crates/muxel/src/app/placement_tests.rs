@@ -827,6 +827,101 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
     });
 }
 
+/// The words are for an agent in the workspace they were spoken in. The selector
+/// doesn't see a held key come up, so opening it counts as leaving.
+#[test]
+fn a_recording_ends_with_its_workspace() {
+    with_app(|cx, main| {
+        project(cx, main, "workspace A");
+        let app = main.entity(cx).unwrap();
+        let record = |cx: &mut TestAppContext, held| {
+            app.update(cx, |app, _| {
+                let pending = app
+                    .pending_inputs
+                    .begin(super::pending_input::PendingKind::Dictation, None)
+                    .unwrap();
+                app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+                app.stt_state = super::SttState::Recording;
+                app.stt_hold = held;
+            })
+        };
+        let ended = |cx: &mut TestAppContext| {
+            app.read_with(cx, |app, _| {
+                app.stt_recording.is_none() && app.stt_state == super::SttState::Idle
+            })
+        };
+
+        record(cx, false);
+        let next = Uuid::new_v4();
+        main.update(cx, |app, window, cx| {
+            app.enter_workspace(next, window, cx);
+            assert_eq!(app.current_workspace, Some(next));
+        })
+        .unwrap();
+        let by_switching = ended(cx);
+
+        record(cx, true);
+        app.update(cx, |app, cx| app.open_workspace_selector(cx));
+        let by_the_selector = ended(cx);
+        assert!(
+            by_switching && by_the_selector,
+            "ended by switching: {by_switching}, by the selector with the key held: {by_the_selector}"
+        );
+    });
+}
+
+/// The hold-to-talk key, pressed after a dictation that failed. With no agent to
+/// dictate to, each try fails before it opens the microphone.
+#[test]
+fn hold_to_talk_tries_once_per_press_after_an_error() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        // Its window opens without the keyboard, and nobody goes there.
+        let pid = project(cx, main, "second window");
+        main.update(cx, |app, window, cx| {
+            let display = cx.displays().into_iter().next().expect("a test display");
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        // Whether the key going down made a new try, in place of the last error.
+        let tries = |cx: &mut TestAppContext| {
+            app.update(cx, |app, cx| {
+                let last = super::SttState::Error {
+                    message: "the last one".into(),
+                    mic: false,
+                };
+                app.stt_state = last.clone();
+                app.start_hold(cx);
+                app.stt_state != last
+            })
+        };
+        let to_front = |cx: &mut TestAppContext| {
+            main.update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        to_front(cx);
+        assert!(tries(cx), "the last error blocks the key");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!tries(cx), "a held key tried again");
+        main.update(cx, |app, window, cx| app.stop_hold(window, cx))
+            .unwrap();
+        assert!(tries(cx), "the key came up");
+
+        // Now it comes up in another app.
+        gpui::VisualTestContext::from_window(main.into(), cx).deactivate_window();
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        to_front(cx);
+        assert!(tries(cx), "the key came up in another app");
+    });
+}
+
 /// A page in a project window keeps what the user is typing in its address
 /// bar. The tick that syncs the page runs in the main window, where that
 /// address bar never has focus, so a sync judged there replaced the typing.
