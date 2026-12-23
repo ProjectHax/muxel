@@ -7501,6 +7501,7 @@ pub struct MuxelApp {
     /// Quit dialog: also kill muxel's LOCAL tmux sessions (off by default;
     /// reset each time the dialog opens).
     quit_kill_tmux_local: bool,
+    confirm_stop_asking: bool,
     /// Quit dialog: also kill muxel's REMOTE (SSH) tmux sessions.
     quit_kill_tmux_remote: bool,
     /// Whether the keyboard-shortcut cheat-sheet overlay is shown.
@@ -7963,6 +7964,7 @@ struct PopoutConfirmState {
     message: SharedString,
     confirm_label: SharedString,
     alternative_label: Option<SharedString>,
+    stop_asking: Option<bool>,
 }
 
 impl PopoutAppState {
@@ -7976,6 +7978,8 @@ impl PopoutAppState {
                 message: pending.message.clone(),
                 confirm_label: pending.confirm_label.clone(),
                 alternative_label: recoverable_close_ui::close_alternative_label(&pending.action),
+                stop_asking: recoverable_close_ui::offers_stop_asking(&pending.action)
+                    .then_some(app.confirm_stop_asking),
             });
         Self {
             present: app.popouts.contains_key(&iid),
@@ -10199,6 +10203,7 @@ impl MuxelApp {
             restart_writers: Default::default(),
             open_file_dialogs: Default::default(),
             quit_kill_tmux_local: false,
+            confirm_stop_asking: false,
             quit_kill_tmux_remote: false,
             show_keys: false,
             term_search: None,
@@ -26242,6 +26247,7 @@ impl MuxelApp {
     ) {
         // Nothing can accept a close prompt once another replaces it.
         self.cancel_close_prompt_answers();
+        self.confirm_stop_asking = false;
         self.confirm = Some(PendingConfirm {
             title: title.into(),
             message: message.into(),
@@ -26283,6 +26289,7 @@ impl MuxelApp {
     fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
         self.cancel_close_prompt_answers();
         self.confirm = None;
+        self.confirm_stop_asking = false;
         cx.notify();
     }
 
@@ -26441,7 +26448,10 @@ impl MuxelApp {
             }
             ConfirmAction::DeleteRemote(idx) => self.delete_remote(idx, cx),
             ConfirmAction::DeleteIdentity(idx) => self.delete_identity(idx, cx),
-            ConfirmAction::CloseBatch(ids) => self.accept_close_request(ids, false, cx),
+            ConfirmAction::CloseBatch(ids) => {
+                self.stop_asking_if_chosen();
+                self.accept_close_request(ids, false, cx)
+            }
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
                 self.save_editor_before_close(iid, rest, cx)
             }
@@ -37246,6 +37256,8 @@ impl MuxelApp {
         let confirm_label = pending.confirm_label.clone();
         let alternative = recoverable_close_ui::close_alternative_label(&pending.action);
         let notice = pending.action.is_notice();
+        let stop_asking = recoverable_close_ui::offers_stop_asking(&pending.action)
+            .then_some(self.confirm_stop_asking);
         let details = pending.details.clone();
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
@@ -37293,6 +37305,16 @@ impl MuxelApp {
                                     )
                                     .child(div().text_xs().font_family(mono.clone()).child(value))
                             }))
+                    }))
+                    .children(stop_asking.map(|checked| {
+                        recoverable_close_ui::stop_asking_row(
+                            "confirm-stop-asking",
+                            checked,
+                            cx.listener(|this, on: &bool, _w, cx| {
+                                this.set_confirm_stop_asking(*on, cx)
+                            }),
+                            cx,
+                        )
                     }))
                     .child(
                         div()

@@ -2722,6 +2722,41 @@ fn close_account_restoring_provider_title_working_still_asks() {
 }
 
 #[test]
+fn close_question_answered_with_dont_ask_again_turns_the_setting_off() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (iid, view, _child) = title_terminal(cx, window, pid, "stop asking", "Working");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        window
+            .update(cx, |app, window, cx| {
+                app.restoring_activity.insert(iid);
+                app.request_close_instance(iid, cx);
+                assert!(app.confirm.is_some());
+                app.set_confirm_stop_asking(true, cx);
+                app.cancel_confirm(cx);
+                assert!(app.settings.confirm_close_terminal);
+
+                app.request_close_instance(iid, cx);
+                assert!(!app.confirm_stop_asking, "a cancelled tick carried over");
+                app.set_confirm_stop_asking(true, cx);
+                app.run_confirm(window, cx);
+                assert!(!app.settings.confirm_close_terminal);
+                assert!(app.is_closing(iid));
+
+                app.undo_latest_close(window, cx);
+                assert!(!app.is_closing(iid));
+                app.request_close_instance(iid, cx);
+                assert!(app.confirm.is_none(), "the question came back");
+                assert!(app.is_closing(iid));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn bell_only_counts_down_until_the_agent_writes_again() {
     with_app(|cx, window| {
         let pid = project(cx, window);
