@@ -600,3 +600,98 @@ fn what_was_synced_is_recorded_only_once_the_settings_are_saved() {
         );
     }
 }
+
+/// A warning that names a long path can be taller than a short window. macOS is
+/// left out, as gpui's test window there can't hold the `Root` these draw in.
+#[cfg(not(target_os = "macos"))]
+mod short_window {
+    use super::super::diff_refresh_tests::with_app;
+    use super::super::{BusyWorkspace, SettingsProblem, WorkspaceMeta};
+    use gpui::{Bounds, Pixels, ScrollDelta, ScrollWheelEvent, VisualTestContext, point, px, size};
+    use uuid::Uuid;
+
+    fn long_error() -> String {
+        let path = "/a folder with a long name".repeat(9);
+        format!("parsing {path}/config.toml: line 3, column 17: invalid boolean")
+    }
+
+    /// The window at 640 by `height`, and where it draws `names`.
+    fn drawn<const N: usize>(
+        visual: &mut VisualTestContext,
+        height: f32,
+        names: [&'static str; N],
+    ) -> [Bounds<Pixels>; N] {
+        visual.simulate_resize(size(px(640.0), px(height)));
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        names.map(|name| visual.debug_bounds(name).expect(name))
+    }
+
+    #[test]
+    fn the_terms_scroll_above_their_buttons() {
+        with_app(|cx, main, _| {
+            let window = main.update(cx, |app, window, _| {
+                app.show_terms = true;
+                app.settings_problem = Some(SettingsProblem::Damaged(long_error()));
+                window.window_handle()
+            });
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            let [buttons, links] = drawn(visual, 480.0, ["terms-buttons", "terms-links"]);
+            assert!(buttons.bottom() <= px(480.0), "{buttons:?}");
+            assert!(
+                links.bottom() > buttons.top(),
+                "the fixture fits the window"
+            );
+
+            visual.simulate_event(ScrollWheelEvent {
+                position: point(px(320.0), px(240.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                ..Default::default()
+            });
+            let [links] = drawn(visual, 480.0, ["terms-links"]);
+            assert!(links.bottom() <= buttons.top(), "{links:?}");
+        });
+    }
+
+    #[test]
+    fn the_workspace_picker_keeps_its_buttons_and_its_list() {
+        with_app(|cx, main, _| {
+            let window = main.update(cx, |app, window, _| {
+                app.show_workspace_selector = true;
+                app.workspaces.workspaces = (0..14)
+                    .map(|n| WorkspaceMeta {
+                        id: Uuid::new_v4(),
+                        name: format!("workspace {n}"),
+                    })
+                    .collect();
+                app.workspace_busy = Some(BusyWorkspace::Unreadable(Uuid::new_v4(), long_error()));
+                window.window_handle()
+            });
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            let names = ["workspace-buttons", "workspaces-list"];
+            let [buttons, list] = drawn(visual, 480.0, names);
+            assert!(buttons.bottom() <= px(480.0), "{buttons:?}");
+            assert!(
+                list.size.height > px(64.0),
+                "no room for the list: {list:?}"
+            );
+        });
+    }
+
+    /// Quit draws the same card.
+    #[test]
+    fn the_restart_question_keeps_its_buttons() {
+        with_app(|cx, main, _| {
+            let window = main.update(cx, |app, window, _| {
+                app.show_terms = true;
+                app.show_quit_confirm = true;
+                app.restart_question = Some(vec!["Queued prompt".into(); 20]);
+                window.window_handle()
+            });
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            let [button] = drawn(visual, 280.0, ["restart-confirm"]);
+            assert!(button.bottom() <= px(280.0), "{button:?}");
+        });
+    }
+}

@@ -30719,28 +30719,8 @@ impl MuxelApp {
                 )
         };
 
-        let card = v_flex()
+        let body = v_flex()
             .gap_3()
-            .w(px(520.0))
-            .p_5()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        img("muxel.svg")
-                            .size(px(44.0))
-                            .flex_none()
-                            .rounded(cx.theme().radius_lg),
-                    )
-                    .child(div().text_xl().font_semibold().child(t("Welcome to muxel"))),
-            )
             .children(self.settings_problem.as_ref().map(|problem| {
                 let (what_to_do, detail) = match problem {
                     SettingsProblem::Unopened(error) => (
@@ -30769,9 +30749,6 @@ impl MuxelApp {
                     .child(what_to_do)
                     .child(
                         div()
-                            .id("settings-problem")
-                            .max_h(px(160.0))
-                            .overflow_y_scroll()
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(detail.clone()),
                     )
@@ -30798,6 +30775,7 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .debug_selector(|| "terms-links".into())
                     .flex()
                     .gap_2()
                     .items_center()
@@ -30819,18 +30797,48 @@ impl MuxelApp {
                                 )
                             })),
                     ),
-            )
+            );
+
+        let card = v_flex()
+            .gap_3()
+            .w(px(520.0))
+            // In a short window the buttons stay in view, and the rest scrolls.
+            .max_h_full()
+            .p_5()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .shadow_lg()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img("muxel.svg")
+                            .size(px(44.0))
+                            .flex_none()
+                            .rounded(cx.theme().radius_lg),
+                    )
+                    .child(div().text_xl().font_semibold().child(t("Welcome to muxel"))),
+            )
+            .child(div().id("terms-body").overflow_y_scroll().child(body))
+            .child(
+                div()
+                    .debug_selector(|| "terms-buttons".into())
                     .flex()
                     .gap_2()
                     .justify_end()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(Button::new("terms-quit").ghost().label(t("Quit")).on_click(
-                        cx.listener(|this, _e, _w, cx| this.request_quit(cx)),
-                    ))
+                    .child(
+                        Button::new("terms-quit")
+                            .ghost()
+                            .label(t("Quit"))
+                            .on_click(cx.listener(|this, _e, _w, cx| this.request_quit(cx))),
+                    )
                     .child(
                         Button::new("terms-accept")
                             .primary()
@@ -30841,6 +30849,7 @@ impl MuxelApp {
 
         div()
             .size_full()
+            .p_2()
             .flex()
             .items_center()
             .justify_center()
@@ -30952,6 +30961,8 @@ impl MuxelApp {
         let mut card = v_flex()
             .gap_3()
             .w(px(440.0))
+            // In a short window the warning and the list each scroll.
+            .max_h_full()
             .p_5()
             .rounded(cx.theme().radius_lg)
             .border_1()
@@ -30974,6 +30985,8 @@ impl MuxelApp {
             )
             .children(self.workspace_busy.as_ref().map(|busy| {
                 div()
+                    .id("workspace-warning")
+                    .overflow_y_scroll()
                     .px_3()
                     .py_2()
                     .rounded(cx.theme().radius)
@@ -30995,6 +31008,7 @@ impl MuxelApp {
             .child(
                 div()
                     .id("workspaces-list")
+                    .debug_selector(|| "workspaces-list".into())
                     .max_h(px(320.0))
                     .overflow_y_scroll()
                     .child(list),
@@ -31022,6 +31036,7 @@ impl MuxelApp {
         // are trapped); when switching at runtime, also allow backing out.
         card = card.child(
             div()
+                .debug_selector(|| "workspace-buttons".into())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -31057,6 +31072,7 @@ impl MuxelApp {
 
         div()
             .size_full()
+            .p_2()
             .flex()
             .items_center()
             .justify_center()
@@ -36842,6 +36858,7 @@ impl MuxelApp {
             .child(
                 div()
                     .w(px(360.0))
+                    .max_h(relative(0.95))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -37090,6 +37107,7 @@ impl MuxelApp {
         (!rows.is_empty()).then(|| {
             div()
                 .debug_selector(|| "quit-pending-input".to_string())
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap_1()
