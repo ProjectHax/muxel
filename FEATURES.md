@@ -1362,7 +1362,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **System tray** (Settings → General → "Minimize to the system tray on close") —
   closing the window iconifies muxel to a tray icon instead of quitting. The tray
   menu lists every agent with its live status and the most recent notifications;
-  clicking one restores muxel and focuses that project + pane. Tray Quit exits
+  clicking one restores muxel and focuses that project + pane. "Show muxel"
+  restores the main window, whichever other windows are open. Tray Quit exits
   immediately when no input is pending. Otherwise it opens the Quit confirmation.
   Linux uses StatusNotifierItem (needs an AppIndicator/SNI
   host — standard on KDE, the AppIndicator extension on GNOME); Windows/macOS

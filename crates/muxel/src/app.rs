@@ -28193,6 +28193,14 @@ impl MuxelApp {
         }
     }
 
+    /// Raise the main window, from itself too: the tick can run in it while it
+    /// is minimized.
+    fn raise_main_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        in_window(self.main_window, window, cx, |window, _| {
+            window.activate_window()
+        });
+    }
+
     fn handle_tray_action(
         &mut self,
         action: muxel_tray::TrayAction,
@@ -28202,7 +28210,7 @@ impl MuxelApp {
         match action {
             // Best-effort raise — reliable on X11, may no-op under Wayland's
             // focus-stealing prevention (the dash still restores the window).
-            muxel_tray::TrayAction::ShowWindow => window.activate_window(),
+            muxel_tray::TrayAction::ShowWindow => self.raise_main_window(window, cx),
             muxel_tray::TrayAction::Focus(iid) => {
                 window.activate_window();
                 if self.workspace.instance(iid).is_some() {
@@ -28213,17 +28221,18 @@ impl MuxelApp {
                 if self.confirm_quit || self.restart_in_progress() {
                     return;
                 }
+                // Only the main window draws the question.
                 if self.restart_question.is_some() {
                     self.quit_or_ask(cx);
-                    window.activate_window();
+                    self.raise_main_window(window, cx);
                 } else if self.show_quit_confirm {
-                    window.activate_window();
+                    self.raise_main_window(window, cx);
                 } else if self.quit_pending_input_rows(cx).is_empty() {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
                 } else {
                     self.quit_or_ask(cx);
-                    window.activate_window();
+                    self.raise_main_window(window, cx);
                 }
             }
         }
