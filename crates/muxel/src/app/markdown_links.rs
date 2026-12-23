@@ -66,12 +66,17 @@ fn follow_link(href: &str, editor: Option<EntityId>, focus: OpenFocus, cx: &mut 
             });
         }
         _ => app.update(cx, |app, cx| {
-            // A `data:` address can hold a whole picture.
-            let address: String = href.chars().take(200).collect();
-            app.add_event(NotifKind::Error, t("Link not opened"), address);
+            app.add_event(NotifKind::Error, t("Link not opened"), for_notice(href));
             cx.notify();
         }),
     }
+}
+
+/// What a notification shows of an address or a path from a link. Anybody can have
+/// written it, and a `data:` address can hold a whole picture.
+fn for_notice(link: &str) -> String {
+    let text = link.chars().filter(|c| !c.is_control());
+    text.take(300).collect()
 }
 
 /// A file that a link in the Markdown pane `pane` goes to, on the computer that
@@ -107,7 +112,8 @@ impl MuxelApp {
     fn open_linked_file(&mut self, link: LinkedFile, window: &mut Window, cx: &mut Context<Self>) {
         let pid = link.pid;
         let file = Path::new(&link.path);
-        let named = [("path", link.path.as_str())];
+        let name = for_notice(&link.path);
+        let named = [("path", name.as_str())];
         let host = self.files_host(pid);
         // Without the built-in browser a PDF would go to the system's viewer. And a
         // picture is always loaded from this computer.
@@ -175,7 +181,8 @@ impl MuxelApp {
     }
 
     fn linked_file_missing(&mut self, link: &LinkedFile, cx: &mut Context<Self>) {
-        let missing = tf("There is no file at {path}.", &[("path", &link.path)]);
+        let name = for_notice(&link.path);
+        let missing = tf("There is no file at {path}.", &[("path", &name)]);
         self.linked_file_trouble(missing, cx);
     }
 

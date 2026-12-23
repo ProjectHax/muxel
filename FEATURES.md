@@ -2142,9 +2142,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Links in rendered Markdown** — a click on a link to a file (`docs/setup.md`,
   `../src/main.rs#L10`, `main.rs:10`) opens it in the editor, starting from the folder
   of the Markdown file and going to the line. A middle-click opens it without taking
-  the keyboard. A remote project's links open from its host, at the top of the file,
-  and don't take the keyboard either if you went elsewhere before the host answered.
-  Web and mail links go to the system. muxel doesn't
+  the keyboard. A remote project's links open from its host, at the top of a file that
+  isn't open yet, and don't take the keyboard either if you went elsewhere before the
+  host answered. Web and mail links go to the system. muxel doesn't
   open anything else, such as a network share or another app's address: a
   notification names it. The same goes for a file that isn't there, a picture on a
   remote host, and a PDF that would need another program. A heading in a link is
