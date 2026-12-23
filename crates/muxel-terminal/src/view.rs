@@ -10,7 +10,7 @@ use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapsh
 use crate::session::{
     CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, TerminalSession,
 };
-use crate::startup::AntigravityFooter;
+use crate::startup::{AntigravityFooter, StartupQuestion};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
@@ -554,8 +554,11 @@ impl RuntimeStatusState {
         if title_provider == TitleProvider::Antigravity && program_status.reported {
             self.provider_screen = None;
         }
+        // Codex's own title covers its turns. Only its folder-trust question is
+        // read from the screen, and none can be up while a turn runs.
         let needs_provider_screen_scan = antigravity_cards
-            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok);
+            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok)
+            || (title_provider == TitleProvider::Codex && title != Some(AgentStatus::Working));
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
             || !blocked_markers.is_empty()
@@ -577,6 +580,13 @@ impl RuntimeStatusState {
                 self.blocked_marker = blocked_markers.iter().any(|marker| screen.contains(marker));
                 (self.provider_screen, self.provider_background) =
                     provider_screen_read(title_provider, &screen);
+                // Codex and Grok report nothing while they ask this, so an
+                // unread question would leave the pane reading Idle.
+                if matches!(title_provider, TitleProvider::Codex | TitleProvider::Grok)
+                    && folder_trust_card(title_provider, &captured)
+                {
+                    self.provider_screen = Some(AgentStatus::Blocked);
+                }
                 if antigravity_cards {
                     let footer = captured.antigravity_footer();
                     if captured.antigravity_waiting_for_answer() {
@@ -1325,6 +1335,41 @@ fn status_screen_context(provider: TitleProvider, screen: &crate::startup::Scree
         _ => None,
     };
     context.map_or(Cow::Borrowed(screen.text.as_str()), Cow::Owned)
+}
+
+/// Whether `provider` is asking to trust its folder, from its recorded question.
+/// Muse's isn't recorded, so muxel can't tell.
+fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -> bool {
+    match provider {
+        // A folder, or the repository it is in.
+        TitleProvider::Claude => {
+            screen.trust_card(["No, exit", "Yes, I trust this "], "enter to confirm")
+        }
+        TitleProvider::Codex => {
+            screen.trust_card(["1. Trust and continue", "2. "], "enter continue · esc ")
+        }
+        // Full screen, or `--minimal`.
+        TitleProvider::Grok => {
+            screen.trust_card(["Yes, proceed", "No, quit"], "Grok Build ")
+                || screen.trust_card(["y Yes, proceed", "n No, quit"], "Enter or y to trust")
+        }
+        TitleProvider::Antigravity => screen.antigravity_trust_card(),
+        TitleProvider::Muse | TitleProvider::Other => false,
+    }
+}
+
+/// The question on `screen` that a startup task must not be typed into. Any of
+/// Claude's counts, told by the key hints under it, so one it rewords still does.
+fn startup_question(
+    provider: TitleProvider,
+    screen: &crate::startup::Screen,
+) -> Option<StartupQuestion> {
+    if folder_trust_card(provider, screen) {
+        return Some(StartupQuestion::FolderTrust);
+    }
+    let waiting = provider == TitleProvider::Claude
+        && is_claude_blocked_prompt(&status_screen_context(provider, screen));
+    waiting.then_some(StartupQuestion::Other)
 }
 
 /// Provider-owned visible UI that adds state not carried by the terminal title.
@@ -3058,6 +3103,11 @@ trait QuietStartupTarget {
     fn write_input(&self, data: &[u8]);
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
+    fn output_unparsed(&self) -> bool;
+    /// The question `provider` has up, for a person to answer.
+    fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
+    /// Have the app say that the task was given up.
+    fn task_not_started(&self, question: StartupQuestion);
 }
 
 impl QuietStartupTarget for TerminalSession {
@@ -3079,14 +3129,61 @@ impl QuietStartupTarget for TerminalSession {
     fn mark_turn_submitted(&self) {
         TerminalSession::mark_prompt_submitted(self)
     }
+    fn output_unparsed(&self) -> bool {
+        TerminalSession::output_unparsed(self)
+    }
+    fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
+        startup_question(provider, &self.startup_screen())
+    }
+    fn task_not_started(&self, question: StartupQuestion) {
+        *self.task_not_started.lock() = Some(question);
+    }
 }
 
 struct QuietStartup {
+    provider: TitleProvider,
     input: Option<String>,
     auto_mode_presses: u8,
     startup_delay_ms: u32,
     submit: bool,
     pending: Option<crate::startup::PendingInput>,
+}
+
+/// Whether startup automation may send its next key. Not while the agent has a
+/// question up: its answer is for a person, and the task is given up.
+///
+/// After the first Shift+Tab (`switching_mode`) only the folder-trust question
+/// counts. That key can open Claude's question about auto mode, which the Enter
+/// that follows is there to answer.
+async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output = ()>>(
+    target: &T,
+    plan: &QuietStartup,
+    switching_mode: bool,
+    timer: &mut impl FnMut(u64) -> F,
+    can_write: &impl Fn() -> bool,
+) -> bool {
+    if matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other) {
+        return can_write(); // No question muxel knows.
+    }
+    // Give output that has arrived a moment to reach the screen.
+    let mut waited = 0;
+    while target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
+        timer(STARTUP_POLL_MS).await;
+        waited += STARTUP_POLL_MS;
+    }
+    if !can_write() {
+        return false;
+    }
+    let question = target
+        .question(plan.provider)
+        .filter(|question| !switching_mode || *question == StartupQuestion::FolderTrust);
+    // A reopened runner only switches modes. It has no task to run again.
+    if let Some(question) = question
+        && plan.input.is_some()
+    {
+        target.task_not_started(question);
+    }
+    question.is_none()
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
@@ -3145,15 +3242,18 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         }
     }
     event("automation-settled", 0);
-    for _ in 0..plan.auto_mode_presses {
-        target.write_input(SHIFT_TAB);
-        timer(STARTUP_KEY_GAP_MS).await;
-        if !can_write() {
+    for press in 0..plan.auto_mode_presses {
+        if !may_type(target, &plan, press > 0, &mut timer, &can_write).await {
             return;
         }
+        target.write_input(SHIFT_TAB);
+        timer(STARTUP_KEY_GAP_MS).await;
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
+        if !may_type(target, &plan, true, &mut timer, &can_write).await {
+            return;
+        }
         target.write_input(b"\r");
         if plan.input.is_some() {
             timer(STARTUP_KEY_GAP_MS).await;
@@ -3162,12 +3262,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             }
         }
     }
-    if let Some(input) = plan.input {
+    if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !can_write() {
+        if !may_type(target, &plan, false, &mut timer, &can_write).await {
             return;
         }
-        if let Err(error) = target.paste(&input) {
+        if let Err(error) = target.paste(input) {
             log::warn!("startup paste refused: {error}");
             event("automation-paste-refused", 0);
             return;
@@ -3176,7 +3276,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !can_write() {
+            if !may_type(target, &plan, false, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -3947,6 +4047,7 @@ impl TerminalView {
             let input_epoch = session.input_epoch();
             let automation_program = startup_program.clone();
             let plan = QuietStartup {
+                provider: title_provider,
                 input: startup_input,
                 auto_mode_presses,
                 startup_delay_ms,
@@ -4031,6 +4132,7 @@ impl TerminalView {
                         None
                     };
                     if let Some(d) = wait {
+                        transport.session.hold_output();
                         cx.background_executor().timer(d).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
@@ -4363,6 +4465,12 @@ impl TerminalView {
     /// their first text; those bytes must not dismiss loading UI.
     pub fn has_visible_content(&self) -> bool {
         self.has_visible_content
+    }
+
+    /// Whether the program is asking to trust its folder. That is a person's
+    /// call: a yes is saved in the provider's own settings.
+    pub fn folder_trust_card(&self) -> bool {
+        folder_trust_card(self.title_provider, &self.session.startup_screen())
     }
 
     /// Record that the window behind `epoch` displays this terminal in the
@@ -5502,7 +5610,7 @@ mod startup_readiness_tests {
         startup_pending_draft_matches, startup_provider_accepted, startup_ready,
         startup_retry_allowed,
     };
-    use crate::startup::Screen;
+    use crate::startup::{Screen, StartupQuestion};
 
     fn codex_screen(draft: &str) -> Screen {
         Screen {
@@ -5522,13 +5630,19 @@ mod startup_readiness_tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeUi {
         clock: std::rc::Rc<std::cell::Cell<u64>>,
         epoch_session: Option<std::sync::Arc<crate::session::TerminalSession>>,
         output_at: Option<u64>,
         never_quiet: bool,
+        /// A question and when it draws.
+        asked: Option<(StartupQuestion, u64)>,
+        /// Whether the first Enter answers it. Else it stays up.
+        enter_answers: bool,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
+        given_up: std::cell::RefCell<Vec<StartupQuestion>>,
     }
 
     impl QuietStartupTarget for FakeUi {
@@ -5560,6 +5674,17 @@ mod startup_readiness_tests {
         fn mark_turn_submitted(&self) {
             self.submitted.set(true);
         }
+        fn output_unparsed(&self) -> bool {
+            false
+        }
+        fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
+            let (question, at) = self.asked?;
+            let entered = || self.writes.borrow().iter().any(|(_, keys)| keys == b"\r");
+            (self.clock.get() >= at && !(self.enter_answers && entered())).then_some(question)
+        }
+        fn task_not_started(&self, question: StartupQuestion) {
+            self.given_up.borrow_mut().push(question);
+        }
     }
 
     /// Run a future whose timers are all already elapsed (the fake clock).
@@ -5579,11 +5704,9 @@ mod startup_readiness_tests {
         let clock = std::rc::Rc::new(std::cell::Cell::new(0));
         let ui = FakeUi {
             clock: clock.clone(),
-            epoch_session: None,
             output_at,
             never_quiet,
-            writes: Default::default(),
-            submitted: Default::default(),
+            ..Default::default()
         };
         let mut events = Vec::new();
         run_now(quiet_startup(
@@ -5594,6 +5717,7 @@ mod startup_readiness_tests {
                 std::future::ready(())
             },
             QuietStartup {
+                provider: TitleProvider::Codex,
                 input: Some("review the diff".into()),
                 auto_mode_presses: presses,
                 startup_delay_ms: delay,
@@ -5602,6 +5726,7 @@ mod startup_readiness_tests {
             },
             |phase, _| events.push(phase),
         ));
+        assert!(ui.given_up.borrow().is_empty());
         (ui.writes.into_inner(), ui.submitted.get(), events)
     }
 
@@ -5620,11 +5745,10 @@ mod startup_readiness_tests {
             clock: clock.clone(),
             epoch_session: Some(session.clone()),
             output_at: Some(0),
-            never_quiet: false,
-            writes: Default::default(),
-            submitted: Default::default(),
+            ..Default::default()
         };
         let plan = || QuietStartup {
+            provider: TitleProvider::Codex,
             input: Some("review the diff".into()),
             auto_mode_presses: 0,
             startup_delay_ms: 0,
@@ -5768,9 +5892,7 @@ mod startup_readiness_tests {
                 clock: clock.clone(),
                 epoch_session: Some(session.clone()),
                 output_at: Some(0),
-                never_quiet: false,
-                writes: Default::default(),
-                submitted: Default::default(),
+                ..Default::default()
             };
             let input_epoch = session.input_epoch();
             run_now(quiet_startup(
@@ -5785,6 +5907,7 @@ mod startup_readiness_tests {
                     std::future::ready(())
                 },
                 QuietStartup {
+                    provider: TitleProvider::Codex,
                     input: Some("review the diff".into()),
                     auto_mode_presses: 0,
                     startup_delay_ms: 1,
@@ -5823,6 +5946,15 @@ mod startup_readiness_tests {
             fn mark_turn_submitted(&self) {
                 panic!("a refused paste must not submit a turn");
             }
+            fn output_unparsed(&self) -> bool {
+                false
+            }
+            fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
+                None
+            }
+            fn task_not_started(&self, question: StartupQuestion) {
+                panic!("nobody asked: {question:?}");
+            }
         }
         let mut phases = Vec::new();
         run_now(quiet_startup(
@@ -5830,6 +5962,7 @@ mod startup_readiness_tests {
             0,
             |_| std::future::ready(()),
             QuietStartup {
+                provider: TitleProvider::Codex,
                 input: Some("task".into()),
                 auto_mode_presses: 0,
                 startup_delay_ms: 0,
@@ -5840,6 +5973,84 @@ mod startup_readiness_tests {
         ));
         assert!(phases.contains(&"automation-paste-refused"));
         assert!(!phases.contains(&"automation-submitted"));
+    }
+
+    const TASK: &str = "review the diff";
+
+    /// Run startup with one mode press and the task, or none, while `ui` asks
+    /// something. Returns what went in.
+    fn startup_asked(ui: &FakeUi, input: Option<&str>) -> Vec<String> {
+        run_now(quiet_startup(
+            ui,
+            0,
+            |ms| {
+                ui.clock.set(ui.clock.get() + ms);
+                std::future::ready(())
+            },
+            QuietStartup {
+                provider: TitleProvider::Claude,
+                input: input.map(str::to_owned),
+                auto_mode_presses: 1,
+                startup_delay_ms: 0,
+                submit: true,
+                pending: None,
+            },
+            |_, _| {},
+        ));
+        let writes = ui.writes.borrow();
+        let written = writes.iter().map(|(_, bytes)| bytes.clone());
+        written
+            .map(|bytes| String::from_utf8(bytes).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_startup_task_is_given_up_at_a_question() {
+        use StartupQuestion::{FolderTrust, Other};
+        // When the question draws, and what went in before it.
+        for (question, asked_at, expected) in [
+            (FolderTrust, 0, vec![]),
+            (FolderTrust, 2_050, vec!["\x1b[Z"]),
+            (FolderTrust, 2_200, vec!["\x1b[Z", "\r"]),
+            (FolderTrust, 2_650, vec!["\x1b[Z", "\r", TASK]),
+            (Other, 0, vec![]),
+            // The Enter that ends the mode switch still goes in.
+            (Other, 2_050, vec!["\x1b[Z", "\r"]),
+            (Other, 2_200, vec!["\x1b[Z", "\r"]),
+            (Other, 2_650, vec!["\x1b[Z", "\r", TASK]),
+        ] {
+            let ui = FakeUi {
+                output_at: Some(0),
+                asked: Some((question, asked_at)),
+                ..Default::default()
+            };
+            let case = format!("{question:?} at {asked_at}");
+            assert_eq!(startup_asked(&ui, Some(TASK)), expected, "{case}");
+            assert!(!ui.submitted.get(), "{case}");
+            assert_eq!(*ui.given_up.borrow(), [question], "{case}");
+        }
+        // A reopened runner switches modes and has no task to give up.
+        let reopened = FakeUi {
+            output_at: Some(0),
+            asked: Some((Other, 0)),
+            ..Default::default()
+        };
+        assert!(startup_asked(&reopened, None).is_empty());
+        assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    /// The runner's Shift+Tab can open Claude's question about auto mode, and the
+    /// Enter after it is there to answer that.
+    #[test]
+    fn a_question_the_mode_switch_opened_is_answered() {
+        let ui = FakeUi {
+            output_at: Some(0),
+            asked: Some((StartupQuestion::Other, 2_050)),
+            enter_answers: true,
+            ..Default::default()
+        };
+        assert_eq!(startup_asked(&ui, Some(TASK)), ["\x1b[Z", "\r", TASK, "\r"]);
+        assert!(ui.given_up.borrow().is_empty());
     }
 
     #[test]
@@ -8176,6 +8387,13 @@ mod provider_switch_tests {
     use std::time::{Duration, Instant, SystemTime};
 
     fn fixture() -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
+        fixture_sized(80, 24)
+    }
+
+    fn fixture_sized(
+        columns: u16,
+        rows: u16,
+    ) -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
         #[cfg(windows)]
         let spec = CommandSpec::program(
             "cmd.exe",
@@ -8183,7 +8401,7 @@ mod provider_switch_tests {
         );
         #[cfg(unix)]
         let spec = CommandSpec::program("/bin/cat", vec![]);
-        TerminalSession::spawn(spec, 80, 24).expect("spawn fixture")
+        TerminalSession::spawn(spec, columns, rows).expect("spawn fixture")
     }
 
     #[test]
@@ -8350,6 +8568,12 @@ mod provider_switch_tests {
                 AgentStatus::Blocked
             );
         }
+        // A narrow pane drops the model from the footer, over a status line too.
+        let narrow = super::antigravity_card_fixture("wrapped_edit_option");
+        assert_eq!(
+            antigravity_card_status(&format!("{narrow}\n[>_>] · demo")),
+            AgentStatus::Blocked
+        );
     }
 
     #[test]
@@ -8385,7 +8609,6 @@ mod provider_switch_tests {
         let wrapped = super::antigravity_card_fixture("wrapped_question_heading");
         let edit = super::antigravity_card_fixture("wrapped_edit_option");
         let inactive = [
-            format!("{trust}\nPriority · high"),
             format!(
                 "{}\nesc to cancel Priority · high",
                 question.rsplit_once('\n').unwrap().0
@@ -8403,6 +8626,193 @@ mod provider_switch_tests {
                 AgentStatus::Idle,
                 "{screen}"
             );
+        }
+        // Under the trust question, a row like this can be a custom status line.
+        let trust = format!("{trust}\nPriority · high");
+        assert_eq!(antigravity_card_status(&trust), AgentStatus::Blocked);
+    }
+
+    fn trust_question(provider: &str) -> String {
+        serde_json::from_str::<std::collections::HashMap<String, String>>(include_str!(
+            "fixtures/folder-trust-screens.json"
+        ))
+        .unwrap()
+        .remove(provider)
+        .unwrap()
+    }
+
+    /// tmux's default status bar, on the screen's bottom row.
+    const TMUX_BAR: &str = "[muxel_demo0:node*            \"user@host: ~/demo\" 14:50 22-Dec-26";
+
+    /// The agent whose question `name` is. How it was drawn follows the agent.
+    fn asking(name: &str) -> TitleProvider {
+        TitleProvider::from_program(name.split('_').next().unwrap())
+    }
+
+    /// Codex and Grok report nothing at their question. Antigravity's reports
+    /// don't cross tmux, and a custom status line sits under its card there.
+    #[test]
+    fn a_recorded_trust_question_reads_blocked_without_a_report() {
+        let recorded = [
+            "codex",
+            "grok",
+            "grok_minimal",
+            "grok_minimal_40_columns",
+            "claude",
+            "claude_2_1_356",
+            "claude_2_1_356_40_columns",
+            "claude_2_1_356_repository",
+            "claude_2_1_356_repository_40_columns",
+            "antigravity",
+        ];
+        let blocked = recorded.map(|name| {
+            let question = trust_question(name);
+            // The question draws at the top, far above tmux's bar. Grok's fills the
+            // screen, so its pane has one more row for the bar.
+            let rows = 40.max(question.lines().count() as u16 + 1);
+            let (session, _receiver) = fixture_sized(120, rows);
+            let provider = asking(name);
+            let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
+            // The question, the same over tmux's bar, and the screen once answered.
+            let under_tmux = format!("{question}\x1b[{rows};1H{TMUX_BAR}");
+            let statuses = [question, under_tmux, "Ready".to_owned()].map(|screen| {
+                super::paint_antigravity_card(&session, &screen);
+                // Past the pause between two screen reads.
+                std::thread::sleep(Duration::from_millis(60));
+                runtime.reconcile(&session, provider, &[], &[], false, Instant::now());
+                runtime.snapshot(&session).status == AgentStatus::Blocked
+            });
+            session.kill();
+            (name, statuses)
+        });
+        assert_eq!(blocked, recorded.map(|name| (name, [true, true, false])));
+    }
+
+    fn drawn(text: String) -> crate::startup::Screen {
+        crate::startup::Screen {
+            text,
+            cursor_column: 0,
+            cursor_row: 0,
+            cursor_visible: true,
+            bracketed_paste: true,
+        }
+    }
+
+    fn asks_trust(provider: TitleProvider, text: String) -> bool {
+        super::folder_trust_card(provider, &drawn(text))
+    }
+
+    #[test]
+    fn a_question_claude_rewords_still_stops_a_startup_task() {
+        use crate::startup::StartupQuestion::{FolderTrust, Other};
+        let claude = TitleProvider::from_program("claude");
+        let asked = |text| super::startup_question(claude, &drawn(text));
+        let recorded = trust_question("claude_2_1_356");
+        let reworded = recorded
+            .replace("No, exit", "Leave")
+            .replace("Yes, I trust this folder", "Open it");
+        assert_eq!(asked(recorded), Some(FolderTrust));
+        assert_eq!(asked(reworded), Some(Other));
+        // The task, typed and waiting for its Enter, names the hints itself.
+        let rule = "─".repeat(80);
+        let typed = "❯ Say what enter to confirm · esc to cancel means";
+        let composer = format!("Claude Code\n\n{rule}\n{typed}\n{rule}\n  ? for shortcuts");
+        assert_eq!(asked(composer), None);
+    }
+
+    /// Recorded from agy 1.6.2, or a recording with one row changed.
+    #[test]
+    fn antigravity_trust_question_is_live_in_every_layout() {
+        let question = trust_question("antigravity");
+        let agy = TitleProvider::from_program("agy");
+        let mut missed = vec![];
+        for (layout, screen) in [
+            (
+                "a status line in place of the footer",
+                trust_question("antigravity_status_line_only"),
+            ),
+            (
+                "a status line that starts like a hint",
+                trust_question("antigravity_status_line_only").replace("[>_>]", "? for shortcuts"),
+            ),
+            (
+                "the model near the left edge",
+                question.replace(&" ".repeat(53), "   "),
+            ),
+            (
+                "the controls on two rows",
+                question.replace("Navigate · enter", "Navigate\n  enter"),
+            ),
+            ("40 columns", trust_question("antigravity_40_columns")),
+            ("26 columns", trust_question("antigravity_26_columns")),
+        ] {
+            if !asks_trust(agy, screen) {
+                missed.push(layout);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn a_trust_question_quoted_above_a_composer_is_not_live() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/provider-state-screens.json")).unwrap();
+        let idle = |provider: &str| {
+            recorded["providers"][provider]["idle"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let codex = "› Ask Codex to do anything\n\n  Daybreak Blue low · Context 100% left · C:\\work\\demo-app · ← for agents\n";
+        let status_line = "[>_>] · demo";
+        let rule = "─".repeat(40);
+        let narrow = format!("{rule}\n❯ \n{rule}\n  ? for shortcuts");
+        for (name, composer) in [
+            ("claude", idle("claude")),
+            ("claude_2_1_356", idle("claude")),
+            ("claude_2_1_356_repository", idle("claude")),
+            ("claude_2_1_356_40_columns", narrow.clone()),
+            ("claude_2_1_356_repository_40_columns", narrow),
+            ("grok", idle("grok")),
+            ("grok_minimal", idle("grok")),
+            ("grok_minimal_40_columns", idle("grok")),
+            ("codex", codex.to_owned()),
+            ("codex", "› \n\n  gpt-5.4 high · scratch".to_owned()),
+            // On the last row, with nothing under it.
+            ("codex", "› ".to_owned()),
+            ("claude", "❯ ".to_owned()),
+            ("claude_2_1_356_40_columns", "❯ ".to_owned()),
+            ("claude_2_1_356_40_columns", "> ".to_owned()),
+            (
+                "antigravity",
+                format!(
+                    "{}\n{status_line}",
+                    super::antigravity_screen_fixture("idle")
+                ),
+            ),
+        ] {
+            let provider = asking(name);
+            let live = trust_question(name);
+            // Claude's marker in a terminal it takes for a basic one.
+            assert!(asks_trust(provider, live.replace('❯', ">")), "{name}");
+            for bar in ["", TMUX_BAR] {
+                assert!(
+                    asks_trust(provider, format!("{live}\n{bar}")),
+                    "{name} {bar}"
+                );
+                let quoted = format!("{live}\n\n{composer}\n{bar}");
+                assert!(!asks_trust(provider, quoted), "{name} {bar}");
+            }
+        }
+        // Answered, with only its model row left between it and the composer.
+        let question = trust_question("antigravity");
+        let (card, _status_line) = question.rsplit_once('\n').unwrap();
+        let agy = TitleProvider::from_program("agy");
+        for composer in [">\n? for shortcuts", ">\n[>_>] · demo"] {
+            for bar in ["", TMUX_BAR] {
+                let quoted = format!("{card}\n{composer}\n{bar}");
+                assert!(!asks_trust(agy, quoted), "{composer} {bar}");
+            }
         }
     }
 

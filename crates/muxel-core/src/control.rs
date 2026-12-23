@@ -590,6 +590,9 @@ pub struct AgentInfo {
     /// `None` for editors and browsers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentState>,
+    /// Why it's blocked, when that is the provider asking to trust the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<StartupBlockerKind>,
     /// When the agent last started working, finished or blocked (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_since: Option<i64>,
@@ -1579,7 +1582,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
         }
         "answer" => {
-            "usage: muxel ctl answer AGENT OPTION [--force]\nPick a numbered option of a pending question. --force permits your own pane."
+            "usage: muxel ctl answer AGENT OPTION [--force]\nPick a numbered option of a pending question. Refused at a folder-trust question, which is for a person. --force overrides that and permits your own pane."
         }
         "keys" => {
             "usage: muxel ctl keys AGENT KEY... [--force]\nPress keys such as enter, esc, tab, arrows, backspace and ctrl-c. --force permits your own pane, and one that hasn't drawn anything yet."
@@ -2332,6 +2335,9 @@ hosts ignore this caller ID, so check the target when driving one.
 
 - `working` - generating or running tools. Don't type into it; `wait` for it.
 - `blocked` - waiting on a permission or choice prompt; `show` has the `question`.
+  `blocked_by: folder_trust` means the provider asks whether to trust the folder.
+  That is for a person: `send` and `answer` refuse with `reason: folder_trust`
+  unless forced. Pass `--force` there only when the user told you to.
 - `done` - finished its turn; the reply is ready to read.
 - `idle` - alive and waiting for a prompt.
 - `starting` - launching or reconnecting, or running with nothing on screen yet.
@@ -3110,6 +3116,7 @@ mod tests {
             model: None,
             is_agent: true,
             status: Some(AgentState::NotRunning),
+            blocked_by: None,
             status_since: None,
             launch_id: None,
             awaiting_reply: false,

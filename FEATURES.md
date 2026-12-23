@@ -728,8 +728,9 @@ feature is added or changed, update the matching entry here in the same change**
   An Antigravity Working report after Enter can confirm `ctl send`.
   With no reports, as under tmux, an Antigravity pane reads its footer instead:
   **working** while `esc to cancel` sits under the composer, **done** when the
-  turn ends, and blocked at a trust, command, file-edit, or question card. Its
-  idle screen's periodic repaint no longer reads as work.
+  turn ends, and blocked at a trust, command, file-edit, or question card, with
+  or without a custom status line under the footer. Its idle screen's periodic
+  repaint no longer reads as work.
   Windows installers, portable zips, and in-app updates include Microsoft's
   OpenConsole host so direct panes can receive these reports. If Windows rejects
   creation of the bundled console, muxel retries with the built-in host; set
@@ -937,7 +938,14 @@ feature is added or changed, update the matching entry here in the same change**
   active project — a loop firing on a timer can't interrupt what you're typing.
 - **Provider startup input** — runners, TypeIn presets and loops type their
   task once the agent's output has gone quiet (or after the preset's startup
-  delay), and at the 30-second cap if it never does, for any agent.
+  delay), and at the 30-second cap if it never does, for any agent. If Claude,
+  Codex, Grok or Antigravity is asking whether to trust the folder, muxel types
+  nothing more, leaves the question to you, and a notification says the task
+  wasn't started. Answer it, close that pane, then run the task again. A loop
+  starts no new run until that pane is closed or 30 minutes have passed. Any
+  other question Claude has up stops the task the same way, told by the hints
+  under it (`Enter to confirm · Esc to cancel`). The exception is a question
+  that muxel's own Shift+Tab opened, which its next Enter answers.
   A `ctl new --prompt` task is stricter: it waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
@@ -1544,6 +1552,12 @@ feature is added or changed, update the matching entry here in the same change**
 - **Refuses what would go wrong** — `send` won't type into an agent that is
   working, waiting on a question, or still in the grace after a submitted control
   turn (unless forced). It checks again at paste after the shared tmux claim settles.
+  When Claude, Codex, Grok or Antigravity asks whether to trust a folder, the
+  agent reads `blocked` with `blocked_by: folder_trust`. A yes is saved in the
+  provider's own settings, so it is for a person: `send` and `answer` refuse with
+  `reason: folder_trust` unless forced, and `send` looks again just before Enter.
+  Under tmux it is read past tmux's status bar. A question quoted in a transcript
+  doesn't count. Muse's question isn't recognized yet.
   `send`, `answer`, and `keys` also refuse a call from the target pane itself unless
   forced. An older host ignores the caller ID. `answer` only picks an option
   the prompt actually offers, numbered rows such as Claude's `1. Yes` or Grok's
