@@ -36748,8 +36748,10 @@ impl MuxelApp {
             .workflow_engine
             .as_ref()
             .is_some_and(|engine| engine.running().next().is_some());
-        let idle =
-            self.workspace.instances.is_empty() && self.terminals.is_empty() && !workflow_runs;
+        let idle = self.workspace.instances.is_empty()
+            && self.terminals.is_empty()
+            && !workflow_runs
+            && !self.chat_is_answering(cx);
         if no_workspace && idle && (self.show_terms || self.show_workspace_selector) {
             self.confirm_quit = true;
             self.quit_after_closes(cx);

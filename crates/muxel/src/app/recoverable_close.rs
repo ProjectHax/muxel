@@ -1410,7 +1410,10 @@ impl MuxelApp {
         }
         self.close_tmux_kills.retain(|task| !task.is_ready());
         if self.close_tmux_kills.is_empty() && !self.pending_inputs.writing_replies() {
-            cx.quit();
+            // Not right here: on X11, gpui holds its client borrowed while it asks
+            // whether the window may close, and quitting borrows it again.
+            cx.spawn(async move |_, cx| cx.update(|cx| cx.quit()))
+                .detach();
         } else {
             self.begin_close_departure(CloseDeparture::Quit, cx);
         }

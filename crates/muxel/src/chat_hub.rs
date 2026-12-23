@@ -248,6 +248,11 @@ impl ChatHub {
         self.open.get(&id)
     }
 
+    /// Whether any chat is being answered.
+    pub fn is_answering(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub fn is_running(&self, id: Uuid) -> bool {
         self.running.contains_key(&id)
     }

@@ -23,6 +23,11 @@ impl MuxelApp {
         *self.chat_ui.setup.lock().unwrap_or_else(|e| e.into_inner()) = setup;
     }
 
+    /// Whether a chat is being answered, which quitting would cut short.
+    pub(super) fn chat_is_answering(&self, cx: &App) -> bool {
+        (self.chat_ui.hub.as_ref()).is_some_and(|hub| hub.read(cx).is_answering())
+    }
+
     fn chat_hub(&mut self, cx: &mut Context<Self>) -> Entity<ChatHub> {
         self.update_chat_setup();
         if let Some(hub) = &self.chat_ui.hub {
