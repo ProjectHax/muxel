@@ -427,6 +427,9 @@ impl TestRepo {
         let path = short_temp_path();
         std::fs::create_dir_all(&path).expect("create test repo dir");
         git_out(&path, &["init", "-q", "-b", "main"]);
+        // For what muxel itself commits here: a CI machine has no identity.
+        git_out(&path, &["config", "user.name", "muxel test"]);
+        git_out(&path, &["config", "user.email", "test@muxel"]);
         Self { path }
     }
 

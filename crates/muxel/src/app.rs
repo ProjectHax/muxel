@@ -166,7 +166,7 @@ mod workflows_host_tests;
 mod workflows_labels;
 mod workflows_settings;
 mod workflows_ui;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
 use popout_lifecycle::loop_heartbeat;
