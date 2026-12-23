@@ -80,6 +80,7 @@ mod tests {
                 seen_working: false,
                 started: Instant::now(),
                 post_run: PostRunAction::Exit,
+                given_up: false,
             },
         )]);
         let beat = |runs: &mut HashMap<_, _>, docked: &HashMap<_, _>, popouts: &HashMap<_, _>| {

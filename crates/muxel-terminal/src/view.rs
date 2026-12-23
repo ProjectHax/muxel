@@ -581,9 +581,12 @@ impl RuntimeStatusState {
                 (self.provider_screen, self.provider_background) =
                     provider_screen_read(title_provider, &screen);
                 // Codex and Grok report nothing while they ask this, so an
-                // unread question would leave the pane reading Idle.
-                if matches!(title_provider, TitleProvider::Codex | TitleProvider::Grok)
-                    && folder_trust_card(title_provider, &captured)
+                // unread question would leave the pane reading Idle. Claude's is
+                // read above by its key hints, unless a narrow pane wraps them.
+                if matches!(
+                    title_provider,
+                    TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
+                ) && folder_trust_card(title_provider, &captured)
                 {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
@@ -1342,12 +1345,14 @@ fn status_screen_context(provider: TitleProvider, screen: &crate::startup::Scree
 fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -> bool {
     match provider {
         // A folder, or the repository it is in.
-        TitleProvider::Claude => {
-            screen.trust_card(["No, exit", "Yes, I trust this "], "enter to confirm")
-        }
-        TitleProvider::Codex => {
-            screen.trust_card(["1. Trust and continue", "2. "], "enter continue · esc ")
-        }
+        TitleProvider::Claude => screen.trust_card(
+            ["No, exit", "Yes, I trust this "],
+            "enter to confirm · esc to cancel",
+        ),
+        TitleProvider::Codex => screen.trust_card(
+            ["1. Trust and continue", "2. "],
+            "enter continue · esc back",
+        ),
         // Full screen, or `--minimal`.
         TitleProvider::Grok => {
             screen.trust_card(["Yes, proceed", "No, quit"], "Grok Build ")
@@ -8661,6 +8666,7 @@ mod provider_switch_tests {
             "claude",
             "claude_2_1_356",
             "claude_2_1_356_40_columns",
+            "claude_2_1_356_30_columns",
             "claude_2_1_356_repository",
             "claude_2_1_356_repository_40_columns",
             "antigravity",
@@ -8720,6 +8726,18 @@ mod provider_switch_tests {
         assert_eq!(asked(composer), None);
     }
 
+    /// A recording with the last answer wrapped by hand, as below 34 columns.
+    #[test]
+    fn a_codex_trust_question_is_live_with_its_last_answer_on_two_rows() {
+        let wrapped = trust_question("codex").replace("Command Center", "Command\n     Center");
+        for bar in ["", TMUX_BAR] {
+            let codex = TitleProvider::from_program("codex");
+            assert!(asks_trust(codex, format!("{wrapped}\n{bar}")), "{bar}");
+            let quoted = format!("{wrapped}\n\n› \n\n  hint\n{bar}");
+            assert!(!asks_trust(codex, quoted), "{bar}");
+        }
+    }
+
     /// Recorded from agy 1.6.2, or a recording with one row changed.
     #[test]
     fn antigravity_trust_question_is_live_in_every_layout() {
@@ -8772,6 +8790,7 @@ mod provider_switch_tests {
             ("claude_2_1_356", idle("claude")),
             ("claude_2_1_356_repository", idle("claude")),
             ("claude_2_1_356_40_columns", narrow.clone()),
+            ("claude_2_1_356_30_columns", narrow.clone()),
             ("claude_2_1_356_repository_40_columns", narrow),
             ("grok", idle("grok")),
             ("grok_minimal", idle("grok")),

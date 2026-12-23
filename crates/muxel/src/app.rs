@@ -5455,6 +5455,8 @@ struct LoopRun {
     /// When the run was spawned (for the max-runtime safety cap).
     started: std::time::Instant,
     post_run: PostRunAction,
+    /// Its task wasn't started ([`Self::give_up`]).
+    given_up: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5473,7 +5475,17 @@ impl LoopRun {
             seen_working: false,
             started: std::time::Instant::now(),
             post_run,
+            given_up: false,
         }
+    }
+
+    /// The agent asked whether to trust the folder, so its task was never typed.
+    /// What happens in the pane from here is the person's, and isn't closed after
+    /// their first turn. The run still holds the schedule, which would only meet
+    /// the same question again, but not a person asking for another run.
+    fn give_up(&mut self) {
+        self.given_up = true;
+        self.post_run = PostRunAction::Leave;
     }
 
     /// Whether a run still waiting for its deferred launch keeps waiting. It
@@ -5603,6 +5615,7 @@ mod loop_cleanup_tests {
             seen_working: false,
             started: Instant::now(),
             post_run: PostRunAction::Exit,
+            given_up: false,
         }
     }
 
@@ -17928,7 +17941,7 @@ impl MuxelApp {
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
         // Loop ids with a run already in flight (don't stack a second copy).
-        let active: HashSet<Uuid> = self.running_loops.values().map(|r| r.loop_id).collect();
+        let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let due: Vec<usize> = self
             .loops
             .iter()
@@ -18137,10 +18150,9 @@ impl MuxelApp {
     /// Run a loop immediately (the "Run now" button / palette), ignoring its
     /// schedule but still advancing `last_run` so the scheduled fire doesn't double.
     fn run_loop_now(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let already = self
-            .loops
-            .get(idx)
-            .is_some_and(|lp| self.running_loops.values().any(|r| r.loop_id == lp.id));
+        let already = self.loops.get(idx).is_some_and(|lp| {
+            libraries_ui::active_loop_ids(&self.running_loops, true).contains(&lp.id)
+        });
         if already {
             return;
         }
@@ -18244,6 +18256,9 @@ impl MuxelApp {
                 self.report_memory_limit_hit(hit, &title, &project);
             }
             if let Some(question) = given_up {
+                if let Some(run) = self.running_loops.get_mut(iid) {
+                    run.give_up();
+                }
                 let asked = match question {
                     muxel_terminal::StartupQuestion::FolderTrust => t(
                         "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",

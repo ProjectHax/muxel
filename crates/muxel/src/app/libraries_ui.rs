@@ -656,9 +656,11 @@ pub(super) fn shared_loop_keys(hub: &LibraryHub) -> Vec<LibItemKey> {
         .collect()
 }
 
-/// Loop ids with a run in flight (a shared loop's is its `run_id`).
-pub(super) fn active_loop_ids(running: &HashMap<Uuid, LoopRun>) -> HashSet<Uuid> {
-    running.values().map(|r| r.loop_id).collect()
+/// Loop ids with a run in flight (a shared loop's is its `run_id`). One whose task
+/// was given up doesn't count when a person asks for a run (`by_hand`).
+pub(super) fn active_loop_ids(running: &HashMap<Uuid, LoopRun>, by_hand: bool) -> HashSet<Uuid> {
+    let runs = running.values().filter(|run| !(by_hand && run.given_up));
+    runs.map(|run| run.loop_id).collect()
 }
 
 /// Track a shared loop run as `fire_loop` does a private one; without it
@@ -1269,7 +1271,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = active_loop_ids(&self.running_loops);
+        let active = active_loop_ids(&self.running_loops, matches!(mode, FireMode::Manual));
         let workspace = &self.workspace;
         let outcome =
             self.library_hub
@@ -4306,7 +4308,7 @@ mod shared_loop_tests {
                 &presets,
                 FireMode::Manual,
                 501,
-                &active_loop_ids(&running),
+                &active_loop_ids(&running, true),
                 &|pid| pid == p,
             )
             .fire()
@@ -4326,12 +4328,20 @@ mod shared_loop_tests {
             &presets,
             FireMode::Manual,
             600,
-            &active_loop_ids(&running),
+            &active_loop_ids(&running, true),
             &|pid| pid == p,
         );
         assert_eq!(again, SharedFireOutcome::Skip);
         let state = find_shared_loop(&hub.shared_loops, lib, "L").unwrap();
         assert_eq!(state.last_run, Some(501));
+
+        // One whose task wasn't started holds the schedule, but not a click. Its
+        // pane stays: whatever is asked there now is the person's.
+        let run = running.get_mut(&id(0x1D)).unwrap();
+        run.give_up();
+        assert_eq!(run.post_run, PostRunAction::Leave);
+        assert!(active_loop_ids(&running, false).contains(&fire.run_id));
+        assert!(active_loop_ids(&running, true).is_empty());
 
         // Once the run is no longer tracked it fires again.
         running.clear();
@@ -4340,7 +4350,7 @@ mod shared_loop_tests {
             &presets,
             FireMode::Manual,
             700,
-            &active_loop_ids(&running),
+            &active_loop_ids(&running, true),
             &|pid| pid == p,
         );
         assert!(later.fire().is_some());

@@ -546,27 +546,39 @@ impl Screen {
     /// A folder-trust question drawn as the last thing on screen: `closing`
     /// opens its last row, in either case, and both `answers` sit right above.
     /// Its heading isn't read: providers reword it, and a narrow pane cuts it
-    /// short. One quoted in a transcript has the composer under it.
+    /// short. One quoted in a transcript has the composer under it. A pane too
+    /// narrow for the last answer or for all of `closing` wraps it once.
     pub(crate) fn trust_card(&self, answers: [&str; 2], closing: &str) -> bool {
         // Claude marks the selected answer `>` in a terminal it takes for a basic one.
         const MARKERS: [char; 3] = ['❯', '›', '>'];
         let last_on = |screen: &str| {
-            let mut rows = screen
+            let rows: Vec<&str> = screen
                 .lines()
                 .rev()
                 .map(str::trim)
                 .filter(|row| !row.is_empty())
                 // An empty composer is a row too, though only its marker shows.
-                .map(|row| row.trim_start_matches(MARKERS).trim_start());
-            let closed = rows
-                .next()
-                .and_then(|row| row.get(..closing.len()))
-                .is_some_and(|start| start.eq_ignore_ascii_case(closing));
-            let drawn = [rows.next(), rows.next()].map(Option::unwrap_or_default);
-            closed
-                && answers
-                    .iter()
-                    .all(|answer| drawn.iter().any(|row| row.starts_with(answer)))
+                .map(|row| row.trim_start_matches(MARKERS).trim_start())
+                .take(5)
+                .collect();
+            // Its first hint is enough: what Esc does is worded in several ways.
+            let enter = closing.split(" · ").next().unwrap_or(closing);
+            let closed = |row: &str| {
+                row.get(..enter.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(enter))
+            };
+            let above = match rows.as_slice() {
+                [last, above @ ..] if closed(last) => above,
+                [rest, last, above @ ..]
+                    if format!("{last} {rest}").eq_ignore_ascii_case(closing) =>
+                {
+                    above
+                }
+                _ => return false,
+            };
+            answers
+                .iter()
+                .all(|answer| above.iter().take(3).any(|row| row.starts_with(answer)))
         };
         // tmux keeps the bottom row for its status bar, under all the program drew.
         // A marker alone there is an empty composer.
