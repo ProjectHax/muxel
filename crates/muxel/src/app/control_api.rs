@@ -280,8 +280,8 @@ pub(super) fn control_launch_spec(
     }
     // Codex takes the same task as its prompt argument, wherever its own
     // arguments leave that place free. The keys that pick a permission mode have
-    // to be typed first, and only its composer runs a slash command, so those
-    // launches keep typing.
+    // to be typed first, and a command for Codex leaves no message to confirm it
+    // by, so those launches keep typing.
     if let Some(owner) = owner.as_ref()
         && instance.is_some_and(|instance| instance.control_prompt)
         && !spec.literal_argv
@@ -292,8 +292,8 @@ pub(super) fn control_launch_spec(
         && muxel_core::codex_prompt_argument_is_free(&spec.args)
         && let Some(task) = spec.startup_input.take()
     {
-        if muxel_core::opens_with_slash_command(&task) {
-            owner.opens_with_slash_command();
+        if muxel_core::opens_with_codex_command(&task) {
+            owner.opens_with_codex_command();
             spec.startup_input = Some(task);
         } else {
             // One newline for each line break, as typing makes it.
@@ -2328,7 +2328,37 @@ impl MuxelApp {
         }
     }
 
-    /// The pane is starting another agent, which never had the last one's task.
+    /// The pane is launching again. In tmux that can find the same agent, still
+    /// about to begin a task whose Enter went in. Any other agent never had it.
+    pub(super) fn relaunch_control_startup(&self, iid: Uuid) {
+        let may_still_begin = self
+            .control_turns
+            .get(&iid)
+            .and_then(|turn| turn.startup.as_ref())
+            .is_some_and(ctl::StartupTurn::may_still_begin);
+        if may_still_begin && self.agent_may_live_in_tmux(iid) {
+            self.cancel_control_startup(iid);
+        } else {
+            self.retire_control_startup(iid);
+        }
+    }
+
+    /// Asking a host would block, so there a recorded session counts as alive.
+    fn agent_may_live_in_tmux(&self, iid: Uuid) -> bool {
+        let Some(instance) = self.workspace.instance(iid) else {
+            return false;
+        };
+        let Some(name) = instance.tmux_session.clone() else {
+            return false;
+        };
+        let socket = instance.tmux_socket.clone();
+        self.remote_host_for_instance(iid).is_some()
+            || integrations::tmux_session_exists(&muxel_core::tmux::SessionTarget::new(
+                name, socket,
+            ))
+    }
+
+    /// The agent that had the pane's startup task is gone.
     pub(super) fn retire_control_startup(&self, iid: Uuid) {
         if let Some(startup) = self
             .control_turns

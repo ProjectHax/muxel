@@ -969,16 +969,18 @@ feature is added or changed, update the matching entry here in the same change**
   one once Codex has named its conversation in the title, which it does before it shows the
   task. Where an administrator's managed config sets Codex's title, it names none,
   and the task stays unconfirmed. Declining trust makes Codex drop the task, which
-  muxel then reports as unconfirmed. A task passed this way is part of
+  muxel then reports as unconfirmed. A first message with other words never counts
+  as the task. A task passed this way is part of
   the command line, which other programs on the computer can read while Codex runs.
   Codex still has its task typed under tmux or SSH, through a Windows batch
   wrapper, when muxel can't find its program file on Windows, with a permission
   mode picked by Shift+Tab, with preset arguments that bring a prompt, a
   subcommand, or a word after a flag muxel doesn't know, when the task is
   too long for a command line, when it holds a control character other than a
-  tab or a line break, and when it opens with a slash command such as
-  `/review`, which Codex runs only from its composer. A workflow step's prompt is
-  typed too.
+  tab or a line break, when it opens with a slash command such as
+  `/review`, which Codex runs only from its composer, and when it opens with `!`,
+  which Codex runs as a shell command and doesn't save as a message. A workflow
+  step's prompt is typed too.
   A typed task waits for Claude's editable
   composer and bracketed-paste mode, Codex's live editor (under its model
   status line, `? for shortcuts` or context-left footer; the status line may
@@ -991,8 +993,8 @@ feature is added or changed, update the matching entry here in the same change**
   muxel reads the provider's title through tmux (`#{pane_title}`) while that
   task waits; it never changes tmux options. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
-  `startup_error` through `ctl status` and `show`. For a slash command it adds
-  that a word before the slash sends it as an ordinary task.
+  `startup_error` through `ctl status` and `show`. For a slash command or `!` it
+  adds that a word in front sends it as an ordinary task.
   Permission text inside Claude's pasted task does not block its submission.
   `ctl wait` keeps a newly created task pending through startup and paste, then
   confirms submission only from a fresh provider turn (a Working title, or an
@@ -1009,7 +1011,11 @@ feature is added or changed, update the matching entry here in the same change**
   or blocked after the failure. That turn may be the task, so the wait follows
   it. It may also be another turn, so `startup_error` stays in the reply. A
   turn seen while the task was still pending doesn't count, and restarting the
-  pane ends the wait, since the next agent never had the task. Providers without
+  pane ends the wait, since the next agent never had the task. Reconnecting to an
+  agent that kept running in tmux doesn't. On a remote host muxel can't tell, so it
+  takes the agent for the same one until you restart the pane. A task still to be
+  typed when its pane restarts or reconnects isn't sent, and the wait ends as
+  `submission_failed`. Providers without
   a verified input/acceptance protocol (including Muse) refuse controller
   startup tasks without typing.
   A task's input stops if the pane is replaced, someone types, the writer fails,

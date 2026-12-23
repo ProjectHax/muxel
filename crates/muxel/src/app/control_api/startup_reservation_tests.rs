@@ -6,7 +6,9 @@ use muxel_core::control::{
     ANSWER_GRACE_MS, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
     StartupFailure, StartupTurnOwner, StartupTurnState,
 };
-use muxel_core::{AgentPreset, Instance, PaneNode, Project, TerminalLaunchReason};
+use muxel_core::{
+    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, TerminalLaunchReason,
+};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::time::Instant;
 use uuid::Uuid;
@@ -156,10 +158,17 @@ fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
         main.update(cx, |app, window, cx| {
             let root = muxel_store::data_dir().unwrap();
             let project = app.workspace.add_project(Project::new("startup", root));
-            for (launched, failure) in [
-                (true, Some(StartupFailure::ArgumentUnconfirmed)),
-                (false, Some(StartupFailure::NotAccepted)),
-                (false, None),
+            let unconfirmed = Some(PromptOutcome::Unconfirmed);
+            for (launched, entered, failure, outcome) in [
+                (
+                    true,
+                    false,
+                    Some(StartupFailure::ArgumentUnconfirmed),
+                    unconfirmed,
+                ),
+                (false, true, Some(StartupFailure::NotAccepted), unconfirmed),
+                (false, true, None, unconfirmed),
+                (false, false, None, Some(PromptOutcome::NotDelivered)),
             ] {
                 for immediate in [true, false] {
                     let mut instance = Instance::shell(project);
@@ -169,7 +178,7 @@ fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
                     app.workspace.add_instance(instance);
                     let (turn, owner) = owned_task(launched);
                     app.control_turns.insert(iid, turn);
-                    if !launched {
+                    if entered {
                         owner.record_paste(true);
                         owner.enter_admitted(1);
                     }
@@ -184,14 +193,53 @@ fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
                         assert!(ticket.is_some());
                     }
                     let turn = &app.control_turns[&iid];
-                    let case = format!("{launched} {failure:?} {immediate}");
+                    let case = format!("{launched} {entered} {failure:?} {immediate}");
                     let error = turn.startup_error().expect(&case);
                     assert!(error.contains("restarted"), "{case}: {error}");
                     let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
-                    assert_eq!(delivery.outcome, Some(PromptOutcome::Unconfirmed));
+                    assert_eq!(delivery.outcome, outcome, "{case}");
                     let went_in = delivery.enter_admitted || delivery.launched_with_task;
                     assert!(!went_in, "{case}");
                 }
+            }
+        })
+        .unwrap();
+    });
+}
+
+/// A pane that lost its connection comes back to the same agent in tmux. Called
+/// lost, a task it is working on would be sent again. One that muxel had still to
+/// type never went to it.
+#[test]
+fn a_pane_that_reconnects_to_tmux_keeps_the_task_its_agent_got() {
+    with_app(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let host = RemoteHost::new("fixture", "unused.invalid");
+            let mut project = Project::new("startup", muxel_store::data_dir().unwrap());
+            project.remote = Some(RemoteRef {
+                host_id: host.id,
+                remote_root: "/fixture".into(),
+            });
+            app.remotes.push(host);
+            let project = app.workspace.add_project(project);
+            for entered in [true, false] {
+                let mut instance = Instance::shell(project);
+                instance.tmux_session = Some("kept".into());
+                // Refused past the point that settles the task, so nothing runs.
+                instance.literal_argv = true;
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                let (turn, owner) = owned_task(false);
+                app.control_turns.insert(iid, turn);
+                if entered {
+                    owner.record_paste(true);
+                    owner.enter_admitted(1);
+                }
+                app.spawn_terminal_for(iid, TerminalLaunchReason::Recovery, window, cx);
+                let turn = &app.control_turns[&iid];
+                assert_eq!(turn.startup_error().is_none(), entered);
+                let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
+                assert_eq!(delivery.enter_admitted, entered);
             }
         })
         .unwrap();

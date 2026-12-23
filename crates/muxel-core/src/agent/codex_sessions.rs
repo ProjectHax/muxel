@@ -193,6 +193,10 @@ pub fn codex_session_from_hint(home: &Path, hint: &str, cwd: &Path) -> Option<Co
         .then_some(matched)
 }
 
+/// The most of a rollout that one look reads. In 953 saved sessions the
+/// longest line ahead of the first message was 1.1 MB.
+const LAUNCH_READ_MAX: u64 = 4 << 20;
+
 /// Whether a Codex launched with a task has taken it, by its own rollout. Codex
 /// creates that file as the first turn starts and saves the user's message a few
 /// seconds into it, so only the message shows that the task was taken.
@@ -237,7 +241,7 @@ impl CodexLaunchRollout {
         }
         let mut file = std::fs::File::open(self.path.as_ref()?).ok()?;
         file.seek(SeekFrom::Start(self.read)).ok()?;
-        let mut lines = BufReader::new(file);
+        let mut lines = BufReader::new(file.take(LAUNCH_READ_MAX));
         let mut line = Vec::new();
         loop {
             line.clear();

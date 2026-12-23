@@ -1420,6 +1420,7 @@ fn codex_startup_task_leaves_the_typed_input_path_only_for_a_direct_launch() {
     let task = "explain this repository";
     for (program, args, task, mode_keys) in [
         ("codex", &options[..], "/review the diff", 0),
+        ("codex", &options[..], "!echo READY", 0),
         ("codex", &options[..], task, 2),
         ("codex", &["--", "a prompt of its own"][..], task, 0),
         ("tmux", &["new-session", "codex"][..], task, 0),

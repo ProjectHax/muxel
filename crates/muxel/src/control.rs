@@ -1289,12 +1289,14 @@ mod tests {
             Pasted,
             /// Failed before anything was typed.
             NotTyped,
+            /// Still to be typed when the pane was restarted.
+            Withheld,
         }
-        use Stage::{Dropped, Entered, Launched, NotTyped, Pasted, Pending, Restarted};
+        use Stage::{Dropped, Entered, Launched, NotTyped, Pasted, Pending, Restarted, Withheld};
         let reply = |state: &str, task: Stage| {
             let turn = StartupTurn::default();
             let owner = turn.claim().expect("a new task is unclaimed");
-            if !matches!(task, NotTyped | Launched | Dropped) {
+            if !matches!(task, NotTyped | Launched | Dropped | Withheld) {
                 owner.record_paste(true);
             }
             if matches!(task, Pending | Entered | Restarted) {
@@ -1318,6 +1320,7 @@ mod tests {
                     turn.retire();
                 }
                 Pasted | NotTyped => owner.fail(StartupFailure::NotReady),
+                Withheld => turn.retire(),
             }
             serde_json::json!({
                 "status": state,
@@ -1365,6 +1368,7 @@ mod tests {
                 Some(SubmissionFailed),
             ),
             (&[("working", NotTyped)], Some(SubmissionFailed)),
+            (&[("idle", Withheld)], Some(SubmissionFailed)),
         ];
         let wrong: Vec<_> = cases
             .iter()

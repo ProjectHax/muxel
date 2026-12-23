@@ -65,26 +65,9 @@ impl Drop for PendingInput {
     }
 }
 
-/// What an agent launched with its task as an argument shows at one look.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ArgumentLook {
-    /// The agent has begun a turn.
-    pub(crate) turn: bool,
-    /// That turn's message has the task's words.
-    pub(crate) same_words: bool,
-    /// The title says the agent is still starting.
-    pub(crate) starting: bool,
-    /// The card it waits at, which only a person answers.
-    pub(crate) card: Option<muxel_core::control::StartupBlockerKind>,
-    /// Input this terminal has sent, less pointer motion.
-    pub(crate) input_rev: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArgumentStep {
     Wait,
-    /// The agent holds the task behind a card.
-    Held,
     Started,
     Unconfirmed,
 }
@@ -96,9 +79,6 @@ pub(crate) struct ArgumentReceipt {
     pub(crate) began_at: Option<i64>,
     patience: Duration,
     waiting_since: Duration,
-    trust_card: bool,
-    /// The input revision at the first look after a folder-trust card.
-    trust_answered: Option<u64>,
 }
 
 impl ArgumentReceipt {
@@ -107,32 +87,29 @@ impl ArgumentReceipt {
             began_at: None,
             patience,
             waiting_since: Duration::ZERO,
-            trust_card: false,
-            trust_answered: None,
         }
     }
 
-    pub(crate) fn observe(&mut self, elapsed: Duration, look: ArgumentLook) -> ArgumentStep {
-        if look.starting {
+    /// One look at the agent. `held` says it is still starting, or waits at a
+    /// card that only a person answers. `turn` is set once it has begun a turn,
+    /// and says whether that is the task's.
+    pub(crate) fn observe(
+        &mut self,
+        elapsed: Duration,
+        held: bool,
+        turn: Option<bool>,
+    ) -> ArgumentStep {
+        if held {
             self.waiting_since = elapsed;
         }
-        if let Some(card) = look.card {
-            self.trust_card |= card == muxel_core::control::StartupBlockerKind::FolderTrust;
-            self.trust_answered = None;
-            self.waiting_since = elapsed;
-            return ArgumentStep::Held;
-        }
-        // Codex drops the task when its trust card is declined, and someone can
-        // then start a conversation of their own from there.
-        let typed =
-            self.trust_card && *self.trust_answered.get_or_insert(look.input_rev) != look.input_rev;
         let late = elapsed.saturating_sub(self.waiting_since) >= self.patience;
-        if look.turn && (look.same_words || !typed) {
-            ArgumentStep::Started
-        } else if look.turn || late {
-            ArgumentStep::Unconfirmed
-        } else {
-            ArgumentStep::Wait
+        match turn {
+            Some(true) => ArgumentStep::Started,
+            // Codex drops the task when its trust card is declined, and someone
+            // can then start a conversation of their own from there.
+            Some(false) => ArgumentStep::Unconfirmed,
+            None if late => ArgumentStep::Unconfirmed,
+            None => ArgumentStep::Wait,
         }
     }
 }
@@ -1478,39 +1455,18 @@ mod tests {
 
     #[test]
     fn a_declined_trust_card_never_lets_another_session_confirm_the_task() {
-        use super::{ArgumentLook, ArgumentReceipt, ArgumentStep::*};
-        use muxel_core::control::StartupBlockerKind;
-        let ms = std::time::Duration::from_millis;
-        let card = ArgumentLook {
-            card: Some(StartupBlockerKind::FolderTrust),
-            input_rev: 4,
-            ..ArgumentLook::default()
-        };
-        let answered = ArgumentLook {
-            card: None,
-            input_rev: 5,
-            ..card
-        };
-        let turn = |input_rev, same_words| ArgumentLook {
-            turn: true,
-            same_words,
-            input_rev,
-            ..answered
-        };
+        use super::{ArgumentReceipt, ArgumentStep::*};
         // Nobody has to hurry to the card, and the wait starts over after it.
         let held = || {
             let mut receipt = ArgumentReceipt::new(ms(1_000));
-            assert_eq!(receipt.observe(ms(0), card), Held);
-            assert_eq!(receipt.observe(ms(60_000), card), Held);
-            assert_eq!(receipt.observe(ms(60_100), answered), Wait);
+            assert_eq!(receipt.observe(ms(0), true, None), Wait);
+            assert_eq!(receipt.observe(ms(60_000), true, None), Wait);
+            assert_eq!(receipt.observe(ms(60_100), false, None), Wait);
             receipt
         };
-        assert_eq!(held().observe(ms(60_900), turn(5, false)), Started);
-        assert_eq!(held().observe(ms(61_000), answered), Unconfirmed);
-        // Someone typed after the card: their own message, or only a click
-        // while the task began.
-        assert_eq!(held().observe(ms(60_900), turn(6, false)), Unconfirmed);
-        assert_eq!(held().observe(ms(60_900), turn(6, true)), Started);
+        assert_eq!(held().observe(ms(60_900), false, Some(true)), Started);
+        assert_eq!(held().observe(ms(60_900), false, Some(false)), Unconfirmed);
+        assert_eq!(held().observe(ms(61_000), false, None), Unconfirmed);
     }
 
     #[test]

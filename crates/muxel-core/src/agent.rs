@@ -1786,13 +1786,17 @@ pub fn codex_prompt_argument_is_free(args: &[String]) -> bool {
     true
 }
 
-/// Whether Codex's composer would read `task` as a slash command. It takes the
-/// first word for one unless the word has another slash, as a path does.
-pub fn opens_with_slash_command(task: &str) -> bool {
-    task.split_whitespace()
-        .next()
-        .and_then(|word| word.strip_prefix('/'))
-        .is_some_and(|name| !name.contains('/'))
+/// Whether `task` opens with a command for Codex: `!` and a shell command,
+/// which leaves no user message in its session, or a slash command, which only
+/// its composer runs. The composer takes the first word for one unless the word
+/// has another slash, as a path does.
+pub fn opens_with_codex_command(task: &str) -> bool {
+    task.starts_with('!')
+        || task
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix('/'))
+            .is_some_and(|name| !name.contains('/'))
 }
 
 /// One-run Codex title contract consumed by Muxel's lifecycle parser.
@@ -1937,18 +1941,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_leading_word_with_one_slash_is_a_codex_command() {
-        for task in ["/review the diff", "/compact", "  /plan it\nthen stop"] {
-            assert!(opens_with_slash_command(task), "{task:?}");
+    fn only_a_leading_slash_command_or_shell_command_is_a_codex_command() {
+        for task in [
+            "/review the diff",
+            "/compact",
+            "  /plan it\nthen stop",
+            "!echo READY",
+        ] {
+            assert!(opens_with_codex_command(task), "{task:?}");
         }
         for task in [
             "/etc/hosts is wrong",
             "run /review",
             "@src/lib.rs",
+            " !important",
             "",
             "//",
         ] {
-            assert!(!opens_with_slash_command(task), "{task:?}");
+            assert!(!opens_with_codex_command(task), "{task:?}");
         }
     }
 

@@ -68,16 +68,16 @@ struct Tracked {
     entered: bool,
     /// Codex gets the task typed, even where it could be launched with it.
     typed_into_codex: bool,
-    /// The task opens with a slash command, so it is typed where any other
+    /// The task opens with a command for Codex, so it is typed where any other
     /// task would be a launch argument.
-    slash_command: bool,
+    codex_command: bool,
     guard: Option<(uuid::Uuid, u64)>,
     blocker: Option<StartupBlocker>,
     /// When `ctl` answered the card in `blocker`, which can stay on the screen
     /// for a moment after that.
     answered: Option<i64>,
     write_error: Option<String>,
-    /// The pane has started another agent since.
+    /// No turn in the pane from now on can be this task.
     retired: bool,
 }
 
@@ -111,7 +111,7 @@ impl Default for StartupTurn {
             argument_dispatched: false,
             entered: false,
             typed_into_codex: false,
-            slash_command: false,
+            codex_command: false,
             guard: None,
             blocker: None,
             answered: None,
@@ -145,8 +145,17 @@ impl StartupTurn {
         }
     }
 
-    /// The pane is starting another agent, so nothing it does from now on can be
-    /// this task. What became of the task stays on record.
+    /// Whether the task's Enter went in and no turn has been seen for it. An
+    /// agent that lives on without its pane can still begin it.
+    pub fn may_still_begin(&self) -> bool {
+        let tracked = self.lock();
+        tracked.entered
+            && !tracked.retired
+            && !matches!(tracked.state, StartupTurnState::Submitted(_))
+    }
+
+    /// Nothing the pane does from now on can be this task. What became of it
+    /// stays on record.
     pub fn retire(&self) {
         self.cancel();
         let mut tracked = self.lock();
@@ -239,14 +248,17 @@ impl StartupTurn {
                 "Startup task input may be in the composer, but submission was not confirmed. Inspect the pane before any more input.".into()
             ),
             (StartupTurnState::Failed(reason @ StartupFailure::NotReady), _)
-                if tracked.slash_command && tracked.blocker.is_none() =>
+                if tracked.codex_command && tracked.blocker.is_none() =>
             {
                 Some(format!(
-                    "{} It opens with a slash command, which has to be typed. To send it as an ordinary task, put a word before the slash.",
+                    "{} It opens with a command for Codex, which has to be typed. To send it as an ordinary task, put a word before the command.",
                     reason.message()
                 ))
             }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
+            (StartupTurnState::Cancelled, _) if tracked.retired => Some(
+                "The pane was restarted or reconnected before muxel submitted the startup task. Look at the pane before sending the task again.".into()
+            ),
             _ => None,
         }
     }
@@ -362,8 +374,8 @@ impl StartupTurnOwner {
         self.0.0.lock().typed_into_codex
     }
 
-    pub fn opens_with_slash_command(&self) {
-        self.0.0.lock().slash_command = true;
+    pub fn opens_with_codex_command(&self) {
+        self.0.0.lock().codex_command = true;
     }
 
     pub fn signal(&self) -> StartupTurn {
@@ -567,11 +579,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_slash_command_says_how_to_send_it_as_a_task() {
+    fn a_refused_codex_command_says_how_to_send_it_as_a_task() {
         let refused = |blocked: bool| {
             let turn = StartupTurn::default();
             let owner = turn.claim().unwrap();
-            owner.opens_with_slash_command();
+            owner.opens_with_codex_command();
             if blocked {
                 owner.blocked(crate::control::StartupBlocker {
                     kind: crate::control::StartupBlockerKind::Login,
@@ -581,9 +593,9 @@ mod tests {
             owner.fail(StartupFailure::NotReady);
             turn.startup_error().unwrap()
         };
-        assert!(refused(false).contains("put a word before the slash"));
+        assert!(refused(false).contains("put a word before"));
         // Another first word would not get it past a card.
-        assert!(!refused(true).contains("slash"));
+        assert!(!refused(true).contains("put a word before"));
     }
 
     #[test]

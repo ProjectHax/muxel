@@ -3323,7 +3323,7 @@ fn observe_startup_argument(
     elapsed: Duration,
     saved: Option<bool>,
 ) {
-    use crate::startup::{ArgumentLook, ArgumentStep};
+    use crate::startup::ArgumentStep;
     let codex = provider == TitleProvider::Codex;
     let title = session.title();
     let title = title.as_deref();
@@ -3348,22 +3348,19 @@ fn observe_startup_argument(
     let blocker = (codex && !past_menus)
         .then(|| session.startup_screen().startup_blocker())
         .flatten();
-    let step = receipt.observe(
-        elapsed,
-        ArgumentLook {
-            turn: if codex { saved.is_some() } else { reported },
-            same_words: saved == Some(true),
-            starting: codex && title.is_some_and(codex_title_starting),
-            card: blocker.as_ref().map(|blocker| blocker.kind),
-            input_rev: session.prompt_input_rev(),
-        },
-    );
+    let held = blocker.is_some() || (codex && title.is_some_and(codex_title_starting));
+    let turn = if codex {
+        saved
+    } else {
+        reported.then_some(true)
+    };
+    let step = receipt.observe(elapsed, held, turn);
     match blocker {
         Some(blocker) => owner.blocked(blocker),
         None => owner.unblocked(),
     }
     match step {
-        ArgumentStep::Wait | ArgumentStep::Held => {}
+        ArgumentStep::Wait => {}
         ArgumentStep::Started if codex => {
             owner.argument_accepted(receipt.began_at.unwrap_or_else(startup_now_ms));
         }
@@ -5778,50 +5775,57 @@ mod working_report_receipt_tests {
         let (program, args) = (std::env::var("ComSpec").unwrap(), ["/d", "/q", "/k", "rem"]);
         #[cfg(unix)]
         let (program, args) = ("/bin/sh".to_string(), ["-c", "cat"]);
-        let codex_home =
-            std::env::temp_dir().join(format!("muxel-rollout-{}", uuid::Uuid::new_v4()));
-        let mut spec = CommandSpec::program(program, args.map(String::from).to_vec())
-            .with_status_program(Some("codex".into()));
-        let home = codex_home.to_string_lossy().into_owned();
-        spec.env.push(("CODEX_HOME".into(), home));
-        let turn = StartupTurn::default();
-        spec.startup_turn = turn.claim();
-        spec.startup_argument = Some("Reply with READY.".into());
-        let launch = TerminalLaunch::spawn(spec, (100, 24)).expect("spawn fixture");
-        assert!(turn.delivery("pane", false).launched_with_task);
-        let mut cx = TestAppContext::single();
-        cx.skip_drawing();
-        let window = cx.add_window(|window, cx| {
-            TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
-        });
-        let session = window
-            .update(&mut cx, |view, _, _| view.session().clone())
-            .unwrap();
-        let executor = cx.executor();
-        let a_second_later = || {
-            for _ in 0..10 {
-                executor.advance_clock(Duration::from_millis(100));
-                executor.run_until_parked();
-            }
-            turn.delivery("pane", false)
-        };
+        // Someone who declined the trust card can start another conversation.
+        for (first, outcome) in [
+            ("Reply with READY.", PromptOutcome::Submitted),
+            ("Something else.", PromptOutcome::Unconfirmed),
+        ] {
+            let codex_home =
+                std::env::temp_dir().join(format!("muxel-rollout-{}", uuid::Uuid::new_v4()));
+            let mut spec = CommandSpec::program(program.clone(), args.map(String::from).to_vec())
+                .with_status_program(Some("codex".into()));
+            let home = codex_home.to_string_lossy().into_owned();
+            spec.env.push(("CODEX_HOME".into(), home));
+            let turn = StartupTurn::default();
+            spec.startup_turn = turn.claim();
+            spec.startup_argument = Some("Reply with READY.".into());
+            let launch = TerminalLaunch::spawn(spec, (100, 24)).expect("spawn fixture");
+            assert!(turn.delivery("pane", false).launched_with_task);
+            let mut cx = TestAppContext::single();
+            cx.skip_drawing();
+            let window = cx.add_window(|window, cx| {
+                TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+            });
+            let session = window
+                .update(&mut cx, |view, _, _| view.session().clone())
+                .unwrap();
+            let executor = cx.executor();
+            let a_second_later = || {
+                for _ in 0..10 {
+                    executor.advance_clock(Duration::from_millis(100));
+                    executor.run_until_parked();
+                }
+                turn.delivery("pane", false)
+            };
 
-        // Codex names a conversation by the time it began.
-        let now = chrono::Local::now();
-        let id = ((now.timestamp_millis() as u128) << 80) | (7 << 76) | (2 << 62) | 1;
-        let id = uuid::Uuid::from_u128(id).to_string();
-        let title = format!("\x1b]0;{}... | Working\x07", &id[..29]);
-        session.process_output(title.as_bytes());
-        assert!(a_second_later().prompt_pending, "nothing is saved yet");
-        let day = codex_home.join(now.format("sessions/%Y/%m/%d").to_string());
-        std::fs::create_dir_all(&day).unwrap();
-        let rollout = include_str!(
-            "../../muxel-core/src/agent/fixtures/codex-0.179-launched-with-a-task.jsonl"
-        );
-        std::fs::write(day.join(format!("rollout-{id}.jsonl")), rollout).unwrap();
-        assert_eq!(a_second_later().outcome, Some(PromptOutcome::Submitted));
-        session.kill();
-        std::fs::remove_dir_all(codex_home).unwrap();
+            // Codex names a conversation by the time it began.
+            let now = chrono::Local::now();
+            let id = ((now.timestamp_millis() as u128) << 80) | (7 << 76) | (2 << 62) | 1;
+            let id = uuid::Uuid::from_u128(id).to_string();
+            let title = format!("\x1b]0;{}... | Working\x07", &id[..29]);
+            session.process_output(title.as_bytes());
+            assert!(a_second_later().prompt_pending, "nothing is saved yet");
+            let day = codex_home.join(now.format("sessions/%Y/%m/%d").to_string());
+            std::fs::create_dir_all(&day).unwrap();
+            let rollout = include_str!(
+                "../../muxel-core/src/agent/fixtures/codex-0.179-launched-with-a-task.jsonl"
+            );
+            let rollout = rollout.replace("Reply with READY.", first);
+            std::fs::write(day.join(format!("rollout-{id}.jsonl")), rollout).unwrap();
+            assert_eq!(a_second_later().outcome, Some(outcome), "{first}");
+            session.kill();
+            std::fs::remove_dir_all(codex_home).unwrap();
+        }
     }
 
     /// A Claude that reports its turns through OSC 7501 drops its title's
