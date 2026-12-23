@@ -12,11 +12,23 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Send one request and let the app answer it.
-fn ask(
+pub(super) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     version: u32,
     command: Value,
+) -> Value {
+    ask_during(cx, window, version, command, |_| {})
+}
+
+/// [`ask`], running `before_wait` each time the app has done all it can and is
+/// left to wait, as it is between a paste and its Enter.
+pub(super) fn ask_during(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    version: u32,
+    command: Value,
+    mut before_wait: impl FnMut(&mut TestAppContext),
 ) -> Value {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -36,6 +48,7 @@ fn ask(
                 .unwrap();
         }
         cx.run_until_parked();
+        before_wait(cx);
         cx.executor()
             .advance_clock(Duration::from_millis(SUBMIT_DELAY_MS));
         std::thread::sleep(Duration::from_millis(5));
@@ -83,6 +96,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new.effort","version":3},
         {"name":"new_status","version":2},
         {"name":"send.launch_id","version":2},
+        {"name":"send.session_id","version":5},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
     with_app_drawing(false, |cx, window| {

@@ -324,6 +324,15 @@ impl LifecycleEvidence {
                 && self.window.is_none())
     }
 
+    /// Whether the launch is still in the conversation it opened, or in the first
+    /// one a title named if that was unknown.
+    pub(crate) fn in_first_conversation(&self) -> bool {
+        self.prompt_binding_is_current(match self.launch {
+            LaunchBinding::Unknown => 0,
+            LaunchBinding::Known(_) => 1,
+        })
+    }
+
     /// Begin a new binding at sequence `since`, a provider title in the output
     /// itself. The order is exact: evidence before it belongs to the retired
     /// conversation, evidence from `since` on is the new one's, and no window
@@ -439,7 +448,7 @@ impl LifecycleEvidence {
 
 /// Whether a title's thread field names conversation `id`: its full UUID, or
 /// Codex's abbreviation of it (the first 29 characters and `...`).
-fn thread_names(id: &str, thread: &str) -> bool {
+pub(crate) fn thread_names(id: &str, thread: &str) -> bool {
     match thread.strip_suffix("...") {
         Some(prefix) => id
             .get(..prefix.len())
@@ -655,7 +664,7 @@ mod tests {
     #[test]
     fn a_launch_into_a_known_conversation_owns_a_turn_before_any_title() {
         // A fresh Claude pane: muxel minted its `--session-id`. Claude puts no
-        // UUID in its title, and its hook doesn't run for a fresh start.
+        // UUID in its title, and its hook's note of a fresh start binds nothing.
         let at = SystemTime::now();
         let pinned = uuid::Uuid::new_v4().to_string();
         let mut evidence = LifecycleEvidence::for_launch(&LaunchBinding::Known(Some(pinned)));

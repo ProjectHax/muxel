@@ -209,8 +209,8 @@ impl Guard {
     }
 
     pub(crate) fn submitted(&self, at: i64) {
-        if let Some(owner) = &self.control_turn {
-            owner.submitted(at);
+        if let (Some(owner), Some(launch)) = (&self.control_turn, self.launch) {
+            owner.submitted(at, launch);
         }
     }
 
@@ -1378,15 +1378,20 @@ mod tests {
     fn startup_control_turn_tracks_guarded_paste_submit_and_every_stop_tail() {
         use muxel_core::control::{StartupTurn, StartupTurnState};
         let turn = StartupTurn::default();
-        let mut guard = Guard::new(0, None).with_control_turn(turn.claim());
+        let launch = uuid::Uuid::new_v4();
+        let mut guard = Guard::new(0, None)
+            .with_control_turn(turn.claim())
+            .with_launch(launch);
         guard.write(ms(1), 0, || Ok(())).unwrap();
         assert_eq!(turn.state(), StartupTurnState::Pending);
         guard.write(ms(2), 1, || Ok(())).unwrap();
         guard.enter_admitted(123);
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(123));
+        assert_eq!(turn.taken_by(), None);
         guard.submitted(123);
         drop(guard);
         assert_eq!(turn.state(), StartupTurnState::Submitted(123));
+        assert_eq!(turn.taken_by(), Some(launch));
 
         for stop in [
             None,

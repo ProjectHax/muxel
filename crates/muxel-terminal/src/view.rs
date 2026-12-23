@@ -3365,9 +3365,9 @@ fn observe_startup_argument(
     match step {
         ArgumentStep::Wait => {}
         ArgumentStep::Started if codex => {
-            owner.argument_accepted(receipt.began_at.unwrap_or_else(startup_now_ms));
+            owner.argument_accepted(receipt.began_at.unwrap_or_else(startup_now_ms), session.id);
         }
-        ArgumentStep::Started => owner.submitted(startup_now_ms()),
+        ArgumentStep::Started => owner.submitted(startup_now_ms(), session.id),
         ArgumentStep::Unconfirmed => {
             owner.fail(muxel_core::control::StartupFailure::ArgumentUnconfirmed);
         }

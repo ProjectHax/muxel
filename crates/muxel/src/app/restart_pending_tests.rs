@@ -125,6 +125,7 @@ fn send_on_socket(
         text: "echo submitted".into(),
         force: true,
         launch_id: None,
+        session_id: None,
     };
     let before = session.input_rev();
     serde_json::to_writer(

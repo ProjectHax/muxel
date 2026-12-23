@@ -596,7 +596,7 @@ impl GrokObservation {
 struct ClaudeCommit {
     record: session_binding::ClaimedClaudeRecord,
     launch: Uuid,
-    identity: String,
+    handled: session_binding::HandledClaudeRecord,
 }
 
 struct SessionBindingUpdate {
@@ -1269,16 +1269,18 @@ impl MuxelApp {
             .claude_hook_seen
             .get(&iid)
             .filter(|(seen_launch, _)| *seen_launch == launch)
-            .map(|(_, identity)| identity.as_str());
+            .map(|(_, handled)| handled.identity.as_str());
         let bound = self.workspace.instance(iid)?.session_id.as_deref();
-        if !session_binding::claude_record_switches(
+        let switches = session_binding::claude_record_switches(
             &binding,
             &current,
             seen,
             bound,
             confirms_launch,
-        ) {
-            self.remember_claude_hook(iid, Some(launch), current);
+        );
+        let handled = session_binding::HandledClaudeRecord::new(current, &binding);
+        if !switches {
+            self.remember_claude_hook(iid, Some(launch), handled);
             session_binding::acknowledge_claude_binding(record);
             return None;
         }
@@ -1294,7 +1296,7 @@ impl MuxelApp {
         update.claude = Some(ClaudeCommit {
             record,
             launch,
-            identity: current,
+            handled,
         });
         Some(update)
     }
@@ -1379,7 +1381,7 @@ impl MuxelApp {
         if self.try_persist() {
             for update in updates {
                 if let Some(claude) = update.claude {
-                    self.remember_claude_hook(update.pane, Some(claude.launch), claude.identity);
+                    self.remember_claude_hook(update.pane, Some(claude.launch), claude.handled);
                     session_binding::acknowledge_claude_binding(claude.record);
                 }
                 if let Some((from, to)) = update.switched

@@ -529,7 +529,10 @@ fn control_new_startup_wait_is_pending_before_placement_until_actual_submission(
     assert!(!spec.allow_shell_fallback);
     spec.startup_turn.as_ref().unwrap().enter_admitted(90_001);
     assert!(turn.awaiting_reply(Some(ctl::AgentState::Idle), &activity, 120_000));
-    spec.startup_turn.as_ref().unwrap().submitted(90_001);
+    spec.startup_turn
+        .as_ref()
+        .unwrap()
+        .submitted(90_001, Uuid::nil());
     assert!(turn.awaiting_reply(Some(ctl::AgentState::Idle), &activity, 90_002));
     let completed = muxel_core::AgentActivity {
         completed_at: Some(90_003),

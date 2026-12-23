@@ -853,7 +853,7 @@ const CLAUDE_SETTINGS_DIR: &str = "provider-session-bindings/claude/settings";
 const CLAUDE_HOOK_FLAG: &str = "--claude-session-hook";
 const MAX_HOOK_INPUT_BYTES: u64 = 64 * 1024;
 /// The field the hook adds to Claude's event: see [`ClaudeHookStamp`].
-const HOOK_STAMP_FIELD: &str = "muxel_hook";
+pub(crate) const HOOK_STAMP_FIELD: &str = "muxel_hook";
 pub(crate) const MUXEL_INSTANCE_ID_ENV: &str = muxel_core::control::INSTANCE_ID_ENV;
 
 /// The process muxel starts for a pane, for [`pane_env`].
@@ -1082,7 +1082,10 @@ pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
     write_claude_binding_from_reader(&data_dir, instance_id, std::io::stdin().lock())
 }
 
-pub(crate) fn claude_hook_settings() -> Option<String> {
+/// The `--settings` file that has Claude run muxel's hook whenever it changes
+/// conversation, and with `startup` also when it starts one, which only a pane
+/// muxel runs directly has a use for (see [`claude_hook_confirms`]).
+pub(crate) fn claude_hook_settings(startup: bool) -> Option<String> {
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(error) => {
@@ -1094,7 +1097,7 @@ pub(crate) fn claude_hook_settings() -> Option<String> {
         log::warn!("could not resolve Muxel data directory for Claude session hook");
         return None;
     };
-    let path = match write_claude_hook_settings_file(&data_dir, &executable) {
+    let path = match write_claude_hook_settings_file(&data_dir, &executable, startup) {
         Ok(path) => path,
         Err(error) => {
             log::warn!("could not write Claude session hook settings: {error:#}");
@@ -1112,11 +1115,16 @@ pub(crate) fn claude_hook_settings() -> Option<String> {
     Some(argument)
 }
 
-fn claude_hook_settings_for(executable: &Path) -> String {
+fn claude_hook_settings_for(executable: &Path, startup: bool) -> String {
+    let matcher = if startup {
+        "startup|resume|clear|fork"
+    } else {
+        "resume|clear|fork"
+    };
     json!({
         "hooks": {
             "SessionStart": [{
-                "matcher": "resume|clear|fork",
+                "matcher": matcher,
                 "hooks": [{
                     "type": "command",
                     "command": executable.to_string_lossy(),
@@ -1135,14 +1143,19 @@ fn executable_identity(executable: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn claude_hook_settings_path(data_dir: &Path, executable: &Path) -> PathBuf {
+fn claude_hook_settings_path(data_dir: &Path, executable: &Path, startup: bool) -> PathBuf {
+    let extension = if startup { "startup.json" } else { "json" };
     data_dir
         .join(CLAUDE_SETTINGS_DIR)
-        .join(format!("{}.json", executable_identity(executable)))
+        .join(format!("{}.{extension}", executable_identity(executable)))
 }
 
-fn write_claude_hook_settings_file(data_dir: &Path, executable: &Path) -> Result<PathBuf> {
-    let path = claude_hook_settings_path(data_dir, executable);
+fn write_claude_hook_settings_file(
+    data_dir: &Path,
+    executable: &Path,
+    startup: bool,
+) -> Result<PathBuf> {
+    let path = claude_hook_settings_path(data_dir, executable, startup);
     let parent = path
         .parent()
         .context("Claude hook settings path has no parent")?;
@@ -1152,7 +1165,7 @@ fn write_claude_hook_settings_file(data_dir: &Path, executable: &Path) -> Result
             parent.display()
         )
     })?;
-    let desired = claude_hook_settings_for(executable);
+    let desired = claude_hook_settings_for(executable, startup);
     if std::fs::read_to_string(&path).ok().as_deref() == Some(desired.as_str()) {
         return Ok(path);
     }
@@ -1197,6 +1210,30 @@ pub(crate) fn claude_binding_path(data_dir: &Path, instance_id: Uuid) -> PathBuf
     claude_binding_dir(data_dir).join(format!("{instance_id}.json"))
 }
 
+/// Where the hook writes that this pane's Claude started a new conversation.
+/// Only [`claude_hook_confirms`] reads it, as proof that the hook runs at all.
+/// It never changes a pane's binding, so it has a name of its own: another
+/// Claude started with the same settings can't rebind the pane by starting, nor
+/// replace a record muxel hasn't handled.
+fn claude_startup_path(data_dir: &Path, instance_id: Uuid) -> PathBuf {
+    claude_binding_dir(data_dir).join(format!("{instance_id}.startup.json"))
+}
+
+/// Remove an earlier launch's startup note before the next launch. The note is
+/// told apart by when it was written, and a clock set back in between would make
+/// it look like the new launch's own.
+pub(crate) fn clear_claude_startup(data_dir: &Path, instance_id: Uuid) {
+    let path = claude_startup_path(data_dir, instance_id);
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "could not remove an earlier Claude startup note {}: {error}",
+            path.display()
+        );
+    }
+}
+
 pub(crate) fn write_claude_binding_from_reader(
     data_dir: &Path,
     instance_id: Uuid,
@@ -1212,30 +1249,33 @@ pub(crate) fn write_claude_binding_from_reader(
     }
     let mut event: Value =
         serde_json::from_str(&input).context("parsing Claude SessionStart input")?;
-    validate_claude_event(&event)?;
+    let path = if claude_event_source(&event)? == "startup" {
+        claude_startup_path(data_dir, instance_id)
+    } else {
+        validate_claude_event(&event)?;
+        claude_binding_path(data_dir, instance_id)
+    };
     stamp_claude_event(&mut event, Uuid::new_v4(), SystemTime::now());
 
-    let path = claude_binding_path(data_dir, instance_id);
-    let parent = path.parent().context("Claude binding path has no parent")?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating Claude binding directory {}", parent.display()))?;
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, event.to_string())
-        .with_context(|| format!("writing Claude binding {}", temp.display()))?;
-    // muxel may claim the previous record (rename it away) at any moment.
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error)
-                .with_context(|| format!("replacing Claude binding {}", path.display()));
-        }
-        _ => {}
+    // In one step: a moment without a record would read as no change of
+    // conversation (see `claude_hook_confirms`), and a write that failed there
+    // would lose the last change too. Patiently, since Claude doesn't run the
+    // hook again: a write given up on is a change muxel never hears of.
+    muxel_store::write_atomic_patiently(&path, event.to_string().as_bytes())
+        .with_context(|| format!("writing Claude binding {}", path.display()))
+}
+
+/// Check an event that can change its pane's binding.
+fn validate_claude_event(event: &Value) -> Result<()> {
+    let source = claude_event_source(event)?;
+    if !matches!(source, "resume" | "clear" | "fork") {
+        bail!("unexpected Claude SessionStart source {source:?}");
     }
-    std::fs::rename(&temp, &path)
-        .with_context(|| format!("installing Claude binding {}", path.display()))?;
     Ok(())
 }
 
-fn validate_claude_event(event: &Value) -> Result<()> {
+/// The source of a well-formed `SessionStart` event.
+fn claude_event_source(event: &Value) -> Result<&str> {
     if event.get("hook_event_name").and_then(Value::as_str) != Some("SessionStart") {
         bail!("expected a Claude SessionStart event");
     }
@@ -1243,9 +1283,6 @@ fn validate_claude_event(event: &Value) -> Result<()> {
         .get("source")
         .and_then(Value::as_str)
         .context("Claude SessionStart event has no source")?;
-    if !matches!(source, "resume" | "clear" | "fork") {
-        bail!("unexpected Claude SessionStart source {source:?}");
-    }
     let session_id = event
         .get("session_id")
         .and_then(Value::as_str)
@@ -1270,7 +1307,7 @@ fn validate_claude_event(event: &Value) -> Result<()> {
     if !Path::new(cwd).is_absolute() || !Path::new(transcript).is_absolute() {
         bail!("Claude SessionStart paths must be absolute");
     }
-    Ok(())
+    Ok(source)
 }
 
 fn stamp_claude_event(event: &mut Value, nonce: Uuid, recorded_at: SystemTime) {
@@ -1604,6 +1641,73 @@ pub(crate) fn claude_hook_identity(data: &Path, pane: Uuid) -> ClaudeHookIdentit
         None => read_claude_record(&claude_binding_path(data, pane))?,
     };
     Ok(record.map(|record| record.identity))
+}
+
+/// The last hook record muxel handled during a pane's launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandledClaudeRecord {
+    /// [`ClaimedClaudeRecord::identity`].
+    pub identity: String,
+    /// The conversation it named, which the pane's stored one can stop being: a
+    /// peer's layout can replace that while Claude runs on.
+    pub session_id: String,
+    /// When the hook wrote it. An earlier launch's record can still be there to
+    /// handle, if muxel couldn't delete it then.
+    pub recorded_at: Option<SystemTime>,
+}
+
+impl HandledClaudeRecord {
+    pub(crate) fn new(identity: String, binding: &ClaudeBinding) -> Self {
+        Self {
+            identity,
+            session_id: binding.session_id.clone(),
+            recorded_at: binding.stamp.map(|stamp| stamp.recorded_at),
+        }
+    }
+}
+
+/// Whether muxel's hook, running in the Claude that started at `launched_at`,
+/// still leaves that Claude in `session_id`, the pane's conversation. `handled`
+/// is the last record muxel handled during this launch.
+///
+/// It takes proof that the hook runs, not just silence: with Claude's hooks
+/// turned off, a `/clear` leaves no record either. The proof is a handled record
+/// of `session_id` that this launch wrote, or the hook's note that Claude started
+/// it. Any record not handled yet may name another conversation. An error means
+/// one may be there but can't be read.
+pub(crate) fn claude_hook_confirms(
+    data: &Path,
+    pane: Uuid,
+    session_id: &str,
+    launched_at: SystemTime,
+    handled: Option<&HandledClaudeRecord>,
+) -> std::result::Result<bool, String> {
+    // The shared name first: muxel claims a record by renaming it, so one
+    // renamed between these two reads is still found.
+    for path in [
+        claude_binding_path(data, pane),
+        claude_claimed_binding_path(data, pane),
+    ] {
+        if read_claude_record(&path)?
+            .is_some_and(|record| handled.is_none_or(|h| h.identity != record.identity))
+        {
+            return Ok(false);
+        }
+    }
+    let from_launch = |at: SystemTime| at >= launched_at;
+    if let Some(handled) = handled.filter(|h| h.recorded_at.is_some_and(from_launch)) {
+        return Ok(handled.session_id == session_id);
+    }
+    let Some(startup) = read_claude_record(&claude_startup_path(data, pane))? else {
+        return Ok(false);
+    };
+    let Ok(event) = serde_json::from_slice::<Value>(&startup.bytes) else {
+        return Ok(false);
+    };
+    Ok(
+        event.get("session_id").and_then(Value::as_str) == Some(session_id)
+            && claude_hook_stamp(&event).is_some_and(|stamp| from_launch(stamp.recorded_at)),
+    )
 }
 
 /// One directory snapshot, including no file opens for panes without a record.
@@ -2205,29 +2309,41 @@ mod tests {
     }
 
     #[test]
-    fn hook_settings_use_exec_form_and_resume_sources() {
-        let settings = claude_hook_settings_for(Path::new("C:/Program Files/muxel.exe"));
-        let value: Value = serde_json::from_str(&settings).unwrap();
-        let handler = &value["hooks"]["SessionStart"][0];
-        assert_eq!(handler["matcher"], "resume|clear|fork");
-        assert_eq!(handler["hooks"][0]["command"], "C:/Program Files/muxel.exe");
-        assert_eq!(handler["hooks"][0]["args"][0], CLAUDE_HOOK_FLAG);
-        assert_eq!(handler["hooks"][0]["args"].as_array().unwrap().len(), 1);
+    fn hook_settings_use_exec_form_and_every_new_conversation() {
+        for (startup, matcher) in [
+            (true, "startup|resume|clear|fork"),
+            (false, "resume|clear|fork"),
+        ] {
+            let settings =
+                claude_hook_settings_for(Path::new("C:/Program Files/muxel.exe"), startup);
+            let value: Value = serde_json::from_str(&settings).unwrap();
+            let handler = &value["hooks"]["SessionStart"][0];
+            assert_eq!(handler["matcher"], matcher);
+            assert_eq!(handler["hooks"][0]["command"], "C:/Program Files/muxel.exe");
+            assert_eq!(handler["hooks"][0]["args"][0], CLAUDE_HOOK_FLAG);
+            assert_eq!(handler["hooks"][0]["args"].as_array().unwrap().len(), 1);
+        }
     }
 
     #[test]
     fn hook_settings_are_passed_by_batch_safe_file() {
         let root = temp_dir();
         let executable = Path::new("C:/Program Files/muxel.exe");
-        let path = write_claude_hook_settings_file(&root, executable).unwrap();
-        let same_path = write_claude_hook_settings_file(&root, executable).unwrap();
+        let path = write_claude_hook_settings_file(&root, executable, true).unwrap();
+        let same_path = write_claude_hook_settings_file(&root, executable, true).unwrap();
         let argument = path.to_string_lossy();
         assert!(windows_batch_arg_is_safe(&argument));
         assert!(!argument.contains("SessionStart"));
         assert_eq!(path, same_path);
         assert_ne!(
             path,
-            claude_hook_settings_path(&root, Path::new("C:/Other/muxel.exe"))
+            claude_hook_settings_path(&root, Path::new("C:/Other/muxel.exe"), true)
+        );
+        // A running Claude reads the file it was given, so the two kinds of pane
+        // can't take turns rewriting one.
+        assert_ne!(
+            path,
+            write_claude_hook_settings_file(&root, executable, false).unwrap()
         );
 
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -2342,7 +2458,7 @@ mod tests {
         let instance_id = Uuid::new_v4();
         let a = Uuid::new_v4().to_string();
 
-        // A fresh `--session-id A` writes no startup SessionStart record.
+        // A fresh `--session-id A` leaves only its startup note, no record.
         resume_hook(&data, &home, &cwd, instance_id, &a);
         let first = read_claude_binding(&data, instance_id, &home).unwrap();
         assert!(first.stamp.is_some());
@@ -2636,7 +2752,7 @@ mod tests {
                 "transcript_path": root.join(format!("{session_id}.jsonl")),
                 "cwd": root,
                 "hook_event_name": "SessionStart",
-                "source": "startup"
+                "source": "compact"
             }),
             json!({
                 "session_id": session_id,
@@ -2656,6 +2772,145 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn start_hook(data: &Path, pane: Uuid, source: &str, session_id: &str) {
+        let event = json!({
+            "session_id": session_id,
+            "transcript_path": data.join(format!("{session_id}.jsonl")),
+            "cwd": data,
+            "hook_event_name": "SessionStart",
+            "source": source
+        });
+        write_claude_binding_from_reader(data, pane, std::io::Cursor::new(event.to_string()))
+            .unwrap();
+    }
+
+    /// Without the startup note, a Claude whose hooks are turned off looks just
+    /// like one that never changed conversation.
+    #[test]
+    fn a_claude_that_has_only_started_is_confirmed_by_its_startup_note() {
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        let [a, b] = [(); 2].map(|()| Uuid::new_v4().to_string());
+        let launched_at = SystemTime::now();
+        let confirms = |id: &str, launched_at| {
+            claude_hook_confirms(&data, pane, id, launched_at, None).unwrap()
+        };
+        assert!(!confirms(&a, launched_at), "the hook has said nothing");
+
+        start_hook(&data, pane, "startup", &a);
+        assert!(confirms(&a, launched_at));
+        assert!(!confirms(&b, launched_at));
+        let later = SystemTime::now() + Duration::from_secs(1);
+        assert!(!confirms(&a, later), "an earlier launch's note");
+        // It isn't a binding record, so discovery can't take it for a switch.
+        assert!(claim_claude_binding(&data, pane).is_none());
+
+        // `/clear`: from the hook's write on, A is unconfirmed, whatever muxel
+        // has stored, and stays so while muxel holds the record.
+        start_hook(&data, pane, "clear", &b);
+        assert!(!confirms(&a, launched_at));
+        assert!(!confirms(&b, launched_at), "muxel hasn't taken it yet");
+        let record = claim_claude_binding(&data, pane).unwrap();
+        assert!(!confirms(&a, launched_at));
+        acknowledge_claude_binding(record);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A missing record says that Claude hasn't changed conversation.
+    #[test]
+    fn a_record_is_there_at_every_moment_while_the_next_one_replaces_it() {
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        start_hook(&data, pane, "clear", &Uuid::new_v4().to_string());
+        let path = claude_binding_path(&data, pane);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let missing = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut missing = 0;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    missing += u32::from(matches!(read_claude_record(&path), Ok(None)));
+                }
+                missing
+            });
+            // A reader that keeps the old record open doesn't stop the next.
+            let mut held = std::fs::File::open(&path).unwrap();
+            for _ in 0..200 {
+                start_hook(&data, pane, "clear", &Uuid::new_v4().to_string());
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let mut first = String::new();
+            held.read_to_string(&mut first).unwrap();
+            assert!(first.ends_with('}'), "{first}");
+            reader.join().unwrap()
+        });
+        assert_eq!(missing, 0, "reads that found no record");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// Claude doesn't run the hook again, so a change it can't write is one muxel
+    /// never hears of. An ordinary save gives up long before this one is let go.
+    #[cfg(windows)]
+    #[test]
+    fn the_hook_waits_for_another_program_to_let_go_of_its_record() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        let [a, b] = [(); 2].map(|()| Uuid::new_v4().to_string());
+        start_hook(&data, pane, "clear", &a);
+        let path = claude_binding_path(&data, pane);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let hook = scope.spawn(|| start_hook(&data, pane, "clear", &b));
+            let since = std::time::Instant::now();
+            while !hook.is_finished() && since.elapsed() < Duration::from_millis(600) {
+                std::thread::yield_now();
+            }
+            drop(held);
+            hook.join().unwrap();
+        });
+        let event: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(event["session_id"], b.as_str());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_handled_record_confirms_its_conversation_until_the_next_one() {
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        let [a, b] = [(); 2].map(|()| Uuid::new_v4().to_string());
+        let launched_at = SystemTime::now();
+        start_hook(&data, pane, "resume", &a);
+        let record = claim_claude_binding(&data, pane).unwrap();
+        let handled = HandledClaudeRecord {
+            identity: record.identity(),
+            session_id: a.clone(),
+            recorded_at: Some(SystemTime::now()),
+        };
+        let confirms =
+            || claude_hook_confirms(&data, pane, &a, launched_at, Some(&handled)).unwrap();
+        // The claimed file outlives its handling when deleting it fails.
+        assert!(confirms());
+        // Whatever conversation the pane has stored since, the record named A.
+        assert!(!claude_hook_confirms(&data, pane, &b, launched_at, Some(&handled)).unwrap());
+        // A newer record waits behind the claimed one, then alone.
+        start_hook(&data, pane, "clear", &b);
+        assert!(!confirms());
+        acknowledge_claude_binding(record);
+        assert!(!confirms());
+        acknowledge_claude_binding(claim_claude_binding(&data, pane).unwrap());
+        assert!(confirms());
+
+        // A record that can't be read may name another conversation.
+        std::fs::create_dir(claude_binding_path(&data, pane)).unwrap();
+        assert!(claude_hook_confirms(&data, pane, &a, launched_at, Some(&handled)).is_err());
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

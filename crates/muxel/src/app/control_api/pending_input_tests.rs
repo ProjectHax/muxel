@@ -25,7 +25,7 @@ pub(super) fn add_shell(
     )
 }
 
-fn add_terminal(
+pub(super) fn add_terminal(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     spec: CommandSpec,
@@ -94,6 +94,7 @@ fn send_command(pane: Uuid) -> Command {
         text: "echo submitted".into(),
         force: true,
         launch_id: None,
+        session_id: None,
     }
 }
 
@@ -115,7 +116,7 @@ fn send_request(client: &mut TcpStream, token: String, command: Command) {
     client.write_all(b"\n").unwrap();
 }
 
-fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
+pub(super) fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
@@ -202,6 +203,7 @@ fn a_pane_reads_starting_until_its_program_draws() {
             text: "echo submitted".into(),
             force,
             launch_id: None,
+            session_id: None,
         };
         let keys = |force| Command::Keys {
             agent: pane.to_string(),
@@ -677,6 +679,7 @@ fn send_at_dispatch_timeout(
         text: "echo submitted".into(),
         force: false,
         launch_id: None,
+        session_id: None,
     };
     let request = Request {
         version: ctl::request_version(&command),
@@ -793,11 +796,16 @@ const CODEX_TRUST: &str = "  Folder access\r\n  C:\\work\\demo\r\n\r\n  \
 
 /// A Codex that asks to trust its folder once the returned folder has `ask`.
 fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
+    codex_that_writes(CODEX_TRUST)
+}
+
+/// A Codex that writes `later` once the returned folder has `ask`.
+pub(super) fn codex_that_writes(later: &str) -> (CommandSpec, std::path::PathBuf) {
     let folder = muxel_store::data_dir()
         .unwrap()
         .join(Uuid::new_v4().to_string());
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("card.txt"), CODEX_TRUST).unwrap();
+    std::fs::write(folder.join("card.txt"), later).unwrap();
     let script = folder.join("codex.cmd");
     std::fs::write(
         &script,
@@ -843,6 +851,7 @@ fn send_almost_due(
         text: "echo submitted".into(),
         force: false,
         launch_id: None,
+        session_id: None,
     };
     let before = session.input_rev();
     let reply = ask(cx, window, command);
@@ -899,6 +908,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
             text: "echo submitted".into(),
             force,
             launch_id: None,
+            session_id: None,
         };
         let answer = |force| Command::Answer {
             agent: pane.to_string(),

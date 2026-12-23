@@ -1,4 +1,4 @@
-use super::{ControlTurn, Turn};
+use super::{ControlTurn, SentPrompt, Turn};
 use crate::app::LaunchTicket;
 use crate::app::restart_completion_tests::with_app;
 use gpui::AppContext as _;
@@ -68,7 +68,7 @@ fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
             let name = app.workspace.instance(iid).unwrap().display_name();
             let row = format!("Startup prompt: {name}");
             assert_eq!(app.quit_pending_input_rows(cx), [row]);
-            held.argument_accepted(2);
+            held.argument_accepted(2, Uuid::nil());
             assert!(app.quit_pending_input_rows(cx).is_empty());
             let info = app.control_info_of(iid, 3, cx).unwrap();
             assert_eq!(
@@ -123,7 +123,7 @@ fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
             });
             assert_eq!(delivery(&*app, AT).blocked_by, Some(login));
             owner.unblocked();
-            owner.argument_accepted(AT + 1);
+            owner.argument_accepted(AT + 1, Uuid::nil());
             let ran = delivery(&*app, AT + 1);
             assert_eq!(ran.outcome, Some(PromptOutcome::Submitted));
 
@@ -134,7 +134,7 @@ fn answering_a_card_keeps_the_task_the_agent_was_launched_with() {
                 app.control_turns.insert(iid, turn);
                 let turn = if launched {
                     Some(Turn {
-                        prompt: Some("another prompt".into()),
+                        prompt: Some(SentPrompt::to(Uuid::nil(), "another prompt".into())),
                         grace_ms: REPLY_GRACE_MS,
                         lead_ms: 0,
                     })

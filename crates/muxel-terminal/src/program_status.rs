@@ -594,6 +594,14 @@ impl ProgramStatusSnapshot {
         }
     }
 
+    /// Whether the last title observed that names a thread names conversation
+    /// `id`. `None` before one has.
+    pub fn in_conversation(&self, id: &str) -> Option<bool> {
+        let thread = self.thread.as_ref()?;
+        let thread = std::str::from_utf8(&thread.bytes[..usize::from(thread.len)]).ok()?;
+        Some(crate::listener::thread_names(id, thread))
+    }
+
     pub fn adopt_binding(&mut self, revision: u64) {
         self.binding_revision = revision;
         self.clear_binding();

@@ -242,6 +242,10 @@ in-process conversation switches.
 - A Codex title with a different UUID thread begins the binding at that title,
   in exact order. Earlier frames, and a bell that rang before it, are retired;
   a bell after it, even in the same drained batch, survives.
+- Claude's `SessionStart` hook also runs at a fresh start. It notes that in a file
+  of its own, which is no switch and never changes a binding: outside control
+  reads it as proof that the hook runs, before it vouches for the conversation
+  the launch opened. From then on a record not yet handled ends that at once.
 - Claude's `SessionStart` hook and Grok's session registry report a switch out
   of band, on a clock that can't be ordered exactly against PTY output. Muxel
   reads Grok's up to a tick later, and Claude's when its directory watcher

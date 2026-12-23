@@ -4929,6 +4929,13 @@ fn is_codex_program(program: Option<&str>) -> bool {
     )
 }
 
+/// Whether a Claude's arguments name settings of the user's own, which muxel's
+/// `SessionStart` hook would have to replace.
+fn passes_own_settings(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+}
+
 fn is_claude_program(program: Option<&str>) -> bool {
     let Some(name) = program.and_then(|program| program.rsplit(['/', '\\']).next()) else {
         return false;
@@ -7104,9 +7111,9 @@ pub struct MuxelApp {
     /// Keep live identity even when a workspace write is rolled back.
     #[cfg(windows)]
     grok_observations: HashMap<Uuid, session_discovery::GrokObservation>,
-    /// Per pane, the PTY launch and receipt identity of the last Claude hook
-    /// record read (the same identity `Instance::claude_hook_record` persists).
-    claude_hook_seen: HashMap<Uuid, (Uuid, String)>,
+    /// Per pane, the PTY launch and the last Claude hook record read from it
+    /// (`Instance::claude_hook_record` persists the same identity).
+    claude_hook_seen: HashMap<Uuid, (Uuid, crate::session_binding::HandledClaudeRecord)>,
     /// Each restored Codex pane's one pre-launch history lookup (runtime only).
     codex_restore_lookups: muxel_core::session_discovery::CodexRestoreLookups,
     /// Panes whose latest launch is armed by `arms_tmux_resume_recovery`
@@ -11343,18 +11350,24 @@ impl MuxelApp {
         // nor replaces user/project hooks, and remote agents never receive a path to
         // this local executable. Respect an explicit custom `--settings` argument
         // instead of guessing how to merge an arbitrary file.
-        let has_custom_settings = resolved
-            .args
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+        let has_custom_settings = passes_own_settings(&resolved.args);
         let local_claude = is_claude_program(agent_program.as_deref())
             && inst.is_none_or(|i| !i.literal_argv)
             && project.is_some_and(|project| project.remote.is_none());
+        // Only a Claude that muxel runs directly can be confirmed in the
+        // conversation it started (see `control_api::conversation`).
+        let direct = inst.is_none_or(|i| i.tmux_session.is_none());
+        if local_claude
+            && direct
+            && let Some(data_dir) = muxel_store::data_dir()
+        {
+            crate::session_binding::clear_claude_startup(&data_dir, instance_id);
+        }
         // The hook finds its pane through `MUXEL_INSTANCE_ID`. Direct launches
         // get it below; new tmux sessions get it when tmux supports `-e`.
         if local_claude
             && !has_custom_settings
-            && let Some(settings_path) = crate::session_binding::claude_hook_settings()
+            && let Some(settings_path) = crate::session_binding::claude_hook_settings(direct)
         {
             resolved.args.push("--settings".to_string());
             resolved.args.push(settings_path);
@@ -16907,7 +16920,7 @@ impl MuxelApp {
             .claude_hook_seen
             .get(&iid)
             .filter(|(seen_launch, _)| Some(*seen_launch) == launch)
-            .map(|(_, identity)| identity.as_str());
+            .map(|(_, handled)| handled.identity.as_str());
         let bound = self
             .workspace
             .instance(iid)
@@ -16918,6 +16931,7 @@ impl MuxelApp {
             && crate::session_binding::claude_record_switches(
                 &binding, &receipt, seen, bound, false,
             );
+        let handled = crate::session_binding::HandledClaudeRecord::new(receipt.clone(), &binding);
         let Some(instance) = self.workspace.instance_mut(iid) else {
             return Ok((Handled, cwd));
         };
@@ -16932,12 +16946,12 @@ impl MuxelApp {
             instance.session_started = true;
             instance.auto_name = None;
         }
-        instance.claude_hook_record = Some(receipt.clone());
+        instance.claude_hook_record = Some(receipt);
         if switches {
             self.bump_session_binding_generation(iid);
         }
         if self.try_persist() {
-            self.remember_claude_hook(iid, launch, receipt);
+            self.remember_claude_hook(iid, launch, handled);
             Ok((Handled, cwd))
         } else {
             // The claimed record stays; the next claim retries it before any
@@ -17005,14 +17019,17 @@ impl MuxelApp {
         }
     }
 
-    /// Remember the receipt identity ([`ClaimedClaudeRecord::identity`]) of a hook
-    /// record this launch has handled, so the same record read again (deleting it
-    /// failed) isn't another switch.
-    ///
-    /// [`ClaimedClaudeRecord::identity`]: crate::session_binding::ClaimedClaudeRecord::identity
-    fn remember_claude_hook(&mut self, iid: Uuid, launch: Option<Uuid>, identity: String) {
+    /// Remember the hook record this launch has handled, so the same record read
+    /// again (deleting it failed) isn't another switch, and so ctl knows which
+    /// conversation the hook last named.
+    fn remember_claude_hook(
+        &mut self,
+        iid: Uuid,
+        launch: Option<Uuid>,
+        handled: crate::session_binding::HandledClaudeRecord,
+    ) {
         if let Some(launch) = launch {
-            self.claude_hook_seen.insert(iid, (launch, identity));
+            self.claude_hook_seen.insert(iid, (launch, handled));
         }
     }
 

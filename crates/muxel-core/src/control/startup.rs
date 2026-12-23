@@ -79,6 +79,8 @@ struct Tracked {
     write_error: Option<String>,
     /// No turn in the pane from now on can be this task.
     retired: bool,
+    /// The launch whose agent began the task.
+    taken_by: Option<uuid::Uuid>,
 }
 
 impl Tracked {
@@ -117,6 +119,7 @@ impl Default for StartupTurn {
             answered: None,
             write_error: None,
             retired: false,
+            taken_by: None,
         })))
     }
 }
@@ -135,6 +138,11 @@ impl StartupTurn {
 
     pub fn state(&self) -> StartupTurnState {
         self.lock().state
+    }
+
+    /// The launch whose agent took the task, once it was seen to.
+    pub fn taken_by(&self) -> Option<uuid::Uuid> {
+        self.lock().taken_by
     }
 
     pub fn cancel(&self) {
@@ -450,7 +458,7 @@ impl StartupTurnOwner {
     /// Fresh provider-owned turn evidence, observed by this launch's automation.
     /// Keep the first Enter timestamp so a fast reply predating this observation
     /// still belongs to the submitted task.
-    pub fn submitted(&self, at: i64) {
+    pub fn submitted(&self, at: i64, launch: uuid::Uuid) {
         let mut tracked = self.0.0.lock();
         if tracked.state.is_pending() {
             let entered = match tracked.state {
@@ -458,16 +466,18 @@ impl StartupTurnOwner {
                 _ => at,
             };
             tracked.state = StartupTurnState::Submitted(entered);
+            tracked.taken_by = Some(launch);
         }
     }
 
     /// [`Self::submitted`] for a task the agent can hold behind a card for as
     /// long as nobody answers it. The turn dates from its own evidence at
     /// `at`, not from the launch, so the reply grace has not already run out.
-    pub fn argument_accepted(&self, at: i64) {
+    pub fn argument_accepted(&self, at: i64, launch: uuid::Uuid) {
         let mut tracked = self.0.0.lock();
         if tracked.state.is_pending() {
             tracked.state = StartupTurnState::Submitted(at);
+            tracked.taken_by = Some(launch);
         }
     }
 
@@ -484,6 +494,7 @@ mod tests {
     use super::{StartupFailure, StartupTurn, StartupTurnState};
     use crate::AgentActivity;
     use crate::control::{AgentState, WaitOutcome, wait_outcome};
+    use uuid::Uuid;
 
     #[test]
     fn antigravity_startup_argument_waits_for_acceptance() {
@@ -501,7 +512,7 @@ mod tests {
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(10));
         let pending = turn.delivery("pane", false);
         assert!(pending.prompt_pending && !pending.enter_admitted);
-        owner.submitted(12);
+        owner.submitted(12, Uuid::nil());
         assert_eq!(turn.state(), StartupTurnState::Submitted(10));
         assert_eq!(
             turn.delivery("pane", false).outcome,
@@ -541,7 +552,7 @@ mod tests {
 
         owner.unblocked();
         assert_eq!(turn.delivery("pane", false).blocked_by, None);
-        owner.argument_accepted(600_000);
+        owner.argument_accepted(600_000, Uuid::nil());
         let awaiting =
             |now| turn.awaiting_reply(Some(AgentState::Idle), &AgentActivity::default(), now);
         assert!(awaiting(600_001));
@@ -661,7 +672,7 @@ mod tests {
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(90_001));
         assert!(turn.awaiting_reply(Some(AgentState::Idle), &activity, 120_000));
         // Even after the ordinary grace, our CR cannot finish an unaccepted task.
-        owner.submitted(90_001);
+        owner.submitted(90_001, Uuid::nil());
         assert!(turn.awaiting_reply(Some(AgentState::Idle), &activity, 90_002));
         activity.completed_at = Some(90_010);
         let awaiting = turn.awaiting_reply(Some(AgentState::Done), &activity, 90_011);
@@ -682,7 +693,7 @@ mod tests {
             completed_at: Some(25),
             ..Default::default()
         };
-        owner.submitted(30);
+        owner.submitted(30, Uuid::nil());
         assert_eq!(turn.state(), StartupTurnState::Submitted(10));
         assert!(!turn.awaiting_reply(Some(AgentState::Done), &activity, 31));
     }
@@ -694,7 +705,7 @@ mod tests {
         owner.enter_admitted(10);
         owner.enter_admitted(20); // The one retry does not replace the first CR.
         owner.fail(StartupFailure::NotAccepted);
-        owner.submitted(30);
+        owner.submitted(30, Uuid::nil());
         drop(owner);
         assert_eq!(turn.failure(), Some(StartupFailure::NotAccepted));
         assert!(!turn.awaiting_reply(Some(AgentState::Idle), &AgentActivity::default(), 40));
@@ -721,10 +732,10 @@ mod tests {
         assert!(!owner.is_pending());
         let new = StartupTurn::default();
         let new_owner = new.claim().unwrap();
-        owner.submitted(10);
+        owner.submitted(10, Uuid::nil());
         assert_eq!(old.state(), StartupTurnState::Cancelled);
         assert_eq!(new.state(), StartupTurnState::Pending);
-        new_owner.submitted(20);
+        new_owner.submitted(20, Uuid::nil());
         new.cancel();
         drop(new_owner);
         assert_eq!(new.state(), StartupTurnState::Submitted(20));
