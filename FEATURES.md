@@ -503,11 +503,12 @@ feature is added or changed, update the matching entry here in the same change**
   OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI, Groq, a self-hosted
   server) via a base URL + model + API key stored in the OS keychain. Provider
   mode uploads your recorded audio to that endpoint; local mode never leaves the
-  machine. macOS asks for microphone permission on first use. If the mic can't be
-  used you're told as soon as you press the button, rather than after speaking: no
-  input device says so plainly, and a *blocked* mic (which macOS otherwise reports
-  only as silence) comes with an **Open Settings** button that opens the OS
-  microphone privacy screen. Dictation settings disable **Local** when
+  machine. A server that stays silent for five minutes ends the dictation
+  with an error. macOS asks for microphone permission on first use. If the mic
+  can't be used you're told as soon as you press the button, rather than after
+  speaking: no input device says so plainly, and a *blocked* mic (which macOS
+  otherwise reports only as silence) comes with an **Open Settings** button that
+  opens the OS microphone privacy screen. Dictation settings disable **Local** when
   the build omits the default `local-whisper` Cargo feature or runs on Windows
   ARM64. Choose **Provider** explicitly to dictate in those builds.
 - **Spoken wake command** — an opt-in toggle in Settings → Dictation: say the wake

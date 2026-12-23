@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
@@ -203,7 +204,7 @@ pub fn start_capture() -> Result<Recording> {
                     }
                 };
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 drop(stream); // stops capture
             })
@@ -430,6 +431,17 @@ pub fn transcribe_local(
     Err(local_whisper_unavailable())
 }
 
+/// How long a server may stay silent. ureq would wait forever, and dictation with
+/// it. Generous, as a slow self-hosted one says nothing until it's done.
+const SILENT_SERVER: Duration = Duration::from_secs(5 * 60);
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_read(SILENT_SERVER)
+        .timeout_write(SILENT_SERVER)
+        .build()
+}
+
 /// Transcribe a WAV via an OpenAI-compatible `POST {base_url}/audio/transcriptions`.
 pub fn transcribe_provider(
     wav: &[u8],
@@ -441,7 +453,8 @@ pub fn transcribe_provider(
     let lang = (!language.is_empty()).then_some(language);
     let (content_type, body) = muxel_core::stt::build_transcription_multipart(wav, model, lang);
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let resp = ureq::post(&url)
+    let resp = agent()
+        .post(&url)
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", &content_type)
         .send_bytes(&body);
@@ -478,7 +491,7 @@ pub fn ensure_model(model: &str, models_dir: &Path) -> Result<PathBuf> {
 }
 
 fn download_to(url: &str, dest: &Path) -> Result<()> {
-    let resp = ureq::get(url).call().context("start model download")?;
+    let resp = agent().get(url).call().context("start model download")?;
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(dest).context("create model file")?;
     std::io::copy(&mut reader, &mut file).context("write model file")?;
