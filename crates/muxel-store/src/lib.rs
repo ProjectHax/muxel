@@ -294,26 +294,30 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     rename_retrying(from, to, RENAME_RETRIES, || {
-        std::thread::sleep(RENAME_RETRY_DELAY)
+        std::thread::sleep(RENAME_RETRY_DELAY);
+        true
     })
+    .map(drop)
 }
 
 /// Rename, trying up to `retries` times more while a file is in use and calling
-/// `pause` before each.
+/// `pause` before each. `Ok(false)`: `pause` said to stop, and nothing was renamed.
 fn rename_retrying(
     from: &Path,
     to: &Path,
     retries: u32,
-    mut pause: impl FnMut(),
-) -> std::io::Result<()> {
+    mut pause: impl FnMut() -> bool,
+) -> std::io::Result<bool> {
     let mut retried = 0;
     loop {
         match std::fs::rename(from, to) {
             Err(e) if may_be_in_use(&e) && retried < retries => {
                 retried += 1;
-                pause();
+                if !pause() {
+                    return Ok(false);
+                }
             }
-            res => return res,
+            res => return res.map(|()| true),
         }
     }
 }
@@ -331,16 +335,27 @@ fn may_be_in_use(error: &std::io::Error) -> bool {
 /// target, so a reader sees the old file or the new one and never half of
 /// either. The temporary file is removed if the write fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_retrying(path, bytes, RENAME_RETRIES)
+    write_atomic_retrying(path, bytes, RENAME_RETRIES, || true).map(drop)
 }
 
 /// [`write_atomic`], waiting about two seconds for another program to let go of
-/// the target. Not for the UI thread.
-pub fn write_atomic_patiently(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_retrying(path, bytes, PATIENT_RENAME_RETRIES)
+/// the target. Before each further try it asks whether the write is `wanted`
+/// still, and leaves the target alone if not. Says whether it wrote. Not for the
+/// UI thread.
+pub fn write_atomic_patiently(
+    path: &Path,
+    bytes: &[u8],
+    wanted: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    write_atomic_retrying(path, bytes, PATIENT_RENAME_RETRIES, wanted)
 }
 
-fn write_atomic_retrying(path: &Path, bytes: &[u8], retries: u32) -> std::io::Result<()> {
+fn write_atomic_retrying(
+    path: &Path,
+    bytes: &[u8],
+    retries: u32,
+    wanted: impl Fn() -> bool,
+) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -352,10 +367,11 @@ fn write_atomic_retrying(path: &Path, bytes: &[u8], retries: u32) -> std::io::Re
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
     let written = write_synced(&tmp, bytes, path).and_then(|()| {
         rename_retrying(&tmp, path, retries, || {
-            std::thread::sleep(RENAME_RETRY_DELAY)
+            std::thread::sleep(RENAME_RETRY_DELAY);
+            wanted()
         })
     });
-    if written.is_err() {
+    if !matches!(written, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     written
@@ -2014,17 +2030,51 @@ minute = 30
                 .ok();
             assert!(reader.is_some());
             let mut pauses = 0;
-            rename_retrying(&from, &to, PATIENT_RENAME_RETRIES, || {
+            let renamed = rename_retrying(&from, &to, PATIENT_RENAME_RETRIES, || {
                 assert_eq!(std::fs::read_to_string(&to).expect("still there"), "old");
                 pauses += 1;
                 if pauses == LET_GO_AFTER {
                     reader = None;
                 }
+                true
             })
             .expect("it was let go");
+            assert!(renamed);
             assert_eq!(pauses, LET_GO_AFTER, "{}", held.display());
             assert_eq!(std::fs::read_to_string(&to).expect("read"), "new");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that can't be changed refuses the rename as a file in use does.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_stops_once_it_is_not_wanted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("muxel-store-unwanted-{}", Uuid::new_v4()));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).expect("create dir");
+        let (from, to) = (dir.join("new"), locked.join("old"));
+        std::fs::write(&from, "new").expect("write");
+        std::fs::write(&to, "old").expect("write");
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions")
+        };
+        mode(0o555);
+        // Root may write there all the same.
+        if std::fs::write(locked.join("probe"), "").is_err() {
+            let mut pauses = 0;
+            let renamed = rename_retrying(&from, &to, PATIENT_RENAME_RETRIES, || {
+                pauses += 1;
+                pauses < 3
+            });
+            assert!(!renamed.expect("stopping is no error"));
+            assert_eq!(pauses, 3);
+            assert_eq!(std::fs::read_to_string(&to).expect("read"), "old");
+            assert!(rename_retrying(&from, &to, 2, || true).is_err());
+        }
+        mode(0o755);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

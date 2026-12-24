@@ -1255,14 +1255,32 @@ pub(crate) fn write_claude_binding_from_reader(
         validate_claude_event(&event)?;
         claude_binding_path(data_dir, instance_id)
     };
-    stamp_claude_event(&mut event, Uuid::new_v4(), SystemTime::now());
+    let recorded_at = SystemTime::now();
+    stamp_claude_event(&mut event, Uuid::new_v4(), recorded_at);
 
     // In one step: a moment without a record would read as no change of
     // conversation (see `claude_hook_confirms`), and a write that failed there
     // would lose the last change too. Patiently, since Claude doesn't run the
-    // hook again: a write given up on is a change muxel never hears of.
-    muxel_store::write_atomic_patiently(&path, event.to_string().as_bytes())
-        .with_context(|| format!("writing Claude binding {}", path.display()))
+    // hook again: a write given up on is a change muxel never hears of. Unless a
+    // later change was written meanwhile, which this one must not replace.
+    let claimed = claude_claimed_binding_path(data_dir, instance_id);
+    muxel_store::write_atomic_patiently(&path, event.to_string().as_bytes(), || {
+        !claude_record_is_newer(&path, recorded_at)
+            && !claude_record_is_newer(&claimed, recorded_at)
+    })
+    .map(drop)
+    .with_context(|| format!("writing Claude binding {}", path.display()))
+}
+
+/// Whether the hook wrote the record at `path` after `recorded_at`. No, if there
+/// is none, or none that says when.
+fn claude_record_is_newer(path: &Path, recorded_at: SystemTime) -> bool {
+    read_claude_record(path)
+        .ok()
+        .flatten()
+        .and_then(|record| serde_json::from_slice::<Value>(&record.bytes).ok())
+        .and_then(|event| claude_hook_stamp(&event))
+        .is_some_and(|stamp| stamp.recorded_at > recorded_at)
 }
 
 /// Check an event that can change its pane's binding.
@@ -2877,6 +2895,67 @@ mod tests {
         });
         let event: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(event["session_id"], b.as_str());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn only_a_record_written_later_is_newer() {
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        let path = claude_binding_path(&data, pane);
+        let before = SystemTime::now() - Duration::from_secs(1);
+        assert!(!claude_record_is_newer(&path, before), "there is none");
+        start_hook(&data, pane, "clear", &Uuid::new_v4().to_string());
+        assert!(claude_record_is_newer(&path, before));
+        let after = SystemTime::now() + Duration::from_secs(1);
+        assert!(!claude_record_is_newer(&path, after));
+        // The same while muxel holds it.
+        let record = claim_claude_binding(&data, pane).unwrap();
+        assert!(!claude_record_is_newer(&path, before));
+        let claimed = claude_claimed_binding_path(&data, pane);
+        assert!(claude_record_is_newer(&claimed, before));
+        acknowledge_claude_binding(record);
+        // Half-written, or by a hook from before the stamp.
+        for unstamped in ["{", "{}"] {
+            std::fs::write(&path, unstamped).unwrap();
+            assert!(!claude_record_is_newer(&path, before), "{unstamped}");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// Two hooks can wait at once, and the one of the later change get there first.
+    #[cfg(windows)]
+    #[test]
+    fn a_hook_that_waited_leaves_a_later_ones_record_alone() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Enough to write into the file, not to replace it.
+        const FILE_SHARE_READ_WRITE: u32 = 3;
+        let data = temp_dir();
+        let pane = Uuid::new_v4();
+        let [a, b, c] = [(); 3].map(|()| Uuid::new_v4().to_string());
+        start_hook(&data, pane, "clear", &a);
+        let path = claude_binding_path(&data, pane);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&path)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let hook = scope.spawn(|| start_hook(&data, pane, "clear", &b));
+            let since = std::time::Instant::now();
+            while !hook.is_finished() && since.elapsed() < Duration::from_millis(300) {
+                std::thread::yield_now();
+            }
+            assert!(!hook.is_finished(), "it didn't wait");
+            let mut later: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            later["session_id"] = json!(c);
+            stamp_claude_event(&mut later, Uuid::new_v4(), SystemTime::now());
+            std::fs::write(&path, later.to_string()).unwrap();
+            hook.join().unwrap();
+        });
+        drop(held);
+        let event: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(event["session_id"], c.as_str());
         std::fs::remove_dir_all(data).unwrap();
     }
 
