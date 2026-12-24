@@ -876,8 +876,12 @@ feature is added or changed, update the matching entry here in the same change**
   ignores. Merge & close needs the project on the branch it names and the worktree
   on its own, and keeps a worktree that still holds other work. Commit & close
   needs a branch checked out in the worktree, to hold the commit. Neither commits
-  a conflict that isn't marked resolved. A worktree with submodules is kept, since
-  they can hold commits of their own, and so is one whose drive is away.
+  a conflict that isn't marked resolved. A merge that a hook refuses is undone, here
+  and in the Changes panel, and what was staged in the project meanwhile stays. If
+  undoing it would lose any of that, the merge stays open and the feed names the
+  files. Git before 2.33 can't tell the two apart, so there a copy of all that was
+  staged goes into the stash. A worktree with submodules is kept, since they can hold
+  commits of their own, and so is one whose drive is away.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
