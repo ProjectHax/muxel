@@ -1114,7 +1114,6 @@ mod tests {
         ] {
             mark(token, at);
         }
-        let prepaint = Instant::now();
         {
             let _scope = open(Region::Sidebar, Phase::Layout);
             let spin = Instant::now();
@@ -1122,7 +1121,6 @@ mod tests {
                 std::hint::spin_loop();
             }
         }
-        let prepaint_us = prepaint.elapsed().as_micros() as u64;
         mark(token, Mark::PrepaintEnd);
         let mut data = FRAMES.with(|frames| {
             let mut frames = frames.borrow_mut();
@@ -1132,13 +1130,16 @@ mod tests {
                 .unwrap();
             frames.remove(index).data
         });
-        data.intervals_us[IV_PREPAINT] = prepaint_us;
+        // 500 µs around the sidebar's layout. Measuring them would count any time
+        // the test spends waiting for a CPU between two readings of the clock.
+        let sidebar_ns = data.region_ns[Region::Sidebar.index()][Phase::Layout as usize];
+        data.intervals_us[IV_PREPAINT] = sidebar_ns / 1000 + 500;
         let line = frame_line(&data);
         let other = line.rsplit(" other=").next().unwrap();
         let other_prepaint: u64 = other.split('/').nth(2).unwrap().parse().unwrap();
         assert!(
-            other_prepaint < prepaint_us / 2,
-            "the sidebar's {prepaint_us} µs of layout stayed in other: {line}"
+            (499..=500).contains(&other_prepaint),
+            "other's prepaint isn't the 500 µs around the sidebar's layout: {line}"
         );
     }
 
