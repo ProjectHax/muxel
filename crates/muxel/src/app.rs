@@ -25839,7 +25839,7 @@ impl MuxelApp {
             _ => self.pane_to_type_in(window),
         };
         if let Some(iid) = to {
-            if self.can_have_keyboard(iid, window, cx) {
+            if self.can_have_keyboard(iid, window) {
                 self.give_keyboard(iid, window, cx);
                 return;
             }
@@ -25887,7 +25887,7 @@ impl MuxelApp {
     }
 
     /// Whether `window` shows pane `iid`, and nothing else has to be done first.
-    fn can_have_keyboard(&self, iid: Uuid, window: &Window, cx: &App) -> bool {
+    fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
         let covered = if self.is_main_window(window) {
             self.main_panes_covered() || self.overlay_holds_keyboard()
         } else {
@@ -25924,7 +25924,7 @@ impl MuxelApp {
         };
         if !self.window_root(window, cx).is_focused(window) {
             self.keyboard_waits.remove(&here);
-        } else if self.can_have_keyboard(iid, window, cx) {
+        } else if self.can_have_keyboard(iid, window) {
             self.keyboard_waits.remove(&here);
             let this = cx.weak_entity();
             cx.defer(move |cx| {

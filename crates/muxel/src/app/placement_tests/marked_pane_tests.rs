@@ -1,8 +1,8 @@
 //! One pane is shown as the active one. What is typed goes to it, and Close pane
 //! closes it, also after a pane beside it closed, was maximized or was moved.
 
-use super::super::ConfirmAction;
 use super::super::popout_lifecycle_tests::with_visual_app;
+use super::super::{ConfirmAction, LaunchTicket};
 use super::{MuxelApp, OnTerminal, add_project, live_terminal, to_front};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
@@ -569,11 +569,37 @@ fn a_pane_that_reconnected_by_itself_is_still_typed_in() {
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }
 
-/// As it goes on for a pane on a host, once that has named its session.
+/// As `resolve_remote_tmux_owner` goes on for a pane on a host, once that has named
+/// its session. The ended terminal is on screen until the new one is there.
 #[test]
 fn a_pane_on_a_host_that_reconnected_by_itself_is_still_typed_in() {
     let seen = typed_after(|app, iid, window, cx| {
-        app.spawn_terminal_deferred(iid, TerminalLaunchReason::Recovery, window, cx)
+        let reason = TerminalLaunchReason::Recovery;
+        app.next_terminal_launch_token += 1;
+        let token = app.next_terminal_launch_token;
+        app.terminal_launching.insert(
+            iid,
+            LaunchTicket {
+                token,
+                reason,
+                since: Instant::now(),
+                startup: None,
+                pending_startup: None,
+                suppress_startup: false,
+            },
+        );
+        app.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
+    });
+    assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// As for a Claude pane, whose ended terminal goes before its conversation is
+/// looked up. No terminal is there to have the keyboard until the new one is.
+#[test]
+fn a_claude_pane_that_reconnected_by_itself_is_still_typed_in() {
+    let seen = typed_after(|app, iid, window, cx| {
+        app.terminals.remove(&iid);
+        app.spawn_terminal_deferred(iid, TerminalLaunchReason::Recovery, window, cx);
     });
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }
