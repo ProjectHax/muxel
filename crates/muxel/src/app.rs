@@ -26248,8 +26248,13 @@ impl MuxelApp {
                         self.active_instance
                     };
                     // Left on the pane that went, this window's keys go nowhere.
-                    if had_keyboard && let Some(next) = next {
-                        self.focus_instance_with_attendance(next, false, window, cx);
+                    if had_keyboard {
+                        if let Some(next) = next {
+                            self.focus_instance_with_attendance(next, false, window, cx);
+                        } else {
+                            let root = self.window_root(window, cx).clone();
+                            window.focus(&root, cx);
+                        }
                     }
                     self.active_instance = active;
                 }
@@ -26366,7 +26371,8 @@ impl MuxelApp {
     }
 
     /// Pane `iid` was docked: go on typing in it, in the window that shows its
-    /// project, if it's on screen there. A box that has the keyboard keeps it.
+    /// project, if it's on screen there. A box that has the keyboard keeps it, and so
+    /// does every pane while the active one is dictated to or a palette acts on it.
     fn focus_docked(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
         let Some(target) = self.window_showing(pid) else {
             return;
@@ -26375,21 +26381,25 @@ impl MuxelApp {
         // Deferred: this comes from the pop-out's window, or from a render.
         cx.defer(move |cx| {
             Self::update_in_window(&this, target, cx, |this, window, cx| {
+                let active = this.active_instance;
                 // Open in any window, these still have to act on the active pane.
                 let in_use = this.stt_state == SttState::Recording
                     || this.show_search_palette
                     || this.show_find_panel;
-                let active = if in_use {
-                    this.active_instance
-                } else {
-                    Some(iid)
-                };
+                if in_use && active.is_some_and(|active| active != iid) {
+                    return;
+                }
                 let covered = this.is_main_window(window) && this.main_panes_covered();
                 let layout = this.workspace.project(pid).and_then(|p| p.layout.as_ref());
                 let shown = !covered
-                    && layout.is_some_and(|l| l.shown_tabs(active, this.maximized).contains(&iid));
-                if shown && !this.typing_in_a_box(window, cx) {
-                    this.focus_instance_with_attendance(iid, false, window, cx);
+                    && layout
+                        .is_some_and(|l| l.shown_tabs(Some(iid), this.maximized).contains(&iid));
+                if !shown || this.typing_in_a_box(window, cx) {
+                    return;
+                }
+                this.focus_instance_with_attendance(iid, false, window, cx);
+                // Behind another window, it's the active one when that comes forward.
+                if this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
                 }
             });
@@ -26405,12 +26415,17 @@ impl MuxelApp {
             return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
                 || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
         }
-        let id = window.window_handle().window_id();
-        let own = self.secondary_windows.iter().find(|s| s.window_id == id);
-        let root = own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle);
+        let root = self.window_root(window, cx);
         window.focused(cx).is_some_and(|focus| {
             ![root, &self.given_up_focus].contains(&&focus) && root.contains(&focus, window)
         })
+    }
+
+    /// Where `window`'s keyboard is when it's on nothing in it. Its shortcuts work.
+    fn window_root<'a>(&'a self, window: &Window, cx: &'a App) -> &'a FocusHandle {
+        let id = window.window_handle().window_id();
+        let own = self.secondary_windows.iter().find(|s| s.window_id == id);
+        own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle)
     }
 
     /// When a popped-out window closes, terminate its terminal and drop the
