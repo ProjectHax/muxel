@@ -203,6 +203,13 @@ A provider binding switch or relaunch retires both reports and their completion
 counts. Local and remote tmux panes keep fallback detection because tmux does
 not forward OSC 7501 reports.
 
+tmux forwards titles only when told, so muxel sets `set-titles` in a session it made for
+a Codex. Each starts with `#{session_id}:#{session_name}:`. The first one with the name
+that muxel attached to gives the number, and from then on only titles with that number
+count, so a renamed session still does and another one never does. Such a title is level
+state and completion edges for the badge. It is no provider binding, no ctl receipt, no
+reason to close without asking and no question for `answer`.
+
 ## Provider bindings
 
 OSC title edges, bells, and submissions are recorded in one order per launch,

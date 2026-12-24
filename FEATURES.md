@@ -400,7 +400,8 @@ feature is added or changed, update the matching entry here in the same change**
   - **Agent-minted** (Codex): only `resume_flag` (`resume`) — first launch is bare;
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
     Local tmux panes read their own `pane_title` from the recorded tmux socket on a
-    background worker because tmux does not forward that title to the terminal view.
+    background worker. A title that tmux passes on doesn't count for this, as a tmux
+    client can show another session.
     Before relaunch, muxel checks a saved rollout path and uses `codex resume <id>`.
     A restored pane that needs history gets one background lookup before its
     launch, never on the UI thread and never twice per pane in a run: a saved
@@ -562,7 +563,8 @@ feature is added or changed, update the matching entry here in the same change**
   `Ctrl+Alt+S` stops whatever is speaking; all three are in the `Ctrl+P` palette.
 - **Read Aloud settings** — Settings → Read aloud: show or hide the read-aloud buttons;
   final message vs. whole turn; **auto-read** when the focused pane's agent (or any
-  agent) finishes, queued one reply at a time (shells are never auto-read); say the
+  agent) finishes, queued one reply at a time (shells are never auto-read, nor is a Codex
+  that muxel started in tmux, where the screen can be another window's); say the
   agent's name first; a length limit (about 30 s / 1 min / 3 min) that stops at the
   end of a sentence; say "link" instead of spelling out URLs; say only a path's file
   name; read tables row by row or skip them; and the voice itself (below).
@@ -790,7 +792,21 @@ feature is added or changed, update the matching entry here in the same change**
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
   Ambiguous waiting rows do not claim
-  active work. Local Codex `/rename` values are read
+  active work. Codex tells its state in its title, which tmux keeps to itself. So for a
+  Codex that muxel started in tmux, muxel turns `set-titles` on, locally and on a host,
+  and **working**, **blocked** and **done** show there as they do without tmux.
+  It's always the title of the pane Codex runs in, also while a split has the focus.
+  Both options are set for that session alone, where they take the place of your own
+  `set-titles` and `set-titles-string`. No other session's options change, and a session
+  that you made yourself and imported keeps its own, unless you have linked or moved a
+  pane that muxel started for an agent into it. The session's number and name go
+  in front, so that muxel knows whose title it is: if you switch that tmux client to
+  another session, the pane keeps the state it had until you switch back. A second
+  terminal that you attach to the session shows that text in its title, too. Such a title
+  only sets what you see: it doesn't confirm a `ctl send`, it opens no `ctl answer`, muxel
+  doesn't take the conversation from it, and closing the pane asks whatever it says. If
+  Codex ends beside a split in the middle of a turn, the pane reads **idle** and `ctl`
+  calls it `exited`. Local Codex `/rename` values are read
   from its session index by the pane's captured session UUID. The index is checked
   for changes and reread in full when it changes; truncating it rebuilds the names. Child commands
   such as `npm` cannot replace the session name or forge a title-derived state
@@ -1014,15 +1030,15 @@ feature is added or changed, update the matching entry here in the same change**
   digit and no effort after it isn't recognised without one of the other two)
   and Ready title, or
   Grok's semantic idle state after its configured startup delay. In a tmux
-  pane, which forwards no program titles unless tmux's own `set-titles` is on,
-  muxel reads the provider's title through tmux (`#{pane_title}`) while that
-  task waits; it never changes tmux options. Codex folder-trust menus receive no
+  pane muxel reads the provider's title through tmux (`#{pane_title}`) while that
+  task waits. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
   `startup_error` through `ctl status` and `show`. If you have split that tmux
   window, the task goes by the title of the pane the agent was started in. muxel
   asks for that pane's title for the conversation a Codex pane resumes, too. But if
   your tmux config has `set-titles` on and passes the pane's title on, muxel goes by
-  that one, and it can be a split's. For a slash command or `!`
+  that one, and it can be a split's. It doesn't for a Codex that it started in tmux. For
+  a slash command or `!`
   typed into a Codex that muxel started directly, it adds that a word in front
   sends it as an ordinary task.
   Permission text inside Claude's pasted task does not block its submission.
@@ -1619,7 +1635,10 @@ feature is added or changed, update the matching entry here in the same change**
   model's last reply the way read-aloud finds them (a local Claude pane's session
   transcript, otherwise the pane's scrollback), and for a blocked
   agent the question with its numbered options read off the screen (each option's
-  label, and the description Codex and Grok print beside it). `wait` blocks
+  label, and the description Codex and Grok print beside it). In tmux, where only its
+  title says that a Codex asks, `show` gives no question and `answer` refuses, because the
+  one on the screen can be another split's: bring the agent's own pane to the front in
+  tmux and answer it there. `wait` blocks
   until the agent's turn ends — it finishes, asks something, or exits — then
   returns the same, so a caller can `send` then `wait` without polling. An answer
   to a question counts as a turn too, so `answer` then `wait` works the same way.

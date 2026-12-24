@@ -1037,6 +1037,7 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
             .collect::<Vec<_>>()
             .join(" ")
         });
+        let titles = crate::tmux::agent_title_args(session, spec.program);
         // Fork the remote tmux server off a project-less command line first — it's a
         // separate process, so the server never inherits the argv below. Without this,
         // a `pkill -f <project>` *on the remote host* matches the shared server and
@@ -1094,7 +1095,7 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
             );
             let mut flagged = targs.clone();
             flagged.extend(["-f".to_string(), "ignore-size".to_string()]);
-            let record = [
+            let mut record = vec![
                 ";".to_string(),
                 "set-option".to_string(),
                 "-Fq".to_string(),
@@ -1103,12 +1104,13 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
                 tmux_client_option(tag),
                 "#{client_name}".to_string(),
             ];
+            record.extend(titles.iter().cloned());
             cmd.push_str(&format!(
                 "if {TMUX_HAS_CLIENT_FLAGS} && {attached}; then {}; fi; ",
                 exec_tmux(&flagged, program.as_deref(), &record)
             ));
         }
-        cmd.push_str(&exec_tmux(&targs, program.as_deref(), &[]));
+        cmd.push_str(&exec_tmux(&targs, program.as_deref(), &titles));
         cmd
     } else {
         let mut cmd = String::new();
@@ -2457,6 +2459,45 @@ mod tests {
         // untagged attach.
         let (_, untagged_exec) = plain.split_once("; exec ").unwrap();
         assert!(tagged.ends_with(&format!("; exec {untagged_exec}")));
+    }
+
+    /// Last in the command, after the client's record: whatever a host's tmux makes of
+    /// them, nothing behind them is lost.
+    #[test]
+    fn a_codex_on_a_host_has_its_titles_passed_on_however_it_attaches() {
+        let h = host();
+        // A tagged client has two ways to attach.
+        for (program, tag, attaches, expected) in [
+            ("codex", None, 1, true),
+            ("codex", Some("ab12"), 2, true),
+            ("claude", Some("ab12"), 2, false),
+        ] {
+            let args = ssh_args(&SshSpec {
+                host: &h,
+                control_path: "/s",
+                remote_cwd: Some("/srv/app"),
+                program: Some(program),
+                args: &[],
+                use_tmux: true,
+                tmux_session: Some("s"),
+                tmux_socket: None,
+                tmux_client_tag: tag,
+            });
+            let passed: Vec<bool> = args
+                .last()
+                .unwrap()
+                .split("exec tmux \"$@\" ")
+                .skip(1)
+                .map(|attach| {
+                    assert!(attach.contains("new-session -A -s s "));
+                    let last = attach.rsplit(" ';' ").next().unwrap();
+                    last.starts_with("if-shell -F -t '=s:' ")
+                        && last.contains(" set-titles on ;")
+                        && last.contains(" set-titles-string ")
+                })
+                .collect();
+            assert_eq!(passed, vec![expected; attaches], "{program} {tag:?}");
+        }
     }
 
     #[test]

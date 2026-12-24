@@ -1113,6 +1113,73 @@ pub fn launch_session_args_with_command(
     v
 }
 
+/// The title of the pane the agent was started in, wherever the focus is: a split would
+/// pass on its own. Empty once that pane has ended, also while `remain-on-exit` keeps it,
+/// and in a session from before muxel noted the pane. tmux expands a format once and puts
+/// the title in as plain text, so nothing that looks like a format or a command in it is
+/// expanded or run.
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
+
+/// Not empty in a session that muxel made for an agent: a pane there was started with the
+/// command that notes it ([`control_pane_program`]). The note itself comes a moment later.
+const MADE_FOR_AGENT: &str = "#{W:#{P:#{?#{m:*@muxel_control_pane*,#{pane_start_command}},1,}}}";
+
+/// Whether muxel has tmux pass on the titles of `program`. Only of Codex, which tells in its
+/// title and nowhere else that it works or asks. A shell's tab would get the host's name,
+/// which is what a tmux pane has for a title until a program sets one.
+pub fn passes_titles(program: Option<&str>) -> bool {
+    program.is_some_and(crate::agent::is_codex_program)
+}
+
+/// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
+/// to its clients: `set-titles`, for this session alone, whatever the user's own options say.
+/// A session that somebody else made keeps its options.
+///
+/// They run on every attach, so a session from an older muxel gets them too. With `-q` an
+/// option that isn't there is no error, which would show in the pane.
+pub fn agent_title_args(session: &str, program: Option<&str>) -> Vec<String> {
+    // tmux parses the command behind the condition, and no session muxel names has a quote.
+    if !passes_titles(program) || session.contains('\'') {
+        return Vec::new();
+    }
+    // A client can be switched to another session and sends that one's titles then, so the
+    // session's number and name go in front. tmux fills them in each time, so they stay
+    // right when somebody renames it.
+    let title = format!("#{{session_id}}:#{{session_name}}:{AGENT_PANE_TITLE}");
+    let target = format!("={session}:");
+    let set = format!(
+        "set -q -t '{target}' set-titles on ; set -q -t '{target}' set-titles-string '{title}'"
+    );
+    [";", "if-shell", "-F", "-t", &target, MADE_FOR_AGENT, &set]
+        .map(String::from)
+        .into()
+}
+
+/// A title as [`agent_title_args`] has tmux send it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgentTitle<'a> {
+    /// tmux's number for the session. It keeps that for good, and no other gets it.
+    pub session_id: &'a str,
+    pub session: &'a str,
+    /// The title of the agent's pane.
+    pub title: &'a str,
+}
+
+/// No session name has a `:`, so the title begins behind the second one.
+pub fn parse_agent_title(sent: &str) -> Option<AgentTitle<'_>> {
+    let (session_id, rest) = sent.split_once(':')?;
+    let digits = session_id.strip_prefix('$')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (session, title) = rest.split_once(':')?;
+    Some(AgentTitle {
+        session_id,
+        session,
+        title,
+    })
+}
+
 /// Whether the tmux that printed `version` (`tmux -V`: `tmux 3.4`, `tmux 3.2a`,
 /// `tmux next-3.6`, `tmux master`) takes `new-session -e`, added in 3.2. Anything
 /// it can't read is taken as no, which only costs the variables.
@@ -2141,6 +2208,38 @@ mod tests {
                 "v1|x"
             ]
         );
+    }
+
+    #[test]
+    fn a_title_tells_which_session_and_pane_it_is_from() {
+        let own = AgentTitle {
+            session_id: "$12",
+            session: "muxel_app-1",
+            title: "a: b | Working",
+        };
+        assert_eq!(
+            parse_agent_title("$12:muxel_app-1:a: b | Working"),
+            Some(own)
+        );
+        // The agent's pane has ended.
+        assert_eq!(parse_agent_title("$1:x:").map(|sent| sent.title), Some(""));
+        for other in ["", "id | Ready", "$:x:y", "$1", "$1:x", "$a:x:y", "1:x:y"] {
+            assert_eq!(parse_agent_title(other), None, "{other:?}");
+        }
+    }
+
+    /// The name goes into a command that tmux parses.
+    #[test]
+    fn titles_are_passed_on_only_for_codex_and_a_name_that_can_be_quoted() {
+        for (session, program, passed) in [
+            ("muxel_app-1", Some("codex"), true),
+            ("muxel_app-1", Some("claude"), false),
+            ("muxel_app-1", None, false),
+            ("a' ; kill-server ; '", Some("codex"), false),
+        ] {
+            let args = agent_title_args(session, program);
+            assert_eq!(!args.is_empty(), passed, "{session} {program:?}");
+        }
     }
 
     #[test]

@@ -1493,7 +1493,9 @@ impl MuxelApp {
             let view = view.read(cx);
             if self.reconnecting.contains_key(&id) {
                 AgentState::Starting
-            } else if view.exited() {
+            } else if view.exited() || view.ended_mid_turn() {
+                // A turn cut off beside a tmux split will have no reply, so nobody
+                // waiting for one may be told it finished.
                 AgentState::Exited
             } else {
                 runtime_control_state(view.runtime_snapshot(), view.session().binding_revision())
@@ -1731,7 +1733,10 @@ impl MuxelApp {
         };
         let visible = self
             .terminal_view(iid)
-            .map(|view| view.read(cx).visible_text())
+            .map(|view| view.read(cx))
+            // The question there could be another program's.
+            .filter(|view| !view.asks_by_title())
+            .map(|view| view.visible_text())
             .unwrap_or_default();
         let scope = if full {
             ReadAloudScope::WholeTurn
@@ -2053,10 +2058,16 @@ impl MuxelApp {
             )
             .into());
         }
-        let screen = self
-            .terminal_view(iid)
-            .map(|view| view.read(cx).visible_text())
-            .unwrap_or_default();
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        if view.is_some_and(TerminalView::asks_by_title) {
+            return Err(
+                "the agent asks something, but in tmux muxel can't tell whether the question on \
+                 the screen is the agent's: bring the agent's own pane to the front in tmux and \
+                 answer it there"
+                    .into(),
+            );
+        }
+        let screen = view.map(|view| view.visible_text()).unwrap_or_default();
         let question = ctl::pending_question(&screen).ok_or("couldn't read the question")?;
         let key = option.trim().trim_end_matches(['.', ')']);
         let Some(picked) = question.options.iter().find(|o| o.key == key) else {

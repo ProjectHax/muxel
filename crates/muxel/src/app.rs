@@ -1698,6 +1698,14 @@ fn unprompted_report_working(
         && !submitted_turn
 }
 
+/// [`unprompted_report_working`], or the same told by Codex's title alone, which is all
+/// of it that tmux passes on.
+fn unprompted_working(view: &TerminalView, starting: bool) -> bool {
+    let submitted_turn = view.session().has_submitted_turn();
+    (view.only_starting() && !submitted_turn)
+        || unprompted_report_working(&view.runtime_snapshot(), submitted_turn, starting)
+}
+
 /// What a terminal pane shows: its live status, with durable Done kept while
 /// it restores (`restoring`) and through a report's Working before any turn
 /// while it boots (`starting`).
@@ -1707,10 +1715,8 @@ fn shown_terminal_status(
     restoring: bool,
     starting: bool,
 ) -> AgentStatus {
-    let runtime = view.runtime_snapshot();
-    let unprompted =
-        unprompted_report_working(&runtime, view.session().has_submitted_turn(), starting);
-    persisted_status(runtime.status, instance, restoring || unprompted)
+    let unprompted = unprompted_working(view, starting);
+    persisted_status(view.status(), instance, restoring || unprompted)
 }
 
 /// The chime for an agent notification (Done/Blocked); other kinds have none.
@@ -8163,6 +8169,7 @@ impl PopoutView {
             PaneView::Terminal(v) => v
                 .read(cx)
                 .title()
+                .filter(|title| !title.trim().is_empty())
                 .map(|t| shell_dir_title(&t).to_string())
                 .unwrap_or_else(|| "Terminal".to_string())
                 .into(),
@@ -11529,13 +11536,18 @@ impl MuxelApp {
                 && let Some(integrations::RepoLoc::Remote(conn)) = self.repo_loc(i.project_id)
             {
                 let session = integrations::profile_tmux_target(&i.tmux_target(&host.name));
-                spec = spec.with_tmux_input(muxel_terminal::TmuxInputRoute::new(
-                    session.name.clone(),
-                    resolved.program.is_some(),
-                    move |args: &[String], stdin: Option<&[u8]>| {
-                        integrations::run_remote_tmux_input(&conn, &session, args, stdin)
-                    },
-                ));
+                spec = spec
+                    .with_titles_of(
+                        muxel_core::tmux::passes_titles(resolved.program.as_deref())
+                            .then(|| session.name.clone()),
+                    )
+                    .with_tmux_input(muxel_terminal::TmuxInputRoute::new(
+                        session.name.clone(),
+                        resolved.program.is_some(),
+                        move |args: &[String], stdin: Option<&[u8]>| {
+                            integrations::run_remote_tmux_input(&conn, &session, args, stdin)
+                        },
+                    ));
             }
             (spec, None, env)
         } else {
@@ -11593,7 +11605,7 @@ impl MuxelApp {
                         .as_ref()
                         .and_then(|(_, permit, _)| permit.as_deref())
                         .map(|permit| (crate::control::exe_path(), permit));
-                    let launch = crate::session_binding::tmux_pane_args(
+                    let mut launch = crate::session_binding::tmux_pane_args(
                         socket.clone(),
                         &session.name,
                         scoped_program.as_deref().map(|program| (program, scoped_args.as_slice())),
@@ -11608,6 +11620,12 @@ impl MuxelApp {
                         muxel_core::isolated_root::TmuxEnvironmentError::NonUnicodeRoot =>
                             t("Isolated tmux panes require a Unicode user data directory.").to_string(),
                     }))?;
+                    launch.args.extend(muxel_core::tmux::agent_title_args(
+                        &session.name,
+                        resolved.program.as_deref(),
+                    ));
+                    let titles_of = muxel_core::tmux::passes_titles(resolved.program.as_deref())
+                        .then(|| session.name.clone());
                     // Fork the tmux server off a command line that names no project
                     // *before* this client creates its session — otherwise the shared
                     // server inherits this argv and a stray `pkill -f <project>` kills
@@ -11641,6 +11659,7 @@ impl MuxelApp {
                     (
                         CommandSpec::program("tmux", launch.args)
                             .with_title_source(title)
+                            .with_titles_of(titles_of)
                             .with_tmux_input(input),
                         launch.env,
                     )
@@ -11809,6 +11828,8 @@ impl MuxelApp {
         if let Some(a) = self.auto.get_mut(&iid) {
             a.rebaseline();
         }
+        // A reply still waiting to be read aloud would be looked for on the new screen.
+        self.readings.queue.retain(|&queued| queued != iid);
     }
 
     /// Spawn (or replace) the live terminal for an instance id.
@@ -17711,7 +17732,7 @@ impl MuxelApp {
                 }
                 muxel_store::append_event_log(&line);
             }
-            if effect.completed && self.auto_read_wanted(iid, pane_active) {
+            if effect.completed && self.auto_read_wanted(iid, pane_active, cx) {
                 to_read_aloud.push(iid);
             }
             self.raise_alert(
@@ -28637,8 +28658,7 @@ impl MuxelApp {
             self.launch_elapsed(iid),
             self.startup_delay_ms(instance),
         );
-        let unprompted =
-            unprompted_report_working(&runtime, submitted_turn, self.in_startup_window(iid));
+        let unprompted = unprompted_working(terminal, self.in_startup_window(iid));
         TerminalActivitySample {
             status: persisted_status(raw_status, instance, restoring || unprompted),
             raw_status,
@@ -28969,12 +28989,19 @@ impl MuxelApp {
 
     /// Whether an agent that just finished in `iid` should be read out, per the
     /// auto-read setting. Shells never are: every command they run "finishes".
-    fn auto_read_wanted(&self, iid: Uuid, focused: bool) -> bool {
+    fn auto_read_wanted(&self, iid: Uuid, focused: bool, cx: &App) -> bool {
         let agent = self
             .workspace
             .instance(iid)
             .is_some_and(|inst| muxel_core::readaloud::is_agent_program(inst.program.as_deref()));
+        // A title from tmux tells that Codex finished, and not that the reply is on the screen:
+        // that can be another window, and a provider's voice would send its text off. This can
+        // go once muxel reads the agent's own pane alone.
+        let by_tmux_title = self
+            .terminal_view(iid)
+            .is_some_and(|view| view.read(cx).session().titles_are_passed_on());
         agent
+            && !by_tmux_title
             && match self.settings.read_aloud_auto {
                 muxel_core::ReadAloudAuto::Off => false,
                 muxel_core::ReadAloudAuto::Focused => focused,

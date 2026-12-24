@@ -9,7 +9,7 @@
 use crate::colors::TerminalPalette;
 use crate::cut_screen::{self, CutScreen};
 use crate::listener::{
-    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
+    EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, TmuxTitles, session_thread_field,
     thread_names,
 };
 use crate::profile;
@@ -975,8 +975,8 @@ pub enum LaunchBinding {
 }
 
 /// Reads a pane's title from outside its PTY. A tmux client forwards none of
-/// the titles its pane's program sets unless `set-titles` is on, which muxel
-/// leaves to the user, so a tmux-wrapped pane's title is read through tmux.
+/// the titles its pane's program sets unless `set-titles` is on, which muxel turns
+/// on for Codex alone, so a tmux-wrapped pane's title is read through tmux.
 #[derive(Clone)]
 pub struct TitleSource(Arc<dyn Fn() -> Option<String> + Send + Sync>);
 
@@ -1039,6 +1039,9 @@ pub struct CommandSpec {
     /// to its tmux pane through tmux, never through the client. See
     /// [`crate::control_input`].
     pub tmux_input: Option<crate::TmuxInputRoute>,
+    /// The tmux session this is a client of, when muxel has tmux pass on its agent's titles
+    /// ([`muxel_core::tmux::agent_title_args`]). Another session's are dropped then.
+    pub titles_of: Option<String>,
     /// Shift+Tab presses to send at startup before typing (runner auto mode).
     pub auto_mode_presses: u8,
     /// The pane may have run before. An agent that its tmux session still runs has had
@@ -1098,6 +1101,7 @@ impl CommandSpec {
             startup_turn: None,
             title_source: None,
             tmux_input: None,
+            titles_of: None,
             submit: true,
             working_markers: Vec::new(),
             blocked_markers: Vec::new(),
@@ -1131,6 +1135,7 @@ impl CommandSpec {
             startup_turn: None,
             title_source: None,
             tmux_input: None,
+            titles_of: None,
             submit: true,
             working_markers: Vec::new(),
             blocked_markers: Vec::new(),
@@ -1341,6 +1346,11 @@ impl CommandSpec {
 
     pub fn with_tmux_input(mut self, route: crate::TmuxInputRoute) -> Self {
         self.tmux_input = Some(route);
+        self
+    }
+
+    pub fn with_titles_of(mut self, session: Option<String>) -> Self {
+        self.titles_of = session;
         self
     }
 
@@ -2168,6 +2178,7 @@ pub struct TerminalSession {
     /// The tmux route for outside-control input, when this terminal's program
     /// is a tmux client (see [`crate::control_input`]).
     tmux_input: Option<crate::control_input::TmuxInput>,
+    tmux_titles: Option<Arc<TmuxTitles>>,
     pending_startup: Arc<crate::startup::InputState>,
     /// The job this pane's local process tree runs in, when it has a memory
     /// limit (see [`crate::pane_job`]). Dropped after the child is killed;
@@ -2710,6 +2721,7 @@ impl TerminalSession {
         let bell = Arc::new(AtomicBool::new(false));
         let clipboard_store = Arc::new(Mutex::new(Vec::new()));
         let suppress_title_events = Arc::new(AtomicBool::new(false));
+        let tmux_titles = spec.titles_of.clone().map(TmuxTitles::new).map(Arc::new);
         let listener = MuxelListener {
             replies,
             title: title.clone(),
@@ -2720,6 +2732,7 @@ impl TerminalSession {
             bell: bell.clone(),
             clipboard_store: clipboard_store.clone(),
             suppress_title_events: suppress_title_events.clone(),
+            tmux_titles: tmux_titles.clone(),
         };
 
         let term = Term::new(
@@ -2821,6 +2834,7 @@ impl TerminalSession {
                 .tmux_input
                 .clone()
                 .map(|route| crate::control_input::TmuxInput::new(route, input_gate.clone())),
+            tmux_titles,
             pending_startup: Arc::default(),
             #[cfg(windows)]
             pane_job,
@@ -2941,7 +2955,9 @@ impl TerminalSession {
             let Some(event) = observer.advance_at(byte, fresh, generation) else {
                 continue;
             };
-            if let ProgramStatusEvent::Title(ref title) = event
+            // One that muxel has tmux pass on starts with the session, so it names no thread.
+            if !self.titles_are_passed_on()
+                && let ProgramStatusEvent::Title(ref title) = event
                 && let Some(thread) = session_thread_field(title)
                 && let Some(key) = ThreadKey::from_field(thread)
             {
@@ -3465,6 +3481,15 @@ impl TerminalSession {
     /// without an answer, as before the session is there. Blocking.
     pub(crate) fn made_its_tmux_session(&self) -> Option<bool> {
         self.tmux_input.as_ref()?.made_since(self.launched)
+    }
+
+    /// Whether muxel has tmux pass on the agent's titles, and one has come. The client can
+    /// show another session, and then the last title of its own gets old. So such a title
+    /// only tells what to show as the status: it proves nothing and names no conversation.
+    pub fn titles_are_passed_on(&self) -> bool {
+        self.tmux_titles
+            .as_ref()
+            .is_some_and(|titles| titles.known())
     }
 
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {
@@ -4467,6 +4492,15 @@ impl TerminalSession {
             self.title_generation.load(Ordering::Relaxed),
             self.title.lock().clone(),
         )
+    }
+
+    /// [`Self::title_snapshot`] as proof of what the agent did, which one that muxel has tmux
+    /// pass on is not ([`Self::titles_are_passed_on`]).
+    pub(crate) fn title_as_proof(&self) -> (u64, Option<String>) {
+        if self.titles_are_passed_on() {
+            return (0, None);
+        }
+        self.title_snapshot()
     }
 
     /// Age of the latest title event. Title-derived lifecycle claims must expire

@@ -10,8 +10,8 @@ use alacritty_terminal::term::ClipboardType;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Shared, thread-safe handle to the PTY's input side.
@@ -485,6 +485,50 @@ pub(crate) struct MuxelListener {
     /// emitted by `alacritty_terminal::Term::set_options` when updating
     /// non-title config like the default cursor shape.
     pub suppress_title_events: Arc<AtomicBool>,
+    /// Which titles are the agent's, when this terminal is a client of tmux.
+    pub tmux_titles: Option<Arc<TmuxTitles>>,
+}
+
+/// Tells the titles of a client's own tmux session from those of another session that it can
+/// be switched to.
+#[derive(Debug)]
+pub(crate) struct TmuxTitles {
+    session: String,
+    /// tmux's number for the session, once muxel has had a title from it.
+    id: OnceLock<String>,
+}
+
+impl TmuxTitles {
+    pub fn new(session: String) -> Self {
+        Self {
+            session,
+            id: OnceLock::new(),
+        }
+    }
+
+    /// Whether muxel has tmux pass on the titles here
+    /// ([`muxel_core::tmux::agent_title_args`]).
+    pub fn known(&self) -> bool {
+        self.id.get().is_some()
+    }
+
+    /// The agent's title in one that tmux sent. `None` for another session's: what the own
+    /// one said before still holds. In a session that somebody else made, tmux sends what
+    /// their options say, and that counts as it is.
+    fn own<'a>(&self, sent: &'a str) -> Option<&'a str> {
+        let Some(title) = muxel_core::tmux::parse_agent_title(sent) else {
+            return (!self.known()).then_some(sent);
+        };
+        // The name finds the session, and the number stays with it when it's renamed.
+        let own = match self.id.get() {
+            Some(id) => id == title.session_id,
+            None => title.session == self.session,
+        };
+        own.then(|| {
+            self.id.get_or_init(|| title.session_id.to_string());
+            title.title
+        })
+    }
 }
 
 pub(crate) fn session_thread_field(title: &str) -> Option<&str> {
@@ -521,11 +565,24 @@ impl EventListener for MuxelListener {
                 if self.suppress_title_events.load(Ordering::Relaxed) {
                     return;
                 }
+                let title = match &self.tmux_titles {
+                    Some(titles) => match titles.own(&title) {
+                        Some(own) => own.to_string(),
+                        None => return,
+                    },
+                    None => title,
+                };
+                // A title that muxel has tmux pass on names no conversation.
+                let passed_on = self
+                    .tmux_titles
+                    .as_ref()
+                    .is_some_and(|titles| titles.known());
                 let mut hint = self.session_id_hint.lock();
                 let mut evidence = self.evidence.lock();
                 let at = evidence.output_time();
                 let seq = evidence.record_title(Some(title.clone()), at);
-                if evidence.output_is_fresh(at)
+                if !passed_on
+                    && evidence.output_is_fresh(at)
                     && let Some(next) = session_thread_field(&title)
                 {
                     let changed = match hint.as_deref().and_then(session_thread_field) {
@@ -609,6 +666,7 @@ mod tests {
             bell: Arc::new(AtomicBool::new(false)),
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
+            tmux_titles: None,
         };
         let first = "019f95d7-db31-7db0-904d-9e08330e0000";
         let resumed = "019f95d7-db31-7db0-904d-9e08330e0001";
@@ -658,6 +716,7 @@ mod tests {
             bell: Arc::new(AtomicBool::new(false)),
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
+            tmux_titles: None,
         }
     }
 
