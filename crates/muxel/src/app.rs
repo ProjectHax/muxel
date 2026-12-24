@@ -4647,9 +4647,12 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .collect();
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
     // deeper than gpui-component Root's, so these shadow Root's focus-nav). These
-    // are fixed PTY routing, not rebindable commands.
-    bindings.push(KeyBinding::new("tab", SendTab, Some("Terminal")));
-    bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some("Terminal")));
+    // are fixed PTY routing, not rebindable commands. A pane whose terminal isn't
+    // there yet keeps them as well ("Launching", see `MuxelApp::root_context`).
+    for context in ["Terminal", "Launching"] {
+        bindings.push(KeyBinding::new("tab", SendTab, Some(context)));
+        bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some(context)));
+    }
     // Ctrl+P opens the command palette too, but ONLY when no terminal is focused —
     // so a focused agent (e.g. opencode, which uses Ctrl+P) receives it, while
     // deselecting a pane (or focusing the sidebar/editor) routes Ctrl+P to muxel.
@@ -15359,6 +15362,20 @@ impl MuxelApp {
             let attend = attend && active == Some(iid);
             self.focus_instance_with_attendance(iid, attend, window, cx);
             self.active_instance = active.or(Some(iid));
+        }
+    }
+
+    /// The key context of a window's root. While the active pane has no terminal
+    /// yet, the root has the keyboard for it. Tab must not take it on to a button
+    /// then, which the next Enter would press. All other keys work as ever.
+    fn root_context(&self, window: &Window) -> &'static str {
+        let launching = self
+            .active_instance
+            .is_some_and(|iid| self.terminal_launching.contains_key(&iid));
+        if launching && self.focus_handle.is_focused(window) {
+            "muxel Launching"
+        } else {
+            "muxel"
         }
     }
 
@@ -26303,8 +26320,11 @@ impl MuxelApp {
             .flex()
             .flex_col()
             .relative()
-            .key_context("muxel")
+            .key_context(self.root_context(window))
             .track_focus(root_focus)
+            // The main window's root has the keyboard for a pane that has no
+            // terminal yet, and after a click on the toolbar, here as well.
+            .child(div().absolute().track_focus(&self.focus_handle))
             .child(div().absolute().track_focus(&self.given_up_focus))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
@@ -30772,7 +30792,7 @@ impl MuxelApp {
     fn terminal_starting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
         // gpui-component defaults to ease-in-out, which visibly accelerates and
         // decelerates every 800 ms. Terminal startup wants a steady activity cue.
-        div()
+        let cue = div()
             .id(format!("terminal-loading-{iid}"))
             .size_full()
             .flex()
@@ -30782,7 +30802,17 @@ impl MuxelApp {
             .gap_2()
             .text_color(cx.theme().muted_foreground)
             .child(Spinner::new().small().ease(linear))
-            .child(t("Starting terminal…"))
+            .child(t("Starting terminal…"));
+        // Drawn in place of a terminal, it holds that one's keyboard: with it on
+        // nothing in the window, no shortcut works. Typing, Tab and a paste stop
+        // here, since nobody can see yet what they would answer.
+        let Some(view) = self.terminals.get(&iid) else {
+            return cue.into_any_element();
+        };
+        cue.track_focus(&view.read(cx).focus_handle(cx))
+            .key_context("Terminal")
+            .on_action(|_: &SendTab, _, _| {})
+            .on_action(|_: &SendBackTab, _, _| {})
             .into_any_element()
     }
 
@@ -39758,7 +39788,7 @@ impl Render for MuxelApp {
             .flex()
             .flex_col()
             .relative()
-            .key_context("muxel")
+            .key_context(self.root_context(window))
             // Focus target for "deselect pane": focusing this (a non-Terminal
             // context) routes muxel shortcuts (incl. Ctrl+P) to the root handlers.
             .track_focus(&self.focus_handle)

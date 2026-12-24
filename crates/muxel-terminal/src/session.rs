@@ -9720,7 +9720,7 @@ mod clipboard_refusal_tests {
         sync::Arc,
     };
 
-    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct RecordingWriter(pub(super) Arc<Mutex<Vec<u8>>>);
     impl Write for RecordingWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().extend_from_slice(bytes);
@@ -9771,6 +9771,94 @@ mod clipboard_refusal_tests {
             "each refusal must reach the user-facing error handler"
         );
         assert!(refused[0].contains("U+0000"));
+    }
+}
+
+#[cfg(test)]
+mod focus_report_tests {
+    use super::CommandSpec;
+    use super::clipboard_refusal_tests::RecordingWriter;
+    use crate::{TerminalLaunch, TerminalView};
+    use gpui::{
+        AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Render,
+        TestAppContext, Window, div,
+    };
+    use parking_lot::Mutex;
+    use std::{sync::Arc, time::Instant};
+
+    /// While it is starting, something else in the pane holds its keyboard.
+    struct Pane {
+        terminal: Entity<TerminalView>,
+        starting: bool,
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.starting {
+                let keyboard = self.terminal.read(cx).focus_handle(cx);
+                div().track_focus(&keyboard).into_any_element()
+            } else {
+                self.terminal.clone().into_any_element()
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_hears_once_that_it_has_the_keyboard_when_its_terminal_shows() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(not(windows))]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|window, cx| {
+            let id = uuid::Uuid::new_v4();
+            let terminal = cx.new(|cx| TerminalView::new(launch, id, Instant::now(), window, cx));
+            Pane {
+                terminal,
+                starting: true,
+            }
+        });
+        let session = window
+            .update(&mut cx, |pane, _, cx| {
+                pane.terminal.read(cx).session().clone()
+            })
+            .unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        *session.writer.lock() = Box::new(RecordingWriter(written.clone()));
+        // The reports of getting the keyboard and of losing it. The terminal
+        // answers what the program asks, too.
+        let mut heard_after = |act: fn(&mut Pane, &mut Window, &mut Context<Pane>)| {
+            window.update(&mut cx, act).unwrap();
+            cx.run_until_parked();
+            let written = std::mem::take(&mut *written.lock());
+            let written = String::from_utf8_lossy(&written);
+            ["\x1b[I", "\x1b[O"].map(|report| written.matches(report).count())
+        };
+
+        let starting = heard_after(|pane, window, cx| {
+            let keyboard = pane.terminal.read(cx).focus_handle(cx);
+            window.focus(&keyboard, cx);
+            window.activate_window();
+        });
+        session.process_probe_output(b"\x1b[?1004hready");
+        let shown = heard_after(|pane, _, cx| {
+            pane.starting = false;
+            cx.notify();
+        });
+        let drawn_again = heard_after(|_, _, cx| cx.notify());
+        let left = heard_after(|_, window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere, cx);
+        });
+        session.kill();
+        assert_eq!(
+            [starting, shown, drawn_again, left],
+            [[0, 0], [1, 0], [0, 0], [0, 1]]
+        );
     }
 }
 

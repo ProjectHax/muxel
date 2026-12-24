@@ -2537,6 +2537,9 @@ pub struct TerminalView {
     /// Latched when the child first draws non-whitespace content. Kept here so
     /// an animated loading overlay does not rescan the terminal grid every frame.
     has_visible_content: bool,
+    /// Until the terminal is first drawn: whether its pane has the keyboard,
+    /// which something else can hold for it meanwhile.
+    undrawn_focus: Option<bool>,
     /// On-screen markers that classify the agent's status (per-agent).
     working_markers: Vec<String>,
     blocked_markers: Vec<String>,
@@ -3842,7 +3845,7 @@ impl TerminalView {
             if let Some(observer) = focus_observer {
                 observer(instance_id, true, window, cx);
             }
-            view.session.report_focus(true);
+            view.report_focus(true);
         })
         .detach();
         cx.on_focus_out(&focus_handle, window, move |view, _ev, window, cx| {
@@ -3850,7 +3853,7 @@ impl TerminalView {
             if let Some(observer) = focus_observer {
                 observer(instance_id, false, window, cx);
             }
-            view.session.report_focus(false);
+            view.report_focus(false);
         })
         .detach();
 
@@ -4380,6 +4383,7 @@ impl TerminalView {
             exit_read_error: None,
             launch_error,
             has_visible_content: false,
+            undrawn_focus: Some(false),
             working_markers,
             blocked_markers,
             title_provider,
@@ -4405,6 +4409,16 @@ impl TerminalView {
 
     pub fn session(&self) -> &Arc<TerminalSession> {
         &self.session
+    }
+
+    /// Tell the program, if it asked, whether its pane has the keyboard. A pane
+    /// that gets it before its terminal is drawn says so with the first draw:
+    /// what the program prints by then is what asks.
+    fn report_focus(&mut self, focused: bool) {
+        match &mut self.undrawn_focus {
+            Some(waiting) => *waiting = focused,
+            None => self.session.report_focus(focused),
+        }
     }
 
     /// Snapshot evidence before the caller pastes. This never marks a turn as
@@ -5143,6 +5157,9 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_ime_window(window, cx);
+        if self.undrawn_focus.take() == Some(true) {
+            self.session.report_focus(true);
+        }
         div()
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
