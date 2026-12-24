@@ -18374,8 +18374,8 @@ impl MuxelApp {
             }
         }
         self.workspace.add_instance(instance);
-        // `spawn_terminal` does NOT focus (focus is a separate step we skip here).
-        self.spawn_terminal(iid, window, cx);
+        // This does NOT focus (focus is a separate step we skip here).
+        self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
         cx.notify();
         Some(iid)
@@ -27365,6 +27365,12 @@ impl MuxelApp {
             inst.tmux_socket = Some(integrations::profile_tmux_socket());
         }
         let new_iid = inst.id;
+        // The copy of a literal command waits for Run again.
+        let reason = if inst.literal_argv {
+            muxel_core::TerminalLaunchReason::Recovery
+        } else {
+            muxel_core::TerminalLaunchReason::NewPane
+        };
         // Insert the copy as a tab right after the original.
         let after = self
             .workspace
@@ -27385,7 +27391,7 @@ impl MuxelApp {
         self.workspace.add_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
-        self.spawn_terminal(new_iid, window, cx);
+        self.spawn_terminal_for(new_iid, reason, window, cx);
         self.focus_instance(new_iid, window, cx);
         self.persist();
         cx.notify();

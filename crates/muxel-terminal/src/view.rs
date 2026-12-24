@@ -3073,9 +3073,6 @@ const STARTUP_POLL_MS: u64 = 100;
 const CODEX_ROLLOUT_POLLS: u32 = 5;
 const STARTUP_SETTLE_MS: u128 = 2000;
 const STARTUP_MAX_WAIT_MS: u64 = 30_000;
-/// The waits before each question to tmux whether a pane started again runs a new
-/// program. Its session may not be there yet, and to a host each can be a login.
-const STARTUP_ASK_SECS: [u64; 5] = [1, 2, 4, 8, 15];
 const STARTUP_KEY_GAP_MS: u64 = 150;
 const STARTUP_PRE_TYPE_MS: u64 = 300;
 // The prompt is typed in one burst; wait before the submit Enter so the agent
@@ -3210,19 +3207,30 @@ async fn program_is_new(
     if !session.delivers_through_tmux() {
         return true;
     }
-    for wait in STARTUP_ASK_SECS {
-        executor.timer(Duration::from_secs(wait)).await;
-        if !session.accepts_input_epoch(input_epoch) {
-            return false;
+    let asking = async {
+        let mut wait = 1;
+        loop {
+            executor.timer(Duration::from_secs(wait)).await;
+            if !session.accepts_input_epoch(input_epoch) {
+                return false;
+            }
+            let asked = session.clone();
+            let answer = executor.spawn(async move { asked.made_its_tmux_session() });
+            if let Some(new) = answer.await {
+                return new;
+            }
+            // Its session may not be there yet, and to a host each question can be a login.
+            wait = (wait * 2).min(8);
         }
-        let asked = session.clone();
-        let answer = executor.spawn(async move { asked.made_its_tmux_session() });
-        if let Some(new) = answer.await {
-            return new;
-        }
-    }
-    log::warn!("startup input not typed: no answer whether the tmux session is new");
-    false
+    };
+    let limit = Duration::from_millis(STARTUP_MAX_WAIT_MS);
+    asking
+        .with_timeout(limit, executor)
+        .await
+        .unwrap_or_else(|_| {
+            log::warn!("startup input not typed: no answer whether the tmux session is new");
+            false
+        })
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
