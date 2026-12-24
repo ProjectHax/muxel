@@ -841,32 +841,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        // The second line lets the probe below run the script without running
-        // `body`.
-        fs::write(
-            path,
-            format!("#!/bin/sh\n[ -n \"$MUXEL_SCRIPT_PROBE\" ] && exit 0\n{body}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        // Another test thread that forks while the file is open for writing keeps
-        // that handle until its child has exec'd, and executing the file fails
-        // with "Text file busy" until then. Wait that out here, so the code under
-        // test never sees it.
-        for _ in 0..500 {
-            match std::process::Command::new(path)
-                .env("MUXEL_SCRIPT_PROBE", "1")
-                .status()
-            {
-                Ok(_) => return,
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => panic!("cannot run {}: {e}", path.display()),
-            }
-        }
-        panic!("{} stayed busy", path.display());
+        crate::test_support::write_program(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     #[cfg(unix)]

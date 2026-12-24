@@ -2105,19 +2105,22 @@ mod real_tmux_tests {
         /// shell (here a recorder set as the default shell): the new pane has
         /// no start command, and is active.
         fn split_shell(&self, label: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt as _;
             let recv = self.dir.join(format!("{label}.bin"));
             let shell = self.dir.join(format!("{label}.sh"));
-            std::fs::write(
-                &shell,
-                format!(
+            // A shell writes it. If this process did, a child that another test just
+            // forked could still have it open, and Linux won't run a file that is open
+            // for writing.
+            let written = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(&shell)
+                .arg(format!(
                     "#!/bin/sh\nexec sh '{}' '{}' '{label}' plain\n",
                     self.script.display(),
                     recv.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+                ))
+                .status()
+                .unwrap();
+            assert!(written.success());
             self.tmux(&[
                 "set-option",
                 "-g",

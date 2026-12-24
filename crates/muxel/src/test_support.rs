@@ -475,6 +475,21 @@ impl Drop for TestRepo {
     }
 }
 
+/// Write a program for a test to run. A shell writes it, and has exited before this
+/// returns. Written in this process, the file could still be open in a child that
+/// another test thread just forked, until that child has exec'd, and running it
+/// would fail with "Text file busy".
+#[cfg(unix)]
+pub fn write_program(path: &Path, body: &str) {
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success(), "couldn't write {}", path.display());
+}
+
 /// An askpass program that writes `marker` when git runs it and answers
 /// with a dummy secret: a `.bat` on Windows, a `sh` script elsewhere.
 pub fn askpass_script(dir: &Path, marker: &Path) -> PathBuf {
@@ -490,14 +505,12 @@ pub fn askpass_script(dir: &Path, marker: &Path) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("askpass.sh");
         let body = format!(
             "#!/bin/sh\necho called > '{}'\necho secret\n",
             marker.display()
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&script, &body);
         script
     }
 }
