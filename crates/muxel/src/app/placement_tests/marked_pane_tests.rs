@@ -249,18 +249,35 @@ fn closing_a_tab_leaves_the_keyboard_to_the_next_one_in_its_pane() {
     });
 }
 
+/// Its program ended in the middle of a sentence, or another agent closed it. The
+/// rest of what is typed must not land in the agent beside it.
 #[test]
-fn a_program_that_ends_leaves_the_keyboard_to_the_pane_beside_it() {
-    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        let two = panes.get("two").iid;
-        let app = panes.app.clone();
-        app.update(cx, |app, cx| app.close_instance(two, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            panes.look(cx, main),
-            "active: one, typed in: one, closed: two"
-        );
-    });
+fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
+    let ways: [fn(&mut MuxelApp, Uuid, &mut Context<MuxelApp>); 2] = [
+        |app, iid, cx| app.close_instance(iid, cx),
+        |app, iid, cx| {
+            app.hold_closes(vec![(iid, true)], Some("another agent".into()), cx);
+        },
+    ];
+    for close in ways {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let [one, two] = ["one", "two"].map(|name| panes.get(name));
+            let before = one.session.input_rev();
+            cx.simulate_input(main, "half a sen");
+            let app = panes.app.clone();
+            app.update(cx, |app, cx| close(app, two.iid, cx));
+            cx.run_until_parked();
+            cx.simulate_input(main, "tence");
+            cx.simulate_keystrokes(main, "enter");
+            assert_eq!(one.session.input_rev(), before);
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: none, closed: two"
+            );
+            cx.simulate_keystrokes(main, DASHBOARD);
+            assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+        });
+    }
 }
 
 #[test]
@@ -475,16 +492,16 @@ fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
     });
 }
 
-/// The program in "two" ends by itself while you are asked something.
+/// As when the close asks what to do with the files.
 #[test]
 fn a_pane_behind_a_dialog_is_typed_in_once_that_is_gone() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
         let [one, two] = ["one", "two"].map(|name| panes.get(name).iid);
         let app = panes.app.clone();
         app.update(cx, |app, cx| {
+            app.request_close_instance(two, cx);
             let close = ConfirmAction::CloseBatch(vec![one]);
             app.request_confirm("Close terminals?", "", "Close", close, cx);
-            app.close_instance(two, cx);
         });
         cx.run_until_parked();
         let asked = panes.look(cx, main);

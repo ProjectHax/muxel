@@ -494,6 +494,9 @@ impl MuxelApp {
         self.settle_worktree_answers(&steps);
         let mut holds = Vec::new();
         for (iid, step) in steps {
+            if step != AcceptedClose::Stays {
+                self.pass_on_keyboard_of(iid);
+            }
             match step {
                 AcceptedClose::Now => self.close_instance_inner(iid, "close", cx),
                 AcceptedClose::Hold { forced, facts } => holds.push((iid, forced, facts)),
