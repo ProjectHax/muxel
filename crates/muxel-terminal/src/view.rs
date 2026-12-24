@@ -3202,10 +3202,12 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
 /// already, and no answer counts as that: an agent takes these keys for a person's.
+/// Once the pane isn't `open` any more, there's nothing to ask for.
 async fn program_is_new(
     session: &Arc<TerminalSession>,
     input_epoch: u64,
     executor: &gpui::BackgroundExecutor,
+    open: impl Fn() -> bool,
 ) -> bool {
     if !session.delivers_through_tmux() {
         return true;
@@ -3214,7 +3216,7 @@ async fn program_is_new(
         let mut wait = 1;
         loop {
             executor.timer(Duration::from_secs(wait)).await;
-            if !session.accepts_input_epoch(input_epoch) {
+            if !session.accepts_input_epoch(input_epoch) || !open() {
                 return false;
             }
             let asked = session.clone();
@@ -4212,9 +4214,11 @@ impl TerminalView {
                 submit,
                 pending: Some(session.begin_startup_input()),
             };
-            cx.spawn(async move |_view: WeakEntity<Self>, cx| {
+            cx.spawn(async move |view: WeakEntity<Self>, cx| {
                 let executor = cx.background_executor().clone();
-                if relaunched && !program_is_new(&session, input_epoch, &executor).await {
+                // Its client may exit first, as `ssh` does while the host is down.
+                let open = || view.read_with(cx, |view, _| !view.exited).unwrap_or(false);
+                if relaunched && !program_is_new(&session, input_epoch, &executor, open).await {
                     return;
                 }
                 quiet_startup(
@@ -5509,6 +5513,59 @@ mod launch_tests {
             .expect("spawn cat");
         assert!(launch.launch_error().is_none());
         launch.session.kill();
+    }
+}
+
+/// Whether a pane that is started again asks if its agent is new.
+#[cfg(all(test, unix))]
+mod program_is_new_tests {
+    use super::program_is_new;
+    use crate::TmuxInputRoute;
+    use crate::session::{CommandSpec, TerminalSession};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// While a host is down, each `ssh` to it exits and another pane follows. A closed
+    /// one that went on asking would hold up Quit for its startup input.
+    #[test]
+    fn a_pane_whose_client_exited_stops_asking() {
+        let cx = gpui::TestAppContext::single();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let route = TmuxInputRoute::new("work", true, move |_: &[String], _: Option<&[u8]>| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::ErrorKind::TimedOut.into())
+        });
+        let spec = CommandSpec::program("sleep", vec!["60".into()]).with_tmux_input(route);
+        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn sleep");
+        let open = Rc::new(Cell::new(true));
+        let new = Rc::new(Cell::new(None));
+        let task = {
+            let (session, open, new) = (session.clone(), open.clone(), new.clone());
+            let executor = cx.background_executor.clone();
+            cx.foreground_executor.spawn(async move {
+                let epoch = session.input_epoch();
+                new.set(Some(
+                    program_is_new(&session, epoch, &executor, || open.get()).await,
+                ));
+            })
+        };
+        let wait = |secs| {
+            cx.run_until_parked();
+            cx.background_executor
+                .advance_clock(Duration::from_secs(secs));
+            cx.run_until_parked();
+        };
+        wait(1);
+        assert_eq!((asked.load(Ordering::Relaxed), new.get()), (1, None));
+        open.set(false);
+        wait(2);
+        assert_eq!((asked.load(Ordering::Relaxed), new.get()), (1, Some(false)));
+        drop(task);
+        session.kill();
     }
 }
 
