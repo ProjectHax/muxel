@@ -46,13 +46,11 @@ const NOUNS: &[&str] = &[
 ];
 
 /// A random `adjective-noun` display name for a new worktree (e.g. `swift-pine`).
-/// Collisions are harmless (names are display-only), so cheap time entropy is fine.
+/// Collisions are harmless (names are display-only).
 pub fn random_name() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as usize)
-        .unwrap_or(0);
+    // Not the clock: on Windows it moves in steps of 100 ns and on macOS of 1000 ns,
+    // which leaves 9 of the 900 names.
+    let seed = Uuid::new_v4().as_u128() as usize;
     let adj = ADJECTIVES[seed % ADJECTIVES.len()];
     let noun = NOUNS[(seed / ADJECTIVES.len()) % NOUNS.len()];
     format!("{adj}-{noun}")
@@ -139,5 +137,12 @@ mod tests {
             assert!(ADJECTIVES.contains(&adj), "unknown adjective: {adj}");
             assert!(NOUNS.contains(&noun), "unknown noun: {noun}");
         }
+    }
+
+    /// Of the 900 there are, 300 tries should meet about 255.
+    #[test]
+    fn random_names_differ() {
+        let names: std::collections::HashSet<_> = (0..300).map(|_| random_name()).collect();
+        assert!(names.len() > 100, "only {} names: {names:?}", names.len());
     }
 }
