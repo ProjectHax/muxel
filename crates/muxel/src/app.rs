@@ -85,6 +85,7 @@ use diff_panes::{CHANGES_FILES, CHANGES_WORKTREES};
 mod diff_refresh_tests;
 #[cfg(test)]
 mod editor_save_tests;
+mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
@@ -142,6 +143,8 @@ mod restart_guard;
 mod restart_pending;
 #[cfg(all(test, windows))]
 mod restart_refused_launch_tests;
+#[cfg(all(test, windows))]
+mod restart_retry_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
@@ -189,6 +192,7 @@ mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
+use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
@@ -739,15 +743,18 @@ fn restore_startup_holds_admission(
 /// How long a running launch holds restore admission for the other panes. The
 /// deadline only stops one slow launch from holding back the others: past it
 /// the launch keeps running, its pane keeps showing that it is starting, and
-/// its result is installed when it lands. Restart, closing the pane or leaving
-/// the project supersedes it immediately; recovery of a dead view has its own
-/// longer timeout for an unresponsive launch.
+/// its result is installed when it lands. Closing the pane or leaving the project
+/// supersedes it immediately, and Restart once it is past the deadline; recovery
+/// of a dead view has its own longer timeout for an unresponsive launch.
 const TERMINAL_LAUNCH_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Ticks must let an in-flight owner probe or PTY launch land before retrying
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
 const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a client runs before it counts as attached to tmux where muxel can't
+/// see it. Only a question of `ssh` that nobody answers takes longer.
+const UNSEEN_TMUX: Duration = Duration::from_secs(60);
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -828,7 +835,7 @@ fn release_launch_token(
 /// adopted peer layout, a wake) should start this pane now. A pane with a live
 /// view is not missing, and neither is one whose launch is in flight: starting
 /// it again would drop that launch's result and kill the child it started.
-/// Explicit Restart supersedes a running launch on purpose and does not ask.
+/// Restart doesn't ask: it supersedes a launch that hangs.
 fn needs_immediate_spawn(live: bool, launching: bool) -> bool {
     !live && !launching
 }
@@ -7355,8 +7362,8 @@ pub struct MuxelApp {
     terminal_restarts: PendingRestarts,
     /// Instances whose launch failed *completely* (even the fallback shell
     /// couldn't spawn), with the error. The pane shows it in place; Restart
-    /// retries. Runtime-only, cleared on success / teardown.
-    failed_launches: HashMap<Uuid, String>,
+    /// retries.
+    failed_launches: FailedLaunches,
     /// Local save failures already reported (per target), so a persistent
     /// failure (disk full, read-only config dir) notifies once per cause
     /// instead of on every autosave. Cleared when that target saves again.
@@ -10407,7 +10414,7 @@ impl MuxelApp {
             restart_refused_launches: HashMap::new(),
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
-            failed_launches: HashMap::new(),
+            failed_launches: FailedLaunches::default(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
             memory_ensured: HashSet::new(),
@@ -27345,6 +27352,8 @@ impl MuxelApp {
     /// old process — then relaunch, so `new-session -A` starts a fresh session and
     /// a resume-capable agent comes back on its saved conversation (e.g. to pick
     /// up an updated harness binary). Other programs (shells, …) start over.
+    /// Only the session this pane's own terminal is in: any other may have an agent
+    /// at work that nobody here sees ([`Self::launch_again`]).
     fn restart_agent(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_in_progress() {
             return;
@@ -27368,6 +27377,18 @@ impl MuxelApp {
         // Editors, diffs and browsers have no process (respawning would put a
         // shell over them).
         if !inst.permits_launch(muxel_core::TerminalLaunchReason::Restart) {
+            return;
+        }
+        // Whether the terminal is in the session on record. `ssh` can fail or ask
+        // something first, and a shell can be there because tmux wasn't found.
+        let ends_its_own = self.terminal_view(iid).is_some_and(|view| {
+            let view = view.read(cx);
+            inst.tmux_session.is_none()
+                || view.session().delivers_through_tmux() && self.shows_tmux(iid, view)
+        });
+        // A Restart that failed still has to end the session.
+        if !ends_its_own && !self.failed_launches.restart_failed(&iid) {
+            self.launch_again(iid, window, cx);
             return;
         }
         let owner_generation = self.terminal_restarts.owner_generation(iid);
@@ -27396,6 +27417,10 @@ impl MuxelApp {
         let Some(host) = remote_host else {
             let restarted = (|| -> anyhow::Result<()> {
                 if let Some(session) = recorded_session {
+                    #[cfg(all(test, windows))]
+                    if restart_retry_tests::ends_session() {
+                        return Ok(());
+                    }
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let (session, next) =
                         integrations::restart_local_tmux(&session, deadline, |owner| {
@@ -27554,9 +27579,50 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Whether tmux has `view`, the terminal of pane `iid`. It shows in the modes it
+    /// sets as it attaches. Where the console may hide those, a client that has run
+    /// for [`UNSEEN_TMUX`] counts too, or it would never be.
+    fn shows_tmux(&self, iid: Uuid, view: &TerminalView) -> bool {
+        view.session().has_set_modes()
+            || TerminalSession::console_may_hide_modes()
+                && !view.exited()
+                && self
+                    .launch_elapsed(iid)
+                    .is_some_and(|ran| ran >= UNSEEN_TMUX)
+    }
+
+    /// Restart in a pane whose terminal isn't in the session on record, if it has a
+    /// terminal at all. Launching attaches to that session, or starts one. A launch
+    /// still on its way is the one asked for, so it goes on unless it hangs.
+    fn launch_again(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pid) = self.workspace.instance(iid).map(|inst| inst.project_id) else {
+            return;
+        };
+        let launch = self.terminal_launching.get(&iid);
+        if launch.is_some_and(|launch| launch_holds_admission(launch, Instant::now())) {
+            return;
+        }
+        self.redock_for_restart(iid, cx);
+        self.terminal_launching.remove(&iid);
+        self.failed_launches.remove(&iid);
+        if let Some(view) = self.terminals.remove(&iid) {
+            view.read(cx).session().kill();
+        }
+        // Connecting its project launches the pane, and the others that wait for it.
+        if self.remote_connecting.contains(&pid) || self.remote_connect_failed.contains_key(&pid) {
+            self.reconnect_project(pid, window, cx);
+            return;
+        }
+        // Off this thread: after a launch that hung, this one may hang as well.
+        let reason = muxel_core::TerminalLaunchReason::Restart;
+        self.spawn_terminal_deferred(iid, reason, window, cx);
+        self.focus_instance(iid, window, cx);
+        cx.notify();
+    }
+
     fn fail_restart(&mut self, iid: Uuid, title: impl Into<String>, error: &str) {
         let message = tf("The pane was not restarted: {err}", &[("err", error)]);
-        self.failed_launches.insert(iid, message.clone());
+        self.failed_launches.insert_restart(iid, message.clone());
         self.add_event(NotifKind::Error, title, message);
     }
 

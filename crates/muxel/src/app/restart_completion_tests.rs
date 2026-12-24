@@ -514,6 +514,9 @@ fn local_restart_failed_owner_save_never_kills_or_respawns() {
             let path = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
             std::fs::create_dir_all(&path).unwrap();
 
+            // Restart ends the session of a pane without a terminal only to
+            // finish a restart that failed.
+            app.fail_restart(iid, "Couldn't restart", "no answer");
             app.restart_agent(iid, window, cx);
 
             assert!(!app.terminal_restarts.contains(iid));

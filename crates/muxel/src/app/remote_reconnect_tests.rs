@@ -28,7 +28,7 @@ pub(super) fn next_owner_probe() -> Option<async_channel::Receiver<Reply>> {
     })
 }
 
-struct Probes(Pending);
+pub(super) struct Probes(Pending);
 
 impl Probes {
     fn install() -> Self {
@@ -39,11 +39,11 @@ impl Probes {
         Self(pending)
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
-    fn fail(&self, index: usize, message: &str) {
+    pub(super) fn fail(&self, index: usize, message: &str) {
         self.0.lock().unwrap()[index]
             .take()
             .unwrap()
@@ -58,7 +58,7 @@ impl Drop for Probes {
     }
 }
 
-fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>, &Probes)) {
+pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>, &Probes)) {
     let root = std::env::temp_dir().join(format!("muxel-remote-reconnect-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let _storage = muxel_store::test_support::set_root(root.clone());

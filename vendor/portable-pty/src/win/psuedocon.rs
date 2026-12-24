@@ -157,6 +157,13 @@ pub fn set_force_system_console(force: bool) {
     let _ = FORCE_SYSTEM_CONSOLE.set(force);
 }
 
+/// Whether new PTYs open in the system console host, not in a bundled one.
+/// Makes the selection if no PTY was opened yet.
+pub fn uses_system_console() -> bool {
+    let selection = &CONPTY.selection;
+    selection.bundled.is_none() || selection.bundled_failed.load(Ordering::Acquire)
+}
+
 fn discover_bundled<'a, T>(
     directories: impl IntoIterator<Item = &'a Path>,
     mut open_dll: impl FnMut(&Path) -> Result<T, String>,
