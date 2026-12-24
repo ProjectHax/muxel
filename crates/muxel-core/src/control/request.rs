@@ -4,8 +4,8 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION, PROTOCOL_VERSION,
-    Request,
+    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
+    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -22,6 +22,8 @@ struct CommandSpec {
     versioned: &'static [(&'static str, u32)],
 }
 
+/// A command and fields at version 1, which `capabilities` never lists. Give a new
+/// command a version above 1 if scripts should find it there.
 const fn plain(name: &'static str, fields: &'static [&'static str]) -> CommandSpec {
     CommandSpec {
         name,
@@ -82,7 +84,10 @@ const COMMANDS: &[CommandSpec] = &[
         name: "send",
         version: PROTOCOL_VERSION,
         fields: &["agent", "text", "force"],
-        versioned: &[("launch_id", GUARDED_SEND_VERSION)],
+        versioned: &[
+            ("launch_id", GUARDED_SEND_VERSION),
+            ("session_id", PINNED_SEND_VERSION),
+        ],
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
@@ -285,6 +290,7 @@ mod tests {
                 text: "x".into(),
                 force: true,
                 launch_id: Some(Uuid::nil()),
+                session_id: text(),
             },
             Command::Answer {
                 agent: "x".into(),
@@ -380,6 +386,14 @@ mod tests {
             (
                 serde_json::json!({"cmd":"send","agent":"a","text":"t","launch_id":id}),
                 2,
+            ),
+            (
+                serde_json::json!({"cmd":"send","agent":"a","text":"t","session_id":null}),
+                1,
+            ),
+            (
+                serde_json::json!({"cmd":"send","agent":"a","text":"t","session_id":"s","launch_id":id}),
+                5,
             ),
             (serde_json::json!({"cmd":"new_status","request_id":id}), 2),
             (serde_json::json!({"cmd":"new","project":"p"}), 2),

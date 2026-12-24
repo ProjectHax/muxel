@@ -544,6 +544,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             text,
             force,
             launch_id,
+            session_id,
         }) if text == "-" => {
             let mut text = String::new();
             match std::io::stdin().read_to_string(&mut text) {
@@ -552,6 +553,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                     text: text.trim_end_matches(['\r', '\n']).to_string(),
                     force,
                     launch_id,
+                    session_id,
                 }),
                 Ok(_) => {
                     return fail(
@@ -1047,15 +1049,21 @@ fn wait_prompt_delivery_with(
 
 /// What a failed check on creation `request_id` tells the caller.
 fn creation_poll_error(mut error: control::Error, request_id: Uuid) -> control::Error {
+    let query = format!("ctl new-status {request_id}");
     // Its own code and words say nothing was done, and here that would read as
-    // the creation being refused.
-    if error.code == Some(ErrorCode::UnsupportedRequest) {
+    // the creation being refused. This program's check would be refused again.
+    let next = if error.code == Some(ErrorCode::UnsupportedRequest) {
         error = "the running muxel didn't take the status check, so whether this creation went \
                  through is unknown"
             .into();
-    }
+        format!(
+            "query this creation with the running muxel's own program, the `exe` in its control file: `EXE {query}`"
+        )
+    } else {
+        format!("query this creation with `muxel {query}` when the host is available")
+    };
     error.message = format!(
-        "{}; query this creation with `muxel ctl new-status {request_id}` when the host is available; do not repeat `new` because the original request may still be waiting",
+        "{}; {next}; do not repeat `new` because the original request may still be waiting",
         error.message,
     );
     error
@@ -1405,6 +1413,25 @@ mod tests {
         }
     }
 
+    /// Both refusals of a pinned send share a code. Only the one whose text is in
+    /// the agent's box may not read as undelivered.
+    #[test]
+    fn a_pinned_send_that_was_pasted_does_not_read_as_undelivered() {
+        let send = &["send", "claude", "hi", "--session-id", "a"][..];
+        let refused = control::check_session_id(Some("a"), Some("b")).unwrap_err();
+        let withheld = control::left_conversation_after_paste("a");
+        for (error, pasted, outcome) in [
+            (refused, serde_json::Value::Null, "not_delivered"),
+            (withheld, serde_json::json!(true), "unconfirmed"),
+        ] {
+            let reply = first_request_failure(send, error);
+            assert_eq!(reply["code"], "session_mismatch", "{reply}");
+            assert_eq!(reply["reason"], "conversation_changed", "{reply}");
+            assert_eq!(reply["pasted"], pasted, "{reply}");
+            assert_eq!(reply["outcome"], outcome, "{reply}");
+        }
+    }
+
     #[test]
     fn an_admitted_task_is_unconfirmed_when_muxel_stops_answering_its_poll() {
         let id = uuid::Uuid::new_v4();
@@ -1455,7 +1482,11 @@ mod tests {
             assert_eq!(reply.get("outcome").and_then(|o| o.as_str()), outcome);
             let message = reply["error"].as_str().unwrap();
             assert!(!message.contains("nothing was done"), "{reply}");
-            assert!(message.contains(&format!("new-status {id}")), "{reply}");
+            // The check this program makes is the one that was just refused.
+            assert!(
+                message.contains(&format!("`EXE ctl new-status {id}`")),
+                "{reply}"
+            );
             assert!(message.contains("do not repeat `new`"), "{reply}");
         }
     }
@@ -1672,6 +1703,7 @@ mod tests {
                 text: "hi".into(),
                 force: false,
                 launch_id: None,
+                session_id: None,
             },
         )
         .unwrap_err();
@@ -2202,6 +2234,7 @@ mod tests {
             text: "hi".into(),
             force: false,
             launch_id: Some(uuid::Uuid::from_u128(42)),
+            session_id: None,
         };
         let refused = request_at(&path, send()).unwrap_err();
         assert_eq!(refused.code, Some(ErrorCode::Working));
@@ -2301,6 +2334,7 @@ mod tests {
                 text: "hi".into(),
                 force: false,
                 launch_id: Some(uuid::Uuid::from_u128(42)),
+                session_id: None,
             },
             Command::New {
                 project: "repo".into(),

@@ -183,6 +183,17 @@ impl PendingInput {
         });
     }
 
+    /// The caller, to be answered by what this input becomes. `None` once it's
+    /// interrupted, which has answered the caller, or the caller has gone.
+    pub(super) fn take_caller(
+        &self,
+    ) -> Option<(mpsc::Sender<Response>, Option<async_channel::Receiver<()>>)> {
+        let mut registry = self.0.inputs.registry();
+        let caller = registry.live.get_mut(&self.0.id)?.caller.take()?;
+        let gone = caller.written.as_ref().is_some_and(|w| w.is_closed());
+        (!gone).then_some((caller.reply, caller.written))
+    }
+
     /// Set the answer a departure owes after the write just admitted. Quit
     /// can stop the event loop before the operation's next timer wakes.
     pub(super) fn on_interrupt(&self, response: impl FnOnce() -> Response) {

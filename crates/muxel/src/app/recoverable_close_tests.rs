@@ -1781,6 +1781,9 @@ fn held_panes_allow_ctl_reads_but_refuse_input_with_current_close_state() {
                         super::control_api::Answer::Later(read) => {
                             read().unwrap();
                         }
+                        super::control_api::Answer::Sessions(read) => {
+                            app.answer_sessions(read(), cx);
+                        }
                         _ => panic!("read requested an input operation"),
                     }
                 }

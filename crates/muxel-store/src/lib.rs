@@ -284,32 +284,63 @@ fn write_synced(tmp: &Path, bytes: &[u8], old: &Path) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// How many times a save retries a rename refused with `PermissionDenied`
-/// (on Windows, a file briefly held open by an antivirus or an editor).
+/// How many times a save retries a rename Windows refused because a file was in
+/// use: an antivirus, an editor or another muxel had it open.
 const RENAME_RETRIES: u32 = 3;
+/// The same for a write nobody makes again if it fails: about two seconds.
+const PATIENT_RENAME_RETRIES: u32 = 40;
 /// Pause between those retries.
 const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut retries = 0;
+    rename_retrying(from, to, RENAME_RETRIES, || {
+        std::thread::sleep(RENAME_RETRY_DELAY)
+    })
+}
+
+/// Rename, trying up to `retries` times more while a file is in use and calling
+/// `pause` before each.
+fn rename_retrying(
+    from: &Path,
+    to: &Path,
+    retries: u32,
+    mut pause: impl FnMut(),
+) -> std::io::Result<()> {
+    let mut retried = 0;
     loop {
         match std::fs::rename(from, to) {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied && retries < RENAME_RETRIES =>
-            {
-                retries += 1;
-                std::thread::sleep(RENAME_RETRY_DELAY);
+            Err(e) if may_be_in_use(&e) && retried < retries => {
+                retried += 1;
+                pause();
             }
             res => return res,
         }
     }
 }
 
+/// Whether a rename may have failed only because a file was open: Windows says
+/// `PermissionDenied` for the target and a sharing violation for the source.
+fn may_be_in_use(error: &std::io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && error.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
 /// Write `bytes` to `path` atomically, creating its parent directory: written
 /// and flushed to a uniquely named temporary sibling, then renamed over the
 /// target, so a reader sees the old file or the new one and never half of
 /// either. The temporary file is removed if the write fails.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_retrying(path, bytes, RENAME_RETRIES)
+}
+
+/// [`write_atomic`], waiting about two seconds for another program to let go of
+/// the target. Not for the UI thread.
+pub fn write_atomic_patiently(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_retrying(path, bytes, PATIENT_RENAME_RETRIES)
+}
+
+fn write_atomic_retrying(path: &Path, bytes: &[u8], retries: u32) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -319,7 +350,11 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or_default();
     // Unique per write, so two processes writing at once never share it.
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let written = write_synced(&tmp, bytes, path).and_then(|()| rename_with_retry(&tmp, path));
+    let written = write_synced(&tmp, bytes, path).and_then(|()| {
+        rename_retrying(&tmp, path, retries, || {
+            std::thread::sleep(RENAME_RETRY_DELAY)
+        })
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1955,6 +1990,42 @@ minute = 30
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_waits_for_either_file_to_be_let_go() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        // Longer than an ordinary save waits.
+        const LET_GO_AFTER: u32 = RENAME_RETRIES + 2;
+        let dir = std::env::temp_dir().join(format!("muxel-store-in-use-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let [from, to] = ["new", "old"].map(|name| dir.join(name));
+        for held in [&from, &to] {
+            std::fs::write(&from, "new").expect("write");
+            std::fs::write(&to, "old").expect("write");
+            // Not to be renamed or replaced while it's open, unlike what
+            // `File::open` allows.
+            let mut reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(held)
+                .ok();
+            assert!(reader.is_some());
+            let mut pauses = 0;
+            rename_retrying(&from, &to, PATIENT_RENAME_RETRIES, || {
+                assert_eq!(std::fs::read_to_string(&to).expect("still there"), "old");
+                pauses += 1;
+                if pauses == LET_GO_AFTER {
+                    reader = None;
+                }
+            })
+            .expect("it was let go");
+            assert_eq!(pauses, LET_GO_AFTER, "{}", held.display());
+            assert_eq!(std::fs::read_to_string(&to).expect("read"), "new");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

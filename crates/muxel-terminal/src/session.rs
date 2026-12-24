@@ -10,6 +10,7 @@ use crate::colors::TerminalPalette;
 use crate::cut_screen::{self, CutScreen};
 use crate::listener::{
     EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
+    thread_names,
 };
 use crate::profile;
 use crate::program_status::{
@@ -4522,9 +4523,27 @@ impl TerminalSession {
         self.codex_sessions.as_deref()
     }
 
+    /// Whether the program is in conversation `id`, by its title, which for Codex
+    /// names the thread it has open. `None` when the title names no thread, or
+    /// is only about to name this one. A title naming another thread counts at
+    /// once, also while a synchronized update still holds it back from
+    /// [`Self::title`]: the program-status observer has read it by then.
+    pub fn title_in_conversation(&self, id: &str) -> Option<bool> {
+        let title = self.title.lock().clone();
+        let titled = thread_names(id, title.as_deref().and_then(session_thread_field)?);
+        let observed = self.program_status.lock().in_conversation(id)?;
+        (titled || !observed).then_some(titled && observed)
+    }
+
     /// Revision of the provider conversation bound to this live PTY launch.
     pub fn binding_revision(&self) -> u64 {
         self.evidence.lock().binding_rev()
+    }
+
+    /// Whether the program has been in no conversation since its launch but the one
+    /// it's in, so that nothing on its screen is from another.
+    pub fn in_first_conversation(&self) -> bool {
+        self.evidence.lock().in_first_conversation()
     }
 
     /// Whether confirmation still observes the conversation that received its paste.
@@ -10039,6 +10058,52 @@ mod input_rev_tests {
         session.process_probe_output(b"\x1b[?1003l\x1b[?1002h");
         session.report_mouse_motion(2, 0, side_button, false, false, false);
         assert_eq!(session.input_rev(), reported);
+        session.kill();
+    }
+}
+
+#[cfg(test)]
+mod title_conversation_tests {
+    use super::{CommandSpec, TerminalSession};
+
+    #[test]
+    fn a_title_names_its_conversation_until_another_thread_is_named() {
+        let spec = if cfg!(windows) {
+            CommandSpec::program(
+                "cmd.exe",
+                ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+            )
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn");
+        let a = "01a1543c-9700-7000-8000-00000000000a";
+        let b = "01a1543c-9700-7000-8000-00000000000b";
+        let c = "01a1543c-9700-7000-8111-11111111111c";
+        let title = |text: &str| session.process_output(format!("\x1b]0;{text}\x07").as_bytes());
+        let named = || [a, b, c].map(|id| session.title_in_conversation(id));
+        let [yes, no] = [Some(true), Some(false)];
+
+        assert_eq!(named(), [None; 3], "no title yet");
+        title(&format!("{a} | Ready"));
+        assert_eq!(named(), [yes, no, no]);
+        title(&format!("[ ! ] Action Required | {b} | Ready"));
+        assert_eq!(named(), [no, yes, no]);
+        // Codex shortens the thread; enough is left to tell these two apart.
+        title(&format!("{}... | Ready", &c[..29]));
+        assert_eq!(named(), [no, no, yes]);
+        // Without a thread in it, the title says nothing of the conversation.
+        title("Codex");
+        assert_eq!(named(), [None; 3]);
+
+        // Inside a synchronized update the old title stays up, but the program
+        // has already said that it's in another thread.
+        title(&format!("{a} | Ready"));
+        session.process_output(format!("\x1b[?2026h\x1b]0;{b} | Ready\x07").as_bytes());
+        assert!(session.title().unwrap().contains(a));
+        assert_eq!(named(), [no, None, no]);
+        session.process_output(b"\x1b[?2026l");
+        assert_eq!(named(), [no, yes, no]);
         session.kill();
     }
 }
