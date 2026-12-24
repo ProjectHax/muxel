@@ -333,6 +333,7 @@ mod tests {
     /// Stands in for `systemd-run`, as `$FAKE` says: a `new` one leaves out an
     /// argument that starts with `$` unless told not to, as systemd 258 does with
     /// some. An `old` one refuses that option, and a `broken` one makes no scope.
+    /// It answers the trial's `test` itself: a Nix build has no such program.
     #[cfg(unix)]
     const FAKE_SYSTEMD_RUN: &str = r#"#!/bin/sh
 literal=
@@ -353,6 +354,10 @@ if [ "$FAKE$literal" = new ]; then
         shift
         case "$arg" in '$'*) ;; *) set -- "$@" "$arg" ;; esac
     done
+fi
+if [ "$1" = test ]; then
+    [ -n "$2" ]
+    exit
 fi
 IN_SCOPE=yes
 export IN_SCOPE
