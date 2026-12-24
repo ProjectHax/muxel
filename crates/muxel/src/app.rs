@@ -22842,14 +22842,26 @@ impl MuxelApp {
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
 
-        // If the closed tab was active, retarget to its pane's surviving tab if
-        // the pane lives on, else the active project's first instance.
         if self.active_instance == Some(iid) {
-            self.active_instance =
-                survivor.or_else(|| self.workspace.active().and_then(|p| p.first_instance()));
+            self.active_instance = self.active_after_close(pid, survivor);
         }
         self.persist();
         cx.notify();
+    }
+
+    /// The active pane once the one that was it closed: the tab left in its place
+    /// (`survivor`), else what the window with its project `pid` shows. If no
+    /// window shows that, it's a pane of the main one.
+    fn active_after_close(&self, pid: Option<Uuid>, survivor: Option<Uuid>) -> Option<Uuid> {
+        if survivor.is_some() {
+            return survivor;
+        }
+        let pid = pid.filter(|pid| self.window_showing(*pid).is_some());
+        let project = self
+            .workspace
+            .project(pid.or(self.workspace.active_project)?)?;
+        let shown = project.layout.as_ref()?.shown_tabs(None, self.maximized);
+        shown.first().copied()
     }
 
     /// When `wid`'s last instance has closed: silently remove a fully-landed

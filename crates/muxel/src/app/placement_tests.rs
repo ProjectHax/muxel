@@ -4,6 +4,7 @@
 //! the pane holding it.
 
 mod editor_owner_window_tests;
+mod marked_pane_tests;
 
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
