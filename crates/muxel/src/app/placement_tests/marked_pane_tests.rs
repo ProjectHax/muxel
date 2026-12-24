@@ -1008,6 +1008,31 @@ fn a_pane_that_was_restarted_is_still_typed_in() {
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }
 
+/// As for a Claude pane, whose ended terminal goes first. Tab would take the keyboard
+/// to a button there, and the next Enter would press it.
+#[test]
+fn tab_leaves_the_keyboard_to_a_pane_that_reconnects_in_a_projects_own_window() {
+    in_its_own_window(|cx, own, panes| {
+        end(cx, panes, "four");
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.terminals.remove(&four);
+                app.spawn_terminal_deferred(four, TerminalLaunchReason::Recovery, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.terminal_launching.contains_key(&four)));
+        cx.simulate_keystrokes(own, "tab");
+        wait_until_launched(cx, panes, "four");
+        assert_eq!(
+            panes.look(cx, own),
+            "active: four, typed in: four, closed: "
+        );
+    });
+}
+
 /// As the status tick does for a local tmux pane.
 #[test]
 fn a_pane_that_reconnected_by_itself_is_still_typed_in() {
