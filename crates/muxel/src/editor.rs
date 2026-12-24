@@ -9,7 +9,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
 use gpui_component::{ActiveTheme, Sizable};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -113,6 +113,9 @@ pub struct EditorView {
     remote_pending: bool,
     /// The file has no text to show, so the buffer isn't what it holds.
     unreadable: Option<Unreadable>,
+    /// Scroll to the cursor once the text is laid out: it was put on a line before the
+    /// first draw, when the text field can't tell where that is.
+    reveal_cursor: bool,
     /// What the remote file held when this editor last read or wrote it. A save
     /// holds the lock while it runs (see `integrations::save_remote_text`), so
     /// the UI thread replaces this rather than locking it.
@@ -354,6 +357,7 @@ impl EditorView {
             disk_stamp: stamp,
             remote_pending: false,
             unreadable: None,
+            reveal_cursor: false,
             remote_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
@@ -398,6 +402,7 @@ impl EditorView {
             disk_stamp: None,
             remote_pending: false,
             unreadable: None,
+            reveal_cursor: false,
             remote_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
@@ -544,13 +549,13 @@ impl EditorView {
     }
 
     /// Move the cursor to a 0-based line (used by find-in-project navigation).
-    pub fn goto_line(&self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn goto_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.goto_position(line, 0, window, cx);
     }
 
     /// Move the cursor to a zero-based source position.
     pub fn goto_position(
-        &self,
+        &mut self,
         line: u32,
         character: u32,
         window: &mut Window,
@@ -566,6 +571,7 @@ impl EditorView {
         self.input.update(cx, |s, cx| {
             s.set_cursor_position(Position { line, character }, window, cx);
         });
+        self.reveal_cursor = self.input.read(cx).visible_row_range().is_none();
     }
 
     fn is_composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1009,9 +1015,20 @@ thread_local! {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         TEST_RENDERS.with(|renders| *renders.borrow_mut().entry(cx.entity_id()).or_default() += 1);
+        if self.reveal_cursor {
+            // After this draw. Rendered Markdown still has no text laid out then.
+            cx.defer_in(window, |this, _, cx| {
+                if this.input.read(cx).visible_row_range().is_some() {
+                    this.reveal_cursor = false;
+                    this.input.update(cx, |input, cx| {
+                        input.set_selected_range(input.selected_range(), cx);
+                    });
+                }
+            });
+        }
         let notice = self
             .external_change
             .as_ref()
@@ -1097,10 +1114,18 @@ fn read_text_file(path: &Path) -> Result<Option<String>, Unreadable> {
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_EDITOR_BYTES) {
         return Err(Unreadable::TooLarge);
     }
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
+    // The size above isn't all there is to read: a file can grow, and those in Linux's
+    // `/proc` say 0, where `/proc/self/pagemap` goes on for 256 GB.
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_EDITOR_BYTES + 1).read_to_end(&mut bytes));
+    match read {
+        Ok(_) if bytes.len() as u64 > MAX_EDITOR_BYTES => Err(Unreadable::TooLarge),
+        Ok(_) => match String::from_utf8(bytes) {
+            Ok(content) => Ok(Some(content)),
+            Err(_) => Err(Unreadable::NotText),
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == ErrorKind::InvalidData => Err(Unreadable::NotText),
         Err(e) => Err(Unreadable::Failed(e.to_string())),
     }
 }
@@ -1434,6 +1459,15 @@ mod tests {
             assert_eq!(drawn, says_why, "{name}");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// It says that it's empty, and never ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_longer_than_it_says_is_read_only_up_to_the_limit() {
+        let endless = Path::new("/dev/zero");
+        assert_eq!(std::fs::metadata(endless).unwrap().len(), 0);
+        assert_eq!(super::read_text_file(endless), Err(Unreadable::TooLarge));
     }
 
     #[test]

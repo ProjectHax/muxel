@@ -133,8 +133,7 @@ impl MuxelApp {
             };
         }
         let Some(loc) = self.repo_loc(pid) else {
-            let unread = tf("{path} couldn't be read from the remote host.", &named);
-            return self.linked_file_trouble(unread, cx);
+            return self.linked_file_unread(&link.path, cx);
         };
         // The editor shows a missing file as a new, empty one, so ask first. With no
         // bytes allowed, the host only says whether the file is there.
@@ -170,8 +169,12 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if found == Ok(None) {
-            return self.linked_file_missing(&link, cx);
+        match found {
+            Ok(None) => return self.linked_file_missing(&link, cx),
+            // A folder, one that needs other rights, or a host that's gone.
+            Err(Unreadable::Failed(_)) => return self.linked_file_unread(&link.path, cx),
+            // Too large: with no bytes allowed, every file that's there is.
+            _ => {}
         }
         // You went on meanwhile. Coming forward would take the keys you type there.
         if self.whereabouts(window, cx) != from {
@@ -184,6 +187,12 @@ impl MuxelApp {
         let name = for_notice(&link.path);
         let missing = tf("There is no file at {path}.", &[("path", &name)]);
         self.linked_file_trouble(missing, cx);
+    }
+
+    fn linked_file_unread(&mut self, path: &str, cx: &mut Context<Self>) {
+        let named = [("path", &*for_notice(path))];
+        let unread = tf("{path} couldn't be read from the remote host.", &named);
+        self.linked_file_trouble(unread, cx);
     }
 
     fn linked_file_trouble(&mut self, why: String, cx: &mut Context<Self>) {

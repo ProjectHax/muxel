@@ -20,7 +20,8 @@ pub enum MarkdownLink {
     Refused,
 }
 
-/// Where `href` goes from a document in `folder`, an absolute path. This never
+/// Where `href` goes from a document in `folder`, an absolute path or, on a remote
+/// host, one that starts in the user's home folder there. This never
 /// looks at the disk: on Windows, asking for a file on a share already signs in to
 /// that computer.
 pub fn resolve(href: &str, folder: Option<&str>) -> MarkdownLink {
@@ -105,6 +106,12 @@ fn resolve_file(href: &str, folder: &str) -> Option<MarkdownLink> {
     } else {
         (root, format!("{below}/{written}"))
     };
+    // A remote project's folder can be relative, as in `projects/app`.
+    let start = if root.is_empty() && !path.starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -114,7 +121,7 @@ fn resolve_file(href: &str, folder: &str) -> Option<MarkdownLink> {
         }
     }
     Some(MarkdownLink::File {
-        path: format!("{root}/{}", parts.join("/")),
+        path: format!("{root}{start}{}", parts.join("/")),
         line: line.or_else(|| fragment_line(fragment)),
     })
 }
@@ -124,12 +131,15 @@ fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-/// The line in `src/main.rs:42`, as agents write one. `tel:5551234` is a scheme.
+/// The line in `src/main.rs:42` or `src/main.rs:42:7`, as agents and compilers write
+/// one. `tel:5551234` is a scheme.
 fn split_line(path: &str) -> (&str, Option<u32>) {
-    match path.rsplit_once(':') {
-        Some((file, line)) if file.contains(['.', '/']) && line.parse::<u32>().is_ok() => {
-            (file, line.parse().ok())
-        }
+    let split = |path| {
+        let (file, number) = str::rsplit_once(path, ':')?;
+        Some((file, number.parse::<u32>().ok()?))
+    };
+    match split(path).map(|(file, last)| split(file).unwrap_or((file, last))) {
+        Some((file, line)) if file.contains(['.', '/']) => (file, Some(line)),
         _ => (path, None),
     }
 }
@@ -187,6 +197,7 @@ mod tests {
             (UNIX, "../a.rs#L10-L20", "/repo/a.rs", Some(10)),
             (UNIX, "../a.rs#L10C5", "/repo/a.rs", Some(10)),
             (UNIX, "a.rs:42", "/repo/docs/a.rs", Some(42)),
+            (UNIX, "a.rs:42:7", "/repo/docs/a.rs", Some(42)),
             (UNIX, "file:///var/my%20notes.md", "/var/my notes.md", None),
             (UNIX, "FILE://localhost/var/a.md", "/var/a.md", None),
             // A program is a file like any other here. Nothing starts it.
@@ -194,8 +205,12 @@ mod tests {
             (WINDOWS, "../../../../a.md", "C:/a.md", None),
             (WINDOWS, "/a.md", "C:/a.md", None),
             (WINDOWS, "D:/notes/a.md:3", "D:/notes/a.md", Some(3)),
+            (WINDOWS, "D:/notes/a.md:3:9", "D:/notes/a.md", Some(3)),
             (WINDOWS, r"D:\notes\a.md", "D:/notes/a.md", None),
             (WINDOWS, "file:///D:/notes/a.md", "D:/notes/a.md", None),
+            // A remote project whose folder starts in the home folder there.
+            ("app/docs", "../a.md", "app/a.md", None),
+            ("app/docs", "/etc/hosts", "/etc/hosts", None),
             // A project on a share keeps its own links, and only on that share.
             (SHARE, "setup.md", "//nas/work/docs/setup.md", None),
             (SHARE, "../../../a.md", "//nas/work/a.md", None),
@@ -235,6 +250,7 @@ mod tests {
             "muxel://a",
             "data:text/html,hi",
             "tel:5551234",
+            "tel:555:1234",
             "https:a.example",
             "C:a.md",
             "a.md:stream",

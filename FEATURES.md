@@ -2151,14 +2151,15 @@ feature is added or changed, update the matching entry here in the same change**
   it is view-only and has no toggle. Paragraphs combining inline
   images and line breaks render without crashing, including linked HTML images.
 - **Links in rendered Markdown** — a click on a link to a file (`docs/setup.md`,
-  `../src/main.rs#L10`, `main.rs:10`) opens it in the editor, starting from the folder
+  `../src/main.rs#L10`, `main.rs:10:5`) opens it in the editor, starting from the folder
   of the Markdown file and going to the line. A middle-click opens it without taking
   the keyboard. A remote project's links open from its host, at the top of a file that
   isn't open yet, and don't take the keyboard either if you went elsewhere before the
   host answered. Web and mail links go to the system. muxel doesn't
   open anything else, such as a network share or another app's address: a
-  notification names it. The same goes for a file that isn't there, a picture on a
-  remote host, and a PDF that would need another program. A heading in a link is
+  notification names it. The same goes for a file that isn't there or that its host
+  can't read, a folder, a picture on a remote host, and a PDF that would need another
+  program. A heading in a link is
   left out, and so is a line in another Markdown file, which opens rendered: both
   open at the top. This holds wherever muxel renders Markdown.
   A chat, the release notes and a diff have no folder to start from, so only their

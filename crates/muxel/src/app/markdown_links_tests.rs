@@ -46,9 +46,9 @@ impl MdPane {
 #[test]
 fn a_click_on_a_relative_link_opens_the_file_in_the_editor() {
     for popped_out in [false, true] {
-        let mut pane = MdPane::showing("[the linked file](linked%20file.rs#L3)\n", false);
+        let mut pane = MdPane::showing("[the linked file](linked%20file.rs#L150)\n", false);
         let linked = pane.folder().join("linked file.rs");
-        std::fs::write(&linked, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(&linked, "line\n".repeat(200)).unwrap();
         let linked = linked.canonicalize().unwrap();
         if popped_out {
             pane.pop_out();
@@ -58,13 +58,17 @@ fn a_click_on_a_relative_link_opens_the_file_in_the_editor() {
         assert!(!pane.shows().0.contains(&"linked file.rs".into()));
 
         pane.click(MouseButton::Left);
+        // The first draw lays the text out, and the next is at the line.
+        pane.draw();
         let app = pane.app.clone();
         pane.visual.update(|_, cx| {
             let app = app.read(cx);
             let active = app.active_instance.expect("a focused pane");
             let editor = app.editors[&active].read(cx);
             assert_eq!(editor.path(), Some(linked.as_path()));
-            assert_eq!(editor.cursor(cx).line, 2);
+            assert_eq!(editor.cursor(cx).line, 149);
+            let rows = editor.input_for_test().read(cx).visible_row_range();
+            assert!(rows.clone().unwrap().contains(&149), "it shows {rows:?}");
         });
         assert_eq!(pane.visual.opened_url(), None);
     }
@@ -141,6 +145,31 @@ fn a_late_answer_from_a_host_leaves_you_where_you_went() {
         let after = pane.visual.update(|window, cx| window.focused(cx));
         assert_eq!(after == before, went_on, "went on: {went_on}");
     }
+}
+
+/// A link to a folder there, or a host that's gone.
+#[test]
+fn a_link_the_host_couldnt_read_opens_no_pane() {
+    let mut pane = MdPane::showing("text\n", true);
+    let (app, md) = (pane.app.clone(), pane.md);
+    let open = pane.shows().0;
+    pane.visual.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let from = app.whereabouts(window, cx);
+            let link = LinkedFile {
+                pane: md,
+                pid: app.workspace.instance(md).unwrap().project_id,
+                path: "/repo/docs".into(),
+                line: None,
+                focus: OpenFocus::Focus,
+            };
+            let found = Err(Unreadable::Failed("not a regular file".into()));
+            app.linked_file_answer(link, found, from, window, cx);
+        })
+    });
+    let (files, said) = pane.shows();
+    assert_eq!(files, open);
+    assert!(said.contains("/repo/docs couldn't be read"), "{said}");
 }
 
 #[test]
