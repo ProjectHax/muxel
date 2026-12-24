@@ -8,12 +8,12 @@ mod editor_owner_window_tests;
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
-    AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
-    ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
+    AgentPreset, ConfirmAction, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView,
+    PendingConfirm, Project, ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
 };
 use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
-    WindowHandle,
+    AnyWindowHandle, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    TestAppContext, Window, WindowHandle,
 };
 use gpui_component::input::InputState;
 use muxel_core::{SplitDirection, add_tab, split};
@@ -2728,5 +2728,208 @@ fn a_dictation_doesnt_bring_back_an_agent_you_left() {
                 "it left the Dashboard"
             );
         });
+    });
+}
+
+/// How far the program in a tab that was just opened has come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Start {
+    NotThereYet,
+    Silent,
+    Printed,
+}
+
+/// In the window and pane of `on`, open a tab with the shortcut, and wait until
+/// it is at `start`.
+fn open_a_tab(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    on: &OnTerminal,
+    start: Start,
+) -> Uuid {
+    to_front(cx, on.window);
+    let args = match start {
+        Start::Printed => ["/d", "/k", "echo", "ready"],
+        _ => WAIT,
+    };
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.presets[0].args = args.map(String::from).into();
+            app.focus_instance(on.iid, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(on.window, "ctrl-t");
+    let tab = app.read_with(cx, |app, _| app.active_instance).unwrap();
+    assert_ne!(tab, on.iid, "no tab opened");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = app.read_with(cx, |app, cx| match app.terminals.get(&tab) {
+            None => Start::NotThereYet,
+            Some(view) if view.read(cx).has_visible_content() => Start::Printed,
+            Some(_) => Start::Silent,
+        });
+        if now == start {
+            // The spinner draws the next frame in muxel. A test has no frames of its own.
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            return tab;
+        }
+        assert!(Instant::now() < deadline, "the tab didn't get that far");
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// In the main window and in a project's own one, however far the program is.
+#[test]
+fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let left = two_terminals(cx, &app, main).map(|on| {
+            [Start::NotThereYet, Start::Silent, Start::Printed].map(|start| {
+                let tab = open_a_tab(cx, &app, &on, start);
+                cx.simulate_keystrokes(on.window, "ctrl-tab");
+                app.read_with(cx, |app, _| app.active_instance) != Some(tab)
+            })
+        });
+        assert_eq!(left, [[true; 3]; 2]);
+    });
+}
+
+/// Nobody can see yet what a key or a paste would answer. Tab doesn't take the
+/// keyboard to a button either, where the next Enter would press it. The program
+/// hears that it has the keyboard only once it can have asked for that.
+#[test]
+fn a_tab_takes_no_keys_before_its_program_has_printed_something() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("yes".into())));
+        for on in two_terminals(cx, &app, main) {
+            for start in [Start::Silent, Start::Printed] {
+                let tab = open_a_tab(cx, &app, &on, start);
+                let (keyboard, session) = app.read_with(cx, |app, cx| {
+                    let view = app.terminals[&tab].read(cx);
+                    (view.focus_handle(cx), view.session().clone())
+                });
+                let beside = on.session.input_rev();
+                assert_eq!(session.is_focused(), start == Start::Printed);
+                for keys in [
+                    "y",
+                    "ctrl-v",
+                    "ctrl-shift-v",
+                    "shift-insert",
+                    "tab",
+                    "shift-tab",
+                    "enter",
+                    "ctrl-p",
+                ] {
+                    let before = session.input_rev();
+                    cx.simulate_keystrokes(on.window, keys);
+                    let took_it = session.input_rev() != before;
+                    assert_eq!(took_it, start == Start::Printed, "{keys} {start:?}");
+                    assert_eq!(focused(cx, on.window), Some(keyboard.clone()), "{keys}");
+                }
+                assert_eq!(on.session.input_rev(), beside);
+                assert!(!app.read_with(cx, |app, _| app.show_search_palette));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_dialog_over_a_tab_that_is_still_starting_leaves_it_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let has_it = two_terminals(cx, &app, main).map(|on| {
+            let tab = open_a_tab(cx, &app, &on, Start::Silent);
+            app.update(cx, |app, cx| {
+                app.confirm = Some(PendingConfirm {
+                    title: "Close pane?".into(),
+                    message: "Running".into(),
+                    confirm_label: "Close".into(),
+                    details: Vec::new(),
+                    action: ConfirmAction::CloseBatch(vec![tab]),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(on.window, "ctrl-tab");
+            let active = app.read_with(cx, |app, _| app.active_instance);
+            assert_eq!(active, Some(tab), "the dialog let the shortcut through");
+            cx.simulate_keystrokes(on.window, "escape");
+            let keyboard = app.read_with(cx, |app, cx| {
+                assert!(app.confirm.is_none());
+                app.terminals[&tab].read(cx).focus_handle(cx)
+            });
+            focused(cx, on.window) == Some(keyboard)
+        });
+        assert_eq!(has_it, [true; 2]);
+    });
+}
+
+#[test]
+fn shortcuts_work_after_a_click_on_the_toolbar_of_a_projects_own_window() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        cx.update_window(windows[1].window, |_, window, cx| {
+            app.update(cx, |app, cx| app.deselect_pane(window, cx))
+        })
+        .unwrap();
+        cx.simulate_keystrokes(windows[1].window, "ctrl-shift-k");
+        assert_eq!(have_history(&windows), [true, false]);
+    });
+}
+
+#[test]
+fn a_tab_key_pressed_before_the_program_is_there_leaves_its_pane_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let has_it = two_terminals(cx, &app, main).map(|on| {
+            let tab = open_a_tab(cx, &app, &on, Start::NotThereYet);
+            cx.simulate_keystrokes(on.window, "tab");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let keyboard = loop {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+                let there = app.read_with(cx, |app, cx| {
+                    let view = app.terminals.get(&tab)?;
+                    Some(view.read(cx).focus_handle(cx))
+                });
+                if let Some(keyboard) = there {
+                    break keyboard;
+                }
+                assert!(Instant::now() < deadline, "the program didn't start");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            focused(cx, on.window) == Some(keyboard)
+        });
+        assert_eq!(has_it, [true; 2]);
+    });
+}
+
+#[test]
+fn ctrl_p_opens_the_palette_before_the_program_is_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let opened = two_terminals(cx, &app, main).map(|on| {
+            open_a_tab(cx, &app, &on, Start::NotThereYet);
+            cx.simulate_keystrokes(on.window, "ctrl-p");
+            app.update(cx, |app, cx| {
+                let open = app.show_search_palette;
+                app.close_search_palette(cx);
+                open
+            })
+        });
+        assert_eq!(opened, [true; 2]);
     });
 }
