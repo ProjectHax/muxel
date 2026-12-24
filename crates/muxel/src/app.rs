@@ -26373,6 +26373,7 @@ impl MuxelApp {
     /// Pane `iid` was docked: go on typing in it, in the window that shows its
     /// project, if it's on screen there. A box that has the keyboard keeps it, and so
     /// does every pane while the active one is dictated to or a palette acts on it.
+    /// Then it only gets a keyboard that is on nothing, and isn't the active one.
     fn focus_docked(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
         let Some(target) = self.window_showing(pid) else {
             return;
@@ -26386,7 +26387,9 @@ impl MuxelApp {
                 let in_use = this.stt_state == SttState::Recording
                     || this.show_search_palette
                     || this.show_find_panel;
-                if in_use && active.is_some_and(|active| active != iid) {
+                let others = in_use && active.is_some_and(|active| active != iid);
+                let root = this.window_root(window, cx);
+                if others && window.focused(cx).is_some_and(|focus| focus != *root) {
                     return;
                 }
                 let covered = this.is_main_window(window) && this.main_panes_covered();
@@ -26394,12 +26397,19 @@ impl MuxelApp {
                 let shown = !covered
                     && layout
                         .is_some_and(|l| l.shown_tabs(Some(iid), this.maximized).contains(&iid));
-                if !shown || this.typing_in_a_box(window, cx) {
+                if !shown {
+                    return;
+                }
+                // It can have been in a box when something else took over.
+                if !in_use {
+                    this.take_back_keyboard(window, cx);
+                }
+                if this.typing_in_a_box(window, cx) {
                     return;
                 }
                 this.focus_instance_with_attendance(iid, false, window, cx);
                 // Behind another window, it's the active one when that comes forward.
-                if this.window_in_front().is_some_and(|front| front != target) {
+                if others || this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
                 }
             });

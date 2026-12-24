@@ -2944,7 +2944,8 @@ fn a_pane_that_docks_out_of_sight_leaves_the_active_one_its_keyboard() {
     });
 }
 
-/// The palette was opened on the main window's pane, and acts on that.
+/// The palette was opened on the main window's pane, and acts on that. The window the
+/// pane docks in has no other, so you go on typing in it there.
 #[test]
 fn a_pane_that_docks_in_its_own_window_leaves_an_open_palette_its_pane() {
     with_visual_app(|app, cx| {
@@ -2960,12 +2961,22 @@ fn a_pane_that_docks_in_its_own_window_leaves_an_open_palette_its_pane() {
             assert!(app.show_search_palette);
             assert_eq!(app.active_instance, Some(here.iid));
         });
+        assert_eq!(focused(cx, there.window), Some(there.keyboard));
     });
 }
 
 /// You went to the palette from a page's address bar, and type on there afterwards.
 #[test]
 fn a_pane_that_docks_under_an_open_palette_leaves_an_address_bar_its_typing() {
+    dock_after_opening_the_palette_from_an_address_bar(false);
+}
+
+#[test]
+fn a_pane_that_docks_after_the_palette_closed_leaves_an_address_bar_its_typing() {
+    dock_after_opening_the_palette_from_an_address_bar(true);
+}
+
+fn dock_after_opening_the_palette_from_an_address_bar(closed: bool) {
     with_visual_app(|app, cx| {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
@@ -2992,6 +3003,10 @@ fn a_pane_that_docks_under_an_open_palette_leaves_an_address_bar_its_typing() {
         let bar = focused(cx, there.window);
         cx.simulate_keystrokes(there.window, "ctrl-shift-p");
         assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        if closed {
+            cx.simulate_keystrokes(main, "escape");
+            assert!(app.read_with(cx, |app, _| !app.show_search_palette));
+        }
         to_front(cx, popout);
         dock(cx, &app, main, popout, there.iid);
         to_front(cx, there.window);
