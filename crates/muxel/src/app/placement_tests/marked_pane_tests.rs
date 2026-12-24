@@ -5,7 +5,9 @@ use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
     ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
 };
-use super::{MuxelApp, OnTerminal, add_project, focused, live_terminal, text_file, to_front};
+use super::{
+    MuxelApp, OnTerminal, add_project, focused, live_terminal, pop_out, text_file, to_front,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
@@ -763,6 +765,30 @@ fn a_project_that_comes_back_to_the_main_window_is_typed_in_there() {
     });
 }
 
+/// You brought it back behind the Dashboard, and it ended before you were back
+/// from there.
+#[test]
+fn a_pane_that_came_back_and_went_by_itself_leaves_its_typing_to_no_other_one() {
+    in_its_own_window(|cx, own, panes| {
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, DASHBOARD);
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+        app.update(cx, |app, cx| app.close_instance(four, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(!app.read_with(cx, |app, _| app.main_panes_covered()));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: three, typed in: none, closed: four"
+        );
+    });
+}
+
 /// Its shortcut works there, and brings the panes back.
 #[test]
 fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
@@ -798,6 +824,35 @@ fn a_pane_closed_behind_the_dashboard_leaves_the_keyboard_to_the_next_one() {
                 "active: one, typed in: one, closed: two"
             ]
         );
+    });
+}
+
+/// It was the last one. Much later something else starts an agent there, as a loop
+/// does.
+#[test]
+fn an_agent_started_after_the_last_pane_closed_doesnt_get_the_keyboard() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("one").pid);
+        cx.simulate_keystrokes(main, DASHBOARD);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let empty = |app: &MuxelApp| app.workspace.project(pid).unwrap().is_empty();
+        assert!(app.read_with(cx, |app, _| empty(app)));
+        let started = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (iid, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    cx.notify();
+                    view.read(cx).session().clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(!app.read_with(cx, |app, _| app.main_panes_covered()));
+        let before = started.input_rev();
+        cx.simulate_input(main, "y");
+        assert_eq!(started.input_rev(), before, "it got what was typed");
     });
 }
 
@@ -1024,6 +1079,33 @@ fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
             assert_eq!(panes.look(cx, main), expected);
         });
     }
+}
+
+/// You clicked the toolbar and popped "two" out. "one" is the active pane since
+/// then, but you didn't pick it, and it's started only now.
+#[test]
+fn a_pane_launched_after_the_one_typed_in_popped_out_doesnt_get_the_keyboard() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        app.update(cx, |app, _| {
+            one.session.kill();
+            app.terminals.remove(&one.iid);
+        });
+        click_beside_the_panes(cx, main, panes);
+        pop_out(cx, &app, main, panes.get("two").iid);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.ensure_project_terminals_deferred(one.pid, window, cx)
+            })
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "one");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
 }
 
 /// As for a Claude pane, whose ended terminal goes before its conversation is

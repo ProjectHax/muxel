@@ -15380,7 +15380,16 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.typing_has_no_pane(window.window_handle().window_id()) {
+        let here = window.window_handle().window_id();
+        if self.typing_has_no_pane(here) {
+            return;
+        }
+        // The pane last typed in here can have a window of its own by now. The one
+        // that is active since then wasn't picked.
+        let pid = self.window_pid(window);
+        let last = self.keyboard_panes.get(&here).map(|last| last.iid);
+        let last = last.filter(|last| self.workspace.instance(*last).map(|i| i.project_id) == pid);
+        if last.is_some_and(|last| last != iid) {
             return;
         }
         let active = self.active_instance;
@@ -25957,7 +25966,9 @@ impl MuxelApp {
             return;
         }
         let to = self.pane_to_go_on_in(window);
-        if !self.window_root(window).is_focused(window) {
+        // With no pane to wait for, the next one here is started by something else,
+        // such as a loop.
+        if to.is_none() || !self.window_root(window).is_focused(window) {
             self.keyboard_waits.remove(&here);
         } else if to.is_some_and(|iid| self.can_have_keyboard(iid, window)) {
             self.keyboard_waits.remove(&here);
@@ -26234,8 +26245,13 @@ impl MuxelApp {
         if let Some(main) = self.main_window {
             // The person goes on in the pane that came home, whatever became of
             // the one typed in here before.
-            self.keyboard_panes.remove(&main.window_id());
-            self.keyboard_waits.insert(main.window_id());
+            let here = main.window_id();
+            self.keyboard_panes.remove(&here);
+            if let Some(iid) = self.active_instance {
+                self.keyboard_panes
+                    .insert(here, KeyboardPane { iid, focus: None });
+                self.keyboard_waits.insert(here);
+            }
             let app = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = main.update(cx, |_, window, cx| {
