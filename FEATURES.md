@@ -158,6 +158,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Independent refresh** — popouts follow their own pane's title, status and
   content, theme changes, and their own close state. Unrelated app updates,
   including sidebar and other panes' activity, do not request a popout render.
+- **Alerts** — an agent in its own window calls you as a docked one does, with a
+  card, a desktop notification and a chime. Bringing its window to the front takes
+  the card away, and nothing alerts while that window is in front.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or

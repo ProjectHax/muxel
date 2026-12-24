@@ -733,6 +733,184 @@ fn actual_popout_lifecycle_restart_kills_old_pty_and_installs_one_docked_replace
     });
 }
 
+/// Put the agent in `pane` into `state` and run the status tick: the card it has
+/// after that.
+fn card_after(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    view: &Entity<TerminalView>,
+    state: muxel_core::muse::MuseState,
+) -> Option<(Uuid, super::NotifKind)> {
+    view.update(cx, |view, cx| {
+        // Working is what the output says, more than the hook.
+        view.session().process_probe_output(b"\x1b]0;Agent\x07");
+        let metadata = muxel_core::muse::MuseMetadata {
+            state,
+            ..Default::default()
+        };
+        view.set_muse_hook_state(&metadata, cx);
+    });
+    cx.run_until_parked();
+    main.update(cx, |app, window, cx| {
+        app.tick(window, cx);
+        let card = app.notifications.iter().find(|n| n.instance == Some(pane));
+        card.map(|n| (n.id, n.kind))
+    })
+    .unwrap()
+}
+
+/// The chime that is due `after` from now, with every agent asking something.
+fn chime_after(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    sound: muxel_core::sound_alert::AlertSound,
+    after: Duration,
+) -> Option<muxel_core::sound_alert::AlertSound> {
+    main.update(cx, |app, _, _| {
+        app.alert_gate.due(|_| Some(sound), Instant::now() + after)
+    })
+    .unwrap()
+}
+
+/// A popped-out agent, whose main window is in front, and no tick but the test's.
+fn popped_out_agent(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+) -> (Uuid, Entity<TerminalView>, StopChild) {
+    let (pane, view, child) = popout_fixture_with_status(cx, main, Some("muse"));
+    main.update(cx, |app, window, _| {
+        app._status_timer = gpui::Task::ready(());
+        app.notifications_enabled = false;
+        app.settings.sound_volume = 0;
+        // Not a shell, so it chimes.
+        app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (pane, view, child)
+}
+
+/// Its own window in front is what counts as looking at it, and not the main one.
+#[test]
+fn a_popped_out_agent_alerts_once_until_its_window_is_in_front() {
+    use super::NotifKind::{Blocked, Done};
+    use muxel_core::muse::MuseState;
+    use muxel_core::sound_alert::AlertSound;
+    with_app(|cx, main| {
+        let (pane, view, _child) = popped_out_agent(cx, main);
+        let to_front = |cx: &mut TestAppContext, popout: bool| {
+            let popout = main
+                .read_with(cx, |app, _| {
+                    popout.then(|| gpui::AnyWindowHandle::from(app.popouts[&pane].window))
+                })
+                .unwrap();
+            cx.update_window(popout.unwrap_or(main.into()), |_, window, _| {
+                window.activate_window()
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        assert_eq!(card_after(cx, main, pane, &view, MuseState::Working), None);
+        let asked = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(asked.map(|(_, kind)| kind), Some(Blocked));
+        let chime = chime_after(cx, main, AlertSound::Blocked, Duration::from_secs(1));
+        assert_eq!(chime, Some(AlertSound::Blocked));
+
+        // The same question, docked and in a window of its own again.
+        main.update(cx, |app, _, cx| app.redock_popout(pane, cx))
+            .unwrap();
+        let docked = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(docked, asked);
+        main.update(cx, |app, window, cx| app.pop_out_instance(pane, window, cx))
+            .unwrap();
+        to_front(cx, false);
+        let again = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(again, asked);
+
+        to_front(cx, true);
+        for state in [MuseState::Blocked, MuseState::Working, MuseState::Blocked] {
+            assert_eq!(card_after(cx, main, pane, &view, state), None, "{state:?}");
+        }
+        let chime = chime_after(cx, main, AlertSound::Blocked, Duration::from_secs(60));
+        assert_eq!(chime, None);
+
+        to_front(cx, false);
+        let mut done = None;
+        for _ in 0..2 {
+            assert_eq!(card_after(cx, main, pane, &view, MuseState::Working), None);
+            done = card_after(cx, main, pane, &view, MuseState::Done);
+            assert_eq!(done.map(|(_, kind)| kind), Some(Done));
+        }
+        let (card, _) = done.unwrap();
+        main.update(cx, |app, window, cx| {
+            app.open_notification(card, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let popout: gpui::AnyWindowHandle = main
+            .read_with(cx, |app, _| app.popouts[&pane].window.into())
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+    });
+}
+
+/// How it failed is said once it's docked.
+#[test]
+fn a_popped_out_program_that_fails_does_not_say_it_finished() {
+    with_app(|cx, main| {
+        let args = ["/d", "/q", "/c", "set /p line=&exit 7"];
+        let (pane, view, child) = popout_fixture_with_args(cx, main, None, &args);
+        main.update(cx, |app, window, _| {
+            app._status_timer = gpui::Task::ready(());
+            app.notifications_enabled = false;
+            window.activate_window();
+        })
+        .unwrap();
+        child.session.write_input(b"\r");
+        wait_for_exit(cx, &child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        main.update(cx, |app, window, cx| {
+            let told = |app: &MuxelApp| -> Vec<String> {
+                let cards = app.notifications.iter();
+                cards
+                    .map(|n| format!("{} {}", n.title, n.subtitle))
+                    .collect()
+            };
+            app.tick(window, cx);
+            assert_eq!(told(app), Vec::<String>::new());
+            app.redock_popout(pane, cx);
+            app.tick(window, cx);
+            let told = told(app);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains("exited unexpectedly"), "{told:?}");
+        })
+        .unwrap();
+    });
+}
+
+/// What it was waiting for when muxel ended is no news after the restart.
+#[test]
+fn a_popped_out_agent_that_was_restored_does_not_alert_again() {
+    with_app(|cx, main| {
+        let (pane, view, _child) = popped_out_agent(cx, main);
+        main.update(cx, |app, _, _| {
+            let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+            activity.observe(None, muxel_core::AgentActivityState::Blocked, 1);
+        })
+        .unwrap();
+        let state = muxel_core::muse::MuseState::Blocked;
+        assert_eq!(card_after(cx, main, pane, &view, state), None);
+    });
+}
+
 /// A pane in `project`'s layout that prints `ready` once its shell is up and
 /// then waits on `more`, its terminal made and focused in `window`.
 fn focused_pane(
