@@ -3492,6 +3492,13 @@ impl TerminalSession {
             .is_some_and(|titles| titles.known())
     }
 
+    /// tmux's number (`$3`) for the session this is a client of, once a title has told it.
+    /// It stays through a rename, and no other session gets it from the same tmux. When that
+    /// tmux ends, so does this client, and the next one learns its number anew.
+    pub fn tmux_session_id(&self) -> Option<&str> {
+        self.tmux_titles.as_ref()?.id()
+    }
+
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {
         self.tmux_input.as_ref()?.task_target()
     }

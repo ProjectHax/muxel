@@ -401,7 +401,9 @@ feature is added or changed, update the matching entry here in the same change**
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
     Local tmux panes read their own `pane_title` from the recorded tmux socket on a
     background worker. A title that tmux passes on doesn't count for this, as a tmux
-    client can show another session.
+    client can show another session. When it names another conversation than the saved
+    one, after `/resume` for example, muxel asks tmux again, by the number tmux gave
+    the session, as that stays through a rename.
     Before relaunch, muxel checks a saved rollout path and uses `codex resume <id>`.
     A restored pane that needs history gets one background lookup before its
     launch, never on the UI thread and never twice per pane in a run: a saved

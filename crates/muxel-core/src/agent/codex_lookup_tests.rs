@@ -384,6 +384,7 @@ fn r2_key(root: &Path) -> crate::session_discovery::SessionDiscoveryKey {
         cwd: root.join("project"),
         hint: Some("01a1543c-9700-7000-8000-000000000001".into()),
         tmux_session: None,
+        tmux_session_id: None,
         tmux_socket: None,
     }
 }
@@ -701,6 +702,7 @@ fn w8lm_codex_capture_retries_after_a_missing_rollout_appears() {
         cwd: cwd.clone(),
         hint: Some(id.into()),
         tmux_session: None,
+        tmux_session_id: None,
         tmux_socket: None,
     };
     let mut discovery = SessionDiscovery::default();

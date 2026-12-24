@@ -92,7 +92,7 @@ pub(super) fn inject_codex_launch_lookup(discover: CodexLaunchTestLookup) -> Cod
 }
 
 #[cfg(test)]
-type CodexTmuxTitleTestReader =
+pub(super) type CodexTmuxTitleTestReader =
     std::sync::Arc<dyn Fn(&str, Socket) -> Option<String> + Send + Sync>;
 #[cfg(test)]
 static CODEX_TMUX_TITLE_TEST_READER: std::sync::Mutex<Option<CodexTmuxTitleTestReader>> =
@@ -101,7 +101,7 @@ static CODEX_TMUX_TITLE_TEST_READER: std::sync::Mutex<Option<CodexTmuxTitleTestR
 static CODEX_TMUX_TITLE_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-struct CodexTmuxTitleTestGuard {
+pub(super) struct CodexTmuxTitleTestGuard {
     _fixture_lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -113,7 +113,9 @@ impl Drop for CodexTmuxTitleTestGuard {
 }
 
 #[cfg(test)]
-fn inject_codex_tmux_title_reader(reader: CodexTmuxTitleTestReader) -> CodexTmuxTitleTestGuard {
+pub(super) fn inject_codex_tmux_title_reader(
+    reader: CodexTmuxTitleTestReader,
+) -> CodexTmuxTitleTestGuard {
     let fixture_lock = CODEX_TMUX_TITLE_FIXTURE_LOCK.lock().unwrap();
     *CODEX_TMUX_TITLE_TEST_READER.lock().unwrap() = Some(reader);
     CodexTmuxTitleTestGuard {
@@ -219,37 +221,51 @@ fn bounded_command(
         .flatten()
 }
 
-fn tmux_title_on(session: &str, socket: Socket) -> Option<String> {
+/// Asks for the session by the number tmux gave it, where that is known.
+fn tmux_title_on(session: &str, id: Option<&str>, socket: Socket) -> Option<String> {
+    let args = match id {
+        Some(id) => muxel_core::tmux::pane_title_args_by_id(id),
+        None => muxel_core::tmux::pane_title_args(session),
+    };
     let mut command = muxel_core::child_env::command("tmux");
-    command
-        .args(socket.args())
-        .arg("-u")
-        .args(muxel_core::tmux::pane_title_args(session));
+    command.args(socket.args()).arg("-u").args(args);
     let panes = bounded_title_command(command, Duration::from_secs(2))?;
-    muxel_core::tmux::parse_pane_title(session, &panes)
+    muxel_core::tmux::parse_pane_title(id.unwrap_or(session), &panes)
 }
 
 /// This runs only on the discovery worker. The recorded socket prevents a
 /// namesake session on the other server from supplying the wrong title.
-fn codex_tmux_title(session: &str, socket: Socket) -> Option<String> {
+fn codex_tmux_title(session: &str, id: Option<&str>, socket: Socket) -> Option<String> {
     #[cfg(test)]
     if let Some(reader) = CODEX_TMUX_TITLE_TEST_READER.lock().unwrap().clone() {
-        return reader(session, socket);
+        return reader(id.unwrap_or(session), socket);
     }
-    tmux_title_on(session, socket)
+    tmux_title_on(session, id, socket)
 }
 
+/// `passed_on` is the conversation in the title that muxel has tmux pass on. It's no more than
+/// a reason to ask the agent's pane, when it isn't the one saved: somebody has used `/resume`.
 fn codex_tmux_capture_session(
     instance: &muxel_core::Instance,
     osc_hint: Option<&str>,
+    passed_on: Option<&str>,
 ) -> Option<String> {
+    let known = instance
+        .session_id
+        .as_deref()
+        .is_some_and(|id| passed_on.is_none_or(|hint| codex_hint_names(hint, id)));
     (osc_hint.is_none()
         && instance.use_tmux
         && instance.session_started
-        && instance.session_id.is_none()
+        && !known
         && instance.tmux_socket.is_some())
     .then(|| instance.tmux_session.clone())
     .flatten()
+}
+
+/// Whether `hint`, which Codex may have cut short, names the conversation `id`.
+fn codex_hint_names(hint: &str, id: &str) -> bool {
+    id.starts_with(hint.strip_suffix("...").unwrap_or(hint))
 }
 
 /// How long a launch waits for its pane's pre-launch Codex lookup, and how long
@@ -787,20 +803,20 @@ impl MuxelApp {
         let (provider, hint, tmux_session) = if let Some(preset) =
             preset.filter(|preset| is_codex_program(preset.program.as_deref()))
         {
-            let hint = view
-                .session_id_hint()
-                .and_then(|title| muxel_core::codex_session_hint_from_title(preset, &title));
-            let tmux_session = codex_tmux_capture_session(instance, hint.as_deref());
+            let named = |title: Option<String>| {
+                title.and_then(|title| muxel_core::codex_session_hint_from_title(preset, &title))
+            };
+            let hint = named(view.session_id_hint());
+            let passed_on = view.session().titles_are_passed_on();
+            let passed_on = named(view.title().filter(|_| passed_on));
+            let tmux_session =
+                codex_tmux_capture_session(instance, hint.as_deref(), passed_on.as_deref());
             if hint.is_none() && tmux_session.is_none() {
                 return None;
             }
-            if hint.as_ref().is_some_and(|hint| {
-                let prefix = hint.strip_suffix("...").unwrap_or(hint);
-                instance
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with(prefix))
-            }) {
+            if let Some((hint, id)) = hint.as_deref().zip(instance.session_id.as_deref())
+                && codex_hint_names(hint, id)
+            {
                 return None;
             }
             (SessionProvider::Codex, hint, tmux_session)
@@ -835,6 +851,10 @@ impl MuxelApp {
                 .to_path_buf(),
             hint,
             tmux_socket: tmux_session.as_ref().and(instance.tmux_socket.clone()),
+            tmux_session_id: tmux_session
+                .as_ref()
+                .and(view.session().tmux_session_id())
+                .map(String::from),
             tmux_session,
         })
     }
@@ -1481,7 +1501,9 @@ fn discover_sessions(
                         key.tmux_session
                             .as_deref()
                             .zip(key.tmux_socket.clone())
-                            .and_then(|(session, socket)| codex_tmux_title(session, socket))
+                            .and_then(|(session, socket)| {
+                                codex_tmux_title(session, key.tmux_session_id.as_deref(), socket)
+                            })
                             .and_then(|title| {
                                 muxel_core::codex_session_hint_from_title(
                                     &AgentPreset::codex(),
@@ -2965,6 +2987,7 @@ mod tests {
                         cwd: home.join(".claude/projects/fixture"),
                         hint: None,
                         tmux_session: None,
+                        tmux_session_id: None,
                         tmux_socket: None,
                     },
                     Instant::now(),
@@ -3084,6 +3107,7 @@ mod tests {
                     cwd: root.join("repo"),
                     hint: None,
                     tmux_session: None,
+                    tmux_session_id: None,
                     tmux_socket: None,
                 },
                 Instant::now(),
@@ -3372,12 +3396,37 @@ mod w8lm_tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let looks = [
-                super::tmux_title_on(session, socket.clone()),
+                super::tmux_title_on(session, None, socket.clone()),
                 tmux_pane_title(&socket, session),
             ];
             assert_eq!(looks, [Some(title.to_string()), Some(title.to_string())]);
         }
-        assert_eq!(super::tmux_title_on("muxel_note", socket), None);
+        assert_eq!(
+            super::tmux_title_on("muxel_note", None, socket.clone()),
+            None
+        );
+        // Renamed, and another session has its name. The number still finds the agent, and
+        // nobody once that session is gone.
+        let id = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            "=muxel_noted:",
+            "#{session_id}",
+        ]);
+        run(&["rename-session", "-t", "=muxel_noted", "renamed"]);
+        run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "muxel_noted",
+            &titled("other | Ready"),
+        ]);
+        let look = |id: Option<&str>| super::tmux_title_on("muxel_noted", id, socket.clone());
+        assert_eq!(look(Some(&id)).as_deref(), Some("agent | Ready"));
+        assert_ne!(look(None).as_deref(), Some("agent | Ready"));
+        run(&["kill-session", "-t", &id]);
+        assert_eq!(look(Some(&id)), None);
     }
 
     fn key(root: &std::path::Path) -> SessionDiscoveryKey {
@@ -3392,6 +3441,7 @@ mod w8lm_tests {
             cwd: root.join("project"),
             hint: Some("01a1543c-9700-7000-8000-000000000001".into()),
             tmux_session: None,
+            tmux_session_id: None,
             tmux_socket: None,
         }
     }
@@ -3470,19 +3520,28 @@ mod w8lm_tests {
         let mut key = key(&root);
         let id = key.hint.clone().unwrap();
         let path = write(&root, &key, false);
+        // Another Codex in the same directory, in a split that has the focus.
+        let mut split = key.clone();
+        split.hint = Some(Uuid::new_v4().to_string());
+        write(&root, &split, false);
+        let split = split.hint.unwrap();
         let mut instance = Instance::from_preset(Uuid::new_v4(), &AgentPreset::codex());
         instance.use_tmux = true;
         instance.session_started = true;
         instance.tmux_session = Some("muxel_test_owned".into());
         instance.tmux_socket = Some(Socket::Default);
         key.hint = None;
-        key.tmux_session = codex_tmux_capture_session(&instance, key.hint.as_deref());
+        key.tmux_session = codex_tmux_capture_session(&instance, key.hint.as_deref(), None);
         key.tmux_socket = instance.tmux_socket.clone();
         assert_eq!(key.tmux_session.as_deref(), Some("muxel_test_owned"));
         let _reader = inject_codex_tmux_title_reader(Arc::new(move |session, socket| {
             assert_eq!(session, "muxel_test_owned");
             assert_eq!(socket, Socket::Default);
-            Some(format!("{id} | Ready"))
+            let panes = [
+                format!("{session}:%3:%3:10:{id} | Ready"),
+                format!("{session}:%4:%3:11:{split} | Ready"),
+            ];
+            muxel_core::tmux::parse_pane_title(session, &panes.join("\n"))
         }));
         let now = Instant::now();
         let mut discovery = SessionDiscoveries::default();
@@ -3497,10 +3556,10 @@ mod w8lm_tests {
         assert!(miss.is_none());
         assert!(discovery.finish_with_codex_miss(&request, Some(&key), now, true, miss));
         instance.session_id = Some(candidate.id);
-        assert!(codex_tmux_capture_session(&instance, None).is_none());
+        assert!(codex_tmux_capture_session(&instance, None, None).is_none());
         instance.session_id = None;
         instance.tmux_socket = None;
-        assert!(codex_tmux_capture_session(&instance, None).is_none());
+        assert!(codex_tmux_capture_session(&instance, None, None).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

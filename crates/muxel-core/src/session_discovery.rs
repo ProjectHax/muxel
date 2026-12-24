@@ -39,6 +39,9 @@ pub struct SessionDiscoveryKey {
     /// Local tmux owner for a Codex pane. Its title is read from there, as one that tmux
     /// passes on can be another session's.
     pub tmux_session: Option<String>,
+    /// tmux's number for that session, once a title has told it. The lookup goes by it then,
+    /// as another session can have the name after a rename.
+    pub tmux_session_id: Option<String>,
     pub tmux_socket: Option<Socket>,
 }
 
@@ -501,6 +504,7 @@ mod tests {
             cwd: PathBuf::from("project"),
             hint: Some("thread hint".to_string()),
             tmux_session: None,
+            tmux_session_id: None,
             tmux_socket: None,
         }
     }

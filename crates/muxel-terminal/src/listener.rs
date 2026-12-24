@@ -506,10 +506,15 @@ impl TmuxTitles {
         }
     }
 
+    /// tmux's number for the session (`$3`).
+    pub fn id(&self) -> Option<&str> {
+        self.id.get().map(String::as_str)
+    }
+
     /// Whether muxel has tmux pass on the titles here
     /// ([`muxel_core::tmux::agent_title_args`]).
     pub fn known(&self) -> bool {
-        self.id.get().is_some()
+        self.id().is_some()
     }
 
     /// The agent's title in one that tmux sent. `None` for another session's: what the own

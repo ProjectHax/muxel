@@ -1231,14 +1231,25 @@ pub fn show_option_args(session: &str, option: &str) -> Vec<String> {
 /// [`parse_pane_title`]. Reading the title never needs, and must never use,
 /// `capture-pane`.
 pub fn pane_title_args(session: &str) -> Vec<String> {
+    pane_titles(format!("={session}:"), "#{session_name}")
+}
+
+/// [`pane_title_args`] for the session that has the number `id` (`$3`) in tmux. It keeps that
+/// through a rename, and no other session gets it. Only for a number that tmux has told, as a
+/// session's name can look like one. [`parse_pane_title`] takes the number then.
+pub fn pane_title_args_by_id(id: &str) -> Vec<String> {
+    pane_titles(format!("{id}:"), "#{session_id}")
+}
+
+fn pane_titles(target: String, session: &str) -> Vec<String> {
+    let pane = "#{pane_id}:#{@muxel_control_pane}:#{window_active}#{pane_active}:#{pane_title}";
     vec![
         "list-panes".to_string(),
         "-s".to_string(),
         "-t".to_string(),
-        format!("={session}:"),
+        target,
         "-F".to_string(),
-        "#{session_name}:#{pane_id}:#{@muxel_control_pane}:#{window_active}#{pane_active}:#{pane_title}"
-            .to_string(),
+        format!("{session}:{pane}"),
     ]
 }
 
@@ -3384,6 +3395,13 @@ mod tests {
         ] {
             assert_eq!(parse_pane_title("muxel_p_1", out), None, "{out:?}");
         }
+        // By its number, whatever it's called.
+        let args = pane_title_args_by_id("$1");
+        assert_eq!(args[..4], ["list-panes", "-s", "-t", "$1:"]);
+        assert!(args[5].starts_with("#{session_id}:#{pane_id}:"));
+        let title = |out| parse_pane_title("$1", out);
+        assert_eq!(title("$1:%0:%0:11:Ready\n").as_deref(), Some("Ready"));
+        assert_eq!(title("$12:%0:%0:11:Ready\n"), None);
     }
 
     #[test]
