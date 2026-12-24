@@ -1,12 +1,17 @@
 #![cfg(windows)]
 
-use super::super::{MuxelApp, Quit, popout_lifecycle_tests::with_app_drawing, register_actions};
-use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use super::super::{
+    MuxelApp, Quit,
+    popout_lifecycle_tests::{with_app_drawing, with_app_drawing_in},
+    register_actions,
+};
+use gpui::{AppContext as _, TestAppContext, TestDispatcher, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{
     CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
 };
+use scheduler::{TestScheduler, TestSchedulerConfig};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::windows::process::ExitStatusExt as _;
@@ -484,15 +489,26 @@ fn a_failed_restart_keeps_both_delayed_enters_cancelled() {
     }
 }
 
+/// A context that runs its tasks in the order they were woken, for a test that
+/// calls `shutdown`.
+///
+/// GPUI's test scheduler otherwise puts each at a random place. Waking a task
+/// then takes the scheduler's state lock and, inside it, the random number lock.
+/// `shutdown` takes the two the other way round, so if another thread wakes a
+/// task just as it starts, neither goes on.
+fn in_order() -> TestAppContext {
+    let scheduler = TestScheduler::new(TestSchedulerConfig {
+        randomize_order: false,
+        ..TestSchedulerConfig::default()
+    });
+    TestAppContext::build(TestDispatcher::from_scheduler(Arc::new(scheduler)), None)
+}
+
 #[test]
 fn quit_lists_a_pasted_control_send_and_replies_before_its_enter() {
-    with_app_drawing(true, |cx, window| {
+    with_app_drawing_in(in_order, true, |cx, window| {
         cx.update(register_actions);
         let (pane, session) = add_shell(cx, window);
-        // GPUI's test scheduler can deadlock if another thread wakes a task just as
-        // `shutdown` starts. Once the pane has the shell's first output, it waits
-        // on the test's clock, and later output wakes nothing.
-        poll_app(cx, |_| session.output_unparsed());
         window
             .update(cx, |app, _, cx| app.sync_control(cx))
             .unwrap();

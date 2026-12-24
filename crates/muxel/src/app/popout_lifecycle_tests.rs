@@ -64,7 +64,16 @@ pub(super) fn with_app_drawing(
     draw: bool,
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
-    in_a_test_app(draw, |cx| cx.add_window(MuxelApp::new), run);
+    with_app_drawing_in(TestAppContext::single, draw, run);
+}
+
+/// [`with_app_drawing`], in the context that `context` makes.
+pub(super) fn with_app_drawing_in(
+    context: impl FnOnce() -> TestAppContext,
+    draw: bool,
+    run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
+) {
+    in_a_test_app(context, draw, |cx| cx.add_window(MuxelApp::new), run);
 }
 
 /// The test's main window: the app as its root view, or inside a
@@ -135,7 +144,7 @@ fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
             app: app.unwrap(),
         }
     };
-    in_a_test_app(true, open, run);
+    in_a_test_app(TestAppContext::single, true, open, run);
 }
 
 pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::VisualTestContext)) {
@@ -147,6 +156,7 @@ pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::Visu
 }
 
 fn in_a_test_app<W: MainWindow>(
+    context: impl FnOnce() -> TestAppContext,
     draw: bool,
     open: impl FnOnce(&mut TestAppContext) -> W,
     run: impl FnOnce(&mut TestAppContext, W),
@@ -163,7 +173,7 @@ fn in_a_test_app<W: MainWindow>(
     assert_eq!(muxel_store::data_dir(), Some(root.join("data")));
     assert_eq!(muxel_store::config_dir(), Some(root.join("config")));
     // Drop the app and all of its tasks before restoring normal storage paths.
-    let mut cx = TestAppContext::single();
+    let mut cx = context();
     if !draw {
         cx.skip_drawing();
     }

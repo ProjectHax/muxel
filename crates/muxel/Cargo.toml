@@ -220,6 +220,9 @@ winresource = "0.1"
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 muxel-store = { workspace = true, features = ["test-support"] }
+# GPUI's own scheduler, at the revision Cargo.lock pins for gpui. GPUI doesn't
+# hand out the settings of its test scheduler.
+scheduler = { git = "https://github.com/zed-industries/zed" }
 
 # --- Linux .deb packaging (cargo-deb) ---
 # Asset source paths are resolved relative to THIS crate's directory, so files
