@@ -1930,6 +1930,28 @@ fn a_failed_git_status_doesnt_look_like_a_clean_project() {
     });
 }
 
+/// Nor is such a worktree clean, which would ask to delete it as if nothing were
+/// in it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_failed_git_status_doesnt_look_like_a_clean_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let git_dir = crate::test_support::git_out(&wt.path, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(git_dir.trim()).join("index"), "not an index").unwrap();
+        main.update(cx, |app, _, cx| app.refresh_git_diff_worktrees(cx));
+        cx.run_until_parked();
+        main.update(cx, |app, _, _| {
+            let changes = &app.git_diff_worktree_files[&wt.wid];
+            assert!(changes.uncommitted.is_empty());
+            assert!(changes.error.is_some() && !changes.is_empty());
+        });
+    });
+}
+
 /// What git says is often wider than the Changes panel.
 #[test]
 #[cfg_attr(

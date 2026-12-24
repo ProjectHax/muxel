@@ -9471,6 +9471,8 @@ struct WorktreeChanges {
     /// What it hasn't committed, as `git status` lists it: the files Stage,
     /// Unstage and Discard act on.
     uncommitted: Vec<integrations::GitChange>,
+    /// What git said when it couldn't list those.
+    error: Option<SharedString>,
 }
 
 impl WorktreeChanges {
@@ -9485,7 +9487,7 @@ impl WorktreeChanges {
     }
 
     fn is_empty(&self) -> bool {
-        self.committed.is_empty() && self.uncommitted.is_empty()
+        self.committed.is_empty() && self.uncommitted.is_empty() && self.error.is_none()
     }
 }
 
@@ -15943,11 +15945,15 @@ impl MuxelApp {
                                 .as_deref()
                                 .map(|base| integrations::git_committed_files(&loc, base))
                                 .unwrap_or_default();
-                            let uncommitted = integrations::git_status_files(&loc);
+                            let (uncommitted, error) = match integrations::git_status(&loc) {
+                                Ok(files) => (files, None),
+                                Err(why) => (Vec::new(), Some(git_read_error(&why))),
+                            };
                             let changes = WorktreeChanges {
                                 base,
                                 committed,
                                 uncommitted,
+                                error,
                             };
                             (wid, changes)
                         })
@@ -22821,7 +22827,7 @@ impl MuxelApp {
     fn local_root(&self, pid: Uuid) -> anyhow::Result<PathBuf> {
         let project = self.workspace.project(pid);
         let project = project.context("its project was removed")?;
-        anyhow::ensure!(!project.is_remote(), "it is on the project's host");
+        anyhow::ensure!(!project.is_remote(), t("it is on the project's host"));
         Ok(project.root_path.clone())
     }
 
@@ -33217,6 +33223,7 @@ impl MuxelApp {
         let on_host = self.local_root(w.project_id).is_err();
         let changes = self.git_diff_worktree_files.get(&wid).filter(|_| !on_host);
         let count = changes.map(WorktreeChanges::file_count).unwrap_or(0);
+        let unread = changes.is_some_and(|changes| changes.error.is_some());
         let hover_bg = cx.theme().sidebar_accent;
         let branches = self.shown_git_diff_branches().to_vec();
         let old = !self.changes_current();
@@ -33293,9 +33300,14 @@ impl MuxelApp {
                         if !this.changes_current() {
                             return;
                         }
+                        let warning = if unread {
+                            t("Git couldn't list its uncommitted changes. This removes the worktree and its branch, and any changes with them.")
+                        } else {
+                            t("This removes the worktree and its branch. No instance is loaded in it.")
+                        };
                         this.request_confirm(
                             tf("Delete {name}?", &[("name", &nm)]),
-                            t("This removes the worktree and its branch. No instance is loaded in it."),
+                            warning,
                             t("Delete"),
                             ConfirmAction::DeleteWorktreeFromPanel { wid },
                             cx,
@@ -33306,14 +33318,9 @@ impl MuxelApp {
 
         let mut col = div().flex().flex_col().child(header);
         if expanded {
-            let indented = |msg: SharedString| {
-                div()
-                    .pl_6()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(msg)
-            };
+            let muted = cx.theme().muted_foreground;
+            let indented =
+                |msg: SharedString| div().pl_6().py_1().text_xs().text_color(muted).child(msg);
             match changes {
                 None if on_host => {
                     let note = indented(t("On the project's host. Files aren't listed."));
@@ -33355,6 +33362,9 @@ impl MuxelApp {
                             inner = inner.child(self.render_git_diff_file_row(f, src, cx));
                         }
                         col = col.child(inner);
+                    }
+                    if let Some(why) = changes.error.clone() {
+                        col = col.child(indented(why));
                     }
                 }
             }
