@@ -1125,3 +1125,58 @@ fn closing_both_tmux_panes_of_a_clean_worktree_removes_it() {
         assert!(!path.exists(), "a clean worktree stayed on disk");
     });
 }
+
+/// Put the fixture's pane on a host, in a session of its own there.
+fn move_to_a_host(app: &mut MuxelApp, pid: Uuid, iid: Uuid) {
+    let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+    app.workspace.project_mut(pid).unwrap().remote = Some(muxel_core::RemoteRef {
+        host_id: host.id,
+        remote_root: "/srv/app".into(),
+    });
+    app.remotes.push(host);
+    let pane = app.workspace.instance_mut(iid).unwrap();
+    pane.use_tmux = true;
+    pane.tmux_session = Some("work".into());
+    pane.tmux_socket = Some(fixture_socket());
+}
+
+/// The connect under way launches the pane. It knows that the layout is in sync, so
+/// it wouldn't say so again.
+#[test]
+fn restart_while_a_project_connects_leaves_its_layout_in_sync() {
+    with_app(|cx, window, pid, iid| {
+        window
+            .update(cx, |app, window, cx| {
+                move_to_a_host(app, pid, iid);
+                app.remote_connecting.insert(pid);
+                app.restart_agent(iid, window, cx);
+                assert!(app.remote_synced.contains(&pid), "its layout stops syncing");
+                assert!(app.remote_connecting.contains(&pid));
+                assert!(!app.failed_launches.contains_key(&iid), "the old error");
+                assert!(!app.terminal_restarts.contains(iid), "a session ended");
+            })
+            .unwrap();
+    });
+}
+
+/// Restart takes the terminal down first. Closing the pane then holds the Restart up,
+/// and Undo still owes it: attaching would bring the old agent back.
+#[test]
+fn undo_finishes_a_restart_that_closing_the_pane_held_up() {
+    with_app(|cx, window, pid, iid| {
+        window
+            .update(cx, |app, window, cx| {
+                move_to_a_host(app, pid, iid);
+                app.failed_launches.remove(&iid);
+                let pane = app.workspace.instance(iid).unwrap();
+                app.terminal_restarts.begin(pane).unwrap();
+                let gid = app.hold_closes(vec![(iid, true)], None, cx).unwrap();
+                app.undo_close(gid, window, cx);
+                let restarts = app.terminal_restarts.contains(iid);
+                app.terminal_restarts.cancel(iid); // before it asks the host
+                assert!(restarts, "Undo only launched the pane again");
+                assert!(!app.failed_launches.restart_owed(&iid), "it's owed twice");
+            })
+            .unwrap();
+    });
+}

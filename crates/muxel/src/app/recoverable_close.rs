@@ -966,7 +966,12 @@ impl MuxelApp {
                         self.focus_instance(iid, window, cx);
                     }
                 }
-                UndoLaunch::Restart => self.restart_agent(iid, window, cx),
+                UndoLaunch::Restart => {
+                    // Restart took the terminal down already, which would say that
+                    // this pane isn't in the session.
+                    self.failed_launches.owe_restart(iid);
+                    self.restart_agent(iid, window, cx);
+                }
             }
         }
         self.persist();

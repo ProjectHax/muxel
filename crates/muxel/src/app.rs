@@ -27386,8 +27386,8 @@ impl MuxelApp {
             inst.tmux_session.is_none()
                 || view.session().delivers_through_tmux() && self.shows_tmux(iid, view)
         });
-        // A Restart that failed still has to end the session.
-        if !ends_its_own && !self.failed_launches.restart_failed(&iid) {
+        // A Restart that failed, or that a close held up, still has to end the session.
+        if !ends_its_own && !self.failed_launches.restart_owed(&iid) {
             self.launch_again(iid, window, cx);
             return;
         }
@@ -27609,7 +27609,13 @@ impl MuxelApp {
             view.read(cx).session().kill();
         }
         // Connecting its project launches the pane, and the others that wait for it.
-        if self.remote_connecting.contains(&pid) || self.remote_connect_failed.contains_key(&pid) {
+        // A connect that is under way does so too. Asking for another one would only
+        // take back that the project's layout is in sync, for good.
+        if self.remote_connecting.contains(&pid) {
+            cx.notify();
+            return;
+        }
+        if self.remote_connect_failed.contains_key(&pid) {
             self.reconnect_project(pid, window, cx);
             return;
         }

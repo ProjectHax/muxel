@@ -9,7 +9,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct FailedLaunches {
     errors: HashMap<Uuid, String>,
-    /// The panes whose Restart failed, perhaps before their session ended.
+    /// The panes whose Restart failed or was held up, perhaps before their session
+    /// ended.
     restarts: HashSet<Uuid>,
 }
 
@@ -24,6 +25,11 @@ impl FailedLaunches {
         self.restarts.insert(pane);
     }
 
+    /// The next Restart in `pane` ends its session, whatever terminal is there by then.
+    pub(super) fn owe_restart(&mut self, pane: Uuid) {
+        self.restarts.insert(pane);
+    }
+
     pub(super) fn remove(&mut self, pane: &Uuid) {
         self.errors.remove(pane);
         self.restarts.remove(pane);
@@ -34,9 +40,9 @@ impl FailedLaunches {
         self.restarts.clear();
     }
 
-    /// Whether what failed in `pane` is a Restart, so that the next one still has
-    /// to end its session.
-    pub(super) fn restart_failed(&self, pane: &Uuid) -> bool {
+    /// Whether a Restart in `pane` was cut short, so that the next one still has to
+    /// end its session.
+    pub(super) fn restart_owed(&self, pane: &Uuid) -> bool {
         self.restarts.contains(pane)
     }
 }
