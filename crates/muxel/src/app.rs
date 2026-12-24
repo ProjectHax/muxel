@@ -2005,10 +2005,6 @@ fn apply_popout_status_sample(
             now,
         );
     }
-    // Popout sampling records activity and attendance; alert/audio delivery
-    // remains with the docked pipeline.
-    effect.notify = None;
-    effect.completed = false;
     effect
 }
 
@@ -17544,55 +17540,14 @@ impl MuxelApp {
             if effect.completed && self.auto_read_wanted(iid, pane_active) {
                 to_read_aloud.push(iid);
             }
-            // A workflow run's own panes finish a turn at every step, and the
-            // workflow reports once when it ends: their Done alerts are dropped.
-            // Their Blocked alerts go through as for any other pane.
-            let alert = effect.notify.filter(|kind| {
-                *kind != NotifKind::Done
-                    || !self
-                        .workflow_engine
-                        .as_ref()
-                        .is_some_and(|engine| engine.owns_pane(iid))
-            });
-            // Chimes are for agents: a shell "finishes" every command it runs.
-            let agent = self
-                .workspace
-                .instance(iid)
-                .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
-            let chime = alert
-                .and_then(notif_alert_sound)
-                .filter(|sound| agent && sound.enabled(&self.settings));
-            if agent {
-                if attended {
-                    // Set to always, the pane you're looking at rings for
-                    // Done too; Blocked there never does.
-                    if self.settings.done_chime_always() {
-                        self.alert_gate.attended_ringing(iid, AlertSound::Done);
-                    } else {
-                        self.alert_gate.attended(iid);
-                    }
-                }
-                if let Some(sound) = chime {
-                    self.alert_gate.arm(iid, sound, alert_now);
-                }
-                alert_states.insert(iid, status_alert_sound(status));
-            }
-            if let Some(kind) = alert {
-                // Collect the in-app entry regardless of the desktop toggle;
-                // only the OS popup respects `notifications_enabled`.
-                self.add_notification(iid, kind, &title, &project);
-                // Skip the OS popup while the window is focused — no point
-                // raising a desktop toast over the app you're already looking
-                // at; the in-app feed already records it.
-                if self.notifications_enabled && !self.window_active {
-                    notify_with(
-                        format!("{title} {}", kind.label()),
-                        project.clone(),
-                        Some(iid),
-                        chime.is_some(),
-                    );
-                }
-            }
+            self.raise_alert(
+                iid,
+                status,
+                effect.notify,
+                attended,
+                &mut alert_states,
+                alert_now,
+            );
             let tmux_session = self
                 .workspace
                 .instance(iid)
@@ -17711,6 +17666,10 @@ impl MuxelApp {
                 dirty = true;
             }
         }
+        let popout_activity =
+            self.sync_popout_activity(now_epoch, &mut alert_states, alert_now, cx);
+        activity_changed |= popout_activity.persist;
+        dirty |= popout_activity.redraw;
         if let Some(sound) = self
             .alert_gate
             .due(|pane| alert_states.get(&pane).copied().flatten(), alert_now)
@@ -17841,9 +17800,6 @@ impl MuxelApp {
         self.poll_memory(cx);
         self.poll_reminders(window, cx);
 
-        let popout_activity = self.sync_popout_activity(now_epoch, cx);
-        activity_changed |= popout_activity.persist;
-        dirty |= popout_activity.redraw;
         if activity_changed {
             self.persist();
         }
@@ -28074,21 +28030,30 @@ impl MuxelApp {
         }
     }
 
-    /// Observe popout lifecycle for ctl and durable status, without entering the
-    /// docked notification, audio, exit-log or recovery/auto-close pipeline.
-    fn sync_popout_activity(&mut self, now: i64, cx: &mut Context<Self>) -> ActivityUpdates {
+    /// Follow the popped-out terminals: their status for ctl, their durable
+    /// activity and their alerts. The exit log, recovery, auto-close, auto-read and
+    /// what follows a finished turn are for docked ones only.
+    fn sync_popout_activity(
+        &mut self,
+        now: i64,
+        alert_states: &mut HashMap<Uuid, Option<AlertSound>>,
+        alert_now: Instant,
+        cx: &mut Context<Self>,
+    ) -> ActivityUpdates {
         let samples: Vec<_> =
             popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
                 .map(|(iid, popout, view)| {
+                    let view = view.read(cx);
                     (
                         *iid,
-                        self.terminal_activity_sample(*iid, view.read(cx)),
+                        self.terminal_activity_sample(*iid, view),
+                        view.exited() && view.exit_code() != Some(0),
                         popout.window,
                     )
                 })
                 .collect();
         let mut updates = ActivityUpdates::default();
-        for (iid, sample, window) in samples {
+        for (iid, sample, failed, window) in samples {
             let attended = window
                 .update(cx, |_, window, _| window.is_window_active())
                 .unwrap_or(false);
@@ -28130,9 +28095,92 @@ impl MuxelApp {
                 updates.redraw |= previous_label.as_ref() != Some(&label);
             }
             updates.redraw |= effect.changed;
+            let status = sample.status;
+            if attended && self.notifications.iter().any(|n| n.instance == Some(iid)) {
+                // It's all there is in that window, so in front it has been seen.
+                self.clear_notifications_for(iid);
+                updates.redraw = true;
+            } else if effect.changed {
+                clear_stale_agent_notification(&mut self.notifications, iid, status);
+            }
+            // Any exit reads as Done. A crash or a lost connection is no finish,
+            // and what it was is said once the pane is docked.
+            let notify = effect.notify.filter(|_| !failed);
+            self.raise_alert(iid, status, notify, attended, alert_states, alert_now);
         }
         updates.redraw |= updates.persist;
         updates
+    }
+
+    /// Alert about one status sample of pane `iid`, docked or popped out: its card,
+    /// the desktop notification and the chime. `states` collects each agent pane's
+    /// present alert state, for the sound gate.
+    fn raise_alert(
+        &mut self,
+        iid: Uuid,
+        status: AgentStatus,
+        notify: Option<NotifKind>,
+        attended: bool,
+        states: &mut HashMap<Uuid, Option<AlertSound>>,
+        now: Instant,
+    ) {
+        // A workflow run's own panes finish a turn at every step, and the
+        // workflow reports once when it ends: their Done alerts are dropped.
+        // Their Blocked alerts go through as for any other pane.
+        let alert = notify.filter(|kind| {
+            *kind != NotifKind::Done
+                || !self
+                    .workflow_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.owns_pane(iid))
+        });
+        // Chimes are for agents: a shell "finishes" every command it runs.
+        let agent = self
+            .workspace
+            .instance(iid)
+            .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
+        let chime = alert
+            .and_then(notif_alert_sound)
+            .filter(|sound| agent && sound.enabled(&self.settings));
+        if agent {
+            if attended {
+                // Set to always, the pane you're looking at rings for
+                // Done too; Blocked there never does.
+                if self.settings.done_chime_always() {
+                    self.alert_gate.attended_ringing(iid, AlertSound::Done);
+                } else {
+                    self.alert_gate.attended(iid);
+                }
+            }
+            if let Some(sound) = chime {
+                self.alert_gate.arm(iid, sound, now);
+            }
+            states.insert(iid, status_alert_sound(status));
+        }
+        if let Some(kind) = alert {
+            let inst = self.workspace.instance(iid);
+            let title = inst
+                .map(|i| i.display_name().to_string())
+                .unwrap_or_default();
+            let project = inst
+                .and_then(|i| self.workspace.project(i.project_id))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            // Collect the in-app entry regardless of the desktop toggle;
+            // only the OS popup respects `notifications_enabled`.
+            self.add_notification(iid, kind, &title, &project);
+            // Skip the OS popup while the window is focused — no point
+            // raising a desktop toast over the app you're already looking
+            // at; the in-app feed already records it.
+            if self.notifications_enabled && !self.window_active {
+                notify_with(
+                    format!("{title} {}", kind.label()),
+                    project,
+                    Some(iid),
+                    chime.is_some(),
+                );
+            }
+        }
     }
 
     /// What `iid`'s last reply can be found in: the terminal's buffer, the tmux
@@ -41047,7 +41095,7 @@ mod terminal_lookup_tests {
 #[cfg(test)]
 mod popout_activity_tests {
     use super::{
-        SeenStatus, StatusBinding, StatusSample, apply_popout_status_sample,
+        NotifKind, SeenStatus, StatusBinding, StatusSample, apply_popout_status_sample,
         observe_popout_activity, popout_terminal_views, terminal_view_in,
     };
     use muxel_core::control::{
@@ -41102,7 +41150,7 @@ mod popout_activity_tests {
     }
 
     #[test]
-    fn new_popout_binding_records_completion_and_later_attendance_without_alerts() {
+    fn new_popout_binding_records_completion_and_later_attendance_and_alerts_once() {
         let binding = StatusBinding {
             launch: Uuid::new_v4(),
             rev: 1,
@@ -41133,12 +41181,10 @@ mod popout_activity_tests {
         };
         let completed = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 300);
         assert!(completed.changed && completed.activity_changed);
-        assert!(completed.notify.is_none() && !completed.completed);
+        assert_eq!(completed.notify, Some(NotifKind::Done));
         assert_eq!(activity.completed_at, Some(300));
-        assert!(
-            !apply_popout_status_sample(&mut record, Some(&mut activity), sample, 400)
-                .activity_changed
-        );
+        let repeated = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 400);
+        assert!(!repeated.activity_changed && repeated.notify.is_none());
         let attended = StatusSample {
             attended: true,
             ..sample
