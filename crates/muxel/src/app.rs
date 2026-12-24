@@ -22004,6 +22004,7 @@ impl MuxelApp {
         }
         if let Some(data_dir) = muxel_store::data_dir() {
             crate::session_binding::clear_muse_binding(&data_dir, iid);
+            crate::session_binding::clear_claude_startup(&data_dir, iid);
         }
         let is_remote = self
             .workspace

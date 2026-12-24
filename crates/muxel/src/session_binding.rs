@@ -1219,16 +1219,16 @@ fn claude_startup_path(data_dir: &Path, instance_id: Uuid) -> PathBuf {
     claude_binding_dir(data_dir).join(format!("{instance_id}.startup.json"))
 }
 
-/// Remove an earlier launch's startup note before the next launch. The note is
-/// told apart by when it was written, and a clock set back in between would make
-/// it look like the new launch's own.
+/// Remove a pane's startup note: once the pane is closed for good, and before its
+/// next launch. The note is told apart by when it was written, and a clock set
+/// back in between would make it look like the new launch's own.
 pub(crate) fn clear_claude_startup(data_dir: &Path, instance_id: Uuid) {
     let path = claude_startup_path(data_dir, instance_id);
     if let Err(error) = std::fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!(
-            "could not remove an earlier Claude startup note {}: {error}",
+            "could not remove a Claude startup note {}: {error}",
             path.display()
         );
     }

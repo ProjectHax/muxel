@@ -1161,6 +1161,42 @@ fn restart_while_a_project_connects_leaves_its_layout_in_sync() {
 
 /// Restart takes the terminal down first. Closing the pane then holds the Restart up,
 /// and Undo still owes it: attaching would bring the old agent back.
+/// Nothing else would ever delete it.
+#[test]
+fn a_panes_startup_note_goes_when_it_can_no_longer_be_undone() {
+    with_app(|cx, window, _, iid| {
+        window
+            .update(cx, |app, _, cx| {
+                let data = muxel_store::data_dir().unwrap();
+                let id = Uuid::new_v4().to_string();
+                let event = serde_json::json!({
+                    "hook_event_name": "SessionStart",
+                    "source": "startup",
+                    "session_id": id,
+                    "transcript_path": data.join(format!("{id}.jsonl")),
+                    "cwd": data,
+                });
+                crate::session_binding::write_claude_binding_from_reader(
+                    &data,
+                    iid,
+                    event.to_string().as_bytes(),
+                )
+                .unwrap();
+                let notes = || {
+                    std::fs::read_dir(crate::session_binding::claude_binding_dir(&data))
+                        .unwrap()
+                        .count()
+                };
+                app.hold_closes(vec![(iid, true)], None, cx).unwrap();
+                assert_eq!(notes(), 1, "Undo gives back an agent it still speaks for");
+                app.close_instance_inner(iid, "close (test)", cx);
+                assert!(app.workspace.instance(iid).is_none());
+                assert_eq!(notes(), 0);
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn undo_finishes_a_restart_that_closing_the_pane_held_up() {
     with_app(|cx, window, pid, iid| {
