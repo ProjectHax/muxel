@@ -216,6 +216,7 @@ fn bounded_command(
 fn tmux_title_on(session: &str, socket: Socket) -> Option<String> {
     let mut command = muxel_core::child_env::command("tmux");
     command.args(socket.args()).args([
+        "-u",
         "display-message",
         "-p",
         "-t",

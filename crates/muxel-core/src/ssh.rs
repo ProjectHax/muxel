@@ -496,9 +496,14 @@ pub fn select_session_socket(session: &crate::tmux::SessionTarget) -> String {
 }
 
 /// A remote command line running `tmux <args>` on the server holding `session`.
+///
+/// It asks for UTF-8 (`-u`), as every tmux command must whose output is read. A
+/// command run over ssh can have no UTF-8 locale, and tmux then prints `_` for
+/// each tab and each character that isn't ASCII: the reply for the session `café`
+/// names `caf_`, which looks like another session.
 pub fn session_tmux_command(session: &crate::tmux::SessionTarget, args: &[String]) -> String {
     let mut cmd = format!(
-        "{}; {}; {SELECTED_TMUX}",
+        "{}; {}; {SELECTED_TMUX} -u",
         tmux_path_prelude(),
         select_session_socket(session)
     );
@@ -539,12 +544,13 @@ pub fn list_session_names_command_on(sockets: &[Socket]) -> String {
     )
 }
 
+/// Asks for UTF-8 as [`session_tmux_command`] does.
 fn tmux_listing_command_on(sockets: &[Socket], args: Vec<String>) -> String {
     let args: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
     let mut cmd = tmux_path_prelude();
     for socket in sockets {
         cmd.push_str(&format!(
-            "; {} {} 2>&1; echo \"{LISTING_END}$?\"",
+            "; {} -u {} 2>&1; echo \"{LISTING_END}$?\"",
             tmux_on(socket),
             args.join(" ")
         ));
@@ -1762,7 +1768,7 @@ mod tests {
         assert_eq!(
             session_tmux_command(&"muxel_app_1".into(), &crate::tmux::kill_session_args("x")),
             format!(
-                "{}; {}; tmux \"$@\" kill-session -t '=x'",
+                "{}; {}; tmux \"$@\" -u kill-session -t '=x'",
                 tmux_path_prelude(),
                 select_tmux_socket("muxel_app_1")
             )
@@ -1793,8 +1799,8 @@ mod tests {
         assert_eq!(
             rest,
             format!(
-                "tmux -L mxl list-panes -a -F {format} 2>&1; echo \":muxel-listed:$?\"; \
-                 tmux list-panes -a -F {format} 2>&1; echo \":muxel-listed:$?\""
+                "tmux -L mxl -u list-panes -a -F {format} 2>&1; echo \":muxel-listed:$?\"; \
+                 tmux -u list-panes -a -F {format} 2>&1; echo \":muxel-listed:$?\""
             )
         );
 
@@ -1891,7 +1897,7 @@ mod tests {
                 );
             }
             let listing = list_sessions_command_on(std::slice::from_ref(&socket));
-            assert!(listing.contains(&format!("; tmux -L {} list-panes", sh_quote(name))));
+            assert!(listing.contains(&format!("; tmux -L {} -u list-panes", sh_quote(name))));
             let parsed = parse_session_listings_on(
                 "work|/p|zsh|\n:muxel-listed:0\n",
                 std::slice::from_ref(&socket),
@@ -2191,7 +2197,7 @@ mod tests {
         use crate::control::Key;
         use crate::tmux::{self, SessionTarget};
         let target = SessionTarget::new("muxel_app_1a2b3c4d", Some(Socket::Private));
-        let lead = format!("{}; set -- -L mxl; tmux \"$@\"", tmux_path_prelude());
+        let lead = format!("{}; set -- -L mxl; tmux \"$@\" -u", tmux_path_prelude());
         assert_eq!(
             session_tmux_command(&target, &tmux::control_pane_args(&target.name)),
             format!(
@@ -2224,7 +2230,7 @@ mod tests {
         assert_eq!(
             session_tmux_command(&default, &tmux::control_keys_args("%3", &[Key::Enter])),
             format!(
-                "{}; set --; tmux \"$@\" send-keys -t %3 Enter",
+                "{}; set --; tmux \"$@\" -u send-keys -t %3 Enter",
                 tmux_path_prelude()
             )
         );

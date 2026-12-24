@@ -3797,10 +3797,11 @@ pub fn restore_tmux_exit_empty() {
 }
 
 /// `tmux` on `socket` — muxel's own server, or the default one (see
-/// `muxel_core::tmux::Socket`).
+/// `muxel_core::tmux::Socket`) — with its output in UTF-8 whatever the locale
+/// (see `ssh::session_tmux_command`).
 fn tmux_on(socket: impl std::borrow::Borrow<Socket>) -> Command {
     let mut cmd = command("tmux");
-    cmd.args(socket.borrow().args());
+    cmd.args(socket.borrow().args()).arg("-u");
     cmd
 }
 
@@ -4300,6 +4301,7 @@ mod attached_tmux_client_tests {
             [
                 "-L",
                 "peer 'socket",
+                "-u",
                 "display-message",
                 "-p",
                 "-t",
@@ -4650,10 +4652,10 @@ mod pane_title_tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    struct Server(String);
+    pub(super) struct Server(pub(super) String);
 
     impl Server {
-        fn tmux(&self) -> Command {
+        pub(super) fn tmux(&self) -> Command {
             let mut tmux = Command::new("tmux");
             tmux.args(["-L", &self.0, "-f", "/dev/null"])
                 .env_remove("TMUX");
@@ -4724,6 +4726,80 @@ mod pane_title_tests {
         assert_eq!(pane_title_from(server.tmux(), "muxel_title_1234567"), None);
         let gone = Server(format!("mxltest-{}", uuid::Uuid::new_v4().simple()));
         assert_eq!(pane_title_from(gone.tmux(), session), None);
+    }
+}
+
+/// A session named `café` keeps its name in every reply muxel reads, where no
+/// UTF-8 locale is set: the real commands against a real tmux on a throwaway
+/// socket. Skipped where tmux isn't installed.
+#[cfg(all(test, unix))]
+mod session_name_tests {
+    use super::pane_title_tests::Server;
+    use super::{
+        RepoLoc, attached_tmux_clients_command, parse_attached_tmux_clients, run_tmux_output_until,
+    };
+    use muxel_core::ssh;
+    use muxel_core::tmux::{SessionTarget, Socket};
+    use std::process::{Command, Output};
+    use std::time::{Duration, Instant};
+
+    fn without_utf8(mut command: Command) -> Output {
+        command.env("LC_ALL", "C").env_remove("TMUX");
+        let out = run_tmux_output_until(command, Instant::now() + Duration::from_secs(10)).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    }
+
+    fn on_a_host(script: String) -> Output {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", &script]);
+        without_utf8(sh)
+    }
+
+    #[test]
+    fn an_accented_session_name_is_read_back_without_a_utf8_locale() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let name = "café";
+        let server = Server(format!("mxltest-{}", uuid::Uuid::new_v4().simple()));
+        let started = server
+            .tmux()
+            .args(["-u", "new-session", "-d", "-s", name, "sleep 30"])
+            .status()
+            .unwrap();
+        assert!(started.success());
+        let socket = Socket::Named(server.0.clone());
+        let sockets = std::slice::from_ref(&socket);
+
+        let out = on_a_host(ssh::list_session_names_command_on(sockets));
+        let listed = ssh::parse_session_listings_for_migration_on(
+            &String::from_utf8_lossy(&out.stdout),
+            sockets,
+        )
+        .unwrap();
+        assert_eq!(listed[0].name, name, "before a pane attaches");
+
+        let out = on_a_host(ssh::list_sessions_command_on(sockets));
+        let listed =
+            ssh::parse_session_listings_on(&String::from_utf8_lossy(&out.stdout), sockets).unwrap();
+        assert_eq!(listed[0].name, name, "Import's list");
+
+        let target = SessionTarget::new(name, Some(socket.clone()));
+        let question = [
+            "display-message",
+            "-p",
+            "-t",
+            "=café:",
+            "#{session_name}:#{session_attached}",
+        ];
+        let question = ssh::session_tmux_command(&target, &question.map(String::from));
+        let here = attached_tmux_clients_command(&RepoLoc::Local("/unused".into()), &target);
+        for out in [on_a_host(question), without_utf8(here.unwrap())] {
+            let clients = parse_attached_tmux_clients(name, true, &out.stdout, &out.stderr);
+            assert_eq!(clients.unwrap(), 0);
+        }
     }
 }
 
@@ -5326,16 +5402,13 @@ fn local_close_generation(
     deadline: Instant,
 ) -> Result<Option<(String, Option<uuid::Uuid>)>> {
     let mut cmd = tmux_on(socket);
-    // Keep imported Unicode names intact even with the runner's C locale.
-    cmd.arg("-u");
     cmd.args([
         "display-message".to_string(),
         "-p".into(),
         "-t".into(),
         format!("={session}:"),
-        // tmux sanitizes control characters (including tabs) under the
-        // runner's LC_ALL=C. Colons remain printable; parse from the right
-        // so the session name cannot change the id/token boundaries.
+        // Parse from the right, so the session name cannot change the id/token
+        // boundaries.
         format!(
             "#{{session_name}}:#{{session_id}}:#{{{}}}",
             muxel_core::tmux::LOCAL_CLOSE_GENERATION_OPTION
