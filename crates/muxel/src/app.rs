@@ -149,6 +149,8 @@ mod session_discovery;
 mod settings_keys;
 mod settings_kit;
 mod settings_lists;
+#[cfg(test)]
+mod settings_lists_tests;
 mod settings_pages;
 mod settings_shell;
 mod skills_ui;
@@ -5448,8 +5450,8 @@ struct DragProject {
 /// The runner whose "Run task" details dialog is open.
 #[derive(Clone, Debug, PartialEq)]
 enum ActiveRunner {
-    /// A private runner: its index into `runners`.
-    Local(usize),
+    /// A private runner, by its id.
+    Local(Uuid),
     /// A library runner: Run looks it up again by identity, never by position.
     Library {
         key: muxel_core::library::LibItemKey,
@@ -7744,15 +7746,16 @@ enum PaletteCommand {
     ReadAloudStop,
     CopyRichText,
     NewWindow,
-    RunRunner(usize),
-    SendSnippet(usize),
+    /// What is saved goes by id, not by its place in the list: a sync can
+    /// reorder the list while the palette is open.
+    RunRunner(Uuid),
+    SendSnippet(Uuid),
     OpenWorkflows,
     NewWorkflow,
     ToggleWorkflowsPaused,
     OpenChat,
     PopOutChat,
-    /// Run a saved workflow by hand. By id, not by its place in the list: a
-    /// sync can reorder the list while the palette is open.
+    /// Run a saved workflow by hand.
     RunWorkflow(Uuid),
 }
 
@@ -8263,15 +8266,16 @@ impl Render for WorkspaceWindow {
     }
 }
 
-/// A destructive action awaiting user confirmation.
+/// A destructive action awaiting user confirmation. An item a sync can move is
+/// named by id, since its list can change while the question is open.
 #[derive(Clone)]
 enum ConfirmAction {
     DeleteWorkspace(Uuid),
     DeletePreset(usize),
     DeleteProject(Uuid),
-    DeleteRunner(usize),
-    DeleteSnippet(usize),
-    DeleteLoop(usize),
+    DeleteRunner(Uuid),
+    DeleteSnippet(Uuid),
+    DeleteLoop(Uuid),
     DeleteWorkflow(Uuid),
     /// Throw away what was changed in the Workflows view's editor.
     DiscardWorkflowEdits(Uuid),
@@ -8280,8 +8284,8 @@ enum ConfirmAction {
         library: Uuid,
         item: Uuid,
     },
-    DeleteRemote(usize),
-    DeleteIdentity(usize),
+    DeleteRemote(Uuid),
+    DeleteIdentity(Uuid),
     CloseBatch(Vec<Uuid>),
     SaveEditorBeforeClose {
         iid: Uuid,
@@ -8443,10 +8447,11 @@ enum SshRetry {
     None,
     /// Re-run the project connect pre-flight (spawns its panes on success).
     ConnectProject(Uuid),
-    /// Re-run the settings "Test connection" for host `idx` (the one-shot verify
-    /// password rides along in memory, same trust level as `session_passwords`).
+    /// Re-run the settings "Test connection" for `host`, as it was then (the
+    /// one-shot verify password rides along in memory, same trust level as
+    /// `session_passwords`).
     VerifyHost {
-        idx: usize,
+        host: Box<RemoteHost>,
         password: Option<String>,
     },
     /// Re-run the remote-project wizard's directory verify.
@@ -8550,8 +8555,9 @@ struct PasswordPrompt {
 enum PasswordAction {
     /// Store the password for the session, then spawn this project's terminals.
     Connect(Uuid),
-    /// Test the host at this index once, without storing the password.
-    Verify(usize),
+    /// Test the host once, as it was when the prompt opened, without storing the
+    /// password.
+    Verify(Box<RemoteHost>),
 }
 
 /// A file answer waiting on its worktree's panes. It runs only once the close it
@@ -10967,9 +10973,9 @@ impl MuxelApp {
                 self.session_passwords.insert(p.owner_id, pw);
                 self.ensure_project_terminals_deferred(pid, window, cx);
             }
-            PasswordAction::Verify(idx) => {
+            PasswordAction::Verify(host) => {
                 // Test once with the entered password; do not store it.
-                self.run_ssh_check(idx, Some(pw), window, cx);
+                self.run_ssh_check(*host, Some(pw), window, cx);
             }
         }
         cx.notify();
@@ -18174,20 +18180,23 @@ impl MuxelApp {
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
-        let due: Vec<usize> = self
+        let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
+        let due: Vec<Uuid> = self
             .loops
             .iter()
-            .enumerate()
-            .filter_map(|(i, lp)| {
-                (lp.enabled
+            .filter_map(|lp| {
+                (is_due(lp)
                     && !active.contains(&lp.id)
-                    && self.workspace.project(lp.project_id).is_some()
-                    && lp.schedule.is_due(lp.last_run, now_epoch, now_tod))
-                .then_some(i)
+                    && self.workspace.project(lp.project_id).is_some())
+                .then_some(lp.id)
             })
             .collect();
-        for i in due {
-            self.fire_loop(i, now_epoch, window, cx);
+        for id in due {
+            // Firing saves the settings, which can take in what another window
+            // did to the loops still waiting here.
+            if let Some(i) = self.loops.iter().position(|l| l.id == id && is_due(l)) {
+                self.fire_loop(i, now_epoch, window, cx);
+            }
         }
         // Snapshot the keys first: each fire needs `&mut self`.
         for key in libraries_ui::shared_loop_keys(&self.library_hub) {
@@ -18288,6 +18297,11 @@ impl MuxelApp {
         let Some(lp) = self.loops.get(idx).cloned() else {
             return;
         };
+        // Another window can have moved the loop to a project that isn't in this
+        // workspace. It stays due, for a window that has the project.
+        if self.workspace.project(lp.project_id).is_none() {
+            return;
+        }
         // A loop runs unattended, so it only ever runs the agent it names. One
         // saved as "Current" (before loops had to name one) or whose preset was
         // deleted is switched off and says why, rather than running whatever the
@@ -18381,11 +18395,11 @@ impl MuxelApp {
 
     /// Run a loop immediately (the "Run now" button / palette), ignoring its
     /// schedule but still advancing `last_run` so the scheduled fire doesn't double.
-    fn run_loop_now(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let already = self.loops.get(idx).is_some_and(|lp| {
-            libraries_ui::active_loop_ids(&self.running_loops, true).contains(&lp.id)
-        });
-        if already {
+    fn run_loop_now(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.loops.iter().position(|l| l.id == id) else {
+            return;
+        };
+        if libraries_ui::active_loop_ids(&self.running_loops, true).contains(&id) {
             return;
         }
         self.fire_loop(idx, unix_now(), window, cx);
@@ -19992,7 +20006,7 @@ impl MuxelApp {
             || self.tmux_install_shown()
             || self.show_new_remote
             || self.import.is_some()
-            || self.show_run_dialog
+            || (self.show_run_dialog && self.run_dialog_content().is_some())
             || self.broadcasting
             || self.stt_state != SttState::Idle
             || self.git_modal.is_some()
@@ -20815,14 +20829,14 @@ impl MuxelApp {
         if self.rich_copy_target(cx).is_some() {
             cmds.push(CopyRichText);
         }
-        cmds.extend((0..self.runners.len()).map(RunRunner));
+        cmds.extend(self.runners.iter().map(|r| RunRunner(r.id)));
         // Snippets target the focused pane, so only offer them when one is a live
         // terminal ready to receive typed text.
         if self
             .active_instance
             .is_some_and(|iid| self.terminals.contains_key(&iid))
         {
-            cmds.extend((0..self.snippets.len()).map(SendSnippet));
+            cmds.extend(self.snippets.iter().map(|s| SendSnippet(s.id)));
         }
         cmds.extend([OpenChat, PopOutChat]);
         cmds.extend([OpenWorkflows, NewWorkflow, ToggleWorkflowsPaused]);
@@ -20873,14 +20887,16 @@ impl MuxelApp {
             PaletteCommand::ReadAloudStop => t("Stop reading aloud").into(),
             PaletteCommand::CopyRichText => t("Copy as rich text").into(),
             PaletteCommand::NewWindow => t("New window").into(),
-            PaletteCommand::RunRunner(i) => self
+            PaletteCommand::RunRunner(id) => self
                 .runners
-                .get(i)
+                .iter()
+                .find(|r| r.id == id)
                 .map(|r| tf("Run: {name}", &[("name", &r.name.to_string())]))
                 .unwrap_or_default(),
-            PaletteCommand::SendSnippet(i) => self
+            PaletteCommand::SendSnippet(id) => self
                 .snippets
-                .get(i)
+                .iter()
+                .find(|s| s.id == id)
                 .map(|s| tf("Send snippet: {name}", &[("name", &s.name.to_string())]))
                 .unwrap_or_default(),
             PaletteCommand::OpenChat => t("Show chat").into(),
@@ -20957,8 +20973,8 @@ impl MuxelApp {
                 }
             }
             PaletteCommand::NewWindow => self.open_new_window(None),
-            PaletteCommand::RunRunner(i) => self.run_runner(i, String::new(), window, cx),
-            PaletteCommand::SendSnippet(i) => self.send_snippet_to_active(i, window, cx),
+            PaletteCommand::RunRunner(id) => self.run_runner(id, String::new(), window, cx),
+            PaletteCommand::SendSnippet(id) => self.send_snippet_to_active(id, window, cx),
             PaletteCommand::OpenChat => self.set_main_view(hotbar::MainView::Chat, window, cx),
             PaletteCommand::PopOutChat => self.pop_out_chat(None, cx),
             PaletteCommand::OpenWorkflows => {
@@ -21549,8 +21565,8 @@ impl MuxelApp {
 
     /// Open the run-dialog for a runner (collect details before launching).
     fn open_run_dialog(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx < self.runners.len() {
-            self.show_details_dialog(ActiveRunner::Local(idx), cx);
+        if let Some(runner) = self.runners.get(idx) {
+            self.show_details_dialog(ActiveRunner::Local(runner.id), cx);
         } else {
             self.runners_menu = None;
         }
@@ -21574,7 +21590,7 @@ impl MuxelApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.show_run_dialog = false;
         match active {
-            ActiveRunner::Local(idx) => self.run_runner(idx, details, window, cx),
+            ActiveRunner::Local(id) => self.run_runner(id, details, window, cx),
             ActiveRunner::Library { key, .. } => self.run_library_runner(&key, details, window, cx),
         }
         cx.notify();
@@ -21585,12 +21601,12 @@ impl MuxelApp {
     /// the configured Shift+Tab presses, then place + spawn it.
     fn run_runner(
         &mut self,
-        idx: usize,
+        id: Uuid,
         details: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(runner) = self.runners.get(idx).cloned() else {
+        let Some(runner) = self.runners.iter().find(|r| r.id == id).cloned() else {
             return;
         };
         self.launch_runner(runner, details, window, cx);
@@ -21616,12 +21632,12 @@ impl MuxelApp {
     /// worktree and it reviews that worktree's `git diff`.
     fn run_runner_in_worktree(
         &mut self,
-        idx: usize,
+        id: Uuid,
         wid: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(runner) = self.runners.get(idx).cloned() else {
+        let Some(runner) = self.runners.iter().find(|r| r.id == id).cloned() else {
             return;
         };
         let Some(pid) = self.workspace.worktree(wid).map(|w| w.project_id) else {
@@ -26672,16 +26688,36 @@ impl MuxelApp {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
             ConfirmAction::DeleteProject(pid) => self.delete_project(pid, cx),
-            ConfirmAction::DeleteRunner(idx) => self.delete_runner(idx, cx),
-            ConfirmAction::DeleteSnippet(idx) => self.delete_snippet(idx, cx),
-            ConfirmAction::DeleteLoop(idx) => self.delete_loop(idx, cx),
+            ConfirmAction::DeleteRunner(id) => {
+                if let Some(idx) = self.runners.iter().position(|r| r.id == id) {
+                    self.delete_runner(idx, cx)
+                }
+            }
+            ConfirmAction::DeleteSnippet(id) => {
+                if let Some(idx) = self.snippets.iter().position(|s| s.id == id) {
+                    self.delete_snippet(idx, cx)
+                }
+            }
+            ConfirmAction::DeleteLoop(id) => {
+                if let Some(idx) = self.loops.iter().position(|l| l.id == id) {
+                    self.delete_loop(idx, cx)
+                }
+            }
             ConfirmAction::DeleteWorkflow(id) => self.delete_workflow(id, cx),
             ConfirmAction::DiscardWorkflowEdits(id) => self.close_workflow_editor(id, window, cx),
             ConfirmAction::RemoveSharedWorkflow { library, item } => {
                 self.remove_shared_workflow_confirmed(library, item, cx)
             }
-            ConfirmAction::DeleteRemote(idx) => self.delete_remote(idx, cx),
-            ConfirmAction::DeleteIdentity(idx) => self.delete_identity(idx, cx),
+            ConfirmAction::DeleteRemote(id) => {
+                if let Some(idx) = self.remotes.iter().position(|h| h.id == id) {
+                    self.delete_remote(idx, cx)
+                }
+            }
+            ConfirmAction::DeleteIdentity(id) => {
+                if let Some(idx) = self.identities.iter().position(|i| i.id == id) {
+                    self.delete_identity(idx, cx)
+                }
+            }
             ConfirmAction::CloseBatch(ids) => {
                 self.stop_asking_if_chosen();
                 self.accept_close_request(ids, false, cx)
@@ -26778,7 +26814,9 @@ impl MuxelApp {
             SshRetry::ConnectProject(pid) => {
                 self.ensure_project_terminals_deferred(pid, window, cx)
             }
-            SshRetry::VerifyHost { idx, password } => self.run_ssh_check(idx, password, window, cx),
+            SshRetry::VerifyHost { host, password } => {
+                self.run_ssh_check(*host, password, window, cx)
+            }
             SshRetry::VerifyRemoteDir => self.verify_remote_dir(window, cx),
             SshRetry::ScanRemoteDirs => self.scan_remote_dirs(window, cx),
         }
@@ -27600,18 +27638,18 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Type saved snippet `idx` into pane `iid` (an already-running terminal),
+    /// Type saved snippet `id` into pane `iid` (an already-running terminal),
     /// pressing Enter afterward when the snippet auto-submits. Text goes in via
     /// `try_paste` (bracketed-paste-aware) so a multi-line snippet doesn't submit on
     /// its own internal newlines. Focuses the pane so the result is visible.
     fn send_snippet_to(
         &mut self,
         iid: Uuid,
-        idx: usize,
+        id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(snip) = self.snippets.get(idx).cloned() else {
+        let Some(snip) = self.snippets.iter().find(|s| s.id == id).cloned() else {
             return;
         };
         let steps = snippet_send_action(&snip.text, snip.submit);
@@ -27664,10 +27702,10 @@ impl MuxelApp {
         self.focus_resource(iid, OpenFocus::Focus, window, cx);
     }
 
-    /// Send snippet `idx` to the active pane (toolbar / command-palette entry).
-    fn send_snippet_to_active(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Send snippet `id` to the active pane (toolbar / command-palette entry).
+    fn send_snippet_to_active(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(iid) = self.active_instance {
-            self.send_snippet_to(iid, idx, window, cx);
+            self.send_snippet_to(iid, id, window, cx);
         }
     }
 
@@ -31063,12 +31101,11 @@ impl MuxelApp {
                             // Right-click: per-tab menu.
                             .context_menu({
                                 let entity = entity.clone();
-                                // Snippet (idx, name) pairs captured for the submenu.
-                                let snippets: Vec<(usize, SharedString)> = self
+                                // Snippet (id, name) pairs captured for the submenu.
+                                let snippets: Vec<(Uuid, SharedString)> = self
                                     .snippets
                                     .iter()
-                                    .enumerate()
-                                    .map(|(i, s)| (i, SharedString::from(s.name.clone())))
+                                    .map(|s| (s.id, SharedString::from(s.name.clone())))
                                     .collect();
                                 move |menu, window, cx| {
                                     let pin_label = if tab_pinned { t("Unpin") } else { t("Pin") };
@@ -31148,15 +31185,15 @@ impl MuxelApp {
                                             window,
                                             cx,
                                             move |mut sm, window, _c| {
-                                                for (idx, name) in &snips {
-                                                    let idx = *idx;
+                                                for (id, name) in &snips {
+                                                    let id = *id;
                                                     sm = sm.item(
                                                         PopupMenuItem::new(name.clone()).on_click(
                                                             window.listener_for(
                                                                 &entity_sn,
                                                                 move |this, _, window, cx| {
                                                                     this.send_snippet_to(
-                                                                        tab, idx, window, cx,
+                                                                        tab, id, window, cx,
                                                                     )
                                                                 },
                                                             ),
@@ -32124,12 +32161,11 @@ impl MuxelApp {
         let name: SharedString = w.name.clone().into();
         let detached = w.detached;
         let changes = self.worktree_changes.get(&wid).copied().unwrap_or(0);
-        // Runner list (index + name) for the per-runner "review" menu items.
-        let runners: Vec<(usize, SharedString)> = self
+        // Runner list (id + name) for the per-runner "review" menu items.
+        let runners: Vec<(Uuid, SharedString)> = self
             .runners
             .iter()
-            .enumerate()
-            .map(|(i, r)| (i, r.name.clone().into()))
+            .map(|r| (r.id, r.name.clone().into()))
             .collect();
         let gh = self.gh_available;
         let base = div()
@@ -32211,13 +32247,13 @@ impl MuxelApp {
                     )
                     .separator();
                 // Spawn each runner (Review, Security Review, …) inside the worktree.
-                for (i, rname) in &runners {
-                    let i = *i;
+                for (id, rname) in &runners {
+                    let id = *id;
                     menu = menu.item(
                         PopupMenuItem::new(rname.clone())
                             .icon(IconName::Play)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
-                                this.run_runner_in_worktree(i, wid, window, cx)
+                                this.run_runner_in_worktree(id, wid, window, cx)
                             })),
                     );
                 }
@@ -34696,24 +34732,24 @@ impl MuxelApp {
             .child(text.to_string())
     }
 
-    /// Open Settings → Runners with runner `idx` selected for editing.
-    fn open_runner_settings(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open Settings → Runners with runner `id` selected for editing.
+    fn open_runner_settings(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.runners_menu = None;
         if !self.show_settings {
             self.toggle_settings(window, cx);
         }
         self.set_section(SettingsSection::Runners, cx);
-        self.open_runner_editor(idx, window, cx);
+        self.open_runner_editor(id, window, cx);
     }
 
-    /// Open Settings → Loops with loop `idx` selected for editing.
-    fn open_loop_settings(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open Settings → Loops with loop `id` selected for editing.
+    fn open_loop_settings(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.loops_menu = None;
         if !self.show_settings {
             self.toggle_settings(window, cx);
         }
         self.set_section(SettingsSection::Loops, cx);
-        self.open_loop_editor(idx, window, cx);
+        self.open_loop_editor(id, window, cx);
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -35430,19 +35466,21 @@ impl MuxelApp {
             return;
         }
         self.presets.remove(idx);
-        if self.current_preset >= self.presets.len() {
-            self.current_preset = self.presets.len() - 1;
+        // The agent picked in the toolbar stays picked.
+        if self.current_preset > idx {
+            self.current_preset -= 1;
         }
+        self.current_preset = self.current_preset.min(self.presets.len() - 1);
         self.settings_ui.selected_preset = None;
         self.persist_settings();
         cx.notify();
     }
 
-    fn open_runner_editor(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.runners.get(idx).cloned() else {
+    fn open_runner_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.runners.iter().find(|r| r.id == id).cloned() else {
             return;
         };
-        self.settings_ui.selected_runner = Some(idx);
+        self.settings_ui.selected_runner = Some(id);
         self.settings_ui.r_preset_id = r.preset_id;
         self.settings_ui.r_presses = r.auto_mode_presses;
         self.settings_ui
@@ -35455,7 +35493,8 @@ impl MuxelApp {
     }
 
     fn save_runner(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_runner else {
+        let selected = self.settings_ui.selected_runner;
+        let Some(idx) = self.runners.iter().position(|r| Some(r.id) == selected) else {
             return;
         };
         let name = self.settings_ui.r_name.read(cx).value().trim().to_string();
@@ -35475,16 +35514,16 @@ impl MuxelApp {
     }
 
     fn add_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = Uuid::new_v4();
         self.runners.push(Runner {
-            id: Uuid::new_v4(),
+            id,
             name: t("New runner").to_string(),
             preset_id: None,
             auto_mode_presses: 3,
             prompt: "{{input}}".to_string(),
         });
-        let idx = self.runners.len() - 1;
         self.persist_settings();
-        self.open_runner_editor(idx, window, cx);
+        self.open_runner_editor(id, window, cx);
     }
 
     fn delete_runner(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -35499,11 +35538,11 @@ impl MuxelApp {
 
     // --- Snippets (text typed into an existing pane) ---
 
-    fn open_snippet_editor(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = self.snippets.get(idx).cloned() else {
+    fn open_snippet_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.snippets.iter().find(|s| s.id == id).cloned() else {
             return;
         };
-        self.settings_ui.selected_snippet = Some(idx);
+        self.settings_ui.selected_snippet = Some(id);
         self.settings_ui.sn_submit = s.submit;
         self.settings_ui
             .sn_name
@@ -35515,7 +35554,8 @@ impl MuxelApp {
     }
 
     fn save_snippet(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_snippet else {
+        let selected = self.settings_ui.selected_snippet;
+        let Some(idx) = self.snippets.iter().position(|s| Some(s.id) == selected) else {
             return;
         };
         let name = self.settings_ui.sn_name.read(cx).value().trim().to_string();
@@ -35533,15 +35573,15 @@ impl MuxelApp {
     }
 
     fn add_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = Uuid::new_v4();
         self.snippets.push(Snippet {
-            id: Uuid::new_v4(),
+            id,
             name: t("New snippet").to_string(),
             text: String::new(),
             submit: false,
         });
-        let idx = self.snippets.len() - 1;
         self.persist_settings();
-        self.open_snippet_editor(idx, window, cx);
+        self.open_snippet_editor(id, window, cx);
     }
 
     fn delete_snippet(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -35562,11 +35602,11 @@ impl MuxelApp {
 
     // --- Loops (scheduled task launchers) ---
 
-    fn open_loop_editor(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(l) = self.loops.get(idx).cloned() else {
+    fn open_loop_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(l) = self.loops.iter().find(|l| l.id == id).cloned() else {
             return;
         };
-        self.settings_ui.selected_loop = Some(idx);
+        self.settings_ui.selected_loop = Some(id);
         // A loop without a usable agent (saved as "Current" before loops had to
         // name one, or its preset deleted) opens on the toolbar's, so the agent it
         // will run is on screen and one save pins it.
@@ -35621,7 +35661,8 @@ impl MuxelApp {
     }
 
     fn save_loop(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_loop else {
+        let selected = self.settings_ui.selected_loop;
+        let Some(idx) = self.loops.iter().position(|l| Some(l.id) == selected) else {
             return;
         };
         let name = self.settings_ui.l_name.read(cx).value().trim().to_string();
@@ -35672,10 +35713,10 @@ impl MuxelApp {
         lp.preset_id = self.current_preset_id();
         // Arm so the first interval fire is after one interval.
         lp.last_run = Some(unix_now());
+        let id = lp.id;
         self.loops.push(lp);
-        let idx = self.loops.len() - 1;
         self.persist_settings();
-        self.open_loop_editor(idx, window, cx);
+        self.open_loop_editor(id, window, cx);
     }
 
     fn delete_loop(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -35711,11 +35752,11 @@ impl MuxelApp {
 
     // --- SSH remote hosts ---
 
-    fn open_remote_editor(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(h) = self.remotes.get(idx).cloned() else {
+    fn open_remote_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(h) = self.remotes.iter().find(|h| h.id == id).cloned() else {
             return;
         };
-        self.settings_ui.selected_remote = Some(idx);
+        self.settings_ui.selected_remote = Some(id);
         self.settings_ui.s_auth = h.auth;
         self.settings_ui.s_test = RemoteTestState::Idle;
         self.settings_ui.s_has_password = crate::secrets::has_remote_password(h.id);
@@ -35809,7 +35850,8 @@ impl MuxelApp {
     }
 
     fn save_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_remote else {
+        let selected = self.settings_ui.selected_remote;
+        let Some(idx) = self.remotes.iter().position(|h| Some(h.id) == selected) else {
             return;
         };
         let ui = &self.settings_ui;
@@ -35888,10 +35930,11 @@ impl MuxelApp {
     }
 
     fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.remotes.push(RemoteHost::new(t("New host"), ""));
-        let idx = self.remotes.len() - 1;
+        let host = RemoteHost::new(t("New host"), "");
+        let id = host.id;
+        self.remotes.push(host);
         self.persist_settings();
-        self.open_remote_editor(idx, window, cx);
+        self.open_remote_editor(id, window, cx);
     }
 
     fn delete_remote(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -35909,11 +35952,11 @@ impl MuxelApp {
 
     // --- Shared login identities -------------------------------------------------
 
-    fn open_identity_editor(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.identities.get(idx).cloned() else {
+    fn open_identity_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.identities.iter().find(|i| i.id == id).cloned() else {
             return;
         };
-        self.settings_ui.selected_identity = Some(idx);
+        self.settings_ui.selected_identity = Some(id.id);
         self.settings_ui.id_auth = id.auth;
         self.settings_ui.id_has_password = crate::secrets::has_identity_password(id.id);
         let set =
@@ -35969,7 +36012,8 @@ impl MuxelApp {
     }
 
     fn save_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_identity else {
+        let selected = self.settings_ui.selected_identity;
+        let Some(idx) = self.identities.iter().position(|i| Some(i.id) == selected) else {
             return;
         };
         let ui = &self.settings_ui;
@@ -36007,10 +36051,11 @@ impl MuxelApp {
     }
 
     fn add_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.identities.push(Identity::new(t("New identity")));
-        let idx = self.identities.len() - 1;
+        let identity = Identity::new(t("New identity"));
+        let id = identity.id;
+        self.identities.push(identity);
         self.persist_settings();
-        self.open_identity_editor(idx, window, cx);
+        self.open_identity_editor(id, window, cx);
     }
 
     fn delete_identity(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -36034,35 +36079,52 @@ impl MuxelApp {
 
     /// Verify a host's SSH config by opening a quick connection (background +
     /// toast). Establishing the ControlMaster also makes the first pane instant.
-    fn test_remote_connection(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.remotes.get(idx).cloned() else {
+    fn test_remote_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.remotes.iter().find(|h| h.id == id).cloned() else {
             return;
         };
         // Password auth: always prompt for a password to test with (forgotten
         // afterward), so a connection can be verified before saving anything.
         if host.auth == SshAuth::Password {
-            self.prompt_password(host.id, PasswordAction::Verify(idx), window, cx);
+            let action = PasswordAction::Verify(Box::new(host));
+            self.prompt_password(id, action, window, cx);
         } else {
-            self.run_ssh_check(idx, None, window, cx);
+            self.run_ssh_check(host, None, window, cx);
         }
     }
 
-    /// Run the connection test for host `idx` with an optional password (used once
-    /// for the test — not stored).
+    /// Run the connection test for `host` with an optional password (used once
+    /// for the test — not stored). A question can have been open since the test was
+    /// started, and a sync can have changed the host. The password was typed for the
+    /// old settings, so it isn't tried on the new ones.
     fn run_ssh_check(
         &mut self,
-        idx: usize,
+        host: RemoteHost,
         password: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.remotes.get(idx).cloned() else {
+        let id = host.id;
+        let Some(now) = self.remotes.iter().find(|h| h.id == id) else {
             return;
         };
+        let connection = |h: &RemoteHost| (h.auth, ssh::target(h), ssh::base_args(h));
+        if connection(now) != connection(&host) {
+            if self.settings_ui.selected_remote == Some(id) {
+                let why =
+                    t("This host's settings have changed, so it wasn't tested. Test it again.");
+                self.settings_ui.s_test = RemoteTestState::Failed(why.into());
+            }
+            cx.notify();
+            return;
+        }
         // Inline result in the editor (not a toast). A fresh, auth-forcing check
         // (`ssh_verify`) so a warm ControlMaster / a working key can't make a bad
         // password report success.
-        self.settings_ui.s_test = RemoteTestState::Testing;
+        // Shown only on this host's own page: another may be open by now.
+        if self.settings_ui.selected_remote == Some(id) {
+            self.settings_ui.s_test = RemoteTestState::Testing;
+        }
         cx.notify();
         let host_for_err = host.clone();
         let password_retry = password.clone();
@@ -36072,12 +36134,12 @@ impl MuxelApp {
                 .spawn(async move { integrations::ssh_verify(&host, password.as_deref()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.settings_ui.s_test = match res {
+                let state = match res {
                     Ok(()) => RemoteTestState::Ok(t("Connected").into()),
                     Err(e) => {
                         let msg = format!("{e}");
                         let retry = SshRetry::VerifyHost {
-                            idx,
+                            host: Box::new(host_for_err.clone()),
                             password: password_retry,
                         };
                         if this.handle_ssh_error(&msg, Some(&host_for_err), retry, cx) {
@@ -36087,6 +36149,9 @@ impl MuxelApp {
                         }
                     }
                 };
+                if this.settings_ui.selected_remote == Some(id) {
+                    this.settings_ui.s_test = state;
+                }
                 cx.notify();
             });
         })
@@ -36922,6 +36987,7 @@ impl MuxelApp {
             );
         }
         for (idx, runner) in self.runners.iter().enumerate() {
+            let id = runner.id;
             let name = runner.name.clone();
             let program = runner
                 .preset_id
@@ -36958,7 +37024,7 @@ impl MuxelApp {
                     .child(
                         self.menu_edit_button(format!("runner-edit-{idx}"), cx)
                             .on_click(cx.listener(move |this, _e, window, cx| {
-                                this.open_runner_settings(idx, window, cx)
+                                this.open_runner_settings(id, window, cx)
                             })),
                     ),
             );
@@ -37027,6 +37093,7 @@ impl MuxelApp {
             );
         }
         for (idx, snip) in self.snippets.iter().enumerate() {
+            let id = snip.id;
             let name = snip.name.clone();
             let submit = snip.submit;
             let fg = if has_target {
@@ -37060,14 +37127,14 @@ impl MuxelApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().accent))
                     .on_click(cx.listener(move |this, _e, window, cx| {
-                        this.send_snippet_to_active(idx, window, cx)
+                        this.send_snippet_to_active(id, window, cx)
                     }));
             }
             list = list.child(
                 div().flex().items_center().w_full().child(item).child(
                     self.menu_edit_button(format!("snippet-edit-{idx}"), cx)
                         .on_click(cx.listener(move |this, _e, window, cx| {
-                            this.open_snippet_settings(idx, window, cx)
+                            this.open_snippet_settings(id, window, cx)
                         })),
                 ),
             );
@@ -37103,14 +37170,14 @@ impl MuxelApp {
             .into_any_element()
     }
 
-    /// Open Settings → Snippets with snippet `idx` selected for editing.
-    fn open_snippet_settings(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open Settings → Snippets with snippet `id` selected for editing.
+    fn open_snippet_settings(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.snippets_menu = None;
         if !self.show_settings {
             self.toggle_settings(window, cx);
         }
         self.set_section(SettingsSection::Snippets, cx);
-        self.open_snippet_editor(idx, window, cx);
+        self.open_snippet_editor(id, window, cx);
     }
 
     fn render_loops_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -37134,6 +37201,7 @@ impl MuxelApp {
             );
         }
         for (idx, lp) in self.loops.iter().enumerate() {
+            let id = lp.id;
             let name = lp.name.clone();
             let sched = loop_schedule_summary(&lp.schedule);
             let program = lp
@@ -37166,7 +37234,7 @@ impl MuxelApp {
                             .hover(|s| s.bg(cx.theme().accent))
                             .on_click(cx.listener(move |this, _e, window, cx| {
                                 this.loops_menu = None;
-                                this.run_loop_now(idx, window, cx);
+                                this.run_loop_now(id, window, cx);
                             }))
                             .child(agent_icon(program.as_deref(), px(15.0), fg))
                             .child(div().min_w_0().text_sm().child(name))
@@ -37181,7 +37249,7 @@ impl MuxelApp {
                     .child(
                         self.menu_edit_button(format!("loop-edit-{idx}"), cx)
                             .on_click(cx.listener(move |this, _e, window, cx| {
-                                this.open_loop_settings(idx, window, cx)
+                                this.open_loop_settings(id, window, cx)
                             })),
                     ),
             );
@@ -37238,9 +37306,10 @@ impl MuxelApp {
 
     fn run_dialog_content(&self) -> Option<(&str, &str)> {
         match self.active_runner.as_ref()? {
-            ActiveRunner::Local(i) => self
+            ActiveRunner::Local(id) => self
                 .runners
-                .get(*i)
+                .iter()
+                .find(|runner| runner.id == *id)
                 .map(|runner| (runner.name.as_str(), runner.prompt.as_str())),
             ActiveRunner::Library { key, shown } => {
                 Some((key.name.as_str(), shown.prompt.as_str()))

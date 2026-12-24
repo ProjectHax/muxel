@@ -36,11 +36,11 @@ impl MuxelApp {
     fn with_share(
         &self,
         collection: Collection,
-        item: Option<Uuid>,
+        item: Uuid,
         actions: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut out = item.map_or_else(Vec::new, |id| self.share_actions(collection, id, cx));
+        let mut out = self.share_actions(collection, item, cx);
         out.extend(actions);
         out
     }
@@ -346,7 +346,8 @@ impl MuxelApp {
             .iter()
             .enumerate()
             .map(|(idx, snippet)| {
-                let selected = self.settings_ui.selected_snippet == Some(idx);
+                let id = snippet.id;
+                let selected = self.settings_ui.selected_snippet == Some(id);
                 let fg = form.item_fg(selected, false);
                 let mut item = self.list_item(
                     format!("snippet-row-{idx}"),
@@ -357,7 +358,7 @@ impl MuxelApp {
                     &snippet.name,
                     selected,
                     cx.listener(move |this, _e, window, cx| {
-                        this.open_snippet_editor(idx, window, cx)
+                        this.open_snippet_editor(id, window, cx)
                     }),
                 );
                 item.trailing = snippet.submit.then(|| {
@@ -372,9 +373,10 @@ impl MuxelApp {
             })
             .collect();
         let detail = form.detail();
-        let editor = match self.settings_ui.selected_snippet {
-            Some(idx) if idx < self.snippets.len() => self.render_snippet_editor(idx, &detail, cx),
-            _ => detail.empty(t("Select a snippet to edit, or add one.")),
+        let open = self.settings_ui.selected_snippet;
+        let editor = match self.snippets.iter().find(|s| Some(s.id) == open) {
+            Some(snippet) => self.render_snippet_editor(snippet, &detail, cx),
+            None => detail.empty(t("Select a snippet to edit, or add one.")),
         };
         form.master_detail(
             items,
@@ -388,18 +390,19 @@ impl MuxelApp {
         .into_any_element()
     }
 
-    fn render_snippet_editor(&self, idx: usize, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+    fn render_snippet_editor(
+        &self,
+        snippet: &Snippet,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ui = &self.settings_ui;
-        let name = self
-            .snippets
-            .get(idx)
-            .map(|s| unnamed_or(&s.name))
-            .unwrap_or_default();
+        let name = unnamed_or(&snippet.name);
         let delete = self.delete_action(
             "del-snippet",
             t("Delete snippet?"),
             tf("The “{name}” snippet will be deleted.", &[("name", &name)]),
-            ConfirmAction::DeleteSnippet(idx),
+            ConfirmAction::DeleteSnippet(snippet.id),
             cx,
         );
         v_flex()
@@ -408,12 +411,7 @@ impl MuxelApp {
             .child(form.editor_title(
                 None,
                 name,
-                self.with_share(
-                    Collection::Snippets,
-                    self.snippets.get(idx).map(|x| x.id),
-                    vec![delete],
-                    cx,
-                ),
+                self.with_share(Collection::Snippets, snippet.id, vec![delete], cx),
             ))
             .child(form.group(
                 Group::new(
@@ -453,7 +451,8 @@ impl MuxelApp {
             .iter()
             .enumerate()
             .map(|(idx, runner)| {
-                let selected = self.settings_ui.selected_runner == Some(idx);
+                let id = runner.id;
+                let selected = self.settings_ui.selected_runner == Some(id);
                 let program = runner
                     .preset_id
                     .and_then(|id| self.presets.iter().find(|p| p.id == id))
@@ -469,15 +468,16 @@ impl MuxelApp {
                     &runner.name,
                     selected,
                     cx.listener(move |this, _e, window, cx| {
-                        this.open_runner_editor(idx, window, cx)
+                        this.open_runner_editor(id, window, cx)
                     }),
                 )
             })
             .collect();
         let detail = form.detail();
-        let editor = match self.settings_ui.selected_runner {
-            Some(idx) if idx < self.runners.len() => self.render_runner_editor(idx, &detail, cx),
-            _ => detail.empty(t("Select a runner to edit, or add one.")),
+        let open = self.settings_ui.selected_runner;
+        let editor = match self.runners.iter().find(|r| Some(r.id) == open) {
+            Some(runner) => self.render_runner_editor(runner, &detail, cx),
+            None => detail.empty(t("Select a runner to edit, or add one.")),
         };
         form.master_detail(
             items,
@@ -512,7 +512,12 @@ impl MuxelApp {
         .desc(t("How many times Shift+Tab is pressed at startup."))
     }
 
-    fn render_runner_editor(&self, idx: usize, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+    fn render_runner_editor(
+        &self,
+        runner: &Runner,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ui = &self.settings_ui;
         let picked = ui.r_preset_id;
         // "Current/default", then one choice per preset.
@@ -529,16 +534,12 @@ impl MuxelApp {
                 cx.listener(move |this, _e, _w, cx| this.set_runner_preset(Some(id), cx)),
             ));
         }
-        let name = self
-            .runners
-            .get(idx)
-            .map(|r| unnamed_or(&r.name))
-            .unwrap_or_default();
+        let name = unnamed_or(&runner.name);
         let delete = self.delete_action(
             "del-runner",
             t("Delete runner?"),
             tf("The “{name}” runner will be deleted.", &[("name", &name)]),
-            ConfirmAction::DeleteRunner(idx),
+            ConfirmAction::DeleteRunner(runner.id),
             cx,
         );
         v_flex()
@@ -547,12 +548,7 @@ impl MuxelApp {
             .child(form.editor_title(
                 None,
                 name,
-                self.with_share(
-                    Collection::Runners,
-                    self.runners.get(idx).map(|x| x.id),
-                    vec![delete],
-                    cx,
-                ),
+                self.with_share(Collection::Runners, runner.id, vec![delete], cx),
             ))
             .child(form.group(
                 Group::new(
@@ -585,7 +581,8 @@ impl MuxelApp {
             .iter()
             .enumerate()
             .map(|(idx, lp)| {
-                let selected = self.settings_ui.selected_loop == Some(idx);
+                let id = lp.id;
+                let selected = self.settings_ui.selected_loop == Some(id);
                 let program = lp
                     .preset_id
                     .and_then(|id| self.presets.iter().find(|p| p.id == id))
@@ -600,7 +597,7 @@ impl MuxelApp {
                     .into_any_element(),
                     &lp.name,
                     selected,
-                    cx.listener(move |this, _e, window, cx| this.open_loop_editor(idx, window, cx)),
+                    cx.listener(move |this, _e, window, cx| this.open_loop_editor(id, window, cx)),
                 );
                 item.dim = !lp.enabled;
                 item.sub = Some(loop_schedule_summary(&lp.schedule).into());
@@ -608,9 +605,10 @@ impl MuxelApp {
             })
             .collect();
         let detail = form.detail();
-        let editor = match self.settings_ui.selected_loop {
-            Some(idx) if idx < self.loops.len() => self.render_loop_editor(idx, &detail, cx),
-            _ => detail.empty(t("Select a loop to edit, or add one.")),
+        let open = self.settings_ui.selected_loop;
+        let editor = match self.loops.iter().find(|l| Some(l.id) == open) {
+            Some(lp) => self.render_loop_editor(lp, &detail, cx),
+            None => detail.empty(t("Select a loop to edit, or add one.")),
         };
         form.master_detail(
             items,
@@ -624,7 +622,8 @@ impl MuxelApp {
         .into_any_element()
     }
 
-    fn render_loop_editor(&self, idx: usize, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+    fn render_loop_editor(&self, lp: &Loop, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+        let id = lp.id;
         let ui = &self.settings_ui;
         let pal = form.pal;
         let kind = ui.l_sched_kind;
@@ -691,23 +690,19 @@ impl MuxelApp {
             )
         };
 
-        let name = self
-            .loops
-            .get(idx)
-            .map(|l| unnamed_or(&l.name))
-            .unwrap_or_default();
+        let name = unnamed_or(&lp.name);
         let actions = vec![
             title_button("loop-run-now", t("Run now"))
                 .icon(IconName::Play)
                 .on_click(
-                    cx.listener(move |this, _e, window, cx| this.run_loop_now(idx, window, cx)),
+                    cx.listener(move |this, _e, window, cx| this.run_loop_now(id, window, cx)),
                 )
                 .into_any_element(),
             self.delete_action(
                 "del-loop",
                 t("Delete loop?"),
                 tf("The “{name}” loop will be deleted.", &[("name", &name)]),
-                ConfirmAction::DeleteLoop(idx),
+                ConfirmAction::DeleteLoop(id),
                 cx,
             ),
         ];
@@ -717,12 +712,7 @@ impl MuxelApp {
             .child(form.editor_title(
                 None,
                 name,
-                self.with_share(
-                    Collection::Loops,
-                    self.loops.get(idx).map(|x| x.id),
-                    actions,
-                    cx,
-                ),
+                self.with_share(Collection::Loops, id, actions, cx),
             ))
             .child(form.group(
                 Group::new(
@@ -801,7 +791,8 @@ impl MuxelApp {
             .iter()
             .enumerate()
             .map(|(idx, host)| {
-                let selected = self.settings_ui.selected_remote == Some(idx);
+                let id = host.id;
+                let selected = self.settings_ui.selected_remote == Some(id);
                 self.list_item(
                     format!("remote-row-{idx}"),
                     Icon::new(IconName::Network)
@@ -811,15 +802,16 @@ impl MuxelApp {
                     &host.name,
                     selected,
                     cx.listener(move |this, _e, window, cx| {
-                        this.open_remote_editor(idx, window, cx)
+                        this.open_remote_editor(id, window, cx)
                     }),
                 )
             })
             .collect();
         let detail = form.detail();
-        let editor = match self.settings_ui.selected_remote {
-            Some(idx) if idx < self.remotes.len() => self.render_remote_editor(idx, &detail, cx),
-            _ => detail.empty(t(
+        let open = self.settings_ui.selected_remote;
+        let editor = match self.remotes.iter().find(|h| Some(h.id) == open) {
+            Some(host) => self.render_remote_editor(host, &detail, cx),
+            None => detail.empty(t(
                 "Select a host to edit, or add one. Hosts are used when creating remote projects.",
             )),
         };
@@ -883,7 +875,13 @@ impl MuxelApp {
             )
     }
 
-    fn render_remote_editor(&self, idx: usize, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+    fn render_remote_editor(
+        &self,
+        host: &RemoteHost,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = host.id;
         let ui = &self.settings_ui;
         let pal = form.pal;
         let auth = ui.s_auth;
@@ -1075,17 +1073,13 @@ impl MuxelApp {
                 .desc(t("One per line.")),
         ];
 
-        let name = self
-            .remotes
-            .get(idx)
-            .map(|h| unnamed_or(&h.name))
-            .unwrap_or_default();
+        let name = unnamed_or(&host.name);
         let actions = vec![
             title_button("test-remote", t("Test connection"))
                 .icon(IconName::Network)
                 .on_click(cx.listener(move |this, _e, window, cx| {
                     this.save_remote(window, cx);
-                    this.test_remote_connection(idx, window, cx);
+                    this.test_remote_connection(id, window, cx);
                 }))
                 .into_any_element(),
             self.delete_action(
@@ -1095,7 +1089,7 @@ impl MuxelApp {
                     "The “{name}” SSH host and its saved password will be removed.",
                     &[("name", &name)],
                 ),
-                ConfirmAction::DeleteRemote(idx),
+                ConfirmAction::DeleteRemote(id),
                 cx,
             ),
         ];
@@ -1129,7 +1123,8 @@ impl MuxelApp {
             .iter()
             .enumerate()
             .map(|(idx, identity)| {
-                let selected = self.settings_ui.selected_identity == Some(idx);
+                let id = identity.id;
+                let selected = self.settings_ui.selected_identity == Some(id);
                 self.list_item(
                     format!("identity-row-{idx}"),
                     Icon::new(IconName::CircleUser)
@@ -1139,17 +1134,16 @@ impl MuxelApp {
                     &identity.name,
                     selected,
                     cx.listener(move |this, _e, window, cx| {
-                        this.open_identity_editor(idx, window, cx)
+                        this.open_identity_editor(id, window, cx)
                     }),
                 )
             })
             .collect();
         let detail = form.detail();
-        let editor = match self.settings_ui.selected_identity {
-            Some(idx) if idx < self.identities.len() => {
-                self.render_identity_editor(idx, &detail, cx)
-            }
-            _ => detail.empty(t(
+        let open = self.settings_ui.selected_identity;
+        let editor = match self.identities.iter().find(|i| Some(i.id) == open) {
+            Some(identity) => self.render_identity_editor(identity, &detail, cx),
+            None => detail.empty(t(
                 "Select an identity to edit, or add one. An identity is a reusable login (user + auth + key/password) that multiple hosts can share.",
             )),
         };
@@ -1167,7 +1161,7 @@ impl MuxelApp {
 
     fn render_identity_editor(
         &self,
-        idx: usize,
+        identity: &Identity,
         form: &Form,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1203,11 +1197,7 @@ impl MuxelApp {
                 },
             ));
         }
-        let name = self
-            .identities
-            .get(idx)
-            .map(|i| unnamed_or(&i.name))
-            .unwrap_or_default();
+        let name = unnamed_or(&identity.name);
         let delete = self.delete_action(
             "del-identity",
             t("Delete identity?"),
@@ -1215,7 +1205,7 @@ impl MuxelApp {
                 "The “{name}” login identity and its saved password will be removed; hosts using it fall back to inline credentials.",
                 &[("name", &name)],
             ),
-            ConfirmAction::DeleteIdentity(idx),
+            ConfirmAction::DeleteIdentity(identity.id),
             cx,
         );
         v_flex()

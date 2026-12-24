@@ -2434,11 +2434,21 @@ impl MuxelApp {
         );
         match copy_outcome(key.kind, result) {
             CopyOutcome::Copied(editor) => {
+                // Saving can take in another window's changes and move the copy.
+                let id = match editor {
+                    Some(CopyEditor::Runner(idx)) => self.runners.get(idx).map(|r| r.id),
+                    Some(CopyEditor::Loop(idx)) => self.loops.get(idx).map(|l| l.id),
+                    None => None,
+                };
                 self.persist_settings();
-                match editor {
-                    Some(CopyEditor::Runner(idx)) => self.open_runner_settings(idx, window, cx),
-                    Some(CopyEditor::Loop(idx)) => self.open_loop_settings(idx, window, cx),
-                    None => {}
+                match (editor, id) {
+                    (Some(CopyEditor::Runner(_)), Some(id)) => {
+                        self.open_runner_settings(id, window, cx)
+                    }
+                    (Some(CopyEditor::Loop(_)), Some(id)) => {
+                        self.open_loop_settings(id, window, cx)
+                    }
+                    _ => {}
                 }
             }
             CopyOutcome::Event(title, body) => self.add_event(NotifKind::Error, title, body),

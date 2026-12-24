@@ -230,7 +230,7 @@ fn a_claude_loop_keeps_its_run_through_its_deferred_launch_and_closes_after_its_
         );
         window
             .update(cx, |app, window, cx| {
-                app.run_loop_now(idx, window, cx);
+                app.run_loop_now(app.loops[idx].id, window, cx);
                 let panes = app
                     .workspace
                     .instances

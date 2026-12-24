@@ -4979,7 +4979,7 @@ fn an_answer_never_outlives_the_close_that_asked_for_it() {
                                 "Other",
                                 "Another prompt took over.",
                                 "OK",
-                                ConfirmAction::DeleteSnippet(0),
+                                ConfirmAction::DeleteSnippet(Uuid::nil()),
                                 cx,
                             );
                             app.cancel_confirm(cx);

@@ -47,7 +47,7 @@ thiserror = "2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 # Muxel is an interactive GUI even in local builds. Plain Cargo dev mode leaves
 # GPUI/Taffy primitive arithmetic and layout helpers uninlined; sustained

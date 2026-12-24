@@ -283,6 +283,27 @@ fn project_key_of(p: &muxel_core::Project) -> String {
     project_key(remote.as_deref(), &sub, &p.name)
 }
 
+/// The item `open` in an editor, by the id it has in `new`. The first sync gives an
+/// unchanged built-in item the id it has in the account. Its editor stays open, or
+/// what was typed there would be lost.
+fn follow_id<T>(
+    open: Option<Uuid>,
+    old: &[T],
+    new: &[T],
+    id: fn(&T) -> Uuid,
+    same: fn(&T, &T) -> bool,
+) -> Option<Uuid> {
+    let has = |list: &[T], item: &T| list.iter().any(|x| id(x) == id(item));
+    let Some(was) = old.iter().find(|x| Some(id(x)) == open) else {
+        return open;
+    };
+    if has(new, was) {
+        return open;
+    }
+    let renamed = new.iter().find(|&x| !has(old, x) && same(x, was));
+    renamed.map(id).or(open)
+}
+
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -522,6 +543,24 @@ impl MuxelApp {
 
     /// Take the synced fields of `s` into this window's live state.
     pub(super) fn cloud_adopt_fields(&mut self, s: &muxel_core::Settings) {
+        let ui = &mut self.settings_ui;
+        ui.selected_runner = follow_id(
+            ui.selected_runner,
+            &self.runners,
+            &s.runners,
+            |r| r.id,
+            |a, b| {
+                (&a.name, &a.prompt, a.auto_mode_presses)
+                    == (&b.name, &b.prompt, b.auto_mode_presses)
+            },
+        );
+        ui.selected_snippet = follow_id(
+            ui.selected_snippet,
+            &self.snippets,
+            &s.snippets,
+            |x| x.id,
+            |a, b| (&a.name, &a.text, a.submit) == (&b.name, &b.text, b.submit),
+        );
         self.runners = s.runners.clone();
         self.snippets = s.snippets.clone();
         self.loops = s.loops.clone();
