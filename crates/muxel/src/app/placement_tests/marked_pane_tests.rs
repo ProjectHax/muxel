@@ -2,7 +2,9 @@
 //! closes it, also after a pane beside it closed, was maximized or was moved.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
-use super::super::{ConfirmAction, LaunchTicket, OpenFocus, ResourceOrigin};
+use super::super::{
+    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+};
 use super::{MuxelApp, OnTerminal, add_project, focused, live_terminal, text_file, to_front};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
@@ -432,6 +434,33 @@ fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
     }
 }
 
+/// The palette opens in the main window. Its own one is in front again later.
+#[test]
+fn a_pane_that_ends_behind_the_palette_of_another_window_leaves_its_typing_to_no_other_one() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        let main = panes.get("one").window;
+        let seen = [false, true].map(|ends| {
+            cx.simulate_keystrokes(own, "ctrl-shift-p");
+            assert!(app.read_with(cx, |app, _| app.show_search_palette));
+            if ends {
+                app.update(cx, |app, cx| app.close_instance(four, cx));
+                cx.run_until_parked();
+            }
+            cx.simulate_keystrokes(main, "escape");
+            to_front(cx, own);
+            panes.look(cx, own)
+        });
+        assert_eq!(
+            seen,
+            [
+                "active: four, typed in: four, closed: ",
+                "active: three, typed in: none, closed: four"
+            ]
+        );
+    });
+}
+
 #[test]
 fn closing_twice_in_a_projects_own_window_closes_its_two_panes() {
     in_its_own_window(|cx, own, panes| {
@@ -531,6 +560,62 @@ fn a_pane_that_is_maximized_is_the_one_typed_in_and_closed() {
             [shown, panes.closed(cx)],
             ["active: one, typed in: one, closed: ", "closed: one"]
         );
+    });
+}
+
+/// It was the active one before the click, but only because "three" went.
+#[test]
+fn a_pane_left_by_one_that_went_by_itself_is_typed_in_once_it_is_maximized() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        let (one, three) = (panes.get("one"), panes.get("three").iid);
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(three, cx));
+        cx.run_until_parked();
+        let left = panes.look(cx, main);
+        let button = drawn(cx, "max", one).center();
+        press(cx, one, button, MouseButton::Left);
+        assert_eq!(
+            [left, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: three",
+                "active: one, typed in: one, closed: three"
+            ]
+        );
+    });
+}
+
+/// Then it's the one you go on in after the palette.
+#[test]
+fn a_page_left_by_a_pane_that_went_by_itself_is_picked_by_a_click_into_it() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(one.iid);
+                    let url = "https://example.test/first".to_string();
+                    let focus = OpenFocus::Focus;
+                    app.open_browser_in_project(one.pid, url, near, None, focus, window, cx)
+                })
+            })
+            .unwrap()
+            .unwrap();
+        pick(cx, panes, "one");
+        app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+        cx.run_until_parked();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(page));
+        let view = app.read_with(cx, |app, _| app.browsers[&page].clone());
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.take_page_focus(page, &view, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "ctrl-shift-p");
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        cx.simulate_keystrokes(main, "escape");
+        let keyboard = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        assert_eq!(focused(cx, main), Some(keyboard));
     });
 }
 
@@ -658,6 +743,26 @@ fn closing_a_projects_own_window_leaves_the_keyboard_to_its_pane_in_the_main_one
     });
 }
 
+/// The one typed in there had gone by itself. You go on in the project you
+/// brought back, not in what is left of the other one.
+#[test]
+fn a_project_that_comes_back_to_the_main_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(two.iid, cx));
+        cx.run_until_parked();
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, two.window);
+        assert_eq!(
+            panes.look(cx, two.window),
+            "active: four, typed in: four, closed: two"
+        );
+    });
+}
+
 /// Its shortcut works there, and brings the panes back.
 #[test]
 fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
@@ -673,6 +778,24 @@ fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
             [
                 "active: two, typed in: none, closed: ",
                 "active: two, typed in: two, closed: "
+            ]
+        );
+    });
+}
+
+/// Close pane works there too, so the next one gets the keyboard after it.
+#[test]
+fn a_pane_closed_behind_the_dashboard_leaves_the_keyboard_to_the_next_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, DASHBOARD);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let behind = panes.look(cx, main);
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert_eq!(
+            [behind, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: two",
+                "active: one, typed in: one, closed: two"
             ]
         );
     });
@@ -863,6 +986,44 @@ fn a_pane_that_reconnects_doesnt_get_the_typing_of_one_that_went() {
             "active: one, typed in: none, closed: two"
         );
     });
+}
+
+/// "two" is restarted on its host, which takes a while. You go on in "one"
+/// meanwhile, and that ends.
+#[test]
+fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
+    for (goes_on, expected) in [
+        (false, "active: two, typed in: two, closed: "),
+        (true, "active: two, typed in: none, closed: one"),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            let [one, two] = ["one", "two"].map(|name| panes.get(name));
+            let restart = app.update(cx, |app, _| {
+                let instance = app.workspace.instance(two.iid).unwrap().clone();
+                RemoteRestartCompletion {
+                    instance: two.iid,
+                    project: two.pid,
+                    workspace: app.current_workspace,
+                    token: app.terminal_restarts.begin(&instance).unwrap(),
+                    owner_generation: app.terminal_restarts.owner_generation(two.iid),
+                    host: "test host".into(),
+                    session: "test session".into(),
+                    killed: Ok(()),
+                }
+            });
+            // As the restart does when it's asked for.
+            pick(cx, panes, "two");
+            if goes_on {
+                pick(cx, panes, "one");
+                app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+                cx.run_until_parked();
+            }
+            MuxelApp::complete_remote_restart(&app.downgrade(), restart, cx);
+            wait_until_launched(cx, panes, "two");
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
 }
 
 /// As for a Claude pane, whose ended terminal goes before its conversation is

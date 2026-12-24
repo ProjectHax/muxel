@@ -464,6 +464,46 @@ fn toolbar_and_shortcut_agents_open_in_the_window_they_came_from() {
 }
 
 #[test]
+fn a_new_session_is_never_left_behind_a_maximized_group() {
+    // left | right, both sessions, the keys in right and right maximized:
+    // wherever "New agents open" puts the toolbar's session, the window
+    // draws the session that has the keys.
+    with_app(|cx, main| {
+        let mut hidden = Vec::new();
+        let mut lost_maximize = Vec::new();
+        for setting in [muxel_core::NEW_AGENT_TAB, muxel_core::NEW_AGENT_PANE] {
+            let pid = project(cx, main, setting);
+            main.update(cx, |app, window, cx| {
+                app.workspace.active_project = Some(pid);
+                app.settings.new_agent_placement = setting.to_string();
+                let left = pane(app, pid, None);
+                let right = pane(app, pid, Some(left));
+                app.active_instance = Some(right);
+                app.maximized = Some(right);
+                app.new_agent(window, cx);
+                let new = app.workspace.instances.last().unwrap().id;
+                assert_eq!(app.active_instance, Some(new), "{setting}");
+                if !app.shown_layout_tabs().contains(&new) {
+                    hidden.push(setting);
+                }
+                if app.maximized != Some(new) {
+                    lost_maximize.push(setting);
+                }
+            })
+            .unwrap();
+        }
+        assert!(
+            hidden.is_empty(),
+            "the session with the keys is hidden behind the maximize for {hidden:?}"
+        );
+        assert!(
+            lost_maximize.is_empty(),
+            "the maximize did not follow the new session for {lost_maximize:?}"
+        );
+    });
+}
+
+#[test]
 fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
