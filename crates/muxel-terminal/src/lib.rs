@@ -13,6 +13,7 @@ mod codex_version;
 mod colors;
 mod control_input;
 mod control_paste;
+mod cut_screen;
 mod element;
 mod git_remote;
 mod keymap;
