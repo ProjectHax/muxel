@@ -7,6 +7,7 @@
 //! so the `Term` is only ever touched from the GPUI thread.
 
 use crate::colors::TerminalPalette;
+use crate::cut_screen::{self, CutScreen};
 use crate::listener::{
     EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
 };
@@ -1355,6 +1356,10 @@ impl CommandSpec {
 /// leave duplicated static output, e.g. a reprinted banner).
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
 
+/// How long Windows' console holds back a new size at most. It first asks where
+/// the cursor is, and tells the program nothing until it has the answer.
+const RESIZE_QUESTION: Duration = Duration::from_millis(500);
+
 /// Sentinel for `mouse_pressed_button` meaning "no button press is outstanding".
 const NO_MOUSE_PRESS: u8 = u8::MAX;
 
@@ -1804,6 +1809,9 @@ struct ResizeState {
     applied: (u16, u16),
     target: (u16, u16),
     since: Instant,
+    applied_at: Option<Instant>,
+    /// What the applied size cuts off the alternate screen.
+    cut: Option<CutScreen>,
 }
 
 fn draft_after_input(previous: bool, submission_pending: bool, has_bytes: bool) -> bool {
@@ -2065,6 +2073,8 @@ pub struct TerminalSession {
     scrollbar_drag: Mutex<Option<f32>>,
     /// Resize debounce state (skips redundant resizes + coalesces bursts).
     resize: Mutex<ResizeState>,
+    /// Holds a signal once a new size was applied; see [`Self::resized`].
+    resize_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// What the reader thread reports for `CSI 18 t`; see [`GridSize`].
     grid_size: Arc<GridSize>,
     /// A resize away and back still invalidates a controller's input-frame proof.
@@ -2759,7 +2769,10 @@ impl TerminalSession {
                 applied: (cols, rows),
                 target: (cols, rows),
                 since: Instant::now(),
+                applied_at: None,
+                cut: None,
             }),
+            resize_signal: async_channel::bounded(1),
             resize_revision: AtomicU64::new(0),
             search: Mutex::new(Vec::new()),
             local_paste: Mutex::new(None),
@@ -3919,6 +3932,18 @@ impl TerminalSession {
         self.resize_revision.load(Ordering::Relaxed)
     }
 
+    /// Receives a signal when this terminal gets a new size, from this call on.
+    pub(crate) fn resized(&self) -> &async_channel::Receiver<()> {
+        let _ = self.resize_signal.1.try_recv();
+        &self.resize_signal.1
+    }
+
+    /// Whether the console may be waiting for an answer about a new size.
+    pub(crate) fn just_resized(&self) -> bool {
+        let applied_at = self.resize.lock().applied_at;
+        applied_at.is_some_and(|at| at.elapsed() < RESIZE_QUESTION)
+    }
+
     /// Resize the PTY and emulator grid, **debounced**: the requested size must
     /// hold steady for [`RESIZE_SETTLE`] before it's applied, so a burst of
     /// changes from a pane close / divider drag collapses into one resize (one
@@ -3932,6 +3957,7 @@ impl TerminalSession {
         let rows = rows.max(1);
         let mut st = self.resize.lock();
         if st.applied == (cols, rows) {
+            st.target = (cols, rows); // drops a size that didn't last
             return false; // already at this size
         }
         if st.target != (cols, rows) {
@@ -3946,23 +3972,34 @@ impl TerminalSession {
         }
         // Settled — apply to the PTY (SIGWINCH) and the grid together.
         self.grid_size.set(cols, rows);
-        if let Some(master) = self.master.inner.lock().as_ref() {
-            let _ = master.resize(PtySize {
+        if let Some(master) = self.master.inner.lock().as_ref()
+            && let Err(error) = master.resize(PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
-            });
+            })
+        {
+            log::warn!("could not resize the PTY to {cols}x{rows}: {error:#}");
         }
         let mut term = self.term.lock();
-        term.resize(TermSize::new(cols as usize, rows as usize));
+        cut_screen::resize(&mut term, &mut st.cut, cols as usize, rows as usize);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
         st.applied = (cols, rows);
+        st.applied_at = Some(Instant::now());
+        let _ = self.resize_signal.0.try_send(());
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
         self.trigger_runtime();
         false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_resize(&self, cols: u16, rows: u16) {
+        assert!(self.resize(cols, rows), "expected a new resize target");
+        self.resize.lock().since = Instant::now() - RESIZE_SETTLE;
+        assert!(!self.resize(cols, rows), "resize must apply after settling");
     }
 
     /// Clear the scrollback history (keeps the current screen) and snap the view
@@ -6381,12 +6418,7 @@ mod ctl_resize_tests {
 
     #[test]
     fn ctl_retry_frame_is_invalidated_by_resize_requests_and_application() {
-        let spec = if cfg!(windows) {
-            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
-        } else {
-            CommandSpec::program("/bin/cat", vec![])
-        };
-        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn PTY");
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
         let initial = session.resize_revision();
         let pending = session.resize(81, 24);
         let requested = session.resize_revision();
@@ -6406,6 +6438,49 @@ mod ctl_resize_tests {
             "identical pending requests do not redraw"
         );
         assert!(after_apply > requested && after_away > after_apply);
+    }
+
+    fn idle_program() -> CommandSpec {
+        if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+    }
+
+    #[test]
+    fn rows_are_whole_again_after_a_dip_the_program_missed() {
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
+        let row = |line: usize| format!("row {line} {} end", "=".repeat(60));
+        let drawn: String = (1..=24)
+            .map(|line| format!("\x1b[{line};1H{}", row(line)))
+            .collect();
+        session.process_output(format!("\x1b[?1049h{drawn}").as_bytes());
+        let before = session.visible_text();
+        assert!(before.contains(&row(24)));
+        for (cols, rows) in [(40, 24), (80, 12), (40, 12)] {
+            session.apply_test_resize(cols, rows);
+            let smaller = session.visible_text();
+            session.apply_test_resize(80, 24);
+            let after = session.visible_text();
+            if (&smaller, &after) == (&before, &before) || after != before {
+                session.kill();
+                panic!("{cols}x{rows} and back:\n{after}");
+            }
+        }
+        session.kill();
+    }
+
+    #[test]
+    fn a_size_that_didnt_last_has_to_settle_again() {
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
+        let first = session.resize(40, 24);
+        let back = session.resize(80, 24);
+        thread::sleep(RESIZE_SETTLE + Duration::from_millis(10));
+        let again = session.resize(40, 24);
+        session.kill();
+        assert!(first && !back);
+        assert!(again, "a size asked for just now was applied at once");
     }
 }
 
