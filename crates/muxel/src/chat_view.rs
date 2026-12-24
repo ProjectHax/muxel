@@ -36,6 +36,7 @@ use muxel_core::chat::{
 };
 
 use crate::app::MuxelApp;
+use crate::app::markdown_links::open_link;
 use crate::chat_hub::{ChatHub, Draft};
 use crate::i18n::{t, tf};
 
@@ -1193,7 +1194,11 @@ impl ChatView {
                             .border_color(cx.theme().border)
                             .text_sm()
                             .text_color(muted)
-                            .child(TextView::new(&row.thinking.view).selectable(true)),
+                            .child(
+                                TextView::new(&row.thinking.view)
+                                    .selectable(true)
+                                    .on_link_click(open_link(None)),
+                            ),
                     )
                 })
         });
@@ -1222,12 +1227,7 @@ impl ChatView {
                                 .value(block.code())
                                 .tooltip(t("Copy"))
                         })
-                        .on_link_click(|url, _, _, cx| {
-                            // What a model wrote opens a page and nothing else.
-                            if is_web_link(url) {
-                                cx.open_url(url);
-                            }
-                        }),
+                        .on_link_click(open_link(None)),
                 )
             })
             .when(waiting && !elsewhere, |s| {
@@ -1626,14 +1626,6 @@ fn render_failure(message: &ChatMessage, cx: &App) -> Div {
         .children(hint.map(|hint| div().text_color(cx.theme().muted_foreground).child(hint)))
 }
 
-/// A link that opens a page or an email, rather than a file or another app.
-fn is_web_link(url: &str) -> bool {
-    let url = url.trim_start().to_ascii_lowercase();
-    ["https://", "http://", "mailto:"]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
-}
-
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let conversation = if self.rows.is_empty() {
@@ -1701,7 +1693,7 @@ impl Render for ChatView {
 mod tests {
     use super::{
         Age, CUSTOM, ChatModel, ChatSummary, HistoryRow, ModelItem, SearchableListItem,
-        history_rows, is_web_link, model_items,
+        history_rows, model_items,
     };
     use chrono::NaiveDate;
     use muxel_core::Uuid;
@@ -1790,19 +1782,5 @@ mod tests {
             ]
         );
         assert!(history_rows(&chats, Some(&HashSet::new()), today).is_empty());
-    }
-
-    #[test]
-    fn only_pages_and_email_open_from_a_reply() {
-        for url in [
-            "https://a.example",
-            "HTTP://a.example",
-            "mailto:a@b.example",
-        ] {
-            assert!(is_web_link(url), "{url}");
-        }
-        for url in ["file:///etc/passwd", "javascript:1", "/tmp/x", "muxel://x"] {
-            assert!(!is_web_link(url), "{url}");
-        }
     }
 }
