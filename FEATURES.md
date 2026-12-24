@@ -1420,8 +1420,8 @@ feature is added or changed, update the matching entry here in the same change**
   workspace, settings, workspace list, project memory, and layout backups —
   everything that used to be a pop-up toast goes here instead; persistent save
   failures report once per cause, not on every autosave). Agent rows are
-  click-to-navigate (jump to the pane + dismiss); all rows are individually
-  dismissable, with a clear-all. Collected even when desktop notifications are off.
+  click-to-navigate (jump to the pane + dismiss) and go when you switch workspaces;
+  all rows are individually dismissable, with a clear-all. Collected even when desktop notifications are off.
   Each row shows one line of title and one of detail; hovering it shows both in
   full, so a long message (a path in an error) can be read without the developer
   console. Click the NOTIFICATIONS header to collapse the section to one line showing how
