@@ -187,7 +187,8 @@ fn dedent<'a>(body: &[&'a str]) -> Vec<&'a str> {
         .min()
         .unwrap_or(0);
     body.iter()
-        .map(|l| if l.len() >= min { &l[min..] } else { l.trim() })
+        // Only a line `trim` calls blank can be shorter, or hold a wide space there.
+        .map(|l| l.get(min..).unwrap_or(l.trim()))
         .collect()
 }
 
@@ -271,6 +272,21 @@ mod tests {
 
         let fm = parse("---\nname: a\ndescription: |\n  line one\n  line two\n---\n").unwrap();
         assert_eq!(fm.description, "line one line two");
+    }
+
+    /// A full-width space is three bytes and a no-break space two, so the
+    /// block's indent can end inside one.
+    #[test]
+    fn a_blank_line_of_wide_spaces_is_not_cut_inside_one() {
+        for blank in ["\u{3000}", " \u{a0}"] {
+            for style in ["|", ">"] {
+                let text = format!(
+                    "---\nname: a\ndescription: {style}\n  First line.\n{blank}\n  Second line.\n---\n"
+                );
+                let fm = parse(&text).unwrap();
+                assert_eq!(fm.description, "First line. Second line.");
+            }
+        }
     }
 
     #[test]
