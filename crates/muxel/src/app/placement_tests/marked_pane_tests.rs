@@ -1,14 +1,15 @@
 //! One pane is shown as the active one. What is typed goes to it, and Close pane
-//! closes it, also after a pane beside it closed.
+//! closes it, also after a pane beside it closed, was maximized or was moved.
 
 use super::super::ConfirmAction;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::{MuxelApp, OnTerminal, add_project, live_terminal, to_front};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
-    Pixels, Point, TestAppContext, VisualTestContext, Window, px, size,
+    Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use muxel_core::{PaneNode, SplitDirection, TerminalLaunchReason, add_tab, split};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -211,6 +212,14 @@ fn drawn(cx: &mut TestAppContext, id: &str, on: &OnTerminal) -> Bounds<Pixels> {
     bounds.unwrap_or_else(|| panic!("{id} isn't drawn"))
 }
 
+/// The part of the pane's strip between its last tab and its buttons.
+fn empty_strip(cx: &mut TestAppContext, on: &OnTerminal) -> Point<Pixels> {
+    let (plus, controls) = (drawn(cx, "newtab", on), drawn(cx, "split-h", on));
+    let middle = point((plus.right() + controls.left()) / 2.0, plus.center().y);
+    assert!(controls.left() - plus.right() > px(20.0), "no room there");
+    middle
+}
+
 fn press(cx: &mut TestAppContext, on: &OnTerminal, at: Point<Pixels>, button: MouseButton) {
     let mut visual = VisualTestContext::from_window(on.window, cx);
     visual.simulate_mouse_down(at, button, Modifiers::none());
@@ -340,6 +349,98 @@ fn windows_keep_their_keyboard_after_a_close_in_one_of_them() {
 }
 
 #[test]
+fn a_pane_that_is_maximized_is_the_one_typed_in_and_closed() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let button = drawn(cx, "max", one).center();
+        press(cx, one, button, MouseButton::Left);
+        let maximized = panes.app.read_with(cx, |app, _| app.maximized);
+        assert_eq!(maximized, Some(one.iid));
+        let shown = panes.look(cx, main);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(
+            [shown, panes.closed(cx)],
+            ["active: one, typed in: one, closed: ", "closed: one"]
+        );
+    });
+}
+
+#[test]
+fn close_pane_never_closes_one_hidden_behind_a_maximized_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let button = drawn(cx, "max", one).center();
+        press(cx, one, button, MouseButton::Left);
+        click_beside_the_panes(cx, main, panes);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(panes.closed(cx), "closed: one");
+    });
+}
+
+#[test]
+fn a_middle_click_that_closes_a_tab_leaves_the_active_one_its_keyboard() {
+    in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let tab = drawn(cx, "tab", one).center();
+        press(cx, one, tab, MouseButton::Middle);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: two, closed: one"
+        );
+    });
+}
+
+/// The same close by the tab's own button.
+#[test]
+fn a_tabs_close_button_leaves_the_active_one_its_keyboard() {
+    in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let button = drawn(cx, "tabx", one).center();
+        press(cx, one, button, MouseButton::Left);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: two, closed: one"
+        );
+    });
+}
+
+#[test]
+fn a_click_on_the_empty_part_of_the_active_panes_strip_leaves_it_the_keyboard() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let strip = empty_strip(cx, two);
+        press(cx, two, strip, MouseButton::Left);
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+    });
+}
+
+#[test]
+fn a_pane_moved_by_its_strip_is_still_the_one_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let [one, two] = ["one", "two"].map(|name| panes.get(name));
+        let order = |cx: &mut TestAppContext| {
+            panes.app.read_with(cx, |app, _| {
+                app.workspace.project(two.pid).unwrap().instances()
+            })
+        };
+        assert_eq!(order(cx), [one.iid, two.iid]);
+        let start = empty_strip(cx, two);
+        let onto = drawn(cx, "tab", one);
+        let end = point(onto.left() + px(300.0), onto.bottom() + px(400.0));
+        let mut visual = VisualTestContext::from_window(main, cx);
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for at in [start - point(px(30.0), px(0.0)), end, end] {
+            visual.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+            visual.run_until_parked();
+        }
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(order(cx), [two.iid, one.iid], "it wasn't moved");
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+    });
+}
+
+#[test]
 fn closing_a_projects_own_window_leaves_the_keyboard_to_its_pane_in_the_main_one() {
     in_its_own_window(|cx, own, panes| {
         cx.update_window(own, |_, window, _| window.remove_window())
@@ -458,4 +559,73 @@ fn a_pane_on_a_host_that_reconnected_by_itself_is_still_typed_in() {
         app.spawn_terminal_deferred(iid, TerminalLaunchReason::Recovery, window, cx)
     });
     assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// Whether an agent in pane "two" gets a card when it finishes after `first`.
+fn card_after(first: impl FnOnce(&mut TestAppContext, AnyWindowHandle, &Panes)) -> bool {
+    let mut card = false;
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two").iid;
+        let app = panes.app.clone();
+        let session = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let args = ["/d", "/q", "/c", "more"].map(String::from).into();
+                    let spec = CommandSpec::program("cmd.exe", args)
+                        .with_status_program(Some("codex".into()));
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn the agent");
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, two, Instant::now(), window, cx));
+                    let session = view.read(cx).session().clone();
+                    if let Some(shell) = app.terminals.insert(two, view) {
+                        shell.read(cx).session().kill();
+                    }
+                    app.notifications_enabled = false;
+                    app.settings.sound_volume = 0;
+                    app.focus_instance(two, window, cx);
+                    session
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        first(cx, main, panes);
+        for output in [
+            "\x1b]0;019f95d7-db31-7db0-904d-9e08330e0001 | Working\x07\x1b]7501;state=working\x07",
+            "\x1b]7501;state=done\x07",
+        ] {
+            session.process_probe_output(output.as_bytes());
+            // The view reads it now, as it does with output from the PTY.
+            session.clear_bell();
+            cx.run_until_parked();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.tick(window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        card = app.read_with(cx, |app, _| {
+            app.notifications.iter().any(|n| n.instance == Some(two))
+        });
+    });
+    card
+}
+
+#[test]
+fn an_agent_that_finishes_behind_a_maximized_pane_gets_its_card() {
+    let watched = card_after(|_, _, _| {});
+    let beside = card_after(|cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one").iid);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.focus_instance(one, window, cx))
+        })
+        .unwrap();
+    });
+    let hidden = card_after(|cx, _, panes| {
+        let one = panes.get("one");
+        let button = drawn(cx, "max", one).center();
+        press(cx, one, button, MouseButton::Left);
+        let maximized = panes.app.read_with(cx, |app, _| app.maximized);
+        assert_eq!(maximized, Some(one.iid));
+    });
+    assert_eq!([watched, beside, hidden], [false, true, true]);
 }

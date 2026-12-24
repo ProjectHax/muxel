@@ -292,12 +292,12 @@ fn switching_projects_keeps_the_scrolled_place() {
 fn maximizing_and_restoring_keeps_the_scrolled_place() {
     keeps_its_place(|cx, app, tab, _| {
         let narrow = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
-        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, window, cx)));
         frames(cx);
         // The wide row can't scroll as far, so its end is in view.
         let wide = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
         assert!(wide.left() != narrow.left());
-        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, window, cx)));
     });
 }
 

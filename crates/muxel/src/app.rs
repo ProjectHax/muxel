@@ -25598,10 +25598,14 @@ impl MuxelApp {
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group
-    /// included (transient; not persisted).
-    fn toggle_maximize(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+    /// included (transient; not persisted). It covers the others, so it becomes
+    /// the active one.
+    fn toggle_maximize(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
+        if !unmaximize && self.active_instance != Some(iid) {
+            self.focus_instance(iid, window, cx);
+        }
         cx.notify();
     }
 
@@ -31748,7 +31752,9 @@ impl MuxelApp {
                             t("Maximize"),
                         )
                         .on_click(
-                            cx.listener(move |this, _e, _w, cx| this.toggle_maximize(iid, cx)),
+                            cx.listener(move |this, _e, window, cx| {
+                                this.toggle_maximize(iid, window, cx)
+                            }),
                         ),
                     )
                     .child(
@@ -32253,6 +32259,13 @@ impl MuxelApp {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .cursor_pointer()
+                    // A press here picks no pane, so it leaves the keyboard where it
+                    // is. A name being edited is done with it.
+                    .on_any_mouse_down(cx.listener(|this, _, window, _| {
+                        if this.rename.is_none() {
+                            window.prevent_default();
+                        }
+                    }))
                     // Drag the title bar to move the whole pane (→ swap on drop).
                     .on_drag(DragPane { anchor }, move |_, offset, _, cx| {
                         let label = strip_ghost.clone();

@@ -89,7 +89,8 @@ feature is added or changed, update the matching entry here in the same change**
   nothing you type or paste reaches the program. Editors, diffs and browsers open
   without waiting on terminals, and switching projects cancels the old project's
   pending waves.
-- **Maximize** — temporarily expand one pane to fill the work area. The whole tab
+- **Maximize** — temporarily expand one pane to fill the work area. It becomes the
+  active one, so you type in the pane you see. The whole tab
   group comes along: every tab stays in the tab bar and switching tabs keeps the
   pane maximized, as does closing or popping out the tab being shown while others
   remain. While a pane is maximized, selecting another agent (sidebar,
