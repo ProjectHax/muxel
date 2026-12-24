@@ -140,7 +140,8 @@ feature is added or changed, update the matching entry here in the same change**
   does what the toolbar Restart does for that tab.
 - **Restart** — the toolbar Restart (also the tab menu's *Restart agent* and the
   palette's *Restart agent*) stops the pane's process *and* its tmux session,
-  local or remote, then relaunches in place in a fresh session. A resume-capable
+  local or remote, then relaunches in place in a fresh session. A host doesn't need
+  tmux for that. A resume-capable
   agent comes back on its saved conversation, so an updated harness binary takes
   effect without losing it; a shell or other program starts over. It ends
   only the session that the pane's terminal is in. In a pane that isn't connected
@@ -2449,7 +2450,9 @@ feature is added or changed, update the matching entry here in the same change**
   back into a pane: a closed agent stays closed across a muxel restart. A confirmed
   close is still remembered for the rest of the run, so a connect that listed the
   host's sessions a moment before the kill landed can't bring the pane back either.
-  Unconfirmed closes are listed in the developer log.
+  Unconfirmed closes are listed in the developer log. On a host without tmux no session
+  can run, so the close is done at once. Only where tmux was removed and left a socket
+  behind can muxel not tell.
   Discovery and import retain the session's socket as well as its name. Attach,
   restart, close and quit use that owner, leaving a same-named session on another
   socket alone. Older panes resolve their owner before teardown. Claim cleanup

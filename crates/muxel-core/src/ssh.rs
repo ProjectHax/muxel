@@ -447,6 +447,22 @@ pub fn tmux_path_prelude() -> String {
     format!("export PATH=\"$PATH:{}\"", REMOTE_TMUX_PATH_DIRS.join(":"))
 }
 
+/// [`tmux_path_prelude`] for a command that asks what runs in tmux, or ends it. Nothing
+/// can on a host without tmux, so there `none` is the answer, and has to exit.
+///
+/// A server can outlive the `tmux` that started it, when that is removed or upgraded.
+/// Its socket is in tmux's folder then, nobody can tell what still runs, and the command
+/// ends with [`TMUX_MISSING`]. So it does when that folder is there but can't be read.
+fn tmux_inventory_prelude(none: &str) -> String {
+    format!(
+        "{}; command -v tmux >/dev/null 2>&1 || \
+         if d=\"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)\"; \
+         [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>&1)\" ]; \
+         then exit {TMUX_MISSING}; else {none}; fi",
+        tmux_path_prelude()
+    )
+}
+
 /// `tmux` on `socket`, as the words that start a remote command. Every word is
 /// shell-quoted, including recorded socket names supplied by peers.
 fn tmux_on(socket: &Socket) -> String {
@@ -547,7 +563,9 @@ pub fn list_session_names_command_on(sockets: &[Socket]) -> String {
 /// Asks for UTF-8 as [`session_tmux_command`] does.
 fn tmux_listing_command_on(sockets: &[Socket], args: Vec<String>) -> String {
     let args: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
-    let mut cmd = tmux_path_prelude();
+    // What a server that isn't running says, for each socket.
+    let none = format!("echo 'no server running on this host'; echo '{LISTING_END}1'; ");
+    let mut cmd = tmux_inventory_prelude(&format!("{}exit 0", none.repeat(sockets.len())));
     for socket in sockets {
         cmd.push_str(&format!(
             "; {} -u {} 2>&1; echo \"{LISTING_END}$?\"",
@@ -697,7 +715,8 @@ pub fn still_on_default(
 }
 
 /// Exit codes for [`kill_and_confirm_command`], chosen above the range a shell
-/// hands out for a command that merely failed.
+/// hands out for a command that merely failed. The listings end with
+/// [`TMUX_MISSING`] too.
 pub const TMUX_STILL_ALIVE: i32 = 91;
 pub const TMUX_MISSING: i32 = 92;
 
@@ -711,9 +730,9 @@ pub fn kill_command(session: &crate::tmux::SessionTarget) -> String {
 }
 
 /// A remote command line that kills tmux session `session` and then **says whether
-/// it worked**: exit `0` when the host no longer has the session,
+/// it worked**: exit `0` when the host has no such session (any more),
 /// [`TMUX_STILL_ALIVE`] when it does, [`TMUX_MISSING`] when there is no `tmux` to
-/// ask.
+/// ask but a server may run.
 ///
 /// The confirmation is the whole point. `kill-session` alone exits non-zero both
 /// when the session was never there (fine) and when nothing ran at all (not fine),
@@ -722,14 +741,13 @@ pub fn kill_command(session: &crate::tmux::SessionTarget) -> String {
 /// `has-session` is the question actually being asked — of the selected owner, as in
 /// [`kill_command`].
 ///
-/// `tmux` is separately checked with `command -v`, because an unfindable `tmux`
-/// makes `has-session` fail too, which would otherwise read as "the session is
-/// gone". The `=` target is exact-match, as in [`crate::tmux::kill_session_args`].
+/// `tmux` is separately checked first ([`tmux_inventory_prelude`]), because an
+/// unfindable `tmux` makes `has-session` fail too, which would otherwise read as "the
+/// session is gone". The `=` target is exact-match, as in [`crate::tmux::kill_session_args`].
 pub fn kill_and_confirm_command(session: &crate::tmux::SessionTarget) -> String {
     let target = sh_quote(&format!("={}", session.name));
     let mut steps = vec![
-        tmux_path_prelude(),
-        format!("command -v tmux >/dev/null 2>&1 || exit {TMUX_MISSING}"),
+        tmux_inventory_prelude("exit 0"),
         select_session_socket(session),
     ];
     steps.push(format!(
@@ -1399,9 +1417,7 @@ mod tests {
             "a surviving session is distinguishable from a clean teardown: {cmd}"
         );
         assert!(
-            cmd.contains(&format!(
-                "command -v tmux >/dev/null 2>&1 || exit {TMUX_MISSING}"
-            )),
+            cmd.contains(&format!("exit {TMUX_MISSING}")),
             "a missing tmux is its own answer, not a silent success: {cmd}"
         );
     }
@@ -1793,8 +1809,7 @@ mod tests {
     #[test]
     fn remote_sessions_are_listed_from_both_servers() {
         let cmd = list_sessions_command();
-        let (prelude, rest) = cmd.split_once("; ").unwrap();
-        assert_eq!(prelude, tmux_path_prelude());
+        let (_, rest) = cmd.split_once("exit 0; fi; ").unwrap();
         let format = "'#{session_name}|#{session_path}|#{pane_current_command}|#{pane_title}'";
         assert_eq!(
             rest,
@@ -2094,7 +2109,7 @@ mod tests {
         assert!(command.contains("-L mxl-profile"));
         assert!(command.contains("'#{session_name}'"));
         assert!(!command.contains("#{session_path}"));
-        assert_eq!(command.matches(":muxel-listed:").count(), 1);
+        assert_eq!(command.matches(":muxel-listed:$?").count(), 1);
     }
 
     #[test]
@@ -2140,7 +2155,7 @@ mod tests {
         let label = String::from(socket.clone());
         let sockets = [socket.clone()];
         let listing = list_sessions_command_on(&sockets);
-        assert_eq!(listing.matches(":muxel-listed:").count(), 1);
+        assert_eq!(listing.matches(":muxel-listed:$?").count(), 1);
         let parsed =
             parse_session_listings_on("work|/w|claude|\n:muxel-listed:0\n", &sockets).unwrap();
         assert_eq!(parsed[0].socket, socket);
