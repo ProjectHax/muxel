@@ -827,6 +827,205 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
     });
 }
 
+/// A recording in which nobody speaks, started with the hold key or the button.
+fn record(app: &mut MuxelApp, held: bool) {
+    let pending = app
+        .pending_inputs
+        .begin(super::pending_input::PendingKind::Dictation, None)
+        .unwrap();
+    app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+    app.stt_state = super::SttState::Recording;
+    app.stt_hold = held;
+}
+
+/// Stop, and Quit, turn the microphone off in the same call. Here no background
+/// job has run yet, as when every worker is busy.
+#[test]
+fn stopping_a_dictation_turns_the_microphone_off_at_once() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        let on = main
+            .update(cx, |app, window, cx| {
+                let mut on = Vec::new();
+                for how in ["Stop", "Quit"] {
+                    record(app, false);
+                    let (recording, _) = app.stt_recording.as_ref().unwrap();
+                    let off = recording.off();
+                    if how == "Stop" {
+                        app.toggle_speech(window, cx);
+                    } else {
+                        app.interrupt_pending_input(cx);
+                    }
+                    if !off.load(std::sync::atomic::Ordering::Relaxed) {
+                        on.push(how);
+                    }
+                }
+                on
+            })
+            .unwrap();
+        assert!(on.is_empty(), "the microphone is still on after {on:?}");
+    });
+}
+
+/// The words are for an agent in the workspace they were spoken in, also while
+/// they are being transcribed. The selector doesn't show that the microphone is
+/// on, so there is no recording while it is up.
+#[test]
+fn a_dictation_ends_with_its_workspace() {
+    with_app(|cx, main| {
+        project(cx, main, "workspace A");
+        let app = main.entity(cx).unwrap();
+        let ended = |cx: &mut TestAppContext| {
+            app.read_with(cx, |app, _| {
+                app.stt_recording.is_none() && app.stt_state == super::SttState::Idle
+            })
+        };
+
+        let mut kept = Vec::new();
+        for (deleting, transcribing) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            main.update(cx, |app, window, cx| {
+                let workspace = Uuid::new_v4();
+                app.enter_workspace(workspace, window, cx);
+                assert_eq!(app.current_workspace, Some(workspace));
+                record(app, false);
+                if transcribing {
+                    app.toggle_speech(window, cx);
+                    assert!(matches!(app.stt_state, super::SttState::Busy(_)));
+                }
+                if deleting {
+                    // The only workspace there is can't be deleted.
+                    app.update_workspaces_index(|index| {
+                        let ids = [workspace, Uuid::new_v4()];
+                        index
+                            .workspaces
+                            .extend(ids.map(|id| muxel_core::WorkspaceMeta {
+                                id,
+                                name: "fixture".into(),
+                            }));
+                    });
+                    app.delete_workspace(workspace, cx);
+                } else {
+                    app.enter_workspace(Uuid::new_v4(), window, cx);
+                }
+                assert_ne!(app.current_workspace, Some(workspace));
+            })
+            .unwrap();
+            let at_once = ended(cx);
+            // Nothing said there turns up later, and no error does.
+            cx.run_until_parked();
+            if !(at_once && ended(cx)) {
+                let how = if deleting { "deleting" } else { "switching" };
+                let what = if transcribing {
+                    "transcription"
+                } else {
+                    "recording"
+                };
+                kept.push(format!("{how}: {what}"));
+            }
+        }
+
+        for (held, how) in [(true, "held key"), (false, "button")] {
+            app.update(cx, |app, cx| {
+                record(app, held);
+                app.open_workspace_selector(cx);
+            });
+            if !ended(cx) {
+                kept.push(format!("the selector: {how}"));
+            }
+        }
+        // The shortcut in a project's window. With no agent to dictate to, a try
+        // ends in an error before it opens the microphone.
+        main.update(cx, |app, window, cx| {
+            app.drop_recording();
+            app.toggle_speech(window, cx);
+        })
+        .unwrap();
+        if !ended(cx) {
+            kept.push("the selector: a new try".into());
+        }
+        assert!(kept.is_empty(), "still there after {kept:?}");
+    });
+}
+
+/// The hold-to-talk key, pressed after a dictation that failed. With no agent to
+/// dictate to, each try fails before it opens the microphone.
+#[test]
+fn hold_to_talk_tries_once_per_press_after_an_error() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        // Its window opens without the keyboard, and nobody goes there.
+        let pid = project(cx, main, "second window");
+        main.update(cx, |app, window, cx| {
+            let display = cx.displays().into_iter().next().expect("a test display");
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        // Whether the key going down made a new try, in place of the last error.
+        let tries = |cx: &mut TestAppContext| {
+            app.update(cx, |app, cx| {
+                let last = super::SttState::Error {
+                    message: "the last one".into(),
+                    mic: false,
+                };
+                app.stt_state = last.clone();
+                app.start_hold(cx);
+                app.stt_state != last
+            })
+        };
+        let to_front = |cx: &mut TestAppContext| {
+            main.update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        to_front(cx);
+        assert!(tries(cx), "the last error blocks the key");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!tries(cx), "a held key tried again");
+        main.update(cx, |app, window, cx| app.stop_hold(window, cx))
+            .unwrap();
+        assert!(tries(cx), "the key came up");
+
+        // Now it comes up in another app.
+        leave(cx, main.into());
+        to_front(cx);
+        assert!(tries(cx), "the key came up in another app");
+    });
+}
+
+/// Go from `window` to another app and stay there.
+fn leave(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    gpui::VisualTestContext::from_window(window, cx).deactivate_window();
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+}
+
+/// Started straight into a project's own window, on a desktop that won't bring
+/// the main one forward, the main window never has the keyboard.
+#[test]
+fn leaving_ends_a_hold_when_the_main_window_never_had_the_keyboard() {
+    with_app(|cx, main| {
+        project(cx, main, "main window");
+        let pid = project(cx, main, "second window");
+        let second: AnyWindowHandle = secondary_window(cx, main, pid).into();
+        cx.update_window(second, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        app.update(cx, |app, cx| app.start_hold(cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.stt_hold), "nobody left");
+        leave(cx, second);
+        assert!(!app.read_with(cx, |app, _| app.stt_hold), "still held");
+    });
+}
+
 /// A page in a project window keeps what the user is typing in its address
 /// bar. The tick that syncs the page runs in the main window, where that
 /// address bar never has focus, so a sync judged there replaced the typing.

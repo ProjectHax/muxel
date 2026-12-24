@@ -3,8 +3,8 @@
 //! model download. The pure, testable pieces (resampling to 16 kHz, WAV +
 //! multipart encoding, model URLs) live in `muxel_core::stt`.
 //!
-//! Everything here BLOCKS; callers run it off the UI thread via
-//! `cx.background_executor().spawn(..)` (see the speech methods on `MuxelApp`).
+//! Everything here BLOCKS, a transcription or a download for minutes; callers run
+//! those on a thread of their own (see the speech methods on `MuxelApp`).
 
 use anyhow::{Context, Result, anyhow, bail};
 use muxel_core::SttEngine;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
@@ -159,6 +160,24 @@ impl Recording {
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
         Ok((samples, self.rate, self.channels))
     }
+
+    /// Turn the microphone off now. [`Self::stop`] also waits until it is.
+    pub fn turn_off(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the microphone was turned off, also after the recording is gone.
+    #[cfg(all(test, windows))]
+    pub fn off(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+}
+
+impl Drop for Recording {
+    /// The capture thread keeps the microphone on until it's told to stop.
+    fn drop(&mut self) {
+        self.turn_off();
+    }
 }
 
 /// Start capturing from the default input device. The device is opened on the
@@ -203,7 +222,7 @@ pub fn start_capture() -> Result<Recording> {
                     }
                 };
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 drop(stream); // stops capture
             })
@@ -430,6 +449,17 @@ pub fn transcribe_local(
     Err(local_whisper_unavailable())
 }
 
+/// How long a server may stay silent. ureq would wait forever, and dictation with
+/// it. Generous, as a slow self-hosted one says nothing until it's done.
+const SILENT_SERVER: Duration = Duration::from_secs(5 * 60);
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_read(SILENT_SERVER)
+        .timeout_write(SILENT_SERVER)
+        .build()
+}
+
 /// Transcribe a WAV via an OpenAI-compatible `POST {base_url}/audio/transcriptions`.
 pub fn transcribe_provider(
     wav: &[u8],
@@ -441,7 +471,8 @@ pub fn transcribe_provider(
     let lang = (!language.is_empty()).then_some(language);
     let (content_type, body) = muxel_core::stt::build_transcription_multipart(wav, model, lang);
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let resp = ureq::post(&url)
+    let resp = agent()
+        .post(&url)
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", &content_type)
         .send_bytes(&body);
@@ -461,10 +492,23 @@ pub fn transcribe_provider(
     Ok(text.trim().to_string())
 }
 
+/// Held while a model downloads. A dictation dropped with its workspace may still
+/// be downloading when the next one asks, and both would write the same file.
+static DOWNLOAD: Mutex<()> = Mutex::new(());
+
 /// Ensure the whisper model for `model` exists under `models_dir`, downloading
-/// it from HuggingFace if missing. Returns its path.
-pub fn ensure_model(model: &str, models_dir: &Path) -> Result<PathBuf> {
+/// it from HuggingFace if missing. Returns its path. With another download under
+/// way it waits, and starts nothing if the dictation was `dropped` meanwhile.
+pub fn ensure_model(model: &str, models_dir: &Path, dropped: impl Fn() -> bool) -> Result<PathBuf> {
     let path = models_dir.join(muxel_core::stt::whisper_model_filename(model));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let _downloading = DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if dropped() {
+        bail!("dictation interrupted");
+    }
+    // It may be the one that just arrived.
     if path.is_file() {
         return Ok(path);
     }
@@ -478,7 +522,7 @@ pub fn ensure_model(model: &str, models_dir: &Path) -> Result<PathBuf> {
 }
 
 fn download_to(url: &str, dest: &Path) -> Result<()> {
-    let resp = ureq::get(url).call().context("start model download")?;
+    let resp = agent().get(url).call().context("start model download")?;
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(dest).context("create model file")?;
     std::io::copy(&mut reader, &mut file).context("write model file")?;
@@ -489,6 +533,48 @@ fn download_to(url: &str, dest: &Path) -> Result<()> {
 mod tests {
     use super::{MicUnavailable, mic_settings_would_help};
     use anyhow::{Context, anyhow};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_recording_turns_the_microphone_off() {
+        let recording = super::Recording::silent();
+        let stop = recording.stop.clone();
+        drop(recording);
+        assert!(
+            stop.load(super::Ordering::Relaxed),
+            "the capture thread runs on"
+        );
+    }
+
+    #[test]
+    fn a_cached_model_does_not_wait_for_a_download() {
+        let dir = std::env::temp_dir().join(format!("muxel-models-{}", uuid::Uuid::new_v4()));
+        let cached = dir.join(muxel_core::stt::whisper_model_filename("tiny"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&cached, b"").unwrap();
+        let downloading = super::DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let models = dir.clone();
+        let asking = std::thread::spawn(move || {
+            let _ = tx.send(super::ensure_model("tiny", &models, || false));
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(downloading);
+        asking.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.expect("it waited").unwrap(), cached);
+    }
+
+    #[test]
+    fn a_dropped_dictation_starts_no_download() {
+        // A file where the folder should be, so a download that does start fails
+        // before it gets to the network.
+        let models = std::env::temp_dir().join(format!("muxel-models-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&models, b"").unwrap();
+        let ended = super::ensure_model("tiny", &models, || true);
+        std::fs::remove_file(&models).unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "dictation interrupted");
+    }
 
     #[cfg(any(
         not(feature = "local-whisper"),

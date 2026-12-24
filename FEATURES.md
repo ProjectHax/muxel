@@ -497,17 +497,23 @@ feature is added or changed, update the matching entry here in the same change**
 - **Speech-to-text dictation** — a toolbar mic button (or `Ctrl+Shift+M` to
   toggle, or hold `Ctrl+Shift+H` to push-to-talk) records the microphone and
   types the transcript into the **focused** agent's prompt, left unsubmitted so
-  you can review before pressing Enter (or enable auto-submit). Two engines,
+  you can review before pressing Enter (or enable auto-submit). Going to another
+  app while you hold the key ends the recording once you've been away for about
+  half a second, and so does clicking Settings in its own window or a popped-out
+  pane. Switching workspaces, or deleting the one you're in, drops what you said,
+  also while it's being transcribed. Opening the workspace selector drops a
+  recording, since nothing there shows that the microphone is on. Two engines,
   chosen in Settings → Dictation: **Local** runs whisper.cpp entirely on your
   machine (the model downloads once on first use), or a **Provider** — any
   OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI, Groq, a self-hosted
   server) via a base URL + model + API key stored in the OS keychain. Provider
   mode uploads your recorded audio to that endpoint; local mode never leaves the
-  machine. macOS asks for microphone permission on first use. If the mic can't be
-  used you're told as soon as you press the button, rather than after speaking: no
-  input device says so plainly, and a *blocked* mic (which macOS otherwise reports
-  only as silence) comes with an **Open Settings** button that opens the OS
-  microphone privacy screen. Dictation settings disable **Local** when
+  machine. A server that stays silent for five minutes ends the dictation with an
+  error and loses the recording. macOS asks for microphone permission on first
+  use. If the mic can't be used you're told as soon as you press the button, rather
+  than after speaking: no input device says so plainly, and a *blocked* mic (which
+  macOS otherwise reports only as silence) comes with an **Open Settings** button
+  that opens the OS microphone privacy screen. Dictation settings disable **Local** when
   the build omits the default `local-whisper` Cargo feature or runs on Windows
   ARM64. Choose **Provider** explicitly to dictate in those builds.
 - **Spoken wake command** — an opt-in toggle in Settings → Dictation: say the wake

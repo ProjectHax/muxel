@@ -102,6 +102,15 @@ impl PendingInputs {
         self.registry().departing = false;
     }
 
+    /// Interrupt the dictations and nothing else. No caller waits for one.
+    pub(super) fn interrupt_dictation(&self) {
+        for op in self.registry().live.values() {
+            if op.entry.kind == PendingKind::Dictation {
+                op.interrupted.store(true, Ordering::Release);
+            }
+        }
+    }
+
     pub(super) fn depart(&self) -> Vec<PendingEntry> {
         let mut registry = self.registry();
         registry.departing = true;

@@ -115,13 +115,8 @@ impl MuxelApp {
                 cancelled_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(pane)));
             }
         }
-        if let Some((recording, _pending)) = self.stt_recording.take() {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = recording.stop();
-                })
-                .detach();
-        }
+        // Dropping it turns the microphone off.
+        self.stt_recording = None;
         self.stt_state = super::SttState::Idle;
         self.stt_hold = false;
         cancelled_rows.sort_unstable();
