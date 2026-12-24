@@ -1157,32 +1157,46 @@ pub fn show_option_args(session: &str, option: &str) -> Vec<String> {
     ]
 }
 
-/// Arguments for `tmux …` printing the title of a session's active pane — what
-/// the program in it last set with OSC 0/2 — which a tmux client never forwards
+/// Arguments for `tmux …` listing the titles of a session's panes — what the
+/// program in each last set with OSC 0/2 — which a tmux client never forwards
 /// to its own terminal unless `set-titles` is on. `=name:` is the exact-match
-/// session's current window, so `muxel_p_1` never reads `muxel_p_12`. Read the
-/// output with [`parse_pane_title`]. Reading the title never needs, and must
-/// never use, `capture-pane`.
+/// session, so `muxel_p_1` never reads `muxel_p_12`. Read the output with
+/// [`parse_pane_title`]. Reading the title never needs, and must never use,
+/// `capture-pane`.
 pub fn pane_title_args(session: &str) -> Vec<String> {
     vec![
-        "display-message".to_string(),
-        "-p".to_string(),
+        "list-panes".to_string(),
+        "-s".to_string(),
         "-t".to_string(),
         format!("={session}:"),
-        "#{session_name}:#{pane_title}".to_string(),
+        "-F".to_string(),
+        "#{session_name}:#{pane_id}:#{@muxel_control_pane}:#{window_active}#{pane_active}:#{pane_title}"
+            .to_string(),
     ]
 }
 
-/// The title in [`pane_title_args`]' output, only when it is `session`'s own.
-/// `display-message` may not fail on a target it can't find: it formats with
-/// no target instead and succeeds, so the output names its session, and tmux
-/// session names cannot contain `:`.
+/// The agent's title in [`pane_title_args`]' output: that of the pane the session was
+/// created with, wherever the focus is, and none once that pane is gone. A session from
+/// before muxel noted that pane, or one just created, gives its active pane's.
 pub fn parse_pane_title(session: &str, out: &str) -> Option<String> {
-    let line = out.strip_suffix('\n').unwrap_or(out);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    line.strip_prefix(session)?
-        .strip_prefix(':')
-        .map(str::to_string)
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line
+                .strip_prefix(session)?
+                .strip_prefix(':')?
+                .splitn(4, ':');
+            Some((
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            ))
+        })
+        .find(|(pane, noted, active, _)| match *noted {
+            "" => *active == "11",
+            noted => *pane == noted,
+        })
+        .map(|(_, _, _, title)| title.to_string())
 }
 
 /// Arguments for `tmux …` to set a session's user option (`@name`).
@@ -3252,40 +3266,49 @@ mod tests {
     #[test]
     fn pane_title_is_read_from_the_exact_session_without_capturing_it() {
         let args = pane_title_args("muxel_p_1");
-        assert_eq!(
-            args,
-            [
-                "display-message",
-                "-p",
-                "-t",
-                "=muxel_p_1:",
-                "#{session_name}:#{pane_title}"
-            ]
-        );
+        assert_eq!(args[..4], ["list-panes", "-s", "-t", "=muxel_p_1:"]);
         assert!(!args.iter().any(|arg| arg.contains("capture")));
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:scratch | Ready\n").as_deref(),
-            Some("scratch | Ready")
-        );
         // A title may itself contain the separator or be empty.
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:a: b\n").as_deref(),
-            Some("a: b")
-        );
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:\n").as_deref(),
-            Some("")
-        );
-        // A missing target formats with no session; another session is not ours.
+        for title in ["scratch | Ready", "a: b", ""] {
+            assert_eq!(
+                parse_pane_title("muxel_p_1", &format!("muxel_p_1:%0:%0:11:{title}\n")).as_deref(),
+                Some(title)
+            );
+        }
+        // No session, or another one.
         for out in [
             "\n",
             ":\n",
             "",
-            "muxel_p_12:scratch | Ready\n",
-            "other:muxel_p_1:x\n",
+            "muxel_p_12:%0:%0:11:scratch | Ready\n",
+            "other:muxel_p_1:%0:%0:11:x\n",
         ] {
             assert_eq!(parse_pane_title("muxel_p_1", out), None, "{out:?}");
         }
+    }
+
+    #[test]
+    fn a_split_never_gives_its_title_for_the_agents() {
+        let title = |panes: &[&str]| {
+            let out: String = panes.iter().map(|pane| format!("p:{pane}\n")).collect();
+            parse_pane_title("p", &out)
+        };
+        // The split is the active pane, here and in a window of its own.
+        assert_eq!(
+            title(&["%3:%3:10:agent", "%4:%3:11:split"]).as_deref(),
+            Some("agent")
+        );
+        assert_eq!(
+            title(&["%4:%3:11:split", "%3:%3:01:agent"]).as_deref(),
+            Some("agent")
+        );
+        // The agent's pane has gone.
+        assert_eq!(title(&["%4:%3:11:split"]), None);
+        // It isn't noted, or not yet.
+        assert_eq!(
+            title(&["%1::01:other window", "%3::10:agent", "%4::11:split"]).as_deref(),
+            Some("split")
+        );
     }
 
     #[test]

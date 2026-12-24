@@ -4603,7 +4603,7 @@ pub fn run_muxel_ctl(exe: &str, args: &[&str]) -> std::io::Result<std::process::
         .output()
 }
 
-/// The title of local `session`'s active pane (`#{pane_title}`): what its
+/// The title of the agent's own pane in local `session` (`#{pane_title}`): what its
 /// program last set with OSC 0/2. A tmux client forwards none of those titles
 /// unless `set-titles` is on, which muxel leaves to the user's own tmux config.
 /// Blocking and bounded to two seconds; `None` when the session or server is
@@ -4647,15 +4647,15 @@ fn pane_title_from(mut tmux: Command, session: &str) -> Option<String> {
 /// Against a real tmux on a throwaway socket that no muxel profile uses.
 /// Skipped where tmux isn't installed.
 #[cfg(all(test, unix))]
-mod pane_title_tests {
+pub(crate) mod pane_title_tests {
     use super::pane_title_from;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    pub(super) struct Server(pub(super) String);
+    pub(crate) struct Server(pub(crate) String);
 
     impl Server {
-        pub(super) fn tmux(&self) -> Command {
+        pub(crate) fn tmux(&self) -> Command {
             let mut tmux = Command::new("tmux");
             tmux.args(["-L", &self.0, "-f", "/dev/null"])
                 .env_remove("TMUX");
