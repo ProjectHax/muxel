@@ -11926,6 +11926,18 @@ impl MuxelApp {
         }
     }
 
+    /// The host started nothing in `instance_id`. If this was to be a new conversation,
+    /// there is none to resume.
+    fn unmark_terminal_session_started(&mut self, instance_id: Uuid) {
+        if let Some((_, false)) = self.terminal_launches.get(&instance_id)
+            && let Some(inst) = self.workspace.instance_mut(instance_id)
+            && inst.session_started
+        {
+            inst.session_started = false;
+            self.bump_session_binding_generation(instance_id);
+        }
+    }
+
     /// Reserve and capture the UI half of a deferred launch. Claude preparation
     /// waits for a worker result before command construction; other providers
     /// return an owned command immediately. Completion uses finish_terminal_spawn.
@@ -17566,6 +17578,8 @@ impl MuxelApp {
         let mut to_read_aloud: Vec<Uuid> = Vec::new();
         // (instance, title, signal name) — panes to reattach to a live tmux session.
         let mut to_reattach: Vec<(Uuid, String, SessionTarget)> = Vec::new();
+        // (instance, host) — panes to start in tmux on a host that has none.
+        let mut without_tmux: Vec<(Uuid, String)> = Vec::new();
         // Only re-render when something visible actually changed. Re-rendering
         // every second (rebuilding every button) is what strands gpui-component
         // tooltips: a repaint landing as the cursor leaves a button drops the
@@ -17602,6 +17616,15 @@ impl MuxelApp {
             in_tmux,
         } in snapshot
         {
+            // Nothing ran, so nothing is done, and another try would find the same.
+            if exited
+                && in_tmux
+                && exit_code == Some(muxel_core::ssh::PANE_NO_TMUX_EXIT)
+                && let Some(host) = self.remote_host_for_instance(iid)
+            {
+                without_tmux.push((iid, host.name));
+                continue;
+            }
             // A completion that happens in the pane the user is actively watching
             // is already attended. Record that at the same transition timestamp so
             // it cannot reappear as unseen after restart.
@@ -17861,6 +17884,27 @@ impl MuxelApp {
             && sound.enabled(&self.settings)
         {
             self.ring_alert(sound);
+        }
+        for (iid, host) in without_tmux {
+            let focused = (self.terminals.get(&iid))
+                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
+            let why = tf(
+                "There is no tmux on {host}. Install it there, or turn off “{switch}” for this host in Settings → Hosts. Then restart the pane.",
+                &[("host", &host), ("switch", &t("Persistent tmux session"))],
+            );
+            // No session can be there. Without a wish of the pane's own, that switch decides.
+            if let Some(instance) = self.workspace.instance_mut(iid) {
+                instance.use_tmux = false;
+                instance.tmux_session = None;
+                instance.tmux_socket = None;
+            }
+            self.unmark_terminal_session_started(iid);
+            self.persist();
+            self.refuse_terminal_launch(iid, why.clone(), cx);
+            if focused {
+                window.focus(&self.focus_handle, cx);
+            }
+            self.add_event(NotifKind::Error, t("Launch failed"), why);
         }
         // Read at most once per tick, and only when a remote pane wants back in.
         let mut lid_shut = None;

@@ -456,11 +456,24 @@ pub fn tmux_path_prelude() -> String {
 fn tmux_inventory_prelude(none: &str) -> String {
     format!(
         "{}; command -v tmux >/dev/null 2>&1 || \
-         if d=\"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)\"; \
-         [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>&1)\" ]; \
-         then exit {TMUX_MISSING}; else {none}; fi",
+         if {TMUX_LEFT_A_SOCKET}; then exit {TMUX_MISSING}; else {none}; fi",
         tmux_path_prelude()
     )
+}
+
+/// Whether a tmux server has run on the host, and may still. An error counts as that.
+const TMUX_LEFT_A_SOCKET: &str = "{ d=\"${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)\"; \
+     [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>&1)\" ]; }";
+
+/// How a pane ends that starts in tmux, on a host that has none and never had. A tmux
+/// client doesn't end with it.
+pub const PANE_NO_TMUX_EXIT: i32 = 96;
+
+/// The part of a pane's command that ends it there. Must follow [`tmux_path_prelude`].
+/// Where tmux has run, it may be on its way back from an upgrade and the pane's session
+/// still running, so the pane fails there as it does without a connection: it's tried again.
+fn refuse_without_tmux() -> String {
+    format!("command -v tmux >/dev/null 2>&1 || {TMUX_LEFT_A_SOCKET} || exit {PANE_NO_TMUX_EXIT}; ")
 }
 
 /// `tmux` on `socket`, as the words that start a remote command. Every word is
@@ -1068,6 +1081,7 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
         // stays fixed; a legacy pane resolves its existing server once.
         let mut cmd = tmux_path_prelude();
         cmd.push_str("; ");
+        cmd.push_str(&refuse_without_tmux());
         cmd.push_str(&select_session_socket(&target));
         cmd.push_str("; ");
         if let Some(listing) = listing {
@@ -1751,7 +1765,7 @@ mod tests {
         assert_eq!(
             ssh_args(&spec).last().unwrap(),
             &format!(
-                "{}; if ! tmux -L mxl has-session -t '=muxel-abc123' 2>/dev/null \
+                "{}; {}if ! tmux -L mxl has-session -t '=muxel-abc123' 2>/dev/null \
                  && tmux has-session -t '=muxel-abc123' 2>/dev/null; \
                  then set --; else set -- -L mxl; fi; \
                  if [ \"$#\" -gt 0 ]; then tmux \"$@\" start-server ';' set -s exit-empty off; fi; \
@@ -1761,6 +1775,7 @@ mod tests {
                  -- sh -c 'tmux set-option -t \"$TMUX_PANE\" @muxel_control_pane \"$TMUX_PANE\" 2>/dev/null; exec \"$@\"' \
                  muxel-agent sh -c {agent}",
                 tmux_path_prelude(),
+                refuse_without_tmux(),
                 profile_cleanup = test_profile_cleanup(),
                 agent = sh_quote(&crate::pane_scope::remote_exec(
                     "\"${SHELL:-/bin/sh}\" -ilc 'exec claude'"
@@ -2277,7 +2292,8 @@ mod tests {
             // Every tmux invocation is behind it — nothing names tmux before the PATH
             // it will be looked up on is set.
             assert!(!prelude.contains("tmux "), "got: {prelude}");
-            assert!(rest.starts_with(&select_tmux_socket("s")), "got: {rest}");
+            let first = format!("{}{}", refuse_without_tmux(), select_tmux_socket("s"));
+            assert!(rest.starts_with(&first), "got: {rest}");
         }
         // The prefix that makes a Homebrew Mac work at all, and the `$HOME` dirs the
         // remote shell (not muxel) must expand.

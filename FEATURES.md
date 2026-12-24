@@ -2525,7 +2525,9 @@ feature is added or changed, update the matching entry here in the same change**
   which work everywhere.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
-  still-running agent. A host's panes share multiplexed SSH connections across all
+  still-running agent. A host without tmux starts nothing in that pane, which says so:
+  install tmux there or turn the host's "Persistent tmux session" off, and restart the
+  pane. A host's panes share multiplexed SSH connections across all
   of its projects, at most 8 panes to a connection — under sshd's default limit of
   10 sessions per connection, past which the host refuses the next one ("Session
   open refused by peer") and the pane has to open a connection of its own. muxel's

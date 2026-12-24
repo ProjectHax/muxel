@@ -1,8 +1,9 @@
 use super::{MuxelApp, launch_token_current};
 use crate::theme;
 use gpui::{TestAppContext, WindowHandle};
+use muxel_core::ssh::PANE_NO_TMUX_EXIT;
 use muxel_core::tmux::SessionTarget;
-use muxel_core::{Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
+use muxel_core::{AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TmuxInputRoute};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -192,6 +193,74 @@ fn remote_pane_ended_with(
         })
         .unwrap();
     pane
+}
+
+#[test]
+fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
+    with_app(|cx, window, probes| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NO_TMUX_EXIT, true);
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(app.failed_launches[&iid].contains("no tmux on fixture"));
+                assert!(!app.terminals.contains_key(&iid), "it takes what is typed");
+                assert!(!app.reconnecting.contains_key(&iid));
+                // The pane had a wish of its own, too, and a session on record.
+                app.remotes.last_mut().unwrap().default_use_tmux = false;
+                let host = app.remote_host_for_instance(iid).unwrap();
+                let instance = app.workspace.instance(iid).unwrap();
+                assert!(!host.use_tmux(instance.use_tmux), "the switch does nothing");
+                assert_eq!(instance.tmux_session, None);
+                app.tick(window, cx);
+                assert!(
+                    !app.terminal_launching.contains_key(&iid),
+                    "it's tried again"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(probes.count(), 0);
+    });
+}
+
+/// muxel takes a conversation for started once ssh runs.
+#[test]
+fn a_conversation_that_never_started_isnt_resumed() {
+    with_app(|cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NO_TMUX_EXIT, true);
+        let mut started_after = |started: bool| {
+            window
+                .update(cx, |app, _, _| {
+                    let preset = AgentPreset::claude();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    *instance = Instance {
+                        id: iid,
+                        session_started: started,
+                        tmux_session: Some("fixture".into()),
+                        tmux_socket: Some(crate::integrations::profile_tmux_socket()),
+                        ..Instance::from_preset(instance.project_id, &preset)
+                    };
+                    app.presets.push(preset);
+                    app.terminals.remove(&iid);
+                    app.failed_launches.remove(&iid);
+                })
+                .unwrap();
+            run_to_its_end(cx, window, iid, PANE_NO_TMUX_EXIT, true);
+            window
+                .update(cx, |app, window, cx| {
+                    assert!(app.workspace.instance(iid).unwrap().session_started);
+                    app.tick(window, cx);
+                    assert!(app.failed_launches.contains_key(&iid));
+                    app.workspace.instance(iid).unwrap().session_started
+                })
+                .unwrap()
+        };
+        assert!(
+            !started_after(false),
+            "Restart resumes one that isn't there"
+        );
+        assert!(started_after(true), "Restart starts over");
+    });
 }
 
 /// An older layout can name a session for a pane that runs without tmux.
