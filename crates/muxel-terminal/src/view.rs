@@ -3073,6 +3073,9 @@ const STARTUP_POLL_MS: u64 = 100;
 const CODEX_ROLLOUT_POLLS: u32 = 5;
 const STARTUP_SETTLE_MS: u128 = 2000;
 const STARTUP_MAX_WAIT_MS: u64 = 30_000;
+/// The waits before each question to tmux whether a pane started again runs a new
+/// program. Its session may not be there yet, and to a host each can be a login.
+const STARTUP_ASK_SECS: [u64; 5] = [1, 2, 4, 8, 15];
 const STARTUP_KEY_GAP_MS: u64 = 150;
 const STARTUP_PRE_TYPE_MS: u64 = 300;
 // The prompt is typed in one burst; wait before the submit Enter so the agent
@@ -3195,6 +3198,31 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         target.task_not_started(question);
     }
     question.is_none()
+}
+
+/// Whether a pane's program started with this launch. Not if its tmux session ran
+/// already, and no answer counts as that: an agent takes these keys for a person's.
+async fn program_is_new(
+    session: &Arc<TerminalSession>,
+    input_epoch: u64,
+    executor: &gpui::BackgroundExecutor,
+) -> bool {
+    if !session.delivers_through_tmux() {
+        return true;
+    }
+    for wait in STARTUP_ASK_SECS {
+        executor.timer(Duration::from_secs(wait)).await;
+        if !session.accepts_input_epoch(input_epoch) {
+            return false;
+        }
+        let asked = session.clone();
+        let answer = executor.spawn(async move { asked.made_its_tmux_session() });
+        if let Some(new) = answer.await {
+            return new;
+        }
+    }
+    log::warn!("startup input not typed: no answer whether the tmux session is new");
+    false
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
@@ -3809,6 +3837,7 @@ impl TerminalView {
             .as_ref()
             .map(muxel_core::control::StartupTurnOwner::signal);
         let auto_mode_presses = spec.auto_mode_presses;
+        let relaunched = spec.relaunched;
         let startup_delay_ms = spec.startup_delay_ms;
         let submit = spec.submit;
         let working_markers = spec.working_markers.clone();
@@ -4174,6 +4203,9 @@ impl TerminalView {
             };
             cx.spawn(async move |_view: WeakEntity<Self>, cx| {
                 let executor = cx.background_executor().clone();
+                if relaunched && !program_is_new(&session, input_epoch, &executor).await {
+                    return;
+                }
                 quiet_startup(
                     &*session,
                     input_epoch,
