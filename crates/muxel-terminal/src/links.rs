@@ -636,9 +636,9 @@ pub fn file_target_from_uri(uri: &str) -> Option<FileLinkTarget> {
     let rest = uri.strip_prefix("file://")?;
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     // `file:///path` → path starts with `/`; `file://localhost/path` rare, skip.
-    let path_part = if rest.len() >= "localhost".len()
-        && rest[.."localhost".len()].eq_ignore_ascii_case("localhost")
-        && rest.as_bytes().get("localhost".len()) == Some(&b'/')
+    let path_part = if rest
+        .get(.."localhost/".len())
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost/"))
     {
         &rest["localhost".len()..]
     } else if rest.starts_with('/') {
@@ -1131,6 +1131,11 @@ mod tests {
         assert_eq!(
             path_from_file_uri("file://LOCALHOST/tmp/a.rs").as_deref(),
             Some(Path::new("/tmp/a.rs"))
+        );
+        // The accented letter is where "localhost" would end.
+        assert_eq!(
+            path_from_file_uri("file:///home/joão/a.rs").as_deref(),
+            Some(Path::new("/home/joão/a.rs"))
         );
         assert!(path_from_file_uri("file://localhost.evil/tmp/a.rs").is_none());
         assert!(path_from_file_uri("file://server/share/a.rs").is_none());
