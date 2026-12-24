@@ -311,17 +311,16 @@ pub fn has_session_args(session: &str) -> Vec<String> {
 }
 
 /// Ask what time it is where the server runs, and when it made `session`.
+///
+/// `has-session` goes first, and without the session nothing after it runs: a time
+/// format with no session to look at crashes tmux 3.2a, and the server takes every
+/// session down with it.
 pub fn session_age_args(session: &str) -> Vec<String> {
+    let mut args = has_session_args(session);
+    let target = format!("={session}:");
     let format = "%s #{session_created}";
-    [
-        "display-message",
-        "-p",
-        "-t",
-        &format!("={session}:"),
-        format,
-    ]
-    .map(String::from)
-    .to_vec()
+    args.extend([";", "display-message", "-p", "-t", &target, format].map(String::from));
+    args
 }
 
 /// Whether a launch that was `since_launch` ago when the answer to [`session_age_args`]
