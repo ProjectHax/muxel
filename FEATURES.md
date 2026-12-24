@@ -2376,8 +2376,10 @@ feature is added or changed, update the matching entry here in the same change**
   anything to do yet says nothing, rather than filling the row with the agent's own
   name. Anything a pane
   already holds — a session or a conversation — is left out, so importing can never
-  put two panes on one agent. Works for remote projects over their existing SSH
-  connection; Windows hosts have no tmux and no conversations to find.
+  put two panes on one agent. A session's name is read as it is, accents included,
+  even on a host that gives SSH commands no UTF-8 locale. Works for remote projects
+  over their existing SSH connection; Windows hosts have no tmux and no
+  conversations to find.
 
 - **Running agents are picked back up** — opening a remote project looks for muxel
   tmux sessions still alive on the host in that project's tree, and re-attaches a
@@ -2600,7 +2602,8 @@ feature is added or changed, update the matching entry here in the same change**
   question card reads as needs input even though it still shows Grok's `[stop]`
   marker. Antigravity reads working from its `esc to cancel` footer, idle
   between turns despite its periodic repaint, and needs input at its cards. A "working" state left behind when the desktop quit mid-turn expires
-  after 10 minutes with no pane output.
+  after 10 minutes with no pane output. States are also read on a host that gives
+  SSH commands no UTF-8 locale.
 - **Watching projects** — swipe a project to **Watch**/**Unwatch** it, pin it
   to **Auto-watch on launch**, or turn on **Auto-watch working projects** in
   Settings to scan every project at launch and watch the busy ones (**Scan &

@@ -202,9 +202,9 @@ final class PollService {
             let fmt = "#{session_name}\t#{pane_dead}\t#{window_bell_flag}\t#{window_activity}\t\(socket)\t#{pane_current_command}\t#{pane_pid}"
             let lsFmt = "#{session_name}\t0\t0\t#{session_activity}\t\(socket)"
             let flag = socket == "default" ? "" : "-L \(Shell.quote(socket)) "
-            return "out=$(tmux \(flag)lsp -a -F \(Shell.quote(fmt)) 2>/dev/null); "
+            return "out=$(tmux -u \(flag)lsp -a -F \(Shell.quote(fmt)) 2>/dev/null); "
                 + "if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; "
-                + "else tmux \(flag)ls -F \(Shell.quote(lsFmt)) 2>/dev/null; fi"
+                + "else tmux -u \(flag)ls -F \(Shell.quote(lsFmt)) 2>/dev/null; fi"
         }.joined(separator: "; ")
         // Run the socket-dir scan under POSIX `sh` so unmatched globs never abort zsh.
         let dirScan = "sh -c " + Shell.quote(
@@ -214,9 +214,9 @@ final class PollService {
             + "for s in \"$d/tmux-$uid\"/*; do "
             + "[ -S \"$s\" ] || continue; "
             + "b=$(basename \"$s\"); "
-            + "out=$(tmux -S \"$s\" lsp -a -F \"#{session_name}\t#{pane_dead}\t#{window_bell_flag}\t#{window_activity}\t$b\t#{pane_current_command}\t#{pane_pid}\" 2>/dev/null); "
+            + "out=$(tmux -u -S \"$s\" lsp -a -F \"#{session_name}\t#{pane_dead}\t#{window_bell_flag}\t#{window_activity}\t$b\t#{pane_current_command}\t#{pane_pid}\" 2>/dev/null); "
             + "if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; "
-            + "else tmux -S \"$s\" ls -F \"#{session_name}\t0\t0\t#{session_activity}\t$b\" 2>/dev/null; fi; "
+            + "else tmux -u -S \"$s\" ls -F \"#{session_name}\t0\t0\t#{session_activity}\t$b\" 2>/dev/null; fi; "
             + "done; done; true"
         )
         return "\"${SHELL:-/bin/sh}\" -lc " + Shell.quote("\(TmuxCommands.pathPrelude); { \(lspCommands); \(dirScan); true; } | \(foregroundBusyFilter)")

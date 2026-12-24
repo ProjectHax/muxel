@@ -72,7 +72,7 @@ final class ProtocolPortTests: XCTestCase {
         // server's command line still names no project, no session, and not muxel.
         XCTAssertEqual(
             TmuxCommands.commandLine(TmuxCommands.startServer()),
-            "\(TmuxCommands.pathPrelude); 'tmux' '-L' 'mxl' 'start-server' ';' 'set' '-s' 'exit-empty' 'off'")
+            "\(TmuxCommands.pathPrelude); 'tmux' '-L' 'mxl' '-u' 'start-server' ';' 'set' '-s' 'exit-empty' 'off'")
         XCTAssertFalse(TmuxCommands.commandLine(TmuxCommands.startServer()).contains("muxel"))
     }
 
@@ -91,7 +91,7 @@ final class ProtocolPortTests: XCTestCase {
         let select = TmuxCommands.selectSocket("s")
         XCTAssertEqual(
             TmuxCommands.commandLine(TmuxCommands.setMouseOn(session: "s"), session: "s"),
-            "\(TmuxCommands.pathPrelude); \(select); tmux \"$@\" 'set-option' '-t' '=s:' 'mouse' 'on'")
+            "\(TmuxCommands.pathPrelude); \(select); tmux \"$@\" -u 'set-option' '-t' '=s:' 'mouse' 'on'")
         XCTAssertEqual(
             TmuxCommands.attachPTYCommand(session: "s"),
             "\(TmuxCommands.pathPrelude); \(TmuxCommands.utf8ColorPrelude); \(select); "
@@ -254,7 +254,7 @@ final class ProtocolPortTests: XCTestCase {
         let line = TmuxCommands.commandLine(TmuxCommands.capturePane(session: "muxel_h_abcdef12"))
         XCTAssertEqual(
             line,
-            "\(TmuxCommands.pathPrelude); 'tmux' '-L' 'mxl' 'capture-pane' '-p' '-t' '=muxel_h_abcdef12:'")
+            "\(TmuxCommands.pathPrelude); 'tmux' '-L' 'mxl' '-u' 'capture-pane' '-p' '-t' '=muxel_h_abcdef12:'")
     }
 
     func testProfilerCleanupCoversFutureKeysWithoutRemovingPaneContext() {

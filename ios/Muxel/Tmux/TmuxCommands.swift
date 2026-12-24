@@ -85,13 +85,18 @@ enum TmuxCommands {
 
     /// `tmux <args…>` on muxel's own server, as a single shell-quoted command line,
     /// behind the PATH that makes tmux resolvable (`pathPrelude`).
+    ///
+    /// Every tmux command whose output is read asks for UTF-8 (`-u`). An SSH exec
+    /// channel can have no UTF-8 locale, and tmux then prints `_` for each tab and
+    /// each character that isn't ASCII. The lists here are split on tabs, so none of
+    /// their lines could be read. Port of `ssh::session_tmux_command`.
     static func commandLine(_ args: [String]) -> String {
-        "\(pathPrelude); " + Shell.command(["tmux"] + socketArgs + args)
+        "\(pathPrelude); " + Shell.command(["tmux"] + socketArgs + ["-u"] + args)
     }
 
     /// `tmux <args…>` on the server holding `session` (`selectSocket`).
     static func commandLine(_ args: [String], session: String, socket: String? = nil) -> String {
-        "\(pathPrelude); \(selectSocket(session, socket: socket)); tmux \"$@\" " + Shell.command(args)
+        "\(pathPrelude); \(selectSocket(session, socket: socket)); tmux \"$@\" -u " + Shell.command(args)
     }
 
     /// `tmux <args…>` on both servers, muxel's own first: listings, which must find a
@@ -99,8 +104,8 @@ enum TmuxCommands {
     /// server that isn't running contributes nothing; the line fails only when there is
     /// no tmux to run at all.
     static func commandLineOnBothServers(_ args: [String]) -> String {
-        "\(pathPrelude); { " + Shell.command(["tmux"] + socketArgs + args) + "; "
-            + Shell.command(["tmux"] + args) + "; } 2>/dev/null; command -v tmux >/dev/null"
+        "\(pathPrelude); { " + Shell.command(["tmux"] + socketArgs + ["-u"] + args) + "; "
+            + Shell.command(["tmux", "-u"] + args) + "; } 2>/dev/null; command -v tmux >/dev/null"
     }
 
     struct SessionTarget: Equatable {
