@@ -21061,18 +21061,6 @@ impl MuxelApp {
         self.active_instance = active;
     }
 
-    /// Give the main window's keyboard to its pane in use, or put it on nothing
-    /// while something covers the panes.
-    fn focus_main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = (!self.main_panes_covered())
-            .then(|| self.project_pane(self.workspace.active_project))
-            .flatten();
-        match pane {
-            Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
-            None => window.focus(&self.focus_handle, cx),
-        }
-    }
-
     fn close_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_search_palette = false;
         let field = self.search_input.read(cx).focus_handle(cx);
@@ -21897,18 +21885,14 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Take the run-dialog down. If its field still has the keyboard, the pane in
-    /// use gets it back: the press on the toolbar took it from there.
+    /// Take the run-dialog down. If its field still has the keyboard, that goes where
+    /// it does after any other box: see [`Self::pass_keyboard_on`].
     fn close_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_run_dialog = false;
         self.active_runner = None;
-        if self
-            .runner_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-        {
-            self.focus_main_pane(window, cx);
+        let field = self.runner_input.read(cx).focus_handle(cx);
+        if field.is_focused(window) {
+            self.pass_keyboard_on(window, cx);
         }
         cx.notify();
     }

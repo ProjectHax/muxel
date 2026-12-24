@@ -12,7 +12,9 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
-use muxel_core::{PaneNode, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split};
+use muxel_core::{
+    PaneNode, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
+};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -404,11 +406,27 @@ fn a_box_in_a_pane_is_typed_in_again_after_settings() {
     });
 }
 
-/// Closing the palette or Find in project gives the keyboard back to the pane you
-/// were in. If that ended meanwhile, no other one gets it.
+fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.runners = vec![Runner {
+        id: Uuid::new_v4(),
+        name: "Review".into(),
+        prompt: "Review {{input}}".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }];
+    app.open_run_dialog(0, window, cx);
+    assert!(app.show_run_dialog);
+}
+
+/// Closing the palette, Find in project or Run task gives the keyboard back to the
+/// pane you were in. If that ended meanwhile, no other one gets it.
 #[test]
 fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
-    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+    for open in [
+        MuxelApp::open_search_palette,
+        MuxelApp::open_find_panel,
+        open_run_task,
+    ] {
         in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
             let two = panes.get("two").iid;
             let app = panes.app.clone();
