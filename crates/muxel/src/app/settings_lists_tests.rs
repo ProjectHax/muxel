@@ -71,8 +71,8 @@ fn an_editor_saves_only_the_runner_it_opened() {
 
 #[test]
 fn the_run_dialog_keeps_the_runner_it_opened() {
-    with_runners(|app, _, _, cx| {
-        app.open_run_dialog(1, cx);
+    with_runners(|app, _, window, cx| {
+        app.open_run_dialog(1, window, cx);
         deleted_elsewhere(app, "First");
         assert_eq!(app.run_dialog_content(), Some(("Second", "Second prompt")));
     });

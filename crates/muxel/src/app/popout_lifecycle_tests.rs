@@ -1666,12 +1666,111 @@ fn keys_go_to_what_the_window_draws_on_top() {
     });
 }
 
+/// Click what `selector` marks in `window`.
+fn click_on(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
+    let mut visual = gpui::VisualTestContext::from_window(window, &*cx);
+    let drawn = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} isn't drawn"));
+    visual.simulate_click(drawn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn a_runner(name: &str) -> muxel_core::Runner {
+    muxel_core::Runner {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        prompt: "Run with {{input}}".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }
+}
+
+/// The Run task dialog has the keyboard in its field when it opens. Escape closes
+/// it, and the terminal has the keyboard again, which the click on the toolbar took.
+#[test]
+fn the_run_dialog_takes_the_keyboard_and_gives_it_back() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        assert!(app.read_with(cx, |app, _| app.show_run_dialog));
+
+        let before = session.input_rev();
+        cx.simulate_keystrokes(main, "x");
+        cx.run_until_parked();
+        window.read_app(cx, |app, cx| {
+            assert_eq!(app.runner_input.read(cx).value().as_str(), "x");
+        });
+        assert_eq!(
+            session.input_rev(),
+            before,
+            "the details went to the terminal"
+        );
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.show_run_dialog));
+        assert_eq!(types_into(cx, main, &view), DIALOG_KEYS);
+    });
+}
+
+/// Cancelled details are still there when the same task is opened again. They
+/// aren't for another task.
+#[test]
+fn cancelled_run_details_stay_with_their_task() {
+    with_app_in_root(|cx, window| {
+        let main = window.handle();
+        showing_a_project(cx, window.clone());
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review"), a_runner("Release notes")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let details = |cx: &mut TestAppContext| {
+            window.read_app(cx, |app, cx| {
+                assert!(app.show_run_dialog);
+                app.runner_input.read(cx).value().to_string()
+            })
+        };
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        window.update_app(cx, |app, window, cx| {
+            app.runner_input
+                .update(cx, |field, cx| field.set_value("only src", window, cx));
+        });
+        click_on(cx, main, "run-cancel");
+
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        assert_eq!(details(cx), "only src");
+        click_on(cx, main, "run-cancel");
+
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-1");
+        assert_eq!(details(cx), "");
+    });
+}
+
 #[test]
 fn escape_cancels_quit_after_the_run_details_field_disappears() {
     with_app_in_root(|cx, window| {
         app_keymap(cx);
         showing_a_project(cx, window.clone());
-        window.update_app(cx, |app, _, cx| {
+        window.update_app(cx, |app, window, cx| {
             app.runners = vec![muxel_core::Runner {
                 id: Uuid::new_v4(),
                 name: "Runner".into(),
@@ -1679,7 +1778,7 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
                 preset_id: None,
                 auto_mode_presses: 0,
             }];
-            app.open_run_dialog(0, cx);
+            app.open_run_dialog(0, window, cx);
         });
         cx.run_until_parked();
         let details = window.update_app(cx, |app, window, cx| {

@@ -1529,18 +1529,23 @@ impl MuxelApp {
 
 impl MuxelApp {
     /// Not confirmed → the confirmation; confirmed → the details dialog.
-    fn click_shared_runner(&mut self, key: &LibItemKey, cx: &mut Context<Self>) {
+    fn click_shared_runner(
+        &mut self,
+        key: &LibItemKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runners_menu = None;
         match runner_row_click(&self.library_hub, key, &self.presets) {
             RunnerRowClick::Nothing => {}
             RunnerRowClick::Confirm(dialog) => self.library_dialog = Some(dialog),
-            RunnerRowClick::Details(active) => self.show_details_dialog(active, cx),
+            RunnerRowClick::Details(active) => self.show_details_dialog(active, window, cx),
         }
         cx.notify();
     }
 
     /// Record exactly the content shown and open the details dialog, or reshow, or close.
-    fn confirm_runner_library_dialog(&mut self, cx: &mut Context<Self>) {
+    fn confirm_runner_library_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(LibraryDialog::RunnerConfirm { key, shown }) = self.library_dialog.clone() else {
             return;
         };
@@ -1548,7 +1553,7 @@ impl MuxelApp {
             RunnerConfirmStep::Details(active) => {
                 self.library_dialog = None;
                 self.persist_settings();
-                self.show_details_dialog(active, cx);
+                self.show_details_dialog(active, window, cx);
             }
             RunnerConfirmStep::Reshow(dialog) => self.library_dialog = Some(dialog),
             RunnerConfirmStep::Close => self.library_dialog = None,
@@ -1672,8 +1677,8 @@ impl MuxelApp {
                                 Button::new("lib-runner-confirm-ok")
                                     .primary()
                                     .label(t("Confirm"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.confirm_runner_library_dialog(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.confirm_runner_library_dialog(window, cx)
                                     })),
                             ),
                     ),
@@ -2578,8 +2583,8 @@ impl MuxelApp {
                         item = item
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().accent))
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                this.click_shared_runner(&key, cx)
+                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                this.click_shared_runner(&key, window, cx)
                             }));
                     }
                     div()

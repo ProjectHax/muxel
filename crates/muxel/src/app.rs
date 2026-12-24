@@ -7647,6 +7647,8 @@ pub struct MuxelApp {
     active_runner: Option<ActiveRunner>,
     /// Whether the run-dialog (collect details) is shown.
     show_run_dialog: bool,
+    /// The name and prompt of the runner whose details `runner_input` holds.
+    run_details_for: Option<(String, String)>,
     /// Detail-text editor for the run-dialog (main window).
     runner_input: Entity<InputState>,
     /// Whether the first-run Terms acceptance screen is shown.
@@ -10329,6 +10331,7 @@ impl MuxelApp {
             snippets_menu_scroll: ScrollHandle::new(),
             active_runner: None,
             show_run_dialog: false,
+            run_details_for: None,
             runner_input,
             notifications_enabled: settings.notifications_enabled,
             notifications: Vec::new(),
@@ -21581,19 +21584,58 @@ impl MuxelApp {
     }
 
     /// Open the run-dialog for a runner (collect details before launching).
-    fn open_run_dialog(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn open_run_dialog(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(runner) = self.runners.get(idx) {
-            self.show_details_dialog(ActiveRunner::Local(runner.id), cx);
+            self.show_details_dialog(ActiveRunner::Local(runner.id), window, cx);
         } else {
             self.runners_menu = None;
         }
     }
 
-    /// Show the "Run task" details dialog for `runner`.
-    fn show_details_dialog(&mut self, runner: ActiveRunner, cx: &mut Context<Self>) {
+    /// Show the "Run task" details dialog for `runner`, with the keyboard in its
+    /// field.
+    fn show_details_dialog(
+        &mut self,
+        runner: ActiveRunner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runners_menu = None;
         self.active_runner = Some(runner);
         self.show_run_dialog = true;
+        // Details left here by Cancel are only for the runner they were typed for.
+        let runner = self
+            .run_dialog_content()
+            .map(|(name, prompt)| (name.to_owned(), prompt.to_owned()));
+        if self.run_details_for != runner {
+            self.run_details_for = runner;
+            self.runner_input
+                .update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        let field = self.runner_input.read(cx).focus_handle(cx);
+        window.focus(&field, cx);
+        cx.notify();
+    }
+
+    /// Take the run-dialog down. If its field still has the keyboard, the pane in
+    /// use gets it back: the press on the toolbar took it from there.
+    fn close_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_run_dialog = false;
+        self.active_runner = None;
+        if self
+            .runner_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            let pane = (!self.main_panes_covered())
+                .then(|| self.project_pane(self.workspace.active_project))
+                .flatten();
+            match pane {
+                Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
+                None => window.focus(&self.focus_handle, cx),
+            }
+        }
         cx.notify();
     }
 
@@ -21605,7 +21647,7 @@ impl MuxelApp {
         let details = self.runner_input.read(cx).value().trim().to_string();
         self.runner_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.show_run_dialog = false;
+        self.close_run_dialog(window, cx);
         match active {
             ActiveRunner::Local(id) => self.run_runner(id, details, window, cx),
             ActiveRunner::Library { key, .. } => self.run_library_runner(&key, details, window, cx),
@@ -34164,6 +34206,7 @@ impl MuxelApp {
         bar.child(div().w(px(6.0)))
             .child(
                 Button::new("run-task")
+                    .debug_selector(|| "run-task".into())
                     .ghost()
                     .small()
                     .icon(IconName::Play)
@@ -37084,6 +37127,7 @@ impl MuxelApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("runner-item-{idx}")))
+                            .debug_selector(move || format!("runner-item-{idx}"))
                             .flex()
                             .flex_1()
                             .min_w_0()
@@ -37094,9 +37138,9 @@ impl MuxelApp {
                             .rounded(cx.theme().radius)
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().accent))
-                            .on_click(
-                                cx.listener(move |this, _e, _w, cx| this.open_run_dialog(idx, cx)),
-                            )
+                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                this.open_run_dialog(idx, window, cx)
+                            }))
                             .child(agent_icon(
                                 program.as_deref(),
                                 px(15.0),
@@ -37410,11 +37454,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.show_run_dialog = false;
-                    this.active_runner = None;
-                    cx.notify();
-                }),
+                cx.listener(|this, _ev, window, cx| this.close_run_dialog(window, cx)),
             )
             .child(
                 div()
@@ -37429,6 +37469,11 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.close_run_dialog(window, cx);
+                        }
+                    }))
                     .child(div().text_lg().font_semibold().child(title))
                     .child(
                         div()
@@ -37447,12 +37492,11 @@ impl MuxelApp {
                             .pt_2()
                             .child(
                                 Button::new("run-cancel")
+                                    .debug_selector(|| "run-cancel".into())
                                     .ghost()
                                     .label(t("Cancel"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.show_run_dialog = false;
-                                        this.active_runner = None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.close_run_dialog(window, cx)
                                     })),
                             )
                             .child(Button::new("run-go").primary().label(t("Run")).on_click(

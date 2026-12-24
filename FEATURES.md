@@ -902,7 +902,10 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **One-click task launchers** — predefined runners (e.g. Review, Security Review)
   spawn an agent that auto-types a task prompt. The toolbar "Run task" dropdown
-  lists them; click to run, or the pencil to edit one in Settings → Runners.
+  lists them; click to run, or the pencil to edit one in Settings → Runners. The
+  dialog's details field has the keyboard: Enter runs the task, and Esc closes the
+  dialog and gives the keyboard back to the pane you were in. Details you cancelled
+  are still there when you open the same task again.
 - **Built-in reviews that don't edit unasked** — the built-in Review and Security
   Review prompts tell the agent not to edit, stage, or commit; cover staged,
   unstaged, and untracked work (or the branch's own commits when the tree is
