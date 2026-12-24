@@ -178,12 +178,13 @@ fn secondary_window(
         cx.add_window(|window, cx| WorkspaceWindow::new(weak, pid, display_uuid, window, cx));
     let view = secondary.entity(cx).unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    app.update(cx, |app, _| {
+    app.update(cx, |app, cx| {
         app.secondary_windows.push(SecondaryWindow {
             pid,
             display_uuid,
             window_id: handle.window_id(),
             handle,
+            focus_handle: view.read(cx).focus_handle.clone(),
             view,
             active: true,
         });

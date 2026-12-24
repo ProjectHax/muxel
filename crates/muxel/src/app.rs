@@ -8212,6 +8212,9 @@ struct SecondaryWindow {
     handle: AnyWindowHandle,
     window_id: WindowId,
     view: Entity<WorkspaceWindow>,
+    /// Its root's focus handle. Kept here because `view` can't be read while it
+    /// calls into the app, as it does to draw or when it comes to the front.
+    focus_handle: FocusHandle,
     /// Whether this OS window is focused (notification "attended" + PTY focus).
     active: bool,
 }
@@ -21032,8 +21035,8 @@ impl MuxelApp {
             .remove(&window.window_handle().window_id())
             .and_then(|focus| focus.upgrade())
             .filter(|focus| {
-                !self.is_window_root(focus, window, cx)
-                    && self.window_root(window, cx).contains(focus, window)
+                !self.is_window_root(focus, window)
+                    && self.window_root(window).contains(focus, window)
             });
         match before {
             Some(focus) => window.focus(&focus, cx),
@@ -25846,7 +25849,7 @@ impl MuxelApp {
             self.keyboard_waits
                 .insert(window.window_handle().window_id());
         }
-        let root = self.window_root(window, cx).clone();
+        let root = self.window_root(window).clone();
         window.focus(&root, cx);
         cx.notify();
     }
@@ -25943,9 +25946,8 @@ impl MuxelApp {
     }
 
     /// As `window` is drawn: note the pane that has its keyboard, and give it to
-    /// the one it's for once that can have it. The window hands over its
-    /// `root`, as [`Self::window_root`] can't read a view that is being drawn.
-    fn note_keyboard(&mut self, root: &FocusHandle, window: &Window, cx: &mut Context<Self>) {
+    /// the one it's for once that can have it.
+    fn note_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let here = handle.window_id();
         if let Some(iid) = self.pane_with_keyboard(window, cx) {
@@ -25955,14 +25957,14 @@ impl MuxelApp {
             return;
         }
         let to = self.pane_to_go_on_in(window);
-        if !root.is_focused(window) {
+        if !self.window_root(window).is_focused(window) {
             self.keyboard_waits.remove(&here);
         } else if to.is_some_and(|iid| self.can_have_keyboard(iid, window)) {
             self.keyboard_waits.remove(&here);
             let this = cx.weak_entity();
             cx.defer(move |cx| {
                 Self::update_in_window(&this, handle, cx, |this, window, cx| {
-                    if this.window_root(window, cx).is_focused(window) {
+                    if this.window_root(window).is_focused(window) {
                         this.pass_keyboard_on(window, cx);
                     }
                 });
@@ -26135,6 +26137,7 @@ impl MuxelApp {
                             display_uuid,
                             window_id: any.window_id(),
                             handle: any,
+                            focus_handle: view.read(cx).focus_handle.clone(),
                             view,
                             // A desktop can open it without giving it the keyboard.
                             active: any
@@ -26570,7 +26573,7 @@ impl MuxelApp {
         };
 
         self.focus_root_for_dialog(root_focus, window, cx);
-        self.note_keyboard(root_focus, window, cx);
+        self.note_keyboard(window, cx);
         let root = div()
             .size_full()
             .flex()
@@ -26760,7 +26763,7 @@ impl MuxelApp {
                         if let Some(next) = next {
                             self.focus_instance_with_attendance(next, false, window, cx);
                         } else {
-                            let root = self.window_root(window, cx).clone();
+                            let root = self.window_root(window).clone();
                             window.focus(&root, cx);
                         }
                     }
@@ -26896,7 +26899,7 @@ impl MuxelApp {
                     || this.show_search_palette
                     || this.show_find_panel;
                 let others = in_use && active.is_some_and(|active| active != iid);
-                let on_something = |focus: FocusHandle| !this.is_window_root(&focus, window, cx);
+                let on_something = |focus: FocusHandle| !this.is_window_root(&focus, window);
                 if others && window.focused(cx).is_some_and(on_something) {
                     return;
                 }
@@ -26934,24 +26937,24 @@ impl MuxelApp {
                 || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
         }
         window.focused(cx).is_some_and(|focus| {
-            !self.is_window_root(&focus, window, cx)
+            !self.is_window_root(&focus, window)
                 && focus != self.given_up_focus
-                && self.window_root(window, cx).contains(&focus, window)
+                && self.window_root(window).contains(&focus, window)
         })
     }
 
     /// Whether `focus` is where `window`'s keyboard is when it's on nothing in it. In a
     /// project's own window that's also the main window's root, drawn there for a pane
     /// that has no terminal.
-    fn is_window_root(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-        *focus == self.focus_handle || focus == self.window_root(window, cx)
+    fn is_window_root(&self, focus: &FocusHandle, window: &Window) -> bool {
+        *focus == self.focus_handle || focus == self.window_root(window)
     }
 
     /// Where `window`'s keyboard is when it's on nothing in it. Its shortcuts work.
-    fn window_root<'a>(&'a self, window: &Window, cx: &'a App) -> &'a FocusHandle {
+    fn window_root(&self, window: &Window) -> &FocusHandle {
         let id = window.window_handle().window_id();
         let own = self.secondary_windows.iter().find(|s| s.window_id == id);
-        own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle)
+        own.map_or(&self.focus_handle, |s| &s.focus_handle)
     }
 
     /// When a popped-out window closes, terminate its terminal and drop the
@@ -40337,7 +40340,7 @@ impl Render for MuxelApp {
         };
 
         self.focus_root_for_dialog(&self.focus_handle, window, cx);
-        self.note_keyboard(&self.focus_handle.clone(), window, cx);
+        self.note_keyboard(window, cx);
         let root = div()
             .size_full()
             .flex()

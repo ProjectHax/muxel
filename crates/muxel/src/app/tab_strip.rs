@@ -610,7 +610,7 @@ impl MuxelApp {
             (self.workspace.active_project?, &self.focus_handle)
         } else {
             let secondary = self.secondary_windows.iter().find(|s| s.window_id == id)?;
-            (secondary.pid, &secondary.view.read(cx).focus_handle)
+            (secondary.pid, &secondary.focus_handle)
         };
         let project = self.workspace.project(pid)?;
         let iid = self.window_active_instance(project)?;
