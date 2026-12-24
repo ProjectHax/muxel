@@ -1,8 +1,9 @@
 use super::codex_capture_tests::{TempRoot, stop_app_processes};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
 use crate::theme;
-use gpui::{AppContext, Entity, TestAppContext, WindowHandle};
+use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, WindowHandle};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use scheduler::{TestScheduler, TestSchedulerConfig};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -74,6 +75,21 @@ pub(super) fn with_app_drawing_in(
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
     in_a_test_app(context, draw, |cx| cx.add_window(MuxelApp::new), run);
+}
+
+/// A context that runs its tasks in the order they were woken, for a test that
+/// calls `shutdown` or `quit`.
+///
+/// GPUI's test scheduler otherwise puts each at a random place. Waking a task
+/// then takes the scheduler's state lock and, inside it, the random number lock.
+/// Shutting down takes the two the other way round, so if another thread wakes a
+/// task just as it starts, neither goes on.
+pub(super) fn in_order() -> TestAppContext {
+    let scheduler = TestScheduler::new(TestSchedulerConfig {
+        randomize_order: false,
+        ..TestSchedulerConfig::default()
+    });
+    TestAppContext::build(TestDispatcher::from_scheduler(Arc::new(scheduler)), None)
 }
 
 /// The test's main window: the app as its root view, or inside a

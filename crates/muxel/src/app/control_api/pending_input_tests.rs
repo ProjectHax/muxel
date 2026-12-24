@@ -2,16 +2,15 @@
 
 use super::super::{
     MuxelApp, Quit,
-    popout_lifecycle_tests::{with_app_drawing, with_app_drawing_in},
+    popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
     register_actions,
 };
-use gpui::{AppContext as _, TestAppContext, TestDispatcher, VisualTestContext, WindowHandle};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{
     CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
 };
-use scheduler::{TestScheduler, TestSchedulerConfig};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::windows::process::ExitStatusExt as _;
@@ -487,21 +486,6 @@ fn a_failed_restart_keeps_both_delayed_enters_cancelled() {
     for workflow in [false, true] {
         departure_during_delayed_send(workflow, Departure::FailedRestart);
     }
-}
-
-/// A context that runs its tasks in the order they were woken, for a test that
-/// calls `shutdown`.
-///
-/// GPUI's test scheduler otherwise puts each at a random place. Waking a task
-/// then takes the scheduler's state lock and, inside it, the random number lock.
-/// `shutdown` takes the two the other way round, so if another thread wakes a
-/// task just as it starts, neither goes on.
-fn in_order() -> TestAppContext {
-    let scheduler = TestScheduler::new(TestSchedulerConfig {
-        randomize_order: false,
-        ..TestSchedulerConfig::default()
-    });
-    TestAppContext::build(TestDispatcher::from_scheduler(Arc::new(scheduler)), None)
 }
 
 #[test]
