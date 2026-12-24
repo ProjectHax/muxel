@@ -2001,7 +2001,10 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
         cx.run_until_parked();
         window.update_app(cx, |app, window, cx| {
             assert!(app.runners.is_empty() && app.show_run_dialog);
-            assert!(details.is_focused(window), "the details field lost focus");
+            assert!(
+                !details.is_focused(window),
+                "keys go to a field that is gone"
+            );
             app.show_quit_confirm = true;
             cx.notify();
         });

@@ -495,7 +495,7 @@ impl MuxelApp {
         let mut holds = Vec::new();
         for (iid, step) in steps {
             if step != AcceptedClose::Stays {
-                self.pass_on_keyboard_of(iid);
+                self.done_typing_in(iid);
             }
             match step {
                 AcceptedClose::Now => self.close_instance_inner(iid, "close", cx),

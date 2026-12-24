@@ -7433,8 +7433,9 @@ pub struct MuxelApp {
     given_up_focus: FocusHandle,
     /// What had it there, for each window that gave it up.
     gave_up: HashMap<WindowId, WeakFocusHandle>,
-    /// The pane that has each window's keyboard, as that was last drawn.
-    keyboard_panes: HashMap<WindowId, KeyboardPane>,
+    /// The pane last typed in, or picked for that, in each window. If the person
+    /// closes it, the window forgets it.
+    keyboard_panes: HashMap<WindowId, Uuid>,
     /// Windows whose root has the keyboard until this pane can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashMap<WindowId, Uuid>,
@@ -8192,16 +8193,6 @@ impl PopoutView {
             PaneView::Browser(v) => v.clone().into_any_element(),
         }
     }
-}
-
-/// See [`MuxelApp::keyboard_panes`].
-struct KeyboardPane {
-    iid: Uuid,
-    /// The pane's own, or that of a box in it. Held on to, so it can still be
-    /// told when the pane is gone.
-    focus: FocusHandle,
-    /// The person took this pane away, and goes on in the next one.
-    passes_on: bool,
 }
 
 /// The app-side record of one secondary (per-monitor) workspace window.
@@ -15360,6 +15351,9 @@ impl MuxelApp {
             // leaving keyboard input on a now-hidden pane from the old project.
             window.focus(&self.focus_handle, cx);
         }
+        let here = window.window_handle().window_id();
+        self.keyboard_waits.remove(&here);
+        self.keyboard_panes.insert(here, iid);
         cx.notify();
     }
 
@@ -15374,6 +15368,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !attend && self.typing_has_no_pane(window) {
+            return;
+        }
         let active = self.active_instance;
         // With the palette open there, the keyboard is in its search box.
         let picked = active == Some(iid)
@@ -21006,8 +21003,9 @@ impl MuxelApp {
 
     /// Give the keyboard back to what had it before the palette's `field`, if that
     /// field still has it: a pane, or a box such as a page's address bar. If that is
-    /// no longer shown, or it was on nothing, the pane in use gets it. The active
-    /// pane stays as it is, since what was picked can be for one in another window.
+    /// no longer shown, or it was on nothing, [`Self::pass_keyboard_on`] decides. The
+    /// active pane stays as it is, since what was picked can be for one in another
+    /// window.
     fn leave_palette(&mut self, field: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         if !field.is_focused(window) {
             return;
@@ -21023,7 +21021,7 @@ impl MuxelApp {
             });
         match before {
             Some(focus) => window.focus(&focus, cx),
-            None => self.focus_main_pane(window, cx),
+            None => self.pass_keyboard_on(window, cx),
         }
         self.active_instance = active;
     }
@@ -25809,35 +25807,31 @@ impl MuxelApp {
         cx.defer(move |cx| {
             Self::update_in_window(&this, here, cx, |this, window, cx| {
                 if window.focused(cx) == lost {
-                    this.pass_keyboard_on(lost, window, cx);
+                    this.pass_keyboard_on(window, cx);
                 }
             });
         });
     }
 
-    /// `lost` had `window`'s keyboard. The pane it was in keeps that, also when
-    /// its program was launched again. The next pane only gets it if the person
-    /// closed that one: a pane can go by itself in the middle of a sentence, and
-    /// the rest must not land in another agent. Until the right pane can have it,
-    /// the root does: shortcuts work there, and letters go nowhere.
-    fn pass_keyboard_on(
-        &mut self,
-        lost: Option<FocusHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Whatever had `window`'s keyboard, it goes back to the pane last typed in
+    /// there, also when its program was launched again. If the person closed that
+    /// one, the next pane gets it. But a pane can go by itself in the middle of a
+    /// sentence, and the rest must not land in another agent. Then the root has
+    /// it, as it does until the right pane can: shortcuts work there, and letters
+    /// go nowhere.
+    fn pass_keyboard_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = window.window_handle().window_id();
-        let had = self.keyboard_panes.get(&here);
-        let had = had.filter(|had| lost.as_ref() == Some(&had.focus));
-        // Only the person closes the palette and Find in project.
-        let palette = [&self.search_input, &self.find_input]
-            .into_iter()
-            .any(|input| lost == Some(input.read(cx).focus_handle(cx)));
-        let to = match had {
-            Some(had) if !had.passes_on => Some(had.iid),
-            None if !palette => None,
-            _ => self.pane_to_type_in(window),
-        };
+        let layout = self.window_pid(window);
+        let layout = layout.and_then(|pid| self.workspace.project(pid)?.layout.as_ref());
+        let last = self.keyboard_panes.get(&here).copied();
+        let to = last
+            .filter(|iid| layout.is_some_and(|l| l.leaf_containing(*iid).is_some()))
+            .or_else(|| {
+                if self.typing_has_no_pane(window) {
+                    return None;
+                }
+                self.pane_to_type_in(window)
+            });
         if let Some(iid) = to {
             if self.can_have_keyboard(iid, window) {
                 self.give_keyboard(iid, window, cx);
@@ -25848,6 +25842,13 @@ impl MuxelApp {
         let root = self.window_root(window, cx).clone();
         window.focus(&root, cx);
         cx.notify();
+    }
+
+    /// Whether the pane last typed in in `window` went by itself, and nobody has
+    /// picked another one there since.
+    fn typing_has_no_pane(&self, window: &Window) -> bool {
+        let last = self.keyboard_panes.get(&window.window_handle().window_id());
+        last.is_some_and(|iid| self.is_closing(*iid) || self.workspace.instance(*iid).is_none())
     }
 
     /// Nothing was picked, so nothing is marked as seen.
@@ -25861,11 +25862,9 @@ impl MuxelApp {
         }
     }
 
-    /// The person closes pane `iid`. If it has a keyboard, the next pane gets it.
-    fn pass_on_keyboard_of(&mut self, iid: Uuid) {
-        let had = self.keyboard_panes.values_mut();
-        had.filter(|had| had.iid == iid)
-            .for_each(|had| had.passes_on = true);
+    /// The person closes pane `iid`, and goes on in the next one.
+    fn done_typing_in(&mut self, iid: Uuid) {
+        self.keyboard_panes.retain(|_, last| *last != iid);
     }
 
     /// The tabs in front in `window`'s panes, also while something covers those.
@@ -25909,15 +25908,8 @@ impl MuxelApp {
     fn note_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let here = handle.window_id();
-        if let Some(iid) = self.pane_with_keyboard(window, cx)
-            && let Some(focus) = window.focused(cx)
-        {
-            let has = KeyboardPane {
-                iid,
-                focus,
-                passes_on: false,
-            };
-            self.keyboard_panes.insert(here, has);
+        if let Some(iid) = self.pane_with_keyboard(window, cx) {
+            self.keyboard_panes.insert(here, iid);
         }
         let Some(&iid) = self.keyboard_waits.get(&here) else {
             return;
@@ -26187,10 +26179,6 @@ impl MuxelApp {
         self.active_instance = self.workspace.active().and_then(|p| p.preferred_instance());
         self.persist();
         if let Some(main) = self.main_window {
-            // The person goes on here, in the pane that came home.
-            if let Some(had) = self.keyboard_panes.get_mut(&main.window_id()) {
-                had.passes_on = true;
-            }
             let app = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = main.update(cx, |_, window, cx| {

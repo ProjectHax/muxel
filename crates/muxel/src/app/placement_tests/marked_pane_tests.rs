@@ -249,33 +249,57 @@ fn closing_a_tab_leaves_the_keyboard_to_the_next_one_in_its_pane() {
     });
 }
 
-/// Its program ended in the middle of a sentence, or another agent closed it. The
-/// rest of what is typed must not land in the agent beside it.
+/// Its program ended in the middle of a sentence. The rest of what is typed must
+/// not land in the agent beside it.
 #[test]
 fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
-    let ways: [fn(&mut MuxelApp, Uuid, &mut Context<MuxelApp>); 2] = [
-        |app, iid, cx| app.close_instance(iid, cx),
-        |app, iid, cx| {
-            app.hold_closes(vec![(iid, true)], Some("another agent".into()), cx);
-        },
-    ];
-    for close in ways {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let [one, two] = ["one", "two"].map(|name| panes.get(name));
+        let before = one.session.input_rev();
+        cx.simulate_input(main, "half a sen");
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(two.iid, cx));
+        cx.run_until_parked();
+        cx.simulate_input(main, "tence");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(one.session.input_rev(), before);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+    });
+}
+
+/// Closing the palette or Find in project gives the keyboard back to the pane you
+/// were in. If that ended meanwhile, no other one gets it.
+#[test]
+fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
+    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
         in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-            let [one, two] = ["one", "two"].map(|name| panes.get(name));
-            let before = one.session.input_rev();
-            cx.simulate_input(main, "half a sen");
+            let two = panes.get("two").iid;
             let app = panes.app.clone();
-            app.update(cx, |app, cx| close(app, two.iid, cx));
-            cx.run_until_parked();
-            cx.simulate_input(main, "tence");
-            cx.simulate_keystrokes(main, "enter");
-            assert_eq!(one.session.input_rev(), before);
+            let seen = [false, true].map(|ends| {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| open(app, window, cx))
+                })
+                .unwrap();
+                cx.run_until_parked();
+                if ends {
+                    app.update(cx, |app, cx| app.close_instance(two, cx));
+                    cx.run_until_parked();
+                }
+                cx.simulate_keystrokes(main, "escape");
+                panes.look(cx, main)
+            });
             assert_eq!(
-                panes.look(cx, main),
-                "active: one, typed in: none, closed: two"
+                seen,
+                [
+                    "active: two, typed in: two, closed: ",
+                    "active: one, typed in: none, closed: two"
+                ]
             );
-            cx.simulate_keystrokes(main, DASHBOARD);
-            assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
         });
     }
 }
@@ -492,6 +516,32 @@ fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
     });
 }
 
+/// You picked another one there, which is still being launched. The one you left
+/// doesn't get the keyboard back.
+#[test]
+fn a_pane_picked_behind_the_dashboard_is_the_active_one_after_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        cx.simulate_keystrokes(main, DASHBOARD);
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                one.session.kill();
+                app.terminals.remove(&one.iid);
+                app.focus_instance(one.iid, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(!app.read_with(cx, |app, _| app.main_panes_covered()));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
 /// As when the close asks what to do with the files.
 #[test]
 fn a_pane_behind_a_dialog_is_typed_in_once_that_is_gone() {
@@ -530,30 +580,66 @@ fn wait_until(cx: &mut TestAppContext, panes: &Panes, done: impl Fn(&MuxelApp, &
     }
 }
 
+/// The program in pane `name` ends.
+fn end(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    on.session.kill();
+    wait_until(cx, panes, |app, cx| {
+        app.terminals[&on.iid].read(cx).exited()
+    });
+}
+
+/// Until pane `name` shows what a program that was launched again prints.
+fn wait_until_launched(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    wait_until(cx, panes, |app, cx| {
+        app.terminals.get(&on.iid).is_some_and(|view| {
+            let view = view.read(cx);
+            !Arc::ptr_eq(view.session(), &on.session) && view.has_visible_content()
+        })
+    });
+}
+
 /// The program in the pane that has the keyboard ends, `launch` starts it again,
 /// and someone goes on typing.
 fn typed_after(launch: fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>)) -> String {
     let mut seen = String::new();
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        let two = panes.get("two");
-        two.session.kill();
-        wait_until(cx, panes, |app, cx| {
-            app.terminals[&two.iid].read(cx).exited()
-        });
-        let app = panes.app.clone();
+        end(cx, panes, "two");
+        let (app, two) = (panes.app.clone(), panes.get("two").iid);
         cx.update_window(main, |_, window, cx| {
-            app.update(cx, |app, cx| launch(app, two.iid, window, cx))
+            app.update(cx, |app, cx| launch(app, two, window, cx))
         })
         .unwrap();
-        wait_until(cx, panes, |app, cx| {
-            app.terminals.get(&two.iid).is_some_and(|view| {
-                let view = view.read(cx);
-                !Arc::ptr_eq(view.session(), &two.session) && view.has_visible_content()
-            })
-        });
+        wait_until_launched(cx, panes, "two");
         seen = panes.look(cx, main);
     });
     seen
+}
+
+/// As `resolve_remote_tmux_owner` goes on for a pane on a host, once that has named
+/// its session. The ended terminal is on screen until the new one is there.
+fn reconnect_to_its_host(
+    app: &mut MuxelApp,
+    iid: Uuid,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    let reason = TerminalLaunchReason::Recovery;
+    app.next_terminal_launch_token += 1;
+    let token = app.next_terminal_launch_token;
+    app.terminal_launching.insert(
+        iid,
+        LaunchTicket {
+            token,
+            reason,
+            since: Instant::now(),
+            startup: None,
+            pending_startup: None,
+            suppress_startup: false,
+        },
+    );
+    app.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
 }
 
 #[test]
@@ -569,28 +655,32 @@ fn a_pane_that_reconnected_by_itself_is_still_typed_in() {
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }
 
-/// As `resolve_remote_tmux_owner` goes on for a pane on a host, once that has named
-/// its session. The ended terminal is on screen until the new one is there.
 #[test]
 fn a_pane_on_a_host_that_reconnected_by_itself_is_still_typed_in() {
-    let seen = typed_after(|app, iid, window, cx| {
-        let reason = TerminalLaunchReason::Recovery;
-        app.next_terminal_launch_token += 1;
-        let token = app.next_terminal_launch_token;
-        app.terminal_launching.insert(
-            iid,
-            LaunchTicket {
-                token,
-                reason,
-                since: Instant::now(),
-                startup: None,
-                pending_startup: None,
-                suppress_startup: false,
-            },
-        );
-        app.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
-    });
+    let seen = typed_after(reconnect_to_its_host);
     assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// The host was away. "two" had ended there, and "one" is back a moment later.
+#[test]
+fn a_pane_that_reconnects_doesnt_get_the_typing_of_one_that_went() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        end(cx, panes, "one");
+        let app = panes.app.clone();
+        let [one, two] = ["one", "two"].map(|name| panes.get(name).iid);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                reconnect_to_its_host(app, one, window, cx);
+                app.close_instance(two, cx);
+            })
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "one");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+    });
 }
 
 /// As for a Claude pane, whose ended terminal goes before its conversation is
