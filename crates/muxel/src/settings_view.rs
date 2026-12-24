@@ -29,6 +29,9 @@ pub enum RemoteTestState {
 /// (Claude Ctrl+S stash, shells Ctrl+R, …). `install_keybindings` auto-scopes
 /// those to `!Terminal` unless the action is in [`KEEP_GLOBAL_WHILE_TERMINAL`].
 /// Prefer `ctrl-shift-*` for muxel chrome.
+///
+/// **Shift and a symbol.** With Shift held, gpui reports the character a key types
+/// and no Shift: `ctrl-?`, never `ctrl-shift-/`. Name the character.
 pub const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("NewPane", "ctrl-shift-t", None),
     // Keep global while a terminal is focused (see KEEP_GLOBAL_WHILE_TERMINAL).
@@ -39,8 +42,8 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("SplitDown", "ctrl-shift-j", None),
     ("ClosePane", "ctrl-shift-w", None),
     ("UndoClose", "ctrl-alt-z", None),
-    ("FocusNext", "ctrl-shift-]", None),
-    ("FocusPrev", "ctrl-shift-[", None),
+    ("FocusNext", "ctrl-}", None),
+    ("FocusPrev", "ctrl-{", None),
     ("FocusLeft", "ctrl-alt-left", None),
     ("FocusRight", "ctrl-alt-right", None),
     ("FocusUp", "ctrl-alt-up", None),
@@ -49,7 +52,7 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("ZoomOut", "ctrl-shift-down", None),
     ("ToggleSidebar", "ctrl-shift-b", None),
     ("ToggleDashboard", "ctrl-shift-e", None),
-    ("ToggleSettings", "ctrl-shift-,", None),
+    ("ToggleSettings", "ctrl-<", None),
     // Ctrl+P also opens it when no terminal is focused (see install_keybindings),
     // leaving Ctrl+P free for the terminal agent (e.g. opencode's commands).
     ("GlobalSearch", "ctrl-shift-p", None),
@@ -58,7 +61,7 @@ pub const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("SearchTerminal", "ctrl-shift-f", Some("Terminal")),
     ("ClearTerminal", "ctrl-shift-k", None),
     ("FocusAttention", "ctrl-shift-a", None),
-    ("ShowKeys", "ctrl-shift-/", None),
+    ("ShowKeys", "ctrl-?", None),
     ("ToggleBroadcast", "ctrl-shift-i", None),
     ("ToggleSpeechToText", "ctrl-shift-m", None),
     ("HoldSpeechToText", "ctrl-shift-h", None),
