@@ -595,6 +595,7 @@ impl MuxelApp {
     /// each tick (so a settings Cancel is honored too) and by the checkbox.
     pub(super) fn sync_control(&mut self, cx: &mut Context<Self>) {
         self.sync_control_approvals(cx);
+        let shown = (self.control.is_some(), self.control_failed);
         let task_panes = self.tasks_available()
             && self
                 .workspace
@@ -635,6 +636,10 @@ impl MuxelApp {
                 self.control = None;
                 self.control_task = None;
             }
+        }
+        // Settings says whether it's running.
+        if (self.control.is_some(), self.control_failed) != shown {
+            cx.notify();
         }
         // Also published for the open workspace, so its panes' `ctl` finds this
         // window when other muxel windows run.
