@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Bind peer terminal metadata without converting a literal command into a tmux
@@ -307,6 +308,32 @@ pub fn has_session_args(session: &str) -> Vec<String> {
         "-t".to_string(),
         format!("={session}"),
     ]
+}
+
+/// Ask what time it is where the server runs, and when it made `session`.
+///
+/// `has-session` goes first, and without the session nothing after it runs: a time
+/// format with no session to look at crashes tmux 3.2a, and the server takes every
+/// session down with it.
+pub fn session_age_args(session: &str) -> Vec<String> {
+    let mut args = has_session_args(session);
+    let target = format!("={session}:");
+    let format = "%s #{session_created}";
+    args.extend([";", "display-message", "-p", "-t", &target, format].map(String::from));
+    args
+}
+
+/// Whether a launch that was `since_launch` ago when the answer to [`session_age_args`]
+/// came made the session. `None` if there's no such session yet.
+///
+/// By its age and not by its last client: until a new client is there, that's still the
+/// one from before, which may have made it.
+pub fn made_since_launch(answer: &str, since_launch: Duration) -> Option<bool> {
+    let (now, made) = answer.split_once(' ')?;
+    let (now, made): (u64, u64) = (now.parse().ok()?, made.parse().ok()?);
+    // Whole seconds make a session look up to one older than it is.
+    let youngest = since_launch.as_secs() + 1;
+    Some(now.checked_sub(made).is_some_and(|age| age <= youngest))
 }
 
 /// Whether a failed tmux command's error says only that no server is running on
@@ -1677,6 +1704,22 @@ pub fn control_key_steps(keys: &[crate::control::Key]) -> Vec<KeyStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_is_new_only_if_it_was_made_since_the_launch() {
+        let new = |answer, secs| made_since_launch(answer, Duration::from_secs(secs));
+        assert_eq!(new("1798089063 1798089061", 2), Some(true));
+        // Dropped, and the next client isn't there yet. Then it is.
+        assert_eq!(new("1798089066 1798089061", 1), Some(false));
+        assert_eq!(new("1798089068 1798089061", 3), Some(false));
+        // Made and asked in one second each, with less than a second between.
+        assert_eq!(new("1798089062 1798089061", 0), Some(true));
+        // A clock that was set back can't tell.
+        assert_eq!(new("1798089060 1798089061", 5), Some(false));
+        for none in ["", "1798089066", "1798089066 ", "%s 1798089061"] {
+            assert_eq!(new(none, 5), None, "{none:?}");
+        }
+    }
 
     /// Run the launch wrapper with no tmux server to reach, so its marker fails.
     #[cfg(unix)]

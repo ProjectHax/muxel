@@ -243,3 +243,48 @@ fn remote_reconnect_hung_owner_probe_eventually_yields_to_a_new_launch() {
             .unwrap();
     });
 }
+
+/// A new pane's agent is new, so its task doesn't hang on an answer from the host.
+#[test]
+fn a_loop_on_a_host_that_doesnt_answer_gets_its_task() {
+    with_app(|cx, window, probes| {
+        exited_remote_pane(cx, window); // a project on a host that uses tmux
+        let session = window
+            .update(cx, |app, window, cx| {
+                let pid = app.workspace.active_project.unwrap();
+                let mut lp = muxel_core::Loop::new("Nightly", pid);
+                lp.prompt = "echo submitted".into();
+                let preset = muxel_core::AgentPreset::amp();
+                let iid = app.spawn_loop_agent(&lp, &preset, window, cx).unwrap();
+                assert_eq!(probes.count(), 2, "it doesn't run in tmux");
+                let ticket = &app.terminal_launching[&iid];
+                let (token, reason) = (ticket.token, ticket.reason);
+                let instance = app.workspace.instance_mut(iid).unwrap();
+                instance.tmux_session = Some("fixture".into());
+                instance.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+                let (meta, mut spec, size) = app
+                    .prepare_reserved_terminal_spawn(iid, token, reason, cx)
+                    .unwrap()
+                    .ready_parts()
+                    .expect("Amp's command needs no worker");
+                // The same launch, with a program on this machine in ssh's place.
+                spec.program = "cmd.exe".into();
+                spec.args = ["/d", "/k"].map(String::from).to_vec();
+                let no_answer = muxel_terminal::TmuxInputRoute::new("fixture", false, |_, _| {
+                    Err(std::io::ErrorKind::Unsupported.into())
+                });
+                let spec = spec.with_tmux_input(no_answer);
+                let launch = TerminalLaunch::spawn_for_instance(spec, size, iid).unwrap();
+                app.finish_terminal_spawn(meta, Ok(launch), window, cx);
+                app.terminals[&iid].read(cx).session().clone()
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !session.has_submitted_turn() {
+            assert!(Instant::now() < deadline, "the loop never got its task");
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}

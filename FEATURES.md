@@ -923,7 +923,7 @@ feature is added or changed, update the matching entry here in the same change**
 - **Auto mode** — send a configurable number of Shift+Tab presses (then Enter) at
   startup to reach auto-accept mode.
 - **Ephemeral + restore-safe** — on app restore a runner re-types its prompt but
-  does not auto-submit.
+  does not auto-submit. An agent that tmux kept running gets nothing typed.
 - **Shared runners** — runners from a team library appear in their own section of
   the "Run task" dropdown (see *Team libraries*).
 
@@ -968,6 +968,9 @@ feature is added or changed, update the matching entry here in the same change**
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
+  When muxel starts a pane again, after a dropped connection or a restart, tmux may
+  still run its agent. That one has had its input, so nothing is typed into it,
+  and nothing either if tmux doesn't say.
   A `ctl new --prompt` task is stricter. A Codex that muxel starts directly on
   this computer gets it as Codex's own prompt argument, whatever its footer or
   status line looks like. It counts as submitted once Codex has saved it in its

@@ -663,6 +663,13 @@ pub enum TerminalLaunchReason {
     Recovery,
 }
 
+impl TerminalLaunchReason {
+    /// Whether the pane may have run before, so that its tmux session may still do.
+    pub fn is_relaunch(self) -> bool {
+        !matches!(self, Self::NewPane | Self::RunAgain)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeCleanup {
     None,

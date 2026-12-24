@@ -1040,6 +1040,9 @@ pub struct CommandSpec {
     pub tmux_input: Option<crate::TmuxInputRoute>,
     /// Shift+Tab presses to send at startup before typing (runner auto mode).
     pub auto_mode_presses: u8,
+    /// The pane may have run before. An agent that its tmux session still runs has had
+    /// what muxel types at startup, and gets none of it again.
+    pub relaunched: bool,
     /// Press Enter to submit after typing `startup_input` (false = leave it in
     /// the input unsubmitted).
     pub submit: bool,
@@ -1090,6 +1093,7 @@ impl CommandSpec {
             startup_input: None,
             startup_argument: None,
             auto_mode_presses: 0,
+            relaunched: false,
             startup_turn: None,
             title_source: None,
             tmux_input: None,
@@ -1122,6 +1126,7 @@ impl CommandSpec {
             startup_input: None,
             startup_argument: None,
             auto_mode_presses: 0,
+            relaunched: false,
             startup_turn: None,
             title_source: None,
             tmux_input: None,
@@ -1997,6 +2002,8 @@ impl OutputReadClock {
 pub struct TerminalSession {
     pub id: Uuid,
     launched_at: SystemTime,
+    /// The same moment, before its program was started, for how long ago that is.
+    launched: Instant,
     launch_resumed: bool,
     launch_work: LaunchWork,
     term: Arc<Mutex<Term<MuxelListener>>>,
@@ -2352,6 +2359,7 @@ impl TerminalSession {
         tx: PtyChunkSender,
     ) -> Result<Arc<Self>> {
         let launched_at = SystemTime::now();
+        let launched = Instant::now();
         let cols = cols.max(1);
         let rows = rows.max(1);
 
@@ -2720,6 +2728,7 @@ impl TerminalSession {
         let session = Arc::new(Self {
             id: Uuid::new_v4(),
             launched_at,
+            launched,
             launch_resumed: spec.launch_resumed,
             launch_work,
             term: Arc::new(Mutex::new(term)),
@@ -3421,6 +3430,12 @@ impl TerminalSession {
     /// Whether outside-control input reaches this terminal through tmux.
     pub fn delivers_through_tmux(&self) -> bool {
         self.tmux_input.is_some()
+    }
+
+    /// Whether this launch made its tmux session and didn't find it running. `None`
+    /// without an answer, as before the session is there. Blocking.
+    pub(crate) fn made_its_tmux_session(&self) -> Option<bool> {
+        self.tmux_input.as_ref()?.made_since(self.launched)
     }
 
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {

@@ -3200,6 +3200,42 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     question.is_none()
 }
 
+/// Whether a pane's program started with this launch. Not if its tmux session ran
+/// already, and no answer counts as that: an agent takes these keys for a person's.
+async fn program_is_new(
+    session: &Arc<TerminalSession>,
+    input_epoch: u64,
+    executor: &gpui::BackgroundExecutor,
+) -> bool {
+    if !session.delivers_through_tmux() {
+        return true;
+    }
+    let asking = async {
+        let mut wait = 1;
+        loop {
+            executor.timer(Duration::from_secs(wait)).await;
+            if !session.accepts_input_epoch(input_epoch) {
+                return false;
+            }
+            let asked = session.clone();
+            let answer = executor.spawn(async move { asked.made_its_tmux_session() });
+            if let Some(new) = answer.await {
+                return new;
+            }
+            // Its session may not be there yet, and to a host each question can be a login.
+            wait = (wait * 2).min(8);
+        }
+    };
+    let limit = Duration::from_millis(STARTUP_MAX_WAIT_MS);
+    asking
+        .with_timeout(limit, executor)
+        .await
+        .unwrap_or_else(|_| {
+            log::warn!("startup input not typed: no answer whether the tmux session is new");
+            false
+        })
+}
+
 /// Startup automation for runners, TypeIn presets and loops — everything but a
 /// controller task, which has its own verified protocol.
 ///
@@ -3812,6 +3848,7 @@ impl TerminalView {
             .as_ref()
             .map(muxel_core::control::StartupTurnOwner::signal);
         let auto_mode_presses = spec.auto_mode_presses;
+        let relaunched = spec.relaunched;
         let startup_delay_ms = spec.startup_delay_ms;
         let submit = spec.submit;
         let working_markers = spec.working_markers.clone();
@@ -4177,6 +4214,9 @@ impl TerminalView {
             };
             cx.spawn(async move |_view: WeakEntity<Self>, cx| {
                 let executor = cx.background_executor().clone();
+                if relaunched && !program_is_new(&session, input_epoch, &executor).await {
+                    return;
+                }
                 quiet_startup(
                     &*session,
                     input_epoch,

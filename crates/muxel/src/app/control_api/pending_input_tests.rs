@@ -1000,6 +1000,53 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
     }
 }
 
+/// An agent that tmux kept running has had its task, and reads the Enter as a person's.
+#[test]
+fn a_pane_started_again_types_only_into_a_session_that_it_made() {
+    // How long ago the session was made, and a client last attached to it.
+    let made_it = Some((0, 0));
+    let client_on_its_way = Some((300, 300));
+    let attached_to_it = Some((300, 0));
+    for (host, typed) in [
+        (made_it, true),
+        (client_on_its_way, false),
+        (attached_to_it, false),
+        (None, false),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let route = TmuxInputRoute::new("muxel_fixture", true, move |args, _| {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                let (made, attached) = host.map_or_else(Default::default, |(made, attached)| {
+                    ((now - made).to_string(), (now - attached).to_string())
+                });
+                let answer = args.last().unwrap().replace("%s", &now.to_string());
+                let answer = answer.replace("#{session_created}", &made);
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: answer.replace("#{session_last_attached}", &attached).into(),
+                    stderr: Vec::new(),
+                })
+            });
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let mut spec = CommandSpec::program("cmd.exe", args)
+                .with_startup_input("echo submitted")
+                .with_auto_mode(1)
+                .with_tmux_input(route);
+            spec.relaunched = true;
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            let before = session.prompt_input_rev();
+            // Longer than startup waits for an answer and for quiet.
+            for _ in 0..300 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.has_submitted_turn(), typed, "{host:?}");
+            assert_eq!(session.prompt_input_rev() != before, typed, "{host:?}");
+        });
+    }
+}
+
 #[test]
 fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
     with_app_drawing(true, |cx, window| {
