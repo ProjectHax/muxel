@@ -95,7 +95,8 @@ feature is added or changed, update the matching entry here in the same change**
   group comes along: every tab stays in the tab bar and switching tabs keeps the
   pane maximized, as does closing or popping out the tab being shown while others
   remain. While a pane is maximized, selecting another agent (sidebar,
-  notification, tray, `Ctrl+Shift+A`) moves the maximize to it, so that agent
+  notification, tray, `Ctrl+Shift+A`) or going to another pane by shortcut
+  (`Ctrl+Alt+arrow`, Next pane) moves the maximize to it, so that one
   comes up full-size instead of hiding behind. A file, diff or page that opens in
   another pane ends the maximize, so it shows beside the pane that opened it.
 - **Pane cards** — rounded "card" panes with an accent ring + glow on the active

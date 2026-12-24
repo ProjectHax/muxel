@@ -2,13 +2,13 @@
 //! closes it, also after a pane beside it closed, was maximized or was moved.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
-use super::super::{ConfirmAction, LaunchTicket};
-use super::{MuxelApp, OnTerminal, add_project, live_terminal, to_front};
+use super::super::{ConfirmAction, LaunchTicket, OpenFocus, ResourceOrigin};
+use super::{MuxelApp, OnTerminal, add_project, focused, live_terminal, text_file, to_front};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
-use muxel_core::{PaneNode, SplitDirection, TerminalLaunchReason, add_tab, split};
+use muxel_core::{PaneNode, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -197,9 +197,25 @@ fn click_beside_the_panes(cx: &mut TestAppContext, window: AnyWindowHandle, pane
     cx.run_until_parked();
 }
 
+/// Pick pane `name`, as a click on its row in the sidebar does.
+fn pick(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    cx.update_window(on.window, |_, window, cx| {
+        panes
+            .app
+            .update(cx, |app, cx| app.focus_instance(on.iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
 /// Where `id` of the pane or tab `on` is drawn.
 fn drawn(cx: &mut TestAppContext, id: &str, on: &OnTerminal) -> Bounds<Pixels> {
-    let mut visual = VisualTestContext::from_window(on.window, cx);
+    drawn_in(cx, on.window, format!("{id}-{}", on.iid.simple()))
+}
+
+fn drawn_in(cx: &mut TestAppContext, window: AnyWindowHandle, id: String) -> Bounds<Pixels> {
+    let mut visual = VisualTestContext::from_window(window, cx);
     for _ in 0..8 {
         visual.update(|window, cx| {
             window.simulate_next_frame(cx);
@@ -207,7 +223,6 @@ fn drawn(cx: &mut TestAppContext, id: &str, on: &OnTerminal) -> Bounds<Pixels> {
             window.draw(cx).clear(cx);
         });
     }
-    let id = format!("{id}-{}", on.iid.simple());
     let bounds = visual.debug_bounds(id.clone().leak());
     bounds.unwrap_or_else(|| panic!("{id} isn't drawn"))
 }
@@ -249,6 +264,43 @@ fn closing_a_tab_leaves_the_keyboard_to_the_next_one_in_its_pane() {
     });
 }
 
+/// You close its panes when you discard a worktree.
+#[test]
+fn discarding_a_worktree_leaves_the_keyboard_to_the_pane_beside_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let wid = Uuid::new_v4();
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| {
+            let root = &app.workspace.project(two.pid).unwrap().root_path;
+            let worktree = Worktree {
+                id: wid,
+                project_id: two.pid,
+                name: "discarded".into(),
+                path: root.join("discarded"),
+                branch: "muxel/discarded-keyboard-test".into(),
+                color: 0,
+                detached: false,
+                base: None,
+            };
+            app.workspace.add_worktree(worktree);
+            app.workspace.instance_mut(two.iid).unwrap().worktree_id = Some(wid);
+            let discard = ConfirmAction::DiscardWorktree(wid);
+            app.request_confirm("Discard worktree?", "", "Discard", discard, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.run_confirm(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
 /// Its program ended in the middle of a sentence. The rest of what is typed must
 /// not land in the agent beside it.
 #[test]
@@ -269,6 +321,82 @@ fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
         );
         cx.simulate_keystrokes(main, DASHBOARD);
         assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+    });
+}
+
+#[test]
+fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        app.update(cx, |app, cx| app.close_instance(four, cx));
+        cx.run_until_parked();
+        let once = panes.look(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [once, panes.closed(cx)],
+            [
+                "active: three, typed in: none, closed: four",
+                "closed: three four"
+            ]
+        );
+    });
+}
+
+/// You go on in the box you were in, not in the text or the page beside it.
+#[test]
+fn a_box_in_a_pane_is_typed_in_again_after_settings() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        let (page, file) = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
+                    let url = "https://example.test/first".to_string();
+                    let focus = OpenFocus::Focus;
+                    let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
+                    let path = Some(text_file(app, pid, "notes.txt"));
+                    let file = app.open_editor_at(pid, path, near, focus, window, cx);
+                    (page.unwrap(), file.unwrap())
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for iid in [page, file] {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let of_the_pane = focused(cx, main);
+            if iid == file {
+                cx.simulate_keystrokes(main, "ctrl-f");
+            } else {
+                let view = app.read_with(cx, |app, _| app.browsers[&page].clone());
+                cx.update_window(main, |_, window, cx| {
+                    view.update(cx, |view, cx| view.focus_address_for_test(window, cx))
+                })
+                .unwrap();
+            }
+            cx.run_until_parked();
+            let bar = focused(cx, main);
+            assert_ne!(bar, of_the_pane, "no bar was opened");
+            for opens in [true, false] {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.settings.settings_floating = false;
+                        app.toggle_settings(window, cx);
+                        if opens {
+                            let search = app.settings_ui.search.read(cx).focus_handle(cx);
+                            window.focus(&search, cx);
+                        }
+                    })
+                })
+                .unwrap();
+                cx.run_until_parked();
+                assert_eq!(focused(cx, main) == bar, !opens);
+            }
+        }
     });
 }
 
@@ -418,6 +546,40 @@ fn close_pane_never_closes_one_hidden_behind_a_maximized_pane() {
     });
 }
 
+/// Otherwise the shortcut would pick one that is hidden, and Close pane would
+/// close that.
+#[test]
+fn the_maximize_goes_along_to_the_pane_a_shortcut_picks() {
+    for shortcut in ["ctrl-alt-right", "ctrl-}"] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let one = panes.get("one");
+            let button = drawn(cx, "max", one).center();
+            press(cx, one, button, MouseButton::Left);
+            cx.simulate_keystrokes(main, shortcut);
+            let maximized = panes.app.read_with(cx, |app, _| app.maximized);
+            let picked = panes.look(cx, main);
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            assert_eq!(
+                [picked, panes.closed(cx)],
+                ["active: two, typed in: two, closed: ", "closed: two"]
+            );
+            assert_eq!(maximized, Some(panes.get("two").iid));
+        });
+    }
+}
+
+#[test]
+fn the_toolbars_close_button_leaves_the_keyboard_to_the_next_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let button = drawn_in(cx, main, "toolbar-close".into()).center();
+        press(cx, panes.get("two"), button, MouseButton::Left);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
 #[test]
 fn a_middle_click_that_closes_a_tab_leaves_the_active_one_its_keyboard() {
     in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
@@ -542,29 +704,49 @@ fn a_pane_picked_behind_the_dashboard_is_the_active_one_after_it() {
     });
 }
 
-/// As when the close asks what to do with the files.
+/// Close pane `goes`, with a dialog about `stays` over the panes, and see what is
+/// typed in behind it and after it. So it is when the close asks what to do with
+/// the files.
+fn behind_a_dialog(cx: &mut TestAppContext, panes: &Panes, goes: &str, stays: &str) -> [String; 2] {
+    let window = panes.get(goes).window;
+    let [goes, stays] = [goes, stays].map(|name| panes.get(name).iid);
+    let app = panes.app.clone();
+    app.update(cx, |app, cx| {
+        app.request_close_instance(goes, cx);
+        let close = ConfirmAction::CloseBatch(vec![stays]);
+        app.request_confirm("Close terminals?", "", "Close", close, cx);
+    });
+    cx.run_until_parked();
+    let asked = panes.look(cx, window);
+    app.update(cx, |app, cx| {
+        app.confirm = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    [asked, panes.look(cx, window)]
+}
+
 #[test]
 fn a_pane_behind_a_dialog_is_typed_in_once_that_is_gone() {
-    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        let [one, two] = ["one", "two"].map(|name| panes.get(name).iid);
-        let app = panes.app.clone();
-        app.update(cx, |app, cx| {
-            app.request_close_instance(two, cx);
-            let close = ConfirmAction::CloseBatch(vec![one]);
-            app.request_confirm("Close terminals?", "", "Close", close, cx);
-        });
-        cx.run_until_parked();
-        let asked = panes.look(cx, main);
-        app.update(cx, |app, cx| {
-            app.confirm = None;
-            cx.notify();
-        });
-        cx.run_until_parked();
+    in_the_main_window(&[&["one"], &["two"]], |cx, _, panes| {
         assert_eq!(
-            [asked, panes.look(cx, main)],
+            behind_a_dialog(cx, panes, "two", "one"),
             [
                 "active: one, typed in: none, closed: two",
                 "active: one, typed in: one, closed: two"
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_pane_behind_a_dialog_in_a_projects_own_window_is_typed_in_once_that_is_gone() {
+    in_its_own_window(|cx, _, panes| {
+        assert_eq!(
+            behind_a_dialog(cx, panes, "four", "three"),
+            [
+                "active: three, typed in: none, closed: four",
+                "active: three, typed in: three, closed: four"
             ]
         );
     });
@@ -746,13 +928,7 @@ fn card_after(first: impl FnOnce(&mut TestAppContext, AnyWindowHandle, &Panes)) 
 #[test]
 fn an_agent_that_finishes_behind_a_maximized_pane_gets_its_card() {
     let watched = card_after(|_, _, _| {});
-    let beside = card_after(|cx, main, panes| {
-        let (app, one) = (panes.app.clone(), panes.get("one").iid);
-        cx.update_window(main, |_, window, cx| {
-            app.update(cx, |app, cx| app.focus_instance(one, window, cx))
-        })
-        .unwrap();
-    });
+    let beside = card_after(|cx, _, panes| pick(cx, panes, "one"));
     let hidden = card_after(|cx, _, panes| {
         let one = panes.get("one");
         let button = drawn(cx, "max", one).center();
@@ -761,4 +937,20 @@ fn an_agent_that_finishes_behind_a_maximized_pane_gets_its_card() {
         assert_eq!(maximized, Some(one.iid));
     });
     assert_eq!([watched, beside, hidden], [false, true, true]);
+}
+
+/// Nobody was watching it: it's the active one only because the other one ended.
+#[test]
+fn an_agent_beside_one_that_went_by_itself_gets_its_card() {
+    let card = card_after(|cx, main, panes| {
+        pick(cx, panes, "one");
+        cx.simulate_keystrokes(main, DASHBOARD);
+        let [one, two] = ["one", "two"].map(|name| panes.get(name).iid);
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(one, cx));
+        cx.run_until_parked();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(two));
+    });
+    assert!(card);
 }
