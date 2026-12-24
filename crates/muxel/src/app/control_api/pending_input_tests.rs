@@ -1,6 +1,10 @@
 #![cfg(windows)]
 
-use super::super::{MuxelApp, Quit, popout_lifecycle_tests::with_app_drawing, register_actions};
+use super::super::{
+    MuxelApp, Quit,
+    popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
+    register_actions,
+};
 use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, Project};
@@ -486,7 +490,7 @@ fn a_failed_restart_keeps_both_delayed_enters_cancelled() {
 
 #[test]
 fn quit_lists_a_pasted_control_send_and_replies_before_its_enter() {
-    with_app_drawing(true, |cx, window| {
+    with_app_drawing_in(in_order, true, |cx, window| {
         cx.update(register_actions);
         let (pane, session) = add_shell(cx, window);
         window
@@ -791,7 +795,8 @@ const CODEX_TRUST: &str = "  Folder access\r\n  C:\\work\\demo\r\n\r\n  \
     Trust this folder? Codex can read, edit, and run files here.\r\n\r\n› 1. Trust and \
     continue\r\n  2. Quit\r\n\r\n  enter continue · esc quit";
 
-/// A Codex that asks to trust its folder once the returned folder has `ask`.
+/// A Codex that asks to trust its folder once the returned folder has `ask`, and
+/// writes `asked` there after that.
 fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
     let folder = muxel_store::data_dir()
         .unwrap()
@@ -803,7 +808,8 @@ fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
         &script,
         "@echo off\r\nchcp 65001 >nul\r\necho ready\r\n\
          :ask\r\nif not exist \"%~dp0ask\" (ping -n 1 127.0.0.1 >nul & goto ask)\r\n\
-         type \"%~dp0card.txt\"\r\nping -n 60 127.0.0.1 >nul\r\n",
+         type \"%~dp0card.txt\"\r\necho asked>\"%~dp0asked\"\r\n\
+         ping -n 60 127.0.0.1 >nul\r\n",
     )
     .unwrap();
     // cmd.exe can't run a script by the `\\?\` path the test root has.
@@ -853,6 +859,15 @@ fn send_almost_due(
     (reply, pasted)
 }
 
+/// Let the child ask, and wait until its question has arrived. The unfocused pane
+/// hasn't parsed it yet.
+fn question_arrives(cx: &mut TestAppContext, session: &TerminalSession, folder: &std::path::Path) {
+    std::fs::write(folder.join("ask"), "").unwrap();
+    let asked = folder.join("asked");
+    poll_app(cx, |_| asked.exists() && session.output_unparsed());
+    std::thread::sleep(Duration::from_millis(200));
+}
+
 /// The send's Enter is due, and must be withheld for the trust question.
 fn assert_enter_withheld(
     cx: &mut TestAppContext,
@@ -875,14 +890,20 @@ fn assert_enter_withheld(
 #[test]
 fn enter_waits_for_a_trust_question_in_an_unfinished_synchronized_update() {
     with_app_drawing(true, |cx, window| {
-        let (spec, _) = trust_question_child();
+        let (spec, folder) = trust_question_child();
         let (pane, session) = add_terminal(cx, window, spec);
         poll_drawn(cx, window, pane, "ready");
         let (reply, pasted) = send_almost_due(cx, window, pane, &session);
-        let question = format!("\x1b[?2026h\x1b[2J\x1b[H{CODEX_TRUST}");
-        session.process_probe_output(question.as_bytes());
-        cx.executor().advance_clock(Duration::from_millis(50));
-        cx.run_until_parked();
+        // The child prints the question, so the console still has it when it
+        // repaints. The console may drop the marks of an update, so those go
+        // straight to the parser.
+        question_arrives(cx, &session, &folder);
+        session.process_probe_output(b"\x1b[?2026h");
+        // Past the Enter's time, until the question is in the update.
+        for _ in 0..14 {
+            cx.executor().advance_clock(Duration::from_millis(25));
+            cx.run_until_parked();
+        }
         assert_eq!(session.input_rev(), pasted, "Enter answered the question");
         session.process_probe_output(b"\x1b[?2026l");
         assert_enter_withheld(cx, &session, reply, pasted);
@@ -910,9 +931,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
         // The question arrives just before the Enter, and the unfocused pane
         // hasn't parsed it when the Enter is due.
         let (reply, pasted) = send_almost_due(cx, window, pane, &session);
-        std::fs::write(folder.join("ask"), "").unwrap();
-        poll_app(cx, |_| session.output_unparsed());
-        std::thread::sleep(Duration::from_millis(200));
+        question_arrives(cx, &session, &folder);
         cx.executor().advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         assert_eq!(session.input_rev(), pasted, "Enter answered the question");

@@ -7993,14 +7993,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remote_program_lookup_finds_agents_on_the_login_shell_path() {
-        use std::os::unix::fs::PermissionsExt;
         let root =
             std::env::temp_dir().join(format!("muxel-remote-programs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let exe = |path: &Path, body: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_program(path, body);
         };
         // `pi` is only on the login shell's PATH (an npm or nvm prefix), `amp`
         // sits in `~/.local/bin`, and `codex` isn't installed at all. Prefixed,

@@ -160,13 +160,10 @@ echo '{"type":"result","is_error":false,"result":"hello there"}'
 
     impl Test {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("muxel-hub-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             for name in ["claude", "grok"] {
-                let path = dir.join(name);
-                std::fs::write(&path, CLI).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                crate::test_support::write_program(&dir.join(name), CLI);
             }
             let store = ChatStore::at(dir.join("chats"));
             let mut cx = TestAppContext::single();

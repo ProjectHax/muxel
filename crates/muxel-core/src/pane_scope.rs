@@ -367,13 +367,19 @@ exec "$@"
     #[cfg(unix)]
     #[test]
     fn a_program_gets_its_arguments_unchanged_whatever_systemd_run_does() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Output};
         let dir = std::env::temp_dir().join(format!("muxel-systemd-run-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let script = dir.join("systemd-run");
-        std::fs::write(&script, FAKE_SYSTEMD_RUN).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A shell writes it. If this process did, a child that another test just forked
+        // could still have it open, and Linux won't run a file that is open for writing.
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&script)
+            .arg(FAKE_SYSTEMD_RUN)
+            .status()
+            .unwrap();
+        assert!(written.success());
         let script = script.to_str().unwrap().to_string();
         let path = format!("{}:/usr/bin:/bin", dir.display());
 
