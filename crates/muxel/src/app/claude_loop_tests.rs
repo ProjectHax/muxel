@@ -5,7 +5,7 @@
 //! turn falls between two loop heartbeats.
 
 use super::codex_capture_tests::with_app;
-use super::{MuxelApp, claude_test_home, unix_now};
+use super::{MAX_LOOP_RUNTIME, MuxelApp, SessionLeft, claude_test_home, unix_now};
 use gpui::{Task, TestAppContext, WindowHandle};
 use muxel_core::{AgentPreset, InjectionMode, Loop, PostRunAction, Project};
 use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason};
@@ -97,6 +97,30 @@ fn fire(
             pane
         })
         .unwrap()
+}
+
+/// Fire an Exit loop on a shell, which needs no preflight. Returns its project, its index
+/// and its pane.
+fn fire_cmd_loop(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> (Uuid, usize, Uuid) {
+    let cmd = AgentPreset {
+        name: "Cmd".into(),
+        program: Some("cmd.exe".into()),
+        args: ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+        ..AgentPreset::shell()
+    };
+    let (pid, idx) = exit_loop(cx, window, cmd);
+    let pane = window
+        .update(cx, |app, window, cx| {
+            app.fire_loop(idx, unix_now(), window, cx);
+            app.workspace
+                .instances
+                .iter()
+                .find(|i| i.project_id == pid)
+                .expect("the loop opened a pane")
+                .id
+        })
+        .unwrap();
+    (pid, idx, pane)
 }
 
 /// Run the app until `done` returns something.
@@ -266,6 +290,90 @@ fn a_claude_loop_keeps_its_run_through_its_deferred_launch_and_closes_after_its_
     });
 }
 
+/// A client that somebody detached reads like a finished turn.
+#[test]
+fn an_exit_loop_leaves_a_detached_agent_running() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        window
+            .update(cx, |app, _, _| {
+                app.session_left.insert(pane, SessionLeft::Running);
+            })
+            .unwrap();
+        heartbeat(cx, window);
+        assert_eq!(
+            panes(cx, window, pid),
+            1,
+            "closing the pane ends its session"
+        );
+        assert!(tracked(cx, window, pane), "it would run a second time");
+
+        // Not on a machine that has only just started.
+        if let Some(past_the_cap) = Instant::now().checked_sub(MAX_LOOP_RUNTIME) {
+            window
+                .update(cx, |app, _, _| {
+                    app.running_loops.get_mut(&pane).unwrap().started = past_the_cap;
+                })
+                .unwrap();
+            heartbeat(cx, window);
+            assert!(!tracked(cx, window, pane), "the loop can't run again");
+            assert_eq!(panes(cx, window, pid), 1);
+        }
+    });
+}
+
+/// Restart gives the pane a new client. What happens in it from then on is the person's.
+#[test]
+fn a_run_goes_on_once_somebody_has_attached_to_its_agent_again() {
+    with_app(|cx, window| {
+        let (pid, idx, pane) = fire_cmd_loop(cx, window);
+        let first = installed(cx, window, pane);
+        let _kill = Kill(first.clone());
+        window
+            .update(cx, |app, window, cx| {
+                app.session_left.insert(pane, SessionLeft::Running);
+                app.restart_agent(pane, window, cx);
+            })
+            .unwrap();
+        let again = installed(cx, window, pane);
+        let _kill_again = Kill(again.clone());
+        assert_ne!(again.id, first.id);
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "it's still attaching");
+
+        again.write_input(b"there\r");
+        wait_for(cx, window, "the new client to draw", |app, cx| {
+            let view = app.terminals[&pane].read(cx);
+            view.has_visible_content().then_some(())
+        });
+        window
+            .update(cx, |app, _, _| {
+                let launch = app.terminal_launches.get_mut(&pane).unwrap();
+                launch.0 = Instant::now() - Duration::from_secs(5);
+            })
+            .unwrap();
+        status_tick(cx, window);
+        next_due_tick(cx, window, idx);
+        assert_eq!(panes(cx, window, pid), 1, "a second agent started");
+        assert!(tracked(cx, window, pane));
+
+        // The first turn after that isn't the loop's.
+        again.mark_turn_submitted();
+        again.write_input(b"mine\r");
+        for status in [AgentStatus::Working, AgentStatus::Idle] {
+            wait_for(cx, window, "the turn", |app, cx| {
+                (app.terminals[&pane].read(cx).status() == status).then_some(())
+            });
+            heartbeat(cx, window);
+        }
+        assert_eq!(panes(cx, window, pid), 1, "the loop closed the pane");
+    });
+}
+
 #[test]
 fn a_turn_between_two_heartbeats_closes_its_exit_pane_and_frees_the_next_fire() {
     with_app(|cx, window| {
@@ -381,24 +489,7 @@ fn a_turn_submitted_while_startup_still_works_waits_for_a_spell_of_its_own() {
 #[test]
 fn a_command_gone_quiet_after_its_output_keeps_its_run() {
     with_app(|cx, window| {
-        let cmd = AgentPreset {
-            name: "Cmd".into(),
-            program: Some("cmd.exe".into()),
-            args: ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
-            ..AgentPreset::shell()
-        };
-        let (pid, idx) = exit_loop(cx, window, cmd);
-        let pane = window
-            .update(cx, |app, window, cx| {
-                app.fire_loop(idx, unix_now(), window, cx);
-                app.workspace
-                    .instances
-                    .iter()
-                    .find(|i| i.project_id == pid)
-                    .expect("the loop opened a pane")
-                    .id
-            })
-            .unwrap();
+        let (pid, _, pane) = fire_cmd_loop(cx, window);
         let session = installed(cx, window, pane);
         let _kill = Kill(session.clone());
         heartbeat(cx, window);

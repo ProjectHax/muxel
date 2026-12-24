@@ -145,8 +145,9 @@ feature is added or changed, update the matching entry here in the same change**
   agent comes back on its saved conversation, so an updated harness binary takes
   effect without losing it; a shell or other program starts over. It ends
   only the session that the pane's terminal is in. In a pane that isn't connected
-  yet or shows a launch error, it only launches again, so an agent still working
-  in the pane's tmux session is there again. On Windows,
+  yet, shows a launch error or was detached from its tmux session, it only launches
+  again, so an agent still working in that session is there again, also when tmux has
+  been turned off since. On Windows,
   a Grok restart first saves any newly discovered conversation. If that save
   fails, the pane keeps running and reports the error.
 - **Tab cycling** — keyboard shortcuts cycle to the next/previous tab.
@@ -1049,8 +1050,9 @@ feature is added or changed, update the matching entry here in the same change**
   or readiness times out; it never replays a submitted task automatically.
 - **Post-run policy** — leave the agent running, or exit it once it finishes its
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
-  copy. A loop whose agent starts through a deferred launch (Claude's launch
-  check) is tracked from the moment it fires and adopts only the terminal that
+  copy, also while its agent goes on in tmux after somebody detached it, or
+  attached to it again. That one isn't closed after its run. A loop whose agent
+  starts through a deferred launch (Claude's launch check) is tracked from the moment it fires and adopts only the terminal that
   launch installs; if the pane is relaunched first or the launch starts
   nothing, the run ends without closing anything. A launch that fails and
   leaves a fallback shell showing the error holds the loop until the runtime
@@ -2098,7 +2100,12 @@ feature is added or changed, update the matching entry here in the same change**
   a "process exited — code N" banner, fires an error in the NOTIFICATIONS feed
   (plus a desktop notification when unattended), and Restart relaunches in place
   (resuming a resume-capable agent's conversation).
-  Only a clean exit (code 0) qualifies for auto-close. A process that was *killed*
+  Only a clean exit (code 0) qualifies for auto-close. A tmux client ends that way
+  too when somebody presses tmux's detach key, or takes the session over with
+  `attach -d`. So a pane in tmux closes only once tmux has said that its session
+  is gone. If that runs on, or nothing answers, the pane stays and says so, and
+  Restart attaches to it again. A pane that closes by itself never ends a tmux
+  session. A process that was *killed*
   is named as such — "process killed — signal Hangup/Killed/Terminated" — instead
   of being reported as a crash, since the OS gives a signalled child no exit code
   of its own and it would otherwise be indistinguishable from `exit(1)`.
