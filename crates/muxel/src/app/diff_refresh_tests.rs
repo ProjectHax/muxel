@@ -1317,7 +1317,11 @@ fn file_diff_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String
 }
 
 /// Whether `window` draws the element marked `selector`.
-fn draws(cx: &TestAppContext, window: impl Into<AnyWindowHandle>, selector: &'static str) -> bool {
+pub(super) fn draws(
+    cx: &TestAppContext,
+    window: impl Into<AnyWindowHandle>,
+    selector: &'static str,
+) -> bool {
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.run_until_parked();
     visual.debug_bounds(selector).is_some()
