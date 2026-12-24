@@ -14568,6 +14568,9 @@ impl MuxelApp {
             }
         }
         self.last_status.clear();
+        // An agent's entry leads to its pane, and that one is gone. What muxel
+        // reported stays: some of it is about leaving.
+        self.notifications.retain(|n| n.instance.is_none());
         // The log cache is per project; open overviews reload for the new set.
         self.accomplishment_logs.clear();
         self.memory_upkeep = upkeep::Upkeep::default();

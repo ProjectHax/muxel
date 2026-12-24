@@ -1,11 +1,14 @@
 //! A NOTIFICATIONS row cuts its title and subtitle to one line each. Hovering
-//! the row shows both in full, in a tooltip.
+//! the row shows both in full, in a tooltip. An agent's row leaves the feed with
+//! its workspace.
 //! It skips macOS, where `Root` needs the native window a test window lacks.
 
+use super::default_preset_tests::with_app;
 use super::{MuxelApp, NotifKind};
 use crate::theme;
 use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use gpui_component::Root;
+use muxel_core::Settings;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -78,4 +81,20 @@ fn hovering_a_notification_shows_its_full_text() {
     drop(cx);
     drop(storage);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An agent's row leads to its pane. What muxel itself reports stays to be read:
+/// some of it is said while leaving.
+#[test]
+fn another_workspace_takes_over_the_feed_without_the_old_ones_agents() {
+    with_app(&Settings::default(), |app, window, cx| {
+        app.enter_workspace(Uuid::new_v4(), window, cx);
+        app.notifications.clear();
+        app.add_notification(Uuid::new_v4(), NotifKind::Blocked, "Agent", "project");
+        app.add_event(NotifKind::Error, TITLE, SUBTITLE);
+
+        app.enter_workspace(Uuid::new_v4(), window, cx);
+        let left: Vec<_> = app.notifications.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(left, [TITLE]);
+    });
 }
