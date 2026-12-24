@@ -4,6 +4,8 @@
 //! A visible pane the file watcher can't cover refreshes on a fixed cadence. A
 //! watched one refreshes after its files change and settle, and on a slow
 //! backstop for events the watcher loses.
+//!
+//! The Changes panel's lists are in it too, each as a pane without a watch.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -121,6 +123,11 @@ impl DiffSchedule {
     /// Refresh `pane` at the first chance.
     pub fn request(&mut self, pane: Uuid) {
         self.pane(pane).urgent = true;
+    }
+
+    /// Whether a refresh of `pane` is running.
+    pub fn running(&self, pane: Uuid) -> bool {
+        self.panes.get(&pane).is_some_and(|pane| pane.in_flight)
     }
 
     /// The panes due at `now`, now in flight. A change that arrives while a

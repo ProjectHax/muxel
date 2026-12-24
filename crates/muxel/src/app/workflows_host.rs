@@ -647,7 +647,12 @@ impl AppHost<'_, '_> {
     fn apply(&mut self, engine: &mut Engine, workflows: &[Workflow], result: WorkflowResult) {
         match result {
             WorkflowResult::Delivery { ticket, delivery } => {
+                // A stage of publishing may have committed.
+                let published = matches!(delivery, Delivery::Published(_));
                 engine.deliver(self, ticket, delivery);
+                if published {
+                    self.app.request_changes(self.cx);
+                }
             }
             WorkflowResult::Head {
                 workflow,
@@ -657,6 +662,7 @@ impl AppHost<'_, '_> {
             WorkflowResult::Worktree(made) => {
                 let (ticket, delivery) = self.register_worktree(made);
                 engine.deliver(self, ticket, delivery);
+                self.app.request_changes(self.cx);
             }
         }
     }
