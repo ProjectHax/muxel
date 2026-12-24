@@ -26609,8 +26609,8 @@ impl MuxelApp {
                     || this.show_search_palette
                     || this.show_find_panel;
                 let others = in_use && active.is_some_and(|active| active != iid);
-                let root = this.window_root(window, cx);
-                if others && window.focused(cx).is_some_and(|focus| focus != *root) {
+                let on_something = |focus: FocusHandle| !this.is_window_root(&focus, window, cx);
+                if others && window.focused(cx).is_some_and(on_something) {
                     return;
                 }
                 let covered = this.is_main_window(window) && this.main_panes_covered();
@@ -26646,10 +26646,18 @@ impl MuxelApp {
             return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
                 || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
         }
-        let root = self.window_root(window, cx);
         window.focused(cx).is_some_and(|focus| {
-            ![root, &self.given_up_focus].contains(&&focus) && root.contains(&focus, window)
+            !self.is_window_root(&focus, window, cx)
+                && focus != self.given_up_focus
+                && self.window_root(window, cx).contains(&focus, window)
         })
+    }
+
+    /// Whether `focus` is where `window`'s keyboard is when it's on nothing in it. In a
+    /// project's own window that's also the main window's root, drawn there for a pane
+    /// that has no terminal.
+    fn is_window_root(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        *focus == self.focus_handle || focus == self.window_root(window, cx)
     }
 
     /// Where `window`'s keyboard is when it's on nothing in it. Its shortcuts work.

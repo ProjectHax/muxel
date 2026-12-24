@@ -2965,6 +2965,42 @@ fn a_pane_that_docks_in_its_own_window_leaves_an_open_palette_its_pane() {
     });
 }
 
+/// The pane beside it waits for Run again, so the project's own window had its keyboard
+/// on nothing. That goes to the docked pane, also while a palette is open elsewhere.
+#[test]
+fn a_pane_that_docks_beside_one_without_a_terminal_has_the_keyboard() {
+    for palette in [false, true] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let [_, there] = two_terminals(cx, &app, main);
+            app.update(cx, |app, _| {
+                let mut waiting = Instance::shell(there.pid);
+                waiting.program = Some("cmd.exe".into());
+                waiting.literal_argv = true;
+                let iid = waiting.id;
+                app.workspace.add_instance(waiting);
+                let layout = &mut app.workspace.project_mut(there.pid).unwrap().layout;
+                assert!(split(layout, there.iid, SplitDirection::Horizontal, iid));
+            });
+            cx.run_until_parked();
+            let popout = pop_out(cx, &app, there.window, there.iid);
+            to_front(cx, there.window);
+            if palette {
+                to_front(cx, main);
+                cx.simulate_keystrokes(main, "ctrl-shift-p");
+            }
+            to_front(cx, popout);
+            dock(cx, &app, main, popout, there.iid);
+            assert_eq!(
+                focused(cx, there.window),
+                Some(there.keyboard),
+                "with a palette open: {palette}"
+            );
+        });
+    }
+}
+
 /// You went to the palette from a page's address bar, and type on there afterwards.
 #[test]
 fn a_pane_that_docks_under_an_open_palette_leaves_an_address_bar_its_typing() {
