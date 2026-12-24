@@ -26128,8 +26128,9 @@ impl MuxelApp {
         .into_any_element()
     }
 
-    /// Detach a pane into its own OS window (kept alive). Closing that window
-    /// re-docks it (see `redock_popout`).
+    /// Detach a pane into its own OS window (kept alive). The Dock button there
+    /// brings it back ([`Self::redock_popout`]), and closing that window closes
+    /// the pane.
     fn pop_out_instance(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
             return;
@@ -26139,6 +26140,7 @@ impl MuxelApp {
             &self.workspace.project(pid).and_then(|p| p.layout.clone()),
             iid,
         );
+        let had_keyboard = self.pane_with_keyboard(window, cx) == Some(iid);
         // Remove from the pane tree but KEEP the instance metadata + the view.
         // The maximize's tab group is read first: a groupmate may inherit it.
         let max_group = self.maximized_group();
@@ -26161,9 +26163,6 @@ impl MuxelApp {
             return;
         };
         self.maximized = maximize_anchor_after_leave(self.maximized, &max_group, &[iid]);
-        if self.active_instance == Some(iid) {
-            self.active_instance = self.workspace.active().and_then(|p| p.first_instance());
-        }
 
         let title = self
             .workspace
@@ -26234,6 +26233,26 @@ impl MuxelApp {
                         },
                     );
                 }
+                let was_active = self.active_instance == Some(iid);
+                if was_active || had_keyboard {
+                    let layout = self.workspace.project(pid).and_then(|p| p.layout.as_ref());
+                    let next = layout.and_then(|l| {
+                        let shown = l.shown_tabs(None, self.maximized);
+                        shown.first().copied()
+                    });
+                    // What is being dictated goes to the active pane when it stops.
+                    let dictating = self.stt_state == SttState::Recording;
+                    let active = if was_active && !dictating {
+                        next
+                    } else {
+                        self.active_instance
+                    };
+                    // Left on the pane that went, this window's keys go nowhere.
+                    if had_keyboard && let Some(next) = next {
+                        self.focus_instance_with_attendance(next, false, window, cx);
+                    }
+                    self.active_instance = active;
+                }
                 self.persist();
                 cx.notify();
             }
@@ -26283,6 +26302,7 @@ impl MuxelApp {
                 }
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
+                    self.focus_docked(iid, pid, cx);
                 }
             }
             PaneView::Editor(ed) => {
@@ -26323,6 +26343,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
+                self.focus_docked(iid, pid, cx);
             }
         }
         true
@@ -26339,8 +26360,57 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
+                self.focus_docked(iid, pid, cx);
             }
         }
+    }
+
+    /// Pane `iid` was docked: go on typing in it, in the window that shows its
+    /// project, if it's on screen there. A box that has the keyboard keeps it.
+    fn focus_docked(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+        let Some(target) = self.window_showing(pid) else {
+            return;
+        };
+        let this = cx.weak_entity();
+        // Deferred: this comes from the pop-out's window, or from a render.
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, target, cx, |this, window, cx| {
+                // Open in any window, these still have to act on the active pane.
+                let in_use = this.stt_state == SttState::Recording
+                    || this.show_search_palette
+                    || this.show_find_panel;
+                let active = if in_use {
+                    this.active_instance
+                } else {
+                    Some(iid)
+                };
+                let covered = this.is_main_window(window) && this.main_panes_covered();
+                let layout = this.workspace.project(pid).and_then(|p| p.layout.as_ref());
+                let shown = !covered
+                    && layout.is_some_and(|l| l.shown_tabs(active, this.maximized).contains(&iid));
+                if shown && !this.typing_in_a_box(window, cx) {
+                    this.focus_instance_with_attendance(iid, false, window, cx);
+                    this.active_instance = active;
+                }
+            });
+        });
+    }
+
+    /// Whether `window`'s keyboard is in a text box or a dialog. A page's address
+    /// bar and a file's find bar are such boxes, though they are in a pane.
+    fn typing_in_a_box(&self, window: &Window, cx: &App) -> bool {
+        if let Some(iid) = self.pane_with_keyboard(window, cx) {
+            let page = self.browsers.get(&iid);
+            let file = self.editors.get(&iid);
+            return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
+                || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
+        }
+        let id = window.window_handle().window_id();
+        let own = self.secondary_windows.iter().find(|s| s.window_id == id);
+        let root = own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle);
+        window.focused(cx).is_some_and(|focus| {
+            ![root, &self.given_up_focus].contains(&&focus) && root.contains(&focus, window)
+        })
     }
 
     /// When a popped-out window closes, terminate its terminal and drop the
@@ -26438,9 +26508,8 @@ impl MuxelApp {
             }
             // No anchor (or it's gone): split the active/first pane, or seed.
             _ => {
-                let active_in_proj = self
-                    .active_instance
-                    .filter(|a| self.workspace.instance(*a).map(|i| i.project_id) == Some(pid));
+                // The active one can be popped out itself: nothing docks beside it.
+                let active_in_proj = self.active_instance.filter(|a| alive(self, *a));
                 if let Some(p) = self.workspace.project_mut(pid) {
                     match active_in_proj.or_else(|| p.first_instance()) {
                         Some(target) => {
@@ -27801,6 +27870,11 @@ impl MuxelApp {
         self.stt_hold_check = None;
         if self.stt_recording.take().is_some() {
             self.stt_state = SttState::Idle;
+            // It kept its pane the active one, also popped out.
+            let active = self.active_instance;
+            if active.is_some_and(|iid| self.popouts.contains_key(&iid)) {
+                self.active_instance = self.project_pane(self.workspace.active_project);
+            }
         }
     }
 

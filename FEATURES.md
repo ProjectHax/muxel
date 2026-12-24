@@ -158,8 +158,9 @@ feature is added or changed, update the matching entry here in the same change**
   content, theme changes, and their own close state. Unrelated app updates,
   including sidebar and other panes' activity, do not request a popout render.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
-  button returns it to its original location. Re-docking a working agent clears
-  that pane's stale finished or needs-input card.
+  button returns it to its original location, and what you type goes on there if
+  it's in view. Re-docking a working agent clears that pane's stale finished or
+  needs-input card.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from

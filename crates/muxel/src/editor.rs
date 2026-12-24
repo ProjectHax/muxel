@@ -966,6 +966,14 @@ impl EditorView {
     }
 }
 
+impl EditorView {
+    /// Whether the keyboard is in the bar that finds and replaces in the text.
+    pub fn find_bar_focused(&self, window: &Window, cx: &App) -> bool {
+        let text = self.input.read(cx).focus_handle(cx);
+        text.contains_focused(window, cx) && !text.is_focused(window)
+    }
+}
+
 impl Focusable for EditorView {
     /// The handle of the view that's drawn: the rendered view's while it (or
     /// why there's no text) shows, otherwise the text input's.
