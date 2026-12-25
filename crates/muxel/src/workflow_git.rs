@@ -587,6 +587,12 @@ pub(crate) fn create_run_worktree(
         }),
         Err(e) => {
             let deadline = Instant::now() + CLEANUP;
+            // Git locks a worktree while it makes it. Killed then, as during a
+            // checkout that takes too long, it leaves that lock, and with it
+            // neither the worktree nor the branch it's on would go.
+            let mut unlock = git(repo);
+            unlock.args(["worktree", "unlock"]).arg(path);
+            let _ = run(unlock, None, deadline);
             let mut remove = git(repo);
             remove.args(["worktree", "remove", "--force"]).arg(path);
             let _ = run(remove, None, deadline);
@@ -599,11 +605,29 @@ pub(crate) fn create_run_worktree(
             let mut prune = git(repo);
             prune.args(["worktree", "prune"]);
             let _ = run(prune, None, deadline);
+            remove_branch_lock(repo, branch, deadline);
             let mut delete = git(repo);
             delete.args(["branch", "-D"]).arg(branch);
             let _ = run(delete, None, deadline);
             Err(e)
         }
+    }
+}
+
+/// Remove the lock file of a `branch` whose making was killed part-way. Git would
+/// refuse to delete the branch, or ever to make one of that name.
+fn remove_branch_lock(repo: &Path, branch: &str, deadline: Instant) {
+    // Git allows no such name, and the path must stay among the branches.
+    if branch.contains("..") {
+        return;
+    }
+    let mut find = git_read(repo);
+    find.args(["rev-parse", "--git-path"])
+        .arg(format!("refs/heads/{branch}.lock"));
+    if let Ok(found) = run_checked(find, None, deadline) {
+        // Relative to `repo`, unless it's absolute.
+        let lock = repo.join(found.stdout.trim_end_matches(['\r', '\n']));
+        let _ = std::fs::remove_file(lock);
     }
 }
 
@@ -1453,6 +1477,54 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
         assert_eq!(git(&repo, &["branch", "--list", "wf"]), "");
+    }
+
+    /// As a large Git LFS download is: git still holds its lock on the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_that_takes_too_long_leaves_nothing_behind() {
+        let tmp = TempDir::new("run-worktree-slow-checkout");
+        let repo = init_repo(tmp.path());
+        fs::write(repo.join(".gitattributes"), "*.bin filter=slow\n").unwrap();
+        fs::write(repo.join("large.bin"), "x\n").unwrap();
+        assert!(commit_all(&repo, "a large file", deadline()).unwrap());
+        let ran = tmp.path().join("filter.ran");
+        let smudge = format!("touch '{}'; sleep 30", ran.display());
+        git(&repo, &["config", "filter.slow.smudge", &smudge]);
+        assert_timing_out_leaves_nothing(&tmp, &repo, &ran);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_that_was_only_half_made_leaves_nothing_behind() {
+        let tmp = TempDir::new("run-worktree-half-made");
+        let repo = init_repo(tmp.path());
+        let ran = tmp.path().join("hook.ran");
+        // Once: removing the branch runs it again.
+        let hook = format!(
+            "[ -e '{0}' ] && exit 0\ntouch '{0}'\nsleep 30",
+            ran.display()
+        );
+        install_hook(&repo, "reference-transaction", &hook);
+        assert_timing_out_leaves_nothing(&tmp, &repo, &ran);
+        // The name can be used again.
+        create_run_worktree(&repo, &tmp.path().join("run"), "workflow/1", deadline()).unwrap();
+    }
+
+    /// Making a worktree in `repo` hangs once `ran` exists.
+    #[cfg(unix)]
+    fn assert_timing_out_leaves_nothing(tmp: &TempDir, repo: &Path, ran: &Path) {
+        let path = tmp.path().join("run");
+        let (result, _) = until_the_hook_runs(ran, |deadline| {
+            create_run_worktree(repo, &path, "workflow/1", deadline)
+        });
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(ran.exists(), "the deadline passed too soon to tell");
+        assert!(!path.exists());
+        assert_eq!(git(repo, &["worktree", "list"]).lines().count(), 1);
+        assert_eq!(git(repo, &["branch", "--list", "workflow/*"]), "");
+        assert!(!repo.join(".git/refs/heads/workflow/1.lock").exists());
     }
 
     #[test]

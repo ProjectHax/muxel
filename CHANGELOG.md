@@ -18,6 +18,9 @@ All notable changes to muxel are documented here. This project adheres to
   until you clicked a pane, also after a command that opens nothing.
 - **A pane you click while its project is being restored has the keyboard once
   it starts** — only the project's first pane got it.
+- **A workflow run whose worktree takes too long to make leaves nothing behind** —
+  a slow checkout, such as a large Git LFS download, left its branch and a
+  locked worktree that git refused to remove.
 
 ## [0.4.6] — 2026-12-23
 
