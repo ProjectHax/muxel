@@ -492,11 +492,11 @@ impl MuxelApp {
             return;
         }
         self.settle_worktree_answers(&steps);
+        let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
+        let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
+        let typing = self.windows_typing_in(&going);
         let mut holds = Vec::new();
         for (iid, step) in steps {
-            if step != AcceptedClose::Stays {
-                self.done_typing_in(iid);
-            }
             match step {
                 AcceptedClose::Now => self.close_instance_inner(iid, "close", cx),
                 AcceptedClose::Hold { forced, facts } => holds.push((iid, forced, facts)),
@@ -504,6 +504,7 @@ impl MuxelApp {
             }
         }
         self.hold_closes_with_facts(holds, None, cx);
+        self.go_on_in_the_next_pane(typing);
     }
 
     /// A file answer covers a close only if that close takes every pane it counted.
