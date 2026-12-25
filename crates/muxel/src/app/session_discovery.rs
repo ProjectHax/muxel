@@ -154,7 +154,10 @@ pub(super) fn tmux_session_running(target: &SessionTarget) -> Option<bool> {
     answered.then_some(false)
 }
 
-/// `command`'s exit status, and its output (at most 4096 bytes) when it
+/// The titles of all of a session's panes fit in this.
+const MAX_OUTPUT: usize = 64 * 1024;
+
+/// `command`'s exit status, and its output (at most [`MAX_OUTPUT`]) when it
 /// succeeded, or `None` when it could not start or finish within `budget`.
 fn bounded_command(
     mut command: Command,
@@ -179,7 +182,10 @@ fn bounded_command(
             let (output_sender, output_receiver) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 let mut bytes = Vec::new();
-                let result = stdout.take(4097).read_to_end(&mut bytes).map(|_| bytes);
+                let result = stdout
+                    .take(MAX_OUTPUT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes);
                 let _ = output_sender.send(result);
             });
             let status = loop {
@@ -200,7 +206,7 @@ fn bounded_command(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let output = match output_receiver.recv_timeout(remaining) {
-                Ok(Ok(bytes)) if bytes.len() <= 4096 => Some(bytes),
+                Ok(Ok(bytes)) if bytes.len() <= MAX_OUTPUT => Some(bytes),
                 _ => None,
             };
             Some((status, output))
@@ -215,15 +221,12 @@ fn bounded_command(
 
 fn tmux_title_on(session: &str, socket: Socket) -> Option<String> {
     let mut command = muxel_core::child_env::command("tmux");
-    command.args(socket.args()).args([
-        "-u",
-        "display-message",
-        "-p",
-        "-t",
-        &format!("={session}:"),
-        "#{pane_title}",
-    ]);
-    bounded_title_command(command, Duration::from_secs(2))
+    command
+        .args(socket.args())
+        .arg("-u")
+        .args(muxel_core::tmux::pane_title_args(session));
+    let panes = bounded_title_command(command, Duration::from_secs(2))?;
+    muxel_core::tmux::parse_pane_title(session, &panes)
 }
 
 /// This runs only on the discovery worker. The recorded socket prevents a
@@ -3329,6 +3332,52 @@ mod w8lm_tests {
         assert_eq!(output, None);
         let missing = Command::new("muxel-test-no-such-program");
         assert!(bounded_command(missing, Duration::from_secs(5)).is_none());
+    }
+
+    /// Against a real tmux. A split takes the focus, and has a title of its own.
+    #[cfg(unix)]
+    #[test]
+    fn both_looks_read_the_title_of_the_pane_the_agent_was_started_in() {
+        use crate::integrations::{pane_title_tests::Server, tmux_pane_title};
+        if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = Server(format!("mxltest-{}", Uuid::new_v4().simple()));
+        let socket = Socket::Named(server.0.clone());
+        let titled = |title: &str| format!(r"printf '\033]2;{title}\033\\'; sleep 60");
+        let run = |args: &[&str]| {
+            let out = server.tmux().args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "tmux {args:?}: {error}");
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        };
+        let agent = ["-c".to_string(), titled("agent | Ready")];
+        let noted = muxel_core::tmux::control_pane_program("sh", &agent);
+        let unnoted = vec!["sh".to_string(), agent[0].clone(), agent[1].clone()];
+        for (session, program, title) in [
+            ("muxel_noted", noted, "agent | Ready"),
+            // Imported, or from a muxel that didn't note the pane yet.
+            ("café", unnoted, "split | Ready"),
+        ] {
+            let mut create = vec!["new-session", "-d", "-s", session, "--"];
+            create.extend(program.iter().map(String::as_str));
+            run(&create);
+            let target = format!("={session}:");
+            run(&["split-window", "-t", &target, &titled("split | Ready")]);
+            let titles = || run(&["list-panes", "-t", &target, "-F", "#{pane_title}"]);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while titles() != "agent | Ready\nsplit | Ready" {
+                assert!(Instant::now() < deadline, "{session}: {:?}", titles());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let looks = [
+                super::tmux_title_on(session, socket.clone()),
+                tmux_pane_title(&socket, session),
+            ];
+            assert_eq!(looks, [Some(title.to_string()), Some(title.to_string())]);
+        }
+        assert_eq!(super::tmux_title_on("muxel_note", socket), None);
     }
 
     fn key(root: &std::path::Path) -> SessionDiscoveryKey {

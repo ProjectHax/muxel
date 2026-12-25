@@ -1018,7 +1018,11 @@ feature is added or changed, update the matching entry here in the same change**
   muxel reads the provider's title through tmux (`#{pane_title}`) while that
   task waits; it never changes tmux options. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
-  `startup_error` through `ctl status` and `show`. For a slash command or `!`
+  `startup_error` through `ctl status` and `show`. If you have split that tmux
+  window, the task goes by the title of the pane the agent was started in. muxel
+  asks for that pane's title for the conversation a Codex pane resumes, too. But if
+  your tmux config has `set-titles` on and passes the pane's title on, muxel goes by
+  that one, and it can be a split's. For a slash command or `!`
   typed into a Codex that muxel started directly, it adds that a word in front
   sends it as an ordinary task.
   Permission text inside Claude's pasted task does not block its submission.
