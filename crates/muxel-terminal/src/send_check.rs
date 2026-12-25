@@ -5,6 +5,7 @@
 use crate::startup::{CODEX_MARKERS, Screen, codex_footer};
 use std::ops::Range;
 use std::time::Duration;
+use unicode_width::UnicodeWidthChar as _;
 
 /// How long after a key or paste an input box that looks empty may still be the
 /// one from before it: an agent can draw what it was given late.
@@ -318,13 +319,23 @@ fn codex_holds(screen: &Screen, prompt: &str) -> bool {
         return false;
     };
     // Codex wraps the text.
-    let bare = |text: &str| text.split_whitespace().collect::<String>();
+    let bare = |text: &str| {
+        let text = without_zero_width(text);
+        text.split_whitespace().collect::<String>()
+    };
     let drawn = bare(&above[top..].concat());
     let drawn = drawn.strip_prefix(CODEX_MARKERS).unwrap_or(&drawn);
     let label = format!("[Pasted Content {} chars]", prompt.chars().count());
     screen.cursor_visible
         && screen.bracketed_paste
         && (drawn == bare(prompt) || drawn == bare(&label))
+}
+
+/// `text` without the characters that take up no cell, such as an accent written after its
+/// letter, or the U+FE0F that makes ⚠ an emoji. The text of a screen has none of them, so
+/// what an agent was given is compared with what it shows without them.
+pub fn without_zero_width(text: &str) -> String {
+    text.chars().filter(|ch| ch.width() != Some(0)).collect()
 }
 
 /// Whether Claude is asking to approve its plan. It names no key there, so
@@ -1092,6 +1103,20 @@ mod tests {
                 .replace("\x1b[1;3H", "\x1b[2;3H");
             session.process_output(below.as_bytes());
             assert_eq!(read(), None, "{style:?}");
+        }
+        session.kill();
+    }
+
+    /// The screen muxel reads leaves out what takes up no cell.
+    #[test]
+    fn a_prompt_with_characters_of_no_width_gets_its_enter() {
+        let (session, _output) = terminal();
+        for prompt in ["Fix cafe\u{301}.txt", "Explain the ⚠\u{fe0f} in the log"] {
+            let shown = format!("\x1b[?2004h\x1b[2J\x1b[H› {prompt}\x1b[?25h");
+            session.process_output(shown.as_bytes());
+            let takes = |prompt| session.send_screen().takes_enter(Codex, false, prompt);
+            assert!(takes(prompt), "{prompt}");
+            assert!(!takes("another prompt"), "{prompt}");
         }
         session.kill();
     }
