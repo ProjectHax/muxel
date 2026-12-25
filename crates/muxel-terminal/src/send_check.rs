@@ -66,8 +66,10 @@ pub(crate) struct SendScreen {
     pub screen: Screen,
     /// `screen.text` with a space for every dim cell.
     pub undimmed: String,
-    /// The first row with colour or dim text in it.
-    pub coloured: Option<usize>,
+    /// Whether anything is drawn dim.
+    pub dim: bool,
+    /// The rows with colour in them.
+    pub coloured: Vec<usize>,
 }
 
 impl SendScreen {
@@ -80,10 +82,7 @@ impl SendScreen {
     ) -> Option<SendRefusal> {
         let rows: Vec<&str> = self.screen.text.lines().map(str::trim_end).collect();
         let above_status = &rows[..rows.len().saturating_sub(1)];
-        let in_colour = self
-            .coloured
-            .is_some_and(|row| !through_tmux || row < above_status.len());
-        let input_box = self.input_box(agent, in_colour && since.typed.is_some());
+        let input_box = self.input_box(agent, since.typed.is_some());
         // A menu takes the place of the input box.
         if input_box.is_none() && (menu_open(&rows) || (through_tmux && menu_open(above_status))) {
             return Some(SendRefusal::Menu);
@@ -117,9 +116,8 @@ impl SendScreen {
         !list && self.refusal(agent, through_tmux, SinceEnter::default()) == Some(SendRefusal::Menu)
     }
 
-    /// What the agent's input box holds, or `None` if it can't be read.
-    /// `typed`: whether something was typed in a terminal that would show the
-    /// agent's suggestion dim, so that any other text is a draft.
+    /// What the agent's input box holds, or `None` if it can't be read. `typed`:
+    /// whether something was typed since the last Enter.
     fn input_box(&self, agent: Agent, typed: bool) -> Option<InputBox> {
         let rows = match agent {
             Agent::Claude => self
@@ -146,13 +144,22 @@ impl SendScreen {
         if drawn.trim().is_empty() {
             return Some(InputBox::Empty);
         }
+        // Only an agent that can draw its suggestion dim tells it from a draft. It shows
+        // that in the box and its lower edge: colour elsewhere can be a tmux status line.
+        // That is hardly ever dim, and Codex draws no more than that on some terminals.
+        let can_dim = self.dim
+            || self
+                .coloured
+                .iter()
+                .any(|row| (rows.start..=rows.end).contains(row));
         // A label is the user's however it is drawn.
         let label = PASTE_LABELS.iter().any(|label| drawn.contains(label));
         let at_start = usize::try_from(self.screen.cursor_row) == Ok(rows.start)
             && self.screen.cursor_column == prefix + 2;
         // An agent leaves the cursor before its suggestion, and draws it dim where it
         // can. A draft looks the same but for the dim, with the cursor at its start.
-        let suggestion = at_start && (!typed || inside(&self.undimmed).trim().is_empty());
+        let suggestion =
+            at_start && (!(typed && can_dim) || inside(&self.undimmed).trim().is_empty());
         Some(if suggestion && !label {
             InputBox::Empty
         } else {
@@ -295,7 +302,8 @@ mod tests {
                 bracketed_paste: true,
             },
             undimmed,
-            coloured: Some(0),
+            dim: true,
+            coloured: Vec::new(),
         }
     }
 
@@ -468,28 +476,37 @@ mod tests {
     #[test]
     fn without_colour_a_suggestion_holds_a_prompt_off_only_for_a_moment() {
         for (agent, sample) in boxes("▌Try \"write a test for <filepath>\"") {
-            let bottom = sample.lines().count() - 1;
-            let read = |coloured, through_tmux, since| {
+            // tmux's status line, above or below, is in colour anyway.
+            let bar = "[0] 0:claude*           \"host\" 13:20 22-Dec-26";
+            let sample = format!("{bar}\n{sample}\n\n{bar}");
+            let rows: Vec<&str> = sample.lines().collect();
+            let bars = [0, rows.len() - 1];
+            let read = |coloured: &[usize], since| {
                 let screen = SendScreen {
-                    coloured,
+                    dim: false,
+                    coloured: coloured.to_vec(),
                     ..drawn(&sample)
                 };
-                screen.refusal(agent, through_tmux, since)
+                screen.refusal(agent, true, since)
             };
-            // The last row can be tmux's own, which is in colour anyway.
-            for (coloured, through_tmux) in [(None, false), (None, true), (Some(bottom), true)] {
-                let read = |since| read(coloured, through_tmux, since);
+            for coloured in [&[][..], &bars] {
+                let read = |since| read(coloured, since);
                 assert_eq!(read(NOTHING), None, "{sample}");
                 assert_eq!(read(typed(SETTLE)), None, "{sample}");
                 let recent = Some(SendRefusal::RecentInput);
                 assert_eq!(read(typed(Duration::ZERO)), recent, "{sample}");
             }
-            let refusal = read(Some(bottom), false, typed(SETTLE));
-            assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+            // The agent's own colour, on its box or the first row under it.
+            let input = rows.iter().rposition(|row| row.contains('▌')).unwrap();
+            let edge = rows[input + 1..].iter().position(|row| !row.is_empty());
+            for own in [input, input + 1 + edge.unwrap()] {
+                let refusal = read(&[bars[0], own, bars[1]], typed(SETTLE));
+                assert_eq!(refusal, Some(SendRefusal::TypedText), "{own}\n{sample}");
+            }
         }
         for (agent, sample) in boxes("fix the login bug▌") {
             let screen = SendScreen {
-                coloured: None,
+                dim: false,
                 ..drawn(&sample)
             };
             let refusal = screen.refusal(agent, false, typed(SETTLE));
@@ -705,6 +722,13 @@ mod tests {
             assert_eq!(read(), Some(SendRefusal::TypedText), "{colour:?}");
             session.process_output(b"\x1b[m");
         }
+        // A tmux status line in colour, over an agent without.
+        let below = plain
+            .replace("\x1b[H", "\x1b[H\x1b[30;42m[0] 0:codex*\x1b[m\r\n")
+            .replace("\x1b[3;3H", "\x1b[4;3H")
+            .replace("\x1b[1;3H", "\x1b[2;3H");
+        session.process_output(below.as_bytes());
+        assert_eq!(read(), None);
         session.kill();
     }
 

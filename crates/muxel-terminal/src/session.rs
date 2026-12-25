@@ -4401,7 +4401,8 @@ impl TerminalSession {
     pub(crate) fn send_screen(&self) -> crate::send_check::SendScreen {
         use alacritty_terminal::term::cell::Flags;
         use alacritty_terminal::vte::ansi::{Color, NamedColor};
-        let (mut undimmed, mut row, mut coloured) = (String::new(), 0, None);
+        let (mut undimmed, mut row) = (String::new(), 0);
+        let (mut any_dim, mut coloured) = (false, Vec::new());
         let screen = self.capture_screen(|cell| {
             let Some(cell) = cell else {
                 undimmed.push('\n');
@@ -4410,16 +4411,17 @@ impl TerminalSession {
             };
             let dim = cell.flags.contains(Flags::DIM);
             undimmed.push(if dim { ' ' } else { cell.c });
-            if dim
-                || cell.fg != Color::Named(NamedColor::Foreground)
-                || cell.bg != Color::Named(NamedColor::Background)
-            {
-                coloured.get_or_insert(row);
+            any_dim |= dim;
+            let plain = cell.fg == Color::Named(NamedColor::Foreground)
+                && cell.bg == Color::Named(NamedColor::Background);
+            if !plain && coloured.last() != Some(&row) {
+                coloured.push(row);
             }
         });
         crate::send_check::SendScreen {
             screen,
             undimmed,
+            dim: any_dim,
             coloured,
         }
     }
