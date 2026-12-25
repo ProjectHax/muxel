@@ -2515,6 +2515,7 @@ pub struct TerminalView {
     session: Arc<TerminalSession>,
     startup_turn: Option<muxel_core::control::StartupTurn>,
     focus_handle: FocusHandle,
+    focus_window: FocusWindow,
     ime_window: Option<ImeWindowBinding>,
     palette: TerminalPalette,
     font_family: SharedString,
@@ -2567,6 +2568,36 @@ pub struct TerminalView {
     hidden_facts: Option<RenderFacts>,
     _drain: Task<()>,
     _runtime_events: Task<()>,
+}
+
+/// The window whose keyboard a terminal's program hears about: the one that shows
+/// it. Popping a pane out, docking it or giving its project a window of its own
+/// moves the terminal to another one.
+struct FocusWindow {
+    id: WindowId,
+    observer: Option<TerminalFocusObserver>,
+    _in: Subscription,
+    _out: Subscription,
+}
+
+impl FocusWindow {
+    fn watch(
+        focus: &FocusHandle,
+        observer: Option<TerminalFocusObserver>,
+        window: &mut Window,
+        cx: &mut Context<TerminalView>,
+    ) -> Self {
+        Self {
+            id: window.window_handle().window_id(),
+            observer,
+            _in: cx.on_focus_in(focus, window, |view, window, cx| {
+                view.keyboard_moved(true, window, cx);
+            }),
+            _out: cx.on_focus_out(focus, window, |view, _, window, cx| {
+                view.keyboard_moved(false, window, cx);
+            }),
+        }
+    }
 }
 
 struct ImeWindowBinding {
@@ -3879,22 +3910,7 @@ impl TerminalView {
         // leaked ~2 fds per reconnect until the whole app hit EMFILE ("Too many
         // open files") and could no longer spawn anything. The entity-scoped
         // form holds only a `WeakEntity` and prunes itself once the view is gone.
-        cx.on_focus_in(&focus_handle, window, move |view, window, cx| {
-            profile::focus_changed(instance_id, true);
-            if let Some(observer) = focus_observer {
-                observer(instance_id, true, window, cx);
-            }
-            view.report_focus(true);
-        })
-        .detach();
-        cx.on_focus_out(&focus_handle, window, move |view, _ev, window, cx| {
-            profile::focus_changed(instance_id, false);
-            if let Some(observer) = focus_observer {
-                observer(instance_id, false, window, cx);
-            }
-            view.report_focus(false);
-        })
-        .detach();
+        let focus_window = FocusWindow::watch(&focus_handle, focus_observer, window, cx);
 
         // Startup automation (runners + type-in injection): once the agent is
         // ready, optionally send Shift+Tab a few times to reach auto-accept mode,
@@ -4420,6 +4436,7 @@ impl TerminalView {
             session,
             startup_turn,
             focus_handle,
+            focus_window,
             ime_window: None,
             palette: TerminalPalette::default(),
             font_family: SharedString::default(),
@@ -4458,6 +4475,32 @@ impl TerminalView {
 
     pub fn session(&self) -> &Arc<TerminalSession> {
         &self.session
+    }
+
+    /// The terminal got its window's keyboard, or lost it.
+    fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        profile::focus_changed(self.instance_id, here);
+        if let Some(observer) = self.focus_window.observer {
+            observer(self.instance_id, here, window, cx);
+        }
+        self.report_focus(here);
+    }
+
+    /// Watch the keyboard of `window`, which shows the terminal now. It may have
+    /// had it here since before this first draw, and the window it left is no longer
+    /// watched, so the program hears what changed once the draw is done.
+    fn follow_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_window.id == window.window_handle().window_id() {
+            return;
+        }
+        let observer = self.focus_window.observer;
+        self.focus_window = FocusWindow::watch(&self.focus_handle, observer, window, cx);
+        cx.defer_in(window, |view, window, cx| {
+            let here = window.is_window_active() && view.focus_handle.contains_focused(window, cx);
+            if here != view.session.is_focused() {
+                view.keyboard_moved(here, window, cx);
+            }
+        });
     }
 
     /// Tell the program, if it asked, whether its pane has the keyboard. A pane
@@ -5206,6 +5249,7 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_ime_window(window, cx);
+        self.follow_focus_window(window, cx);
         if self.undrawn_focus.take() == Some(true) {
             self.session.report_focus(true);
         }

@@ -9945,8 +9945,8 @@ mod focus_report_tests {
     use super::clipboard_refusal_tests::RecordingWriter;
     use crate::{TerminalLaunch, TerminalView};
     use gpui::{
-        AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Render,
-        TestAppContext, Window, div,
+        AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+        Render, TestAppContext, Window, div,
     };
     use parking_lot::Mutex;
     use std::{sync::Arc, time::Instant};
@@ -10024,6 +10024,90 @@ mod focus_report_tests {
             [starting, shown, drawn_again, left],
             [[0, 0], [1, 0], [0, 0], [0, 1]]
         );
+    }
+
+    /// Shows the terminal, or nothing.
+    struct Shows(Option<Entity<TerminalView>>);
+
+    impl Render for Shows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.0.clone())
+        }
+    }
+
+    /// Popped out, and docked again.
+    #[test]
+    fn a_program_hears_of_the_keyboard_in_whichever_window_shows_it() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(not(windows))]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+        let mut cx = TestAppContext::single();
+        let first = cx.add_window(|window, cx| {
+            let id = uuid::Uuid::new_v4();
+            Shows(Some(cx.new(|cx| {
+                TerminalView::new(launch, id, Instant::now(), window, cx)
+            })))
+        });
+        let second = cx.add_window(|_, _| Shows(None));
+        let terminal = first
+            .update(&mut cx, |shows, _, _| shows.0.clone().unwrap())
+            .unwrap();
+        let (session, keyboard) = terminal.read_with(&cx, |view, cx| {
+            (view.session().clone(), view.focus_handle(cx))
+        });
+        session.process_probe_output(b"\x1b[?1004hready");
+        let written = Arc::new(Mutex::new(Vec::new()));
+        *session.writer.lock() = Box::new(RecordingWriter(written.clone()));
+        // What it was told last, and whether it was told anything.
+        let told = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            let written = std::mem::take(&mut *written.lock());
+            let written = String::from_utf8_lossy(&written).into_owned();
+            let [got, lost] = ["\x1b[I", "\x1b[O"].map(|report| written.rfind(report));
+            (got.is_some() || lost.is_some()).then_some(got > lost)
+        };
+        let focus = |cx: &mut TestAppContext, window: gpui::WindowHandle<Shows>| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    window.focus(&keyboard, cx);
+                })
+                .unwrap();
+        };
+        focus(&mut cx, first);
+        assert_eq!(told(&mut cx), Some(true));
+
+        for [from, to] in [[first, second], [second, first]] {
+            from.update(&mut cx, |shows, _, cx| {
+                shows.0 = None;
+                cx.notify();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            to.update(&mut cx, |shows, _, cx| {
+                shows.0 = Some(terminal.clone());
+                cx.notify();
+            })
+            .unwrap();
+            focus(&mut cx, to);
+            told(&mut cx);
+            assert!(session.is_focused(), "it has the keyboard there");
+            // Something else in that window gets it, and gives it back.
+            to.update(&mut cx, |_, window, cx| {
+                let elsewhere = cx.focus_handle();
+                window.focus(&elsewhere, cx);
+            })
+            .unwrap();
+            assert_eq!(told(&mut cx), Some(false));
+            focus(&mut cx, to);
+            assert_eq!(told(&mut cx), Some(true));
+        }
+        session.kill();
     }
 }
 
