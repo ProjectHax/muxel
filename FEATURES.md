@@ -1118,7 +1118,13 @@ feature is added or changed, update the matching entry here in the same change**
   and checks the author's changes. A step can use a Claude, Codex, Grok or
   Antigravity agent.
 - **Fix rounds** — a run may send the author back to fix what a review found, up
-  to a number you set (0 to 5) per workflow.
+  to a number you set (0 to 5) per workflow. If the author is a Claude or
+  Codex agent and is asking you something, or doesn't show its input box, the run
+  tells you and waits: the fix goes in once you have answered and the author is idle,
+  or the run ends at the step's time limit, which counts the wait. Text you leave in
+  the author's input box holds the fix back as well. A pane stays open when the run is
+  done with it if you typed something there and didn't send it. So does the reviewer's
+  if you typed into it after its verdict.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of
   day, on the days you pick (single days, every day, or weekdays).
 - **Only when changed, and a daily limit** — skip a run when the project's latest
