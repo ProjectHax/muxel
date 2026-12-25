@@ -2576,8 +2576,7 @@ pub struct TerminalView {
 struct FocusWindow {
     id: WindowId,
     observer: Option<TerminalFocusObserver>,
-    _in: Subscription,
-    _out: Subscription,
+    _listeners: [Subscription; 4],
 }
 
 impl FocusWindow {
@@ -2587,15 +2586,32 @@ impl FocusWindow {
         window: &mut Window,
         cx: &mut Context<TerminalView>,
     ) -> Self {
-        Self {
-            id: window.window_handle().window_id(),
-            observer,
-            _in: cx.on_focus_in(focus, window, |view, window, cx| {
-                view.keyboard_moved(true, window, cx);
-            }),
-            _out: cx.on_focus_out(focus, window, |view, _, window, cx| {
+        let id = window.window_handle().window_id();
+        let focus_in = cx.on_focus_in(focus, window, |view, window, cx| {
+            view.keyboard_moved(true, window, cx);
+        });
+        let focus_out = cx.on_focus_out(focus, window, |view, _, window, cx| {
+            view.keyboard_moved(false, window, cx);
+        });
+        // Those two come with a frame, and a minimized window draws none.
+        let left = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
                 view.keyboard_moved(false, window, cx);
-            }),
+            }
+        });
+        // Neither does one that closed.
+        let view = cx.weak_entity();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            let _ = view.update(cx, |view, _| {
+                if closed == id && view.session.is_focused() {
+                    view.session.report_focus(false);
+                }
+            });
+        });
+        Self {
+            id,
+            observer,
+            _listeners: [focus_in, focus_out, left, closed],
         }
     }
 }
@@ -4477,8 +4493,13 @@ impl TerminalView {
         &self.session
     }
 
-    /// The terminal got its window's keyboard, or lost it.
+    /// The terminal got its window's keyboard, or lost it. More than one thing says so,
+    /// and the program is told once.
     fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let was_here = self.undrawn_focus.unwrap_or(self.session.is_focused());
+        if here == was_here {
+            return;
+        }
         profile::focus_changed(self.instance_id, here);
         if let Some(observer) = self.focus_window.observer {
             observer(self.instance_id, here, window, cx);
@@ -4497,9 +4518,7 @@ impl TerminalView {
         self.focus_window = FocusWindow::watch(&self.focus_handle, observer, window, cx);
         cx.defer_in(window, |view, window, cx| {
             let here = window.is_window_active() && view.focus_handle.contains_focused(window, cx);
-            if here != view.session.is_focused() {
-                view.keyboard_moved(here, window, cx);
-            }
+            view.keyboard_moved(here, window, cx);
         });
     }
 
@@ -5252,6 +5271,10 @@ impl Render for TerminalView {
         self.follow_focus_window(window, cx);
         if self.undrawn_focus.take() == Some(true) {
             self.session.report_focus(true);
+        }
+        // A window that was minimized is back without a frame that says so.
+        if window.is_window_active() && self.focus_handle.is_focused(window) {
+            self.keyboard_moved(true, window, cx);
         }
         div()
             .track_focus(&self.focus_handle)
