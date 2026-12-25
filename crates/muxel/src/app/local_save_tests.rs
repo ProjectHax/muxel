@@ -3,14 +3,15 @@
 
 use super::remote_editor_tests::with_app;
 use super::{EditorSnapshot, ExternalChange, MuxelApp, OpenFocus, ResourceOrigin};
-use crate::editor::{EditorView, read_disk_change};
+use crate::editor::{EditorView, MAX_EDITOR_BYTES, read_disk_change};
 use gpui::{Context, EntityInputHandler, TestAppContext, Window, WindowHandle};
 use muxel_core::Project;
 use std::path::PathBuf;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The app with `notes.txt` open in editor `iid`. The poll that looks at open files
-/// never runs, as when a save comes before its next turn.
+/// runs only in `polled`, as when a save comes before its next turn.
 struct Notes<'a> {
     cx: &'a mut TestAppContext,
     window: WindowHandle<MuxelApp>,
@@ -123,6 +124,20 @@ impl Notes<'_> {
     fn rewritten(&self, text: impl AsRef<[u8]>) {
         std::fs::write(&self.path, text).unwrap();
     }
+
+    /// The file gets a new time, and holds what it did.
+    fn touched(&self) {
+        let file = std::fs::File::options().write(true).open(&self.path);
+        let file = file.unwrap();
+        let before = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(before + Duration::from_secs(60)).unwrap();
+    }
+
+    /// The poll looks at the open files.
+    fn polled(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(500));
+        self.cx.run_until_parked();
+    }
 }
 
 #[test]
@@ -231,7 +246,7 @@ fn the_poll_asks_only_about_another_text() {
             ("mine one\n", false, false),
         ] {
             notes.rewritten(now);
-            let change = read_disk_change(&notes.path, None).unwrap();
+            let change = read_disk_change(&notes.path, None, MAX_EDITOR_BYTES).unwrap();
             notes.editor(|editor, window, cx| {
                 editor.apply_disk_change(change, window, cx);
                 assert_eq!(editor.external_change().is_some(), asks, "{now:?}");
@@ -286,16 +301,81 @@ fn keep_open_is_about_the_version_it_was_shown_with() {
     }
 }
 
+/// The poll reads the file again after a touch, and finds the version that **Keep
+/// open** was about.
+#[test]
+fn a_touch_doesnt_take_back_keep_open() {
+    Notes::open("one\n", |notes| {
+        notes.types("mine ");
+        for version in [&b"\xff\xfeh\0i\0"[..], b"\xff\xfeh\0i\0!\0"] {
+            notes.rewritten(version);
+            notes.polled();
+            notes.editor(|editor, _, cx| {
+                assert!(editor.save_block().is_some(), "over {version:?}");
+                editor.keep_mine(cx);
+            });
+            notes.touched();
+            notes.polled();
+            notes.editor(|editor, _, _| assert!(editor.save_block().is_none()));
+        }
+        assert!(notes.save(Way::Save).is_empty());
+        assert_eq!(notes.on_disk(), "mine one\n");
+    });
+}
+
+/// A pane can save a text that is too long to open. Its file is then read that far by
+/// the poll and by **Reload** as well as by a save, so they agree on what it holds.
+#[test]
+fn a_file_is_read_as_far_as_its_pane_has_saved_it() {
+    let lines =
+        |line: &str, more: usize| line.repeat(MAX_EDITOR_BYTES as usize / line.len() + more);
+    let own = lines("saved by the pane\n", 3);
+    let theirs = lines("somebody elses\n", 2);
+    for polled in [false, true] {
+        Notes::open("one\n", |notes| {
+            // As after a save of `own`, but without that much text in the pane.
+            notes.rewritten(&own);
+            let (path, text) = (notes.path.clone(), own.clone());
+            notes.editor(|editor, _, cx| editor.saved_as(path, text, cx));
+            notes.types("mine ");
+            notes.touched();
+            notes.polled();
+            notes.editor(|editor, _, _| {
+                assert!(editor.external_change().is_none(), "it was only touched");
+            });
+
+            notes.rewritten(&theirs);
+            if polled {
+                notes.polled();
+            } else {
+                assert_eq!(notes.save(Way::Save).len(), 1);
+            }
+            notes.editor(|editor, window, cx| {
+                editor.reload_external_change(window, cx);
+                assert!(editor.external_change().is_none(), "polled: {polled}");
+                assert!(!editor.is_dirty(cx) && editor.text(cx) == theirs);
+            });
+        });
+    }
+}
+
 /// Deleting everything is an edit too. It's never saved over a file that can't be
 /// shown, and never taken for saved either.
 #[test]
 fn keep_open_leaves_a_page_you_emptied_unsaved() {
     let utf16 = b"\xff\xfeh\0i\0";
-    for moved in [false, true] {
+    for (moved, theirs_was_empty) in [(false, false), (true, false), (true, true)] {
         Notes::open("one\n", |notes| {
+            if theirs_was_empty {
+                notes.types("mine ");
+                notes.rewritten("");
+                assert_eq!(notes.save(Way::Save).len(), 1);
+                notes.editor(|editor, _, cx| editor.keep_mine(cx));
+            }
             notes.editor(|editor, window, cx| {
+                let all = 0..editor.text(cx).len();
                 editor.input_for_test().update(cx, |input, cx| {
-                    input.replace_text_in_range(Some(0..4), "", window, cx);
+                    input.replace_text_in_range(Some(all), "", window, cx);
                 });
             });
             if moved {
@@ -345,7 +425,7 @@ fn an_empty_page_never_empties_a_file_it_cant_show() {
                 }
                 notes.rewritten(utf16);
                 if !matches!(typed, Typed::Nothing) {
-                    let change = read_disk_change(&notes.path, None).unwrap();
+                    let change = read_disk_change(&notes.path, None, MAX_EDITOR_BYTES).unwrap();
                     notes.editor(|editor, window, cx| {
                         if let Typed::Composed = typed {
                             editor.input_for_test().update(cx, |input, cx| {
@@ -374,7 +454,7 @@ fn an_empty_page_never_empties_a_file_it_cant_show() {
                 });
                 // So it shows the file as soon as that can be read.
                 notes.rewritten("theirs\n");
-                let change = read_disk_change(&notes.path, None).unwrap();
+                let change = read_disk_change(&notes.path, None, MAX_EDITOR_BYTES).unwrap();
                 notes.editor(|editor, window, cx| {
                     editor.apply_disk_change(change, window, cx);
                     assert!(editor.unreadable().is_none() && editor.external_change().is_none());
@@ -391,7 +471,7 @@ fn a_rename_leaves_the_edits_and_the_question() {
     Notes::open("one\n", |notes| {
         notes.types("mine ");
         notes.rewritten("theirs\n");
-        let change = read_disk_change(&notes.path, None).unwrap();
+        let change = read_disk_change(&notes.path, None, MAX_EDITOR_BYTES).unwrap();
         notes.editor(|editor, window, cx| editor.apply_disk_change(change, window, cx));
         let old = notes.path.clone();
         let renamed = notes.window.update(notes.cx, |app, _, cx| {

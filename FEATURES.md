@@ -2254,7 +2254,8 @@ feature is added or changed, update the matching entry here in the same change**
   to take. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning; saving over one that can no longer be read as text waits for its
-  **Keep open**, which only counts for the version it was shown with, except over 8 MB.
+  **Keep open**, which counts for the version it was shown with; only with a file too
+  large to read, a save can't tell which version it is.
   An empty pane is never saved over such a file. If it never held any text,
   **Keep open** shows why the file can't be read instead; if you emptied it, it stays
   unsaved. The same behavior works in main, secondary, and popped-out editor windows.

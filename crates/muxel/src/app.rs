@@ -7847,13 +7847,14 @@ struct EditorSnapshot {
     language: String,
     cursor: Option<Position>,
     dirty: bool,
+    clean_text: gpui_component::input::Rope,
     external_change: Option<ExternalChange>,
     disk_stamp: Option<DiskStamp>,
     show_rendered: bool,
     remote_pending: bool,
     on_host: bool,
     unreadable: Option<Unreadable>,
-    known_text: Arc<Mutex<String>>,
+    known_text: Arc<Mutex<Option<String>>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
     diff_dir: Option<PathBuf>,
 }
@@ -7867,6 +7868,7 @@ impl EditorSnapshot {
             language: e.language(),
             cursor: Some(e.cursor(cx)),
             dirty: e.is_dirty(cx),
+            clean_text: e.clean_text(),
             external_change: e.external_change(),
             disk_stamp: e.disk_stamp(),
             show_rendered: e.show_rendered(),
@@ -7889,6 +7891,7 @@ impl EditorSnapshot {
                 self.language,
                 self.cursor,
                 self.dirty,
+                self.clean_text,
                 self.external_change,
                 self.disk_stamp,
                 self.show_rendered,
@@ -7908,7 +7911,7 @@ impl EditorSnapshot {
 /// window, and restored if the window fails to open).
 enum PopoutContent {
     Terminal(Entity<TerminalView>),
-    Editor(EditorSnapshot),
+    Editor(Box<EditorSnapshot>),
     /// Just the URL: the native webview child belongs to the window that built
     /// it, so the pane is re-created in its new window rather than moved. With
     /// it go the queues the page's new-window links arrive on, shared by the
@@ -9705,8 +9708,8 @@ impl MuxelApp {
                     .background_executor()
                     .spawn(async move {
                         jobs.into_iter()
-                            .filter_map(|(iid, path, known)| {
-                                read_disk_change(&path, known)
+                            .filter_map(|(iid, path, known, max_bytes)| {
+                                read_disk_change(&path, known, max_bytes)
                                     .map(|change| (iid, path, known, change))
                             })
                             .collect::<Vec<_>>()
@@ -20399,12 +20402,18 @@ impl MuxelApp {
         let Some(loc) = self.repo_loc(pid) else {
             return;
         };
+        let known = ed.read(cx).known_text();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
             let content = cx
                 .background_executor()
                 .spawn(async move {
-                    integrations::read_remote_text(&loc, &abs, crate::editor::MAX_EDITOR_BYTES)
+                    // Off the UI thread: a save can have the lock for a while.
+                    let max_bytes = {
+                        let known = known.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::editor::max_bytes(known.as_deref())
+                    };
+                    integrations::read_remote_text(&loc, &abs, max_bytes)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -20881,7 +20890,7 @@ impl MuxelApp {
             .collect()
     }
 
-    fn resource_poll_jobs(&self, cx: &App) -> Vec<(Uuid, PathBuf, Option<DiskStamp>)> {
+    fn resource_poll_jobs(&self, cx: &App) -> Vec<(Uuid, PathBuf, Option<DiskStamp>, u64)> {
         self.open_editor_resources()
             .into_iter()
             .filter_map(|(iid, editor)| {
@@ -20899,6 +20908,7 @@ impl MuxelApp {
                             .expect("pollable editor has a path")
                             .to_path_buf(),
                         editor.disk_stamp(),
+                        editor.max_bytes(),
                     )
                 })
             })
@@ -26464,7 +26474,7 @@ impl MuxelApp {
         let content = if let Some(view) = self.terminals.remove(&iid) {
             PopoutContent::Terminal(view)
         } else if let Some(ed) = self.editors.remove(&iid) {
-            PopoutContent::Editor(EditorSnapshot::capture(&ed, cx))
+            PopoutContent::Editor(Box::new(EditorSnapshot::capture(&ed, cx)))
         } else if let Some(bv) = self.browsers.remove(&iid) {
             let requested = bv.update(cx, |v, _| v.hand_over_new_window_requests());
             PopoutContent::Browser(
