@@ -27866,10 +27866,15 @@ impl MuxelApp {
             instance.tmux_session = None;
             instance.tmux_socket = None;
             self.persist();
-            self.reconnecting.remove(&iid);
-            if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
-                self.show_outage(update);
-            }
+            self.stop_reconnecting(iid);
+        }
+    }
+
+    /// Nobody tries to connect `iid` again, so the feed doesn't wait for it either.
+    fn stop_reconnecting(&mut self, iid: Uuid) {
+        self.reconnecting.remove(&iid);
+        if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
+            self.show_outage(update);
         }
     }
 
@@ -29143,6 +29148,8 @@ impl MuxelApp {
     /// still runs.
     fn ask_after_session(&mut self, iid: Uuid, session: SessionTarget, cx: &mut Context<Self>) {
         self.session_left.insert(iid, SessionLeft::Asking);
+        // It got through before it ended.
+        self.stop_reconnecting(iid);
         let client = self.terminal_view(iid).map(Entity::entity_id);
         let instance = self.workspace.instance(iid);
         let loc = instance.and_then(|instance| self.repo_loc(instance.project_id));
@@ -29207,6 +29214,10 @@ impl MuxelApp {
             )
         {
             return false;
+        }
+        // Back into the session, as with Restart, or a second agent could start beside it.
+        if self.may_be_detached(iid, cx) {
+            self.attaching.insert(iid);
         }
         if let Some(view) = self.terminals.remove(&iid) {
             view.read(cx).session().kill();

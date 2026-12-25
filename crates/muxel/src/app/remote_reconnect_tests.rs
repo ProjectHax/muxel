@@ -1,6 +1,7 @@
 use super::{MuxelApp, SessionLeft, launch_token_current};
 use crate::theme;
 use gpui::{Context, TestAppContext, Window, WindowHandle};
+use muxel_core::control::AgentState;
 use muxel_core::ssh::PANE_NO_TMUX_EXIT;
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
@@ -348,8 +349,10 @@ fn a_detached_pane_stays_open() {
             window
                 .update(cx, |app, window, cx| {
                     app.tick(window, cx);
-                    let open = app.workspace.instance(iid).is_some();
-                    assert!(open, "closing the pane ends the session");
+                    let pane = app.workspace.instance(iid);
+                    let pane = pane.expect("closing the pane ends the session");
+                    let state = app.control_state(pane, cx);
+                    assert_eq!(state, Some(AgentState::Exited), "ctl waits for it");
                 })
                 .unwrap();
             assert!(ASKED.with_borrow(Vec::is_empty), "it's asked every second");
@@ -512,6 +515,25 @@ fn restart_attaches_a_detached_pane_again() {
                 }
             })
             .unwrap();
+    });
+}
+
+/// The spoken wake command brings back every pane whose program has ended.
+#[test]
+fn waking_a_detached_pane_goes_back_to_its_session() {
+    with_app(|cx, window, probes| {
+        let iid = remote_pane_ended_with(cx, window, 0, true);
+        window
+            .update(cx, |app, window, cx| {
+                app.reconnecting.clear();
+                app.workspace.instance_mut(iid).unwrap().use_tmux = false;
+                app.remotes.last_mut().unwrap().default_use_tmux = false;
+                assert!(app.ensure_instance_running(iid, window, cx));
+                assert!(!app.terminals.contains_key(&iid), "a second agent started");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(probes.count(), 1, "nothing attaches");
     });
 }
 

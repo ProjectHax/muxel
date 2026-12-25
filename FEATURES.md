@@ -531,7 +531,8 @@ feature is added or changed, update the matching entry here in the same change**
   agent pane of every project in turn, relaunching each one whose process isn't
   running, then lands back on the pane you started from. Nothing is drawn over the
   workspace — the sweep moves through the real panes, so you watch them come back.
-  Panes still running are left untouched, and the transcript that triggers it is
+  A pane detached from its tmux session goes back to it, also when tmux has been
+  turned off since. Panes still running are left untouched, and the transcript that triggers it is
   treated as a command: it isn't typed into any agent. Matching ignores case,
   punctuation and surrounding filler, so however whisper hears it ("Wake up,
   Daddy's home!") it fires; the phrase itself is editable. A project shown in a
