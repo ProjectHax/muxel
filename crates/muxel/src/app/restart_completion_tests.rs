@@ -1,13 +1,15 @@
 use super::codex_capture_tests::{TempRoot, stop_pane_processes};
 use super::control_api::ControlTurn;
+use super::remote_reconnect_tests::run_to_its_end;
 use super::{
     Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRef, RemoteRestartCompletion,
     SecondaryWindow, WorkspaceWindow,
 };
 use crate::theme;
 use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
+use muxel_core::SshAuth;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
@@ -220,6 +222,57 @@ fn a_finished_remote_restart_ends_the_old_agents_startup_task() {
         MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
         cx.run_until_parked();
         assert!(startup.startup_error().is_some());
+    });
+}
+
+/// Restart records the session that it ends, also for a pane that never had one. A pane
+/// that starts without tmux then has none, and no connection that's still lost.
+#[test]
+fn a_pane_restarted_without_tmux_stays_ended_when_its_program_fails() {
+    with_app(|cx, main| {
+        let (completion, _secondary) = pending_secondary_restart(cx, main);
+        let iid = completion.instance;
+        let host = main
+            .update(cx, |app, _, _| {
+                app.remote_branch_poll_inflight = true;
+                let mut host = RemoteHost::new("remote", "unused.invalid");
+                // Nothing starts there before somebody has entered it.
+                host.auth = SshAuth::Password;
+                host.default_use_tmux = false;
+                let id = host.id;
+                let project = app.workspace.project_mut(completion.project).unwrap();
+                project.remote = Some(RemoteRef {
+                    host_id: id,
+                    remote_root: "/fixture".into(),
+                });
+                app.remotes.push(host);
+                let instance = app.workspace.instance_mut(iid).unwrap();
+                instance.tmux_session = Some("ended".into());
+                app.reconnecting.insert(iid, 3);
+                app.host_outages.dropped(id, iid, Instant::now());
+                id
+            })
+            .unwrap();
+        let app = main.entity(cx).unwrap();
+        MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
+        cx.run_until_parked();
+        main.update(cx, |app, _, _| {
+            assert!(app.terminals.is_empty());
+            assert_eq!(app.workspace.instance(iid).unwrap().tmux_session, None);
+            let outage = app.host_outages.forget(iid, Instant::now());
+            assert_eq!(outage, None, "its host still counts as unreachable");
+            app.session_passwords.insert(host, "unused".into());
+        })
+        .unwrap();
+        run_to_its_end(cx, main, iid, 3, false);
+        main.update(cx, |app, window, cx| {
+            let long_ago = Instant::now() - Duration::from_secs(120);
+            app.terminal_launches.insert(iid, (long_ago, false));
+            app.tick(window, cx);
+            assert!(!app.reconnecting.contains_key(&iid));
+            assert!(app.terminals[&iid].read(cx).exited());
+        })
+        .unwrap();
     });
 }
 
