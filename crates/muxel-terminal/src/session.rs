@@ -2085,8 +2085,8 @@ pub struct TerminalSession {
     scrollbar_drag: Mutex<Option<f32>>,
     /// Resize debounce state (skips redundant resizes + coalesces bursts).
     resize: Mutex<ResizeState>,
-    /// Holds a signal once a new size was applied; see [`Self::resized`].
-    resize_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    /// Holds a signal once its output shouldn't wait; see [`Self::read_now`].
+    read_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// What the reader thread reports for `CSI 18 t`; see [`GridSize`].
     grid_size: Arc<GridSize>,
     /// A resize away and back still invalidates a controller's input-frame proof.
@@ -2786,7 +2786,7 @@ impl TerminalSession {
                 applied_at: None,
                 cut: None,
             }),
-            resize_signal: async_channel::bounded(1),
+            read_signal: async_channel::bounded(1),
             resize_revision: AtomicU64::new(0),
             search: Mutex::new(Vec::new()),
             local_paste: Mutex::new(None),
@@ -2856,6 +2856,26 @@ impl TerminalSession {
     pub(crate) fn process_drained(&self, output: &PtyOutput) {
         self.parse(output.chunks());
         self.output_held.store(false, Ordering::Relaxed);
+    }
+
+    /// A way to print as this session's program, and the output for a view to read in
+    /// place of what the program does print. Dropping the program's own output ends
+    /// both.
+    #[cfg(test)]
+    pub(crate) fn test_output(&self) -> (impl Fn(&[u8]) + use<>, ProfiledPtyReceiver) {
+        let state = self.output_queue.clone();
+        let (tx, rx) = async_channel::unbounded();
+        let program = PtyChunkSender::Profiled(OutputQueueSender {
+            tx,
+            state: state.clone(),
+        });
+        let print = move |bytes: &[u8]| {
+            assert!(program.send_output(bytes.to_vec(), None, SystemTime::now()));
+        };
+        let output = OutputQueueReceiver {
+            inner: Arc::new(OutputQueueReceiverInner { rx, state }),
+        };
+        (print, output)
     }
 
     pub(crate) fn hold_output(&self) {
@@ -3976,10 +3996,11 @@ impl TerminalSession {
         self.resize_revision.load(Ordering::Relaxed)
     }
 
-    /// Receives a signal when this terminal gets a new size, from this call on.
-    pub(crate) fn resized(&self) -> &async_channel::Receiver<()> {
-        let _ = self.resize_signal.1.try_recv();
-        &self.resize_signal.1
+    /// Receives a signal when this terminal gets a new size or the keyboard, from this
+    /// call on.
+    pub(crate) fn read_now(&self) -> &async_channel::Receiver<()> {
+        let _ = self.read_signal.1.try_recv();
+        &self.read_signal.1
     }
 
     /// Whether the console may be waiting for an answer about a new size.
@@ -4032,7 +4053,7 @@ impl TerminalSession {
         drop(term);
         st.applied = (cols, rows);
         st.applied_at = Some(Instant::now());
-        let _ = self.resize_signal.0.try_send(());
+        let _ = self.read_signal.0.try_send(());
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
         self.trigger_runtime();
@@ -4436,6 +4457,9 @@ impl TerminalSession {
     /// know whether their pane is the one the user is looking at.
     pub fn report_focus(&self, focused: bool) {
         self.focused.store(focused, Ordering::Relaxed);
+        if focused {
+            let _ = self.read_signal.0.try_send(());
+        }
         if self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
             // Raw write: a focus report must not yank the viewport to the bottom
             // (e.g. clicking a scrolled-up pane to read its history).

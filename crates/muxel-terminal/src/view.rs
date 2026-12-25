@@ -4318,8 +4318,9 @@ impl TerminalView {
                     };
                     if let Some(d) = wait {
                         transport.session.hold_output();
-                        let resized = transport.session.resized().recv();
-                        let _ = resized.with_timeout(d, cx.background_executor()).await;
+                        // What you type next would wait along with it.
+                        let read_now = transport.session.read_now().recv();
+                        let _ = read_now.with_timeout(d, cx.background_executor()).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
                 }
@@ -5749,21 +5750,59 @@ sleep 30
 }
 
 #[cfg(test)]
-mod resize_read_tests {
+mod output_drain_tests {
     use super::{TerminalLaunch, TerminalView};
     use crate::session::CommandSpec;
     use gpui::TestAppContext;
     use std::time::{Duration, Instant};
 
-    /// The clock stands still here, so whatever waits out a background pane's
-    /// delay is never read.
-    #[test]
-    fn a_new_size_makes_a_pane_without_focus_read_at_once() {
+    /// A program that prints what it's given.
+    fn echo() -> TerminalLaunch {
         #[cfg(windows)]
         let spec = CommandSpec::program("cmd.exe", vec!["/d".into(), "/q".into(), "/k".into()]);
         #[cfg(unix)]
         let spec = CommandSpec::program("/bin/cat", vec![]);
-        let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn echo fixture");
+        TerminalLaunch::spawn(spec, (80, 24)).expect("spawn echo fixture")
+    }
+
+    /// What a pane prints while you're elsewhere is held back a moment. A click on it ends
+    /// that, or the first thing you type there would wait along. The clock stands still
+    /// here, so nothing else does.
+    #[test]
+    fn what_you_type_after_a_click_waits_for_nothing() {
+        let mut launch = echo();
+        let session = launch.session.clone();
+        let (print, output) = session.test_output();
+        let _unread = std::mem::replace(&mut launch.rx, output);
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        let _window = cx.add_window(|window, cx| {
+            TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+        });
+        let screen = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            session.visible_text().trim().to_string()
+        };
+        let elsewhere = ["a", "b"].map(|text| {
+            print(text.as_bytes());
+            screen(&mut cx)
+        });
+        session.report_focus(true);
+        let clicked = screen(&mut cx);
+        session.kill();
+        assert_eq!(
+            elsewhere,
+            ["", ""],
+            "a pane you aren't in shows its output at once"
+        );
+        assert_eq!(clicked, "ab");
+    }
+
+    /// The clock stands still here, so whatever waits out a background pane's
+    /// delay is never read.
+    #[test]
+    fn a_new_size_makes_a_pane_without_focus_read_at_once() {
+        let launch = echo();
         let session = launch.session.clone();
         let mut cx = TestAppContext::single();
         cx.skip_drawing();
