@@ -2249,13 +2249,15 @@ feature is added or changed, update the matching entry here in the same change**
   first, so it can't replace what an agent wrote a moment ago: it writes nothing and
   shows the same choice, also for **Save** in the question that closing asks. A file
   that was only touched, or holds the pane's own text, asks nothing, and a pane
-  without edits takes the new text. Explicit **Reload** discards
-  local edits, including any active composition. Closing asks to save composing text,
+  without edits takes the new text. Explicit **Reload** reads the file once more and
+  discards local edits, including any active composition; they stay if there is no text
+  to take. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning; saving over one that can no longer be read as text waits for its
-  **Keep open**. On an empty pane without edits, **Keep open** shows why the file can't
-  be read instead, and saving stays refused. The same behavior works in main,
-  secondary, and popped-out editor windows.
+  **Keep open**, which only counts for the version it was shown with, except over 8 MB.
+  An empty pane is never saved over such a file. If it never held any text,
+  **Keep open** shows why the file can't be read instead; if you emptied it, it stays
+  unsaved. The same behavior works in main, secondary, and popped-out editor windows.
 - **Resources open beside their pane** — a file, diff or web page opened from a
   pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
   new-window link) opens as a tab in the pane next to it, whatever that pane

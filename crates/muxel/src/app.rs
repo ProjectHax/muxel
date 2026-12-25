@@ -7851,6 +7851,7 @@ struct EditorSnapshot {
     disk_stamp: Option<DiskStamp>,
     show_rendered: bool,
     remote_pending: bool,
+    on_host: bool,
     unreadable: Option<Unreadable>,
     known_text: Arc<Mutex<String>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
@@ -7870,6 +7871,7 @@ impl EditorSnapshot {
             disk_stamp: e.disk_stamp(),
             show_rendered: e.show_rendered(),
             remote_pending: e.remote_pending(),
+            on_host: e.on_host(),
             unreadable: e.unreadable().cloned(),
             known_text: e.known_text(),
             diff_dir: e.diff_dir().map(|p| p.to_path_buf()),
@@ -7891,6 +7893,7 @@ impl EditorSnapshot {
                 self.disk_stamp,
                 self.show_rendered,
                 self.remote_pending,
+                self.on_host,
                 self.unreadable,
                 self.known_text,
                 config,
@@ -20507,7 +20510,7 @@ impl MuxelApp {
         if let Some(reason) = editor.read(cx).save_block().cloned() {
             return self.refuse_save(iid, reason, cx);
         }
-        let changed = if self.on_a_host(iid) {
+        let changed = if editor.read(cx).on_host() {
             t("The file changed on the remote host. Choose Reload or Keep mine in its pane.")
         } else {
             t("The file changed on disk. Choose Reload or Keep mine in its pane.")
@@ -20516,22 +20519,18 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Whether pane `iid`'s files are on an SSH host.
-    fn on_a_host(&self, iid: Uuid) -> bool {
-        self.workspace
-            .instance(iid)
-            .and_then(|inst| self.workspace.project(inst.project_id))
-            .is_some_and(|project| project.is_remote())
-    }
-
     /// Whether `path`, picked in a dialog here, is the file open in editor `iid`.
     fn is_own_file(&self, iid: Uuid, path: &Path, cx: &App) -> bool {
         let Some(editor) = self.open_editor_view(iid) else {
             return false;
         };
+        // A host's file isn't looked up here.
+        if editor.read(cx).on_host() {
+            return false;
+        }
         let spelled_out = |path: &Path| path.canonicalize().unwrap_or(path.to_path_buf());
         let own = editor.read(cx).path().map(spelled_out);
-        !self.on_a_host(iid) && own == Some(spelled_out(path))
+        own == Some(spelled_out(path))
     }
 
     /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's

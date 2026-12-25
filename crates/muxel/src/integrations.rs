@@ -324,7 +324,7 @@ fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>,
         Some(TextReply::TooLarge) => Err(Unreadable::TooLarge),
         Some(TextReply::Bytes(bytes)) => String::from_utf8(bytes)
             .map(Some)
-            .map_err(|_| Unreadable::NotText),
+            .map_err(|error| Unreadable::not_text(error.as_bytes())),
         None => Err(Unreadable::Failed(
             "unexpected reply from the remote host".into(),
         )),
@@ -7211,7 +7211,7 @@ mod tests {
         std::fs::write(&file, "11 bytes..\n").unwrap();
         assert_eq!(read(), Err(Unreadable::TooLarge));
         std::fs::write(&file, b"\xa4\xa4\xa4\xe5\n").unwrap();
-        assert_eq!(read(), Err(Unreadable::NotText));
+        assert_eq!(read(), Err(Unreadable::not_text(b"\xa4\xa4\xa4\xe5\n")));
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert_eq!(
@@ -7292,7 +7292,8 @@ mod tests {
                 Ok(Some(ExternalChange::Modified(now))) if now == theirs
             ));
         }
-        for reason in [Unreadable::TooLarge, Unreadable::NotText] {
+        let other = Unreadable::not_text(b"\xff\xfe1\0");
+        for reason in [Unreadable::TooLarge, Unreadable::not_text(b"\xff\xfe2\0")] {
             assert!(matches!(
                 change(Err(reason.clone())),
                 Ok(Some(ExternalChange::Unavailable(now))) if now == reason
@@ -7301,6 +7302,7 @@ mod tests {
             let kept = |now| change_since(now, "opened", Some(&reason), "mine");
             assert!(matches!(kept(Err(reason.clone())), Ok(None)));
             assert!(matches!(kept(some("theirs")), Ok(Some(_))));
+            assert!(matches!(kept(Err(other.clone())), Ok(Some(_))));
         }
         assert!(matches!(
             change(Err(Unreadable::Failed("no connection".into()))),

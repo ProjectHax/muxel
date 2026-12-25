@@ -183,7 +183,7 @@ fn a_link_to_a_program_only_shows_that_it_is_no_text() {
         let app = app.read(cx);
         let active = app.active_instance.expect("a focused pane");
         let editor = app.editors[&active].read(cx);
-        assert_eq!(editor.unreadable(), Some(&Unreadable::NotText));
+        assert!(matches!(editor.unreadable(), Some(Unreadable::NotText(_))));
     });
 }
 

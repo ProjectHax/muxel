@@ -104,6 +104,17 @@ impl Notes<'_> {
         read.unwrap()
     }
 
+    /// Move the pane to another window.
+    fn moves(&mut self) {
+        let iid = self.iid;
+        let moved = self.window.update(self.cx, |app, window, cx| {
+            let snapshot = EditorSnapshot::capture(&app.editors[&iid], cx);
+            let moved = snapshot.build(app.editor_config(), window, cx);
+            app.editors.insert(iid, moved);
+        });
+        moved.unwrap();
+    }
+
     fn on_disk(&self) -> String {
         std::fs::read_to_string(&self.path).unwrap()
     }
@@ -182,13 +193,7 @@ fn a_panes_own_saves_are_nobody_elses_change() {
         notes.path = first.with_file_name("other.txt");
         notes.types("c ");
         assert!(notes.save(Way::SaveAs).is_empty());
-        let iid = notes.iid;
-        let moved = notes.window.update(notes.cx, |app, window, cx| {
-            let snapshot = EditorSnapshot::capture(&app.editors[&iid], cx);
-            let moved = snapshot.build(app.editor_config(), window, cx);
-            app.editors.insert(iid, moved);
-        });
-        moved.unwrap();
+        notes.moves();
         notes.types("d ");
         assert!(notes.save(Way::Save).is_empty());
         for typed in ["a ", "b ", "c ", "d ", "one\n"] {
@@ -235,6 +240,80 @@ fn the_poll_asks_only_about_another_text() {
             });
         }
     });
+}
+
+/// The question can be older than the file: nothing polls an SVG, for one.
+#[test]
+fn reload_takes_the_file_as_it_is_by_then() {
+    let later = &b"later\n"[..];
+    for now in [Some(later), Some(&b"\xff\xfeh\0i\0"[..]), None] {
+        Notes::open("one\n", |notes| {
+            notes.types("mine ");
+            notes.rewritten("theirs\n");
+            assert_eq!(notes.save(Way::Save).len(), 1);
+            match now {
+                Some(bytes) => notes.rewritten(bytes),
+                None => std::fs::remove_file(&notes.path).unwrap(),
+            }
+            notes.editor(|editor, window, cx| editor.reload_external_change(window, cx));
+            // With no text there to take, the edits stay and the notice says why.
+            let stay = now != Some(later);
+            notes.editor(|editor, _, cx| {
+                let text = if stay { "mine one\n" } else { "later\n" };
+                assert_eq!(editor.text(cx), text, "over {now:?}");
+                assert_eq!(editor.is_dirty(cx), stay, "over {now:?}");
+                assert_eq!(editor.external_change().is_some(), stay, "over {now:?}");
+            });
+        });
+    }
+}
+
+/// Two files that aren't text differ in their bytes alone.
+#[test]
+fn keep_open_is_about_the_version_it_was_shown_with() {
+    for way in [Way::Save, Way::SaveAs, Way::Close] {
+        Notes::open("one\n", |notes| {
+            notes.types("mine ");
+            for version in [b"\xff\xfe1\0", b"\xff\xfe2\0"] {
+                notes.rewritten(version);
+                assert_eq!(notes.save(way).len(), 1, "{way:?} over {version:?}");
+                assert_eq!(std::fs::read(&notes.path).unwrap(), version, "{way:?}");
+                notes.editor(|editor, _, cx| editor.keep_mine(cx));
+            }
+            assert!(notes.save(way).is_empty(), "{way:?}");
+            assert_eq!(notes.on_disk(), "mine one\n", "{way:?}");
+        });
+    }
+}
+
+/// Deleting everything is an edit too. It's never saved over a file that can't be
+/// shown, and never taken for saved either.
+#[test]
+fn keep_open_leaves_a_page_you_emptied_unsaved() {
+    let utf16 = b"\xff\xfeh\0i\0";
+    for moved in [false, true] {
+        Notes::open("one\n", |notes| {
+            notes.editor(|editor, window, cx| {
+                editor.input_for_test().update(cx, |input, cx| {
+                    input.replace_text_in_range(Some(0..4), "", window, cx);
+                });
+            });
+            if moved {
+                notes.moves();
+            }
+            notes.rewritten(utf16);
+            for way in [Way::Save, Way::SaveAs, Way::Close] {
+                assert_eq!(notes.save(way).len(), 1, "{way:?}, moved: {moved}");
+                assert_eq!(std::fs::read(&notes.path).unwrap(), utf16, "{way:?}");
+                notes.editor(|editor, _, cx| {
+                    editor.keep_mine(cx);
+                    assert!(editor.is_dirty(cx), "{way:?}, moved: {moved}");
+                    assert_eq!(editor.text(cx), "");
+                    assert!(editor.unreadable().is_none(), "{way:?}, moved: {moved}");
+                });
+            }
+        });
+    }
 }
 
 /// Windows PowerShell's `>` writes UTF-16, which an editor can't show.

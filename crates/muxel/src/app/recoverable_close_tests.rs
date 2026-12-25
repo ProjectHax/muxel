@@ -3351,6 +3351,7 @@ fn dirty_editor_cancel_and_save_failure_preserve_the_draft_until_discarded() {
                 disk_stamp: None,
                 show_rendered: false,
                 remote_pending: false,
+                on_host: false,
                 unreadable: None,
                 known_text: Default::default(),
                 diff_dir: None,

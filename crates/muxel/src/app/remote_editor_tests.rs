@@ -5,7 +5,7 @@ use super::{
     ConfirmAction, EditorSnapshot, ExternalChange, Instance, MuxelApp, OpenFocus, PaneNode,
     Project, ResourceOrigin, Unreadable,
 };
-use crate::theme;
+use crate::{integrations, theme};
 use gpui::{App, Context, EntityInputHandler, TestAppContext, Window, WindowHandle};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -254,7 +254,7 @@ fn a_remote_file_that_isnt_text_says_so_and_never_saves() {
             .update(cx, |app, window, cx| {
                 for reason in [
                     Unreadable::TooLarge,
-                    Unreadable::NotText,
+                    Unreadable::not_text(b"\xff"),
                     Unreadable::Failed("no connection".into()),
                 ] {
                     let iid = open_remote(app, pid, "/remote-project/data", window, cx);
@@ -436,6 +436,62 @@ fn keep_open_lets_a_save_replace_a_remote_file_that_cant_be_read() {
                 assert_eq!(moved.read(cx).kept_over(), Some(reason));
                 moved.update(cx, |editor, cx| editor.mark_saved("opened\n", cx));
                 assert_eq!(moved.read(cx).kept_over(), None, "it was answered once");
+            })
+            .unwrap();
+    });
+}
+
+/// Save As writes on this computer, and the next save goes to the host. What was
+/// saved here says nothing about the file there.
+#[test]
+fn a_local_save_as_never_counts_as_the_hosts_version() {
+    with_app(|cx, window| {
+        let pid = remote_project(cx, window);
+        let folder = muxel_store::data_dir().unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let here = folder.join("mode.txt");
+        let iid = window
+            .update(cx, |app, window, cx| {
+                let iid = open_remote(app, pid, "/remote-project/mode.txt", window, cx);
+                let text = Ok(Some("dev\n".into()));
+                app.apply_remote_editor_content(iid, "/remote-project/mode.txt", text, window, cx);
+                type_text(app, iid, "mine ", window, cx);
+                // It's still a host's file after a move to another window.
+                let moved = EditorSnapshot::capture(&app.editors[&iid], cx);
+                let moved = moved.build(app.editor_config(), window, cx);
+                app.editors.insert(iid, moved);
+                app.save_editor_as(iid, cx);
+                iid
+            })
+            .unwrap();
+        let picked = here.clone();
+        cx.simulate_new_path_selection(|_| Some(picked));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), "mine dev\n");
+
+        window
+            .update(cx, |app, window, cx| {
+                type_text(app, iid, "private ", window, cx);
+                let editor = app.editors[&iid].clone();
+                let known = editor.read(cx).known_text();
+                let text = editor.read(cx).text(cx);
+                // Stands for the host's file, which is compared in the same way.
+                let there = folder.join("on-the-host.txt");
+                for theirs in ["mine dev\n", "dev\n"] {
+                    std::fs::write(&there, theirs).unwrap();
+                    let change = integrations::save_local_text(&there, &known, None, &text);
+                    let asks = matches!(
+                        change.unwrap(),
+                        Some(ExternalChange::Modified(now)) if now == theirs
+                    );
+                    assert!(asks, "it was saved over {theirs:?} on the host");
+                }
+
+                // **Reload** takes the host's version, not the file saved here.
+                let theirs = ExternalChange::Modified("theirs\n".into());
+                app.refuse_stale_save(iid, theirs, cx);
+                editor.update(cx, |editor, cx| editor.reload_external_change(window, cx));
+                assert_eq!(editor.read(cx).text(cx), "theirs\n");
             })
             .unwrap();
     });

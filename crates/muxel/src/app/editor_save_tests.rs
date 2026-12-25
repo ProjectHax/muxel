@@ -76,10 +76,12 @@ fn as_picked(root: &Path) -> PathBuf {
 fn no_save_touches_a_file_the_pane_cant_show_as_text() {
     in_project(|app, root, window, cx| {
         let too_large = vec![b'a'; MAX_EDITOR_BYTES as usize + 1];
+        let picture = b"\x89PNG\r\n\x1a\n";
+        // "Chinese" in Big5: `.md`, but not in the encoding a save writes.
+        let big5 = b"\xa4\xa4\xa4\xe5\n";
         for (name, bytes, reason) in [
-            ("shot.png", &b"\x89PNG\r\n\x1a\n"[..], Unreadable::NotText),
-            // "Chinese" in Big5: `.md`, but not in the encoding a save writes.
-            ("big5.md", &b"\xa4\xa4\xa4\xe5\n"[..], Unreadable::NotText),
+            ("shot.png", &picture[..], Unreadable::not_text(picture)),
+            ("big5.md", &big5[..], Unreadable::not_text(big5)),
             ("big.log", &too_large[..], Unreadable::TooLarge),
         ] {
             let path = root.join(name);
