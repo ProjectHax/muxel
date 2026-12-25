@@ -502,6 +502,9 @@ pub struct WorkflowRunFile {
     /// The last due run that did not start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skip: Option<SkipRecord>,
+    /// The feed has said that too many kept worktrees hold this workflow back.
+    #[serde(default)]
+    pub backlog_told: bool,
     /// The run in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<RunSnapshot>,
@@ -525,6 +528,7 @@ impl WorkflowRunFile {
             last_chain_run: None,
             day: None,
             last_skip: None,
+            backlog_told: false,
             in_flight: None,
             history: Vec::new(),
             dismissed: None,
@@ -593,7 +597,7 @@ impl WorkflowRunFile {
     }
 
     /// Record that a run started: one more today, the commit it started from, and
-    /// no skip to show any more.
+    /// no skip to show or to have told about any more.
     pub fn note_run(&mut self, clock: LocalClock, base_sha: Option<String>) {
         self.day = Some(DayCount {
             day: Self::local_day(clock),
@@ -603,6 +607,7 @@ impl WorkflowRunFile {
             self.last_base_sha = base_sha;
         }
         self.last_skip = None;
+        self.backlog_told = false;
     }
 
     /// Runs whose worktree still exists.
@@ -1160,6 +1165,7 @@ mod tests {
             at: 30,
             reason: SkipReason::Backlog,
         });
+        file.backlog_told = true;
         file.dismissed = Some(id(600));
         file.history.push(record(1, 40, RunOutcome::Passed));
         file
@@ -1217,6 +1223,7 @@ mod tests {
         });
         expected.last_base_sha = Some("def456".to_string());
         expected.last_skip = None;
+        expected.backlog_told = false;
         assert_eq!(file, expected);
 
         // The same day adds one, and no sha leaves the old one.
