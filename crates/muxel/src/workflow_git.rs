@@ -593,18 +593,21 @@ pub(crate) fn create_run_worktree(
             let mut unlock = git(repo);
             unlock.args(["worktree", "unlock"]).arg(path);
             let _ = run(unlock, None, deadline);
-            let mut remove = git(repo);
-            remove.args(["worktree", "remove", "--force"]).arg(path);
-            let _ = run(remove, None, deadline);
+            let remove = || {
+                let mut remove = git(repo);
+                remove.args(["worktree", "remove", "--force"]).arg(path);
+                let _ = run(remove, None, deadline);
+            };
+            remove();
             // A checkout killed part-way can leave a folder git no longer
             // counts as a worktree. The folder did not exist before this call
-            // (checked above), so what is there is ours to remove.
+            // (checked above), so what is there is ours to remove. Git then drops
+            // its entry. A `git worktree prune` would take those of all worktrees
+            // whose drive is away.
             if path.exists() {
                 let _ = std::fs::remove_dir_all(path);
+                remove();
             }
-            let mut prune = git(repo);
-            prune.args(["worktree", "prune"]);
-            let _ = run(prune, None, deadline);
             remove_branch_lock(repo, branch, deadline);
             let mut delete = git(repo);
             delete.args(["branch", "-D"]).arg(branch);
@@ -1442,6 +1445,31 @@ mod tests {
         assert!(create_run_worktree(&repo, &path, "taken", deadline()).is_err());
         assert!(!path.exists());
         assert!(git(&repo, &["branch", "--list", "taken"]).contains("taken"));
+    }
+
+    /// Away as on a drive that isn't connected, or as one made in WSL is for git on
+    /// Windows.
+    #[test]
+    fn a_run_that_fails_leaves_a_worktree_whose_folder_is_away_listed() {
+        let tmp = TempDir::new("run-worktree-away");
+        let repo = init_repo(tmp.path());
+        let other = tmp.path().join("other");
+        let shown = other.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-b", "other", shown]);
+        fs::rename(&other, tmp.path().join("away")).unwrap();
+        // Without its `.git`, the run's folder is no worktree to git.
+        fs::write(repo.join(".gitattributes"), "half.txt filter=half\n").unwrap();
+        fs::write(repo.join("half.txt"), "x\n").unwrap();
+        assert!(commit_all(&repo, "a file", deadline()).unwrap());
+        git(&repo, &["config", "filter.half.smudge", "rm .git; cat"]);
+
+        let path = tmp.path().join("run");
+        assert!(create_run_worktree(&repo, &path, "wf", deadline()).is_err());
+        assert!(!path.exists());
+        assert_eq!(git(&repo, &["branch", "--list", "wf"]), "");
+        let left = git(&repo, &["worktree", "list"]);
+        assert!(left.contains("[other]"), "{left}");
+        assert_eq!(left.lines().count(), 2, "{left}");
     }
 
     #[test]

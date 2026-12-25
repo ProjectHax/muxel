@@ -2479,8 +2479,8 @@ fn branch_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
-/// Remove the worktree at `worktree_path` (force) and prune stale entries, at
-/// `loc`. `RepoLoc` (local + remote) variant of [`remove_worktree`].
+/// Remove the worktree at `worktree_path` (force) at `loc`. `RepoLoc` (local +
+/// remote) variant of [`remove_worktree`].
 pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String> {
     let out = git_write_output(loc, &["worktree", "remove", "--force", worktree_path])
         .context("running `git worktree remove`")?;
@@ -2490,7 +2490,6 @@ pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String>
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let _ = git_write_output(loc, &["worktree", "prune"]);
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -2611,8 +2610,10 @@ pub fn removal_refused(left: &Result<(), WorktreeLeft>) -> bool {
         .is_err_and(|left| left.registered != Some(false))
 }
 
-/// Remove a worktree (force) and prune stale entries. Fails when the folder is
-/// still on disk afterwards, or can't be checked, with what git says of it.
+/// Remove a worktree (force). Fails when the folder is still on disk afterwards, or
+/// can't be checked, with what git says of it. Without a `git worktree prune`: git
+/// drops the entry of one whose folder was deleted by hand too, and a prune takes
+/// those of all worktrees whose drive is away.
 /// Git drops the worktree's registration even when it can't delete the folder
 /// (on Windows, while a program has it as its current folder or holds a file in
 /// it open), and then nothing can retry the removal through git. It keeps the
@@ -2639,11 +2640,6 @@ fn remove_worktree_with(
         .arg(repo)
         .args(remove)
         .arg(worktree_path)
-        .profiled_output();
-    let _ = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "prune"])
         .profiled_output();
     // A folder that can't be read is not known to be gone.
     let exists = worktree_path.try_exists();
@@ -8192,6 +8188,44 @@ mod tests {
         assert!(!worktree.exists(), "worktree should be removed");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Away as on a drive that isn't connected, or as one made in WSL is for git on
+    /// Windows.
+    #[test]
+    fn removing_a_worktree_leaves_one_whose_folder_is_away_listed() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("file.txt", "hello\n")], "init");
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let base = crate::test_support::short_temp_path();
+        let made = |name: &str| {
+            let path = base.join(name);
+            create_worktree(repo.path(), &path, name).unwrap();
+            path
+        };
+        let away = made("away");
+        std::fs::rename(away, base.join("elsewhere")).unwrap();
+
+        let by_path = |path: &Path| remove_worktree(repo.path(), path).unwrap();
+        let at_loc = |path: &Path| {
+            remove_worktree_loc(&loc, &path.to_string_lossy()).unwrap();
+        };
+        let removals = [
+            ("by-path", &by_path as &dyn Fn(&Path)),
+            ("at-loc", &at_loc as &dyn Fn(&Path)),
+        ];
+        for (name, remove) in removals {
+            let deleted = made(&format!("deleted-{name}"));
+            std::fs::remove_dir_all(&deleted).unwrap();
+            for path in [made(name), deleted] {
+                remove(&path);
+                let left = repo.git(&["worktree", "list"]);
+                assert!(left.contains("[away]"), "{name}: {left}");
+                let gone = format!("[{}]", path.file_name().unwrap().display());
+                assert!(!left.contains(&gone), "{name}: {left}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `git worktree list` names a worktree when both paths resolve to the
