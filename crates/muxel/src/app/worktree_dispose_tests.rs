@@ -252,6 +252,33 @@ fn work_the_project_has_checked_out_on_no_branch_is_asked_about() {
     }
 }
 
+/// On Windows and macOS git lists muxel/wt as Muxel/wt when there was a Muxel/old before.
+#[test]
+fn a_branch_that_git_spells_another_way_does_not_hold_its_own_commits() {
+    let after_a_run: Step = |cx, main, wt| {
+        main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+    };
+    let [closed, reviewed] = LOOKS;
+    let ways = [
+        ("last pane closed", closed),
+        ("review", reviewed),
+        ("run", after_a_run),
+    ];
+    let mut went = Vec::new();
+    for (way, look) in ways {
+        with_app(|cx, main, fx| {
+            fx.a.git(&["branch", "Muxel/old"]);
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            fx.a.git(&["switch", "-q", "--detach"]);
+            look(cx, main, &wt);
+            if !wt.path.exists() {
+                went.push(way);
+            }
+        });
+    }
+    assert!(went.is_empty(), "without a question: {went:?}");
+}
+
 /// With the project on a commit that is on no branch, such as a tag's, what the
 /// worktree started with isn't work of its own.
 #[test]

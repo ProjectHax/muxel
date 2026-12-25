@@ -1913,7 +1913,19 @@ pub fn work_only_there(
     made_from: Option<&str>,
 ) -> Result<UnlandedWork> {
     let mut others = Vec::new();
-    others.extend(branch.map(|branch| format!("--exclude={branch}")));
+    if let Some(branch) = branch {
+        // Where the file system ignores case, git can list it as `Topic/new` when `Topic/old`
+        // was there first, and would take it for another one.
+        let itself = branch_ref(branch).to_lowercase();
+        let loc = RepoLoc::Local(repo.to_path_buf());
+        let listed = git_read(
+            &loc,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )?;
+        let spelled = listed.lines().filter(|name| name.to_lowercase() == itself);
+        let names = spelled.filter_map(|name| name.strip_prefix("refs/heads/"));
+        others.extend(names.map(|name| format!("--exclude={name}")));
+    }
     others.extend(["--branches", "--remotes", "--tags"].map(String::from));
     if let Some(made_from) = made_from {
         let loc = RepoLoc::Local(repo.to_path_buf());
