@@ -347,8 +347,14 @@ impl Drop for WorkerEnd<'_> {
     }
 }
 
-/// The submitting terminal, admission time and whether this follows a prompt.
-type Submission = (Weak<crate::TerminalSession>, SystemTime, bool);
+/// What a terminal records once tmux has taken a write.
+pub(crate) enum Landing {
+    Paste,
+    /// Keys that can put text in the input box.
+    Keys,
+    /// An Enter: its admission time, and whether it follows a prompt.
+    Submission(SystemTime, bool),
+}
 
 struct PendingWrite {
     shared: Arc<Shared>,
@@ -390,7 +396,7 @@ struct Job {
     input: ControlInput,
     epoch: u64,
     done: async_channel::Sender<Delivered>,
-    submit: Option<Submission>,
+    landing: Option<(Weak<crate::TerminalSession>, Landing)>,
     pending: PendingWrite,
     progress: QueuedWriteProgress,
 }
@@ -475,7 +481,7 @@ impl TmuxInput {
         &self,
         input: ControlInput,
         epoch: u64,
-        submit: Option<Submission>,
+        landing: Option<(Weak<crate::TerminalSession>, Landing)>,
         tracked: bool,
         queued: impl FnOnce(),
     ) -> Result<ControlWrite, ControlWriteError> {
@@ -521,7 +527,7 @@ impl TmuxInput {
                 input,
                 epoch,
                 done: tx,
-                submit,
+                landing,
                 pending: PendingWrite {
                     shared: self.shared.clone(),
                     untracked: !tracked,
@@ -579,7 +585,7 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
             input,
             epoch,
             done,
-            submit,
+            landing,
             mut pending,
             progress,
         } = match work {
@@ -607,11 +613,20 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
             pinned_pane(route, shared, Instant::now())
                 .and_then(|pane| deliver(&route.run, &pane.id, &input, pane.atomic_mode_guard))
         };
-        if result.is_ok()
-            && let Some((session, at, prompt)) = submit
+        if let Some((session, landing)) = landing
             && let Some(session) = session.upgrade()
         {
-            session.commit_submission(at, prompt);
+            let typed = result
+                .as_ref()
+                .map_or_else(ControlWriteError::may_have_typed, |_| true);
+            match landing {
+                Landing::Submission(at, prompt) if result.is_ok() => {
+                    session.commit_submission(at, prompt);
+                }
+                Landing::Paste if typed => session.paste_landed(),
+                Landing::Keys if typed => session.keys_landed(),
+                _ => {}
+            }
         }
         progress.finish(result.clone());
         completed += 1;
@@ -1063,6 +1078,19 @@ mod tests {
     fn tmux_terminal(
         refuse: Arc<AtomicBool>,
     ) -> (Arc<TerminalSession>, crate::session::PtyReceiver, Calls) {
+        tmux_terminal_where(move || {
+            Ok(if refuse.load(Ordering::Acquire) {
+                output(1, "", "not now\n")
+            } else {
+                output(0, "", "")
+            })
+        })
+    }
+
+    /// The same, where `typing` is what tmux says to a command that types.
+    fn tmux_terminal_where(
+        typing: impl Fn() -> io::Result<Output> + Send + Sync + 'static,
+    ) -> (Arc<TerminalSession>, crate::session::PtyReceiver, Calls) {
         let calls: Calls = Arc::default();
         let seen = calls.clone();
         let route = TmuxInputRoute::new(
@@ -1071,12 +1099,12 @@ mod tests {
             move |args: &[String], stdin: Option<&[u8]>| {
                 let args = admitted_args(args);
                 seen.lock().push((args.to_vec(), stdin.map(<[u8]>::to_vec)));
-                Ok(match args[0].as_str() {
-                    "list-panes" => output(0, AGENT_PANES, ""),
-                    "display-message" => output(0, "%7\n", ""),
-                    "send-keys" if refuse.load(Ordering::Acquire) => output(1, "", "not now\n"),
-                    _ => output(0, "", ""),
-                })
+                match args[0].as_str() {
+                    "list-panes" => Ok(output(0, AGENT_PANES, "")),
+                    "display-message" => Ok(output(0, "%7\n", "")),
+                    "send-keys" | "load-buffer" => typing(),
+                    _ => Ok(output(0, "", "")),
+                }
             },
         );
         let spec = if cfg!(windows) {
@@ -1132,6 +1160,53 @@ mod tests {
         finish(session.control_write(ControlInput::Submit)).unwrap();
         assert!(session.has_submitted_turn());
         session.kill();
+    }
+
+    /// Text that never went in would hold off later sends, and a prompt still there
+    /// from an earlier one must stay known.
+    #[test]
+    fn a_paste_tmux_refuses_leaves_what_went_in_before_it() {
+        let refuse = Arc::new(AtomicBool::new(true));
+        let (session, _rx, _calls) = tmux_terminal(refuse.clone());
+        let paste = || finish(session.control_write(ControlInput::Paste("a prompt".into())));
+        let since = || {
+            let since = session.since_enter();
+            (since.typed.is_some(), since.pasted.is_some())
+        };
+        assert!(paste().is_err());
+        assert_eq!(since(), (false, false));
+
+        refuse.store(false, Ordering::Release);
+        paste().unwrap();
+        assert_eq!(since(), (true, true));
+        refuse.store(true, Ordering::Release);
+        assert!(paste().is_err());
+        assert_eq!(since(), (true, true));
+        session.kill();
+    }
+
+    /// One that never went in, as in copy mode, would hold off the next send.
+    #[test]
+    fn a_key_counts_once_tmux_has_taken_it_or_may_have() {
+        type Answer = fn() -> io::Result<Output>;
+        let taken: Answer = || Ok(output(0, "", ""));
+        let refused: Answer = || Ok(output(1, "", "not now\n"));
+        let unanswered: Answer = || Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        for (answer, key, counts) in [
+            (taken, Key::Up, true),
+            (taken, Key::Escape, false),
+            (refused, Key::Up, false),
+            (unanswered, Key::Up, true),
+        ] {
+            let (session, _rx, _calls) = tmux_terminal_where(answer);
+            let pressed = finish(session.control_write(ControlInput::Keys {
+                keys: vec![key],
+                app_cursor: false,
+            }));
+            let since = session.since_enter();
+            assert_eq!(since.typed.is_some(), counts, "{pressed:?}");
+            session.kill();
+        }
     }
 
     #[test]

@@ -3,9 +3,9 @@
 
 use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::super::{MuxelApp, claude_test_home};
-use super::pending_input_tests::{add_terminal, codex_that_writes, poll_app};
+use super::pending_input_tests::{add_terminal, agent_that_writes, poll_app};
 use super::request_tests::{ask, ask_during};
-use super::{Answer, ControlTurn, Pin, SUBMIT_DELAY_MS};
+use super::{Answer, ControlTurn, Hold, Pin, SUBMIT_DELAY_MS, SendInFlight};
 use crate::control::Incoming;
 use crate::session_binding;
 use gpui::{AppContext as _, TestAppContext, WindowHandle};
@@ -463,7 +463,11 @@ fn a_change_between_the_request_and_the_paste_types_nothing() {
                         session_id: A.into(),
                         read: None,
                     };
-                    app.control_send(agent.pane, "text".into(), true, None, Some(pin), cx)
+                    let hold = Hold {
+                        in_flight: SendInFlight::begin(agent.pane, true).unwrap(),
+                        pin: Some(pin),
+                    };
+                    app.control_send(agent.pane, "text".into(), true, None, Some(hold), cx)
                 })
                 .unwrap()
                 .expect("the send was refused in its own conversation");
@@ -931,7 +935,8 @@ fn a_change_between_the_paste_and_enter_withholds_enter() {
 #[test]
 fn a_change_the_pane_has_not_read_yet_withholds_enter() {
     with_app_drawing(false, |cx, window| {
-        let (spec, folder) = codex_that_writes(&format!("\x1b]0;{B} | Ready\x07"));
+        let (spec, folder) =
+            agent_that_writes("codex", "ready\r\n", &format!("\x1b]0;{B} | Ready\x07"));
         let agent = Agent::over(cx, window, "codex", |_| spec);
         start(cx, window, &agent, "codex");
         let pasted = agent.session.input_rev() + 1;
@@ -962,7 +967,8 @@ fn a_change_the_pane_has_not_read_yet_withholds_enter() {
 #[test]
 fn a_change_the_pane_has_not_read_yet_stops_the_paste() {
     with_app_drawing(false, |cx, window| {
-        let (spec, folder) = codex_that_writes(&format!("\x1b]0;{B} | Ready\x07"));
+        let (spec, folder) =
+            agent_that_writes("codex", "ready\r\n", &format!("\x1b]0;{B} | Ready\x07"));
         let agent = Agent::over(cx, window, "codex", |_| spec);
         start(cx, window, &agent, "codex");
         std::fs::write(folder.join("ask"), "").unwrap();

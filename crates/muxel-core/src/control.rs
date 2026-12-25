@@ -403,8 +403,11 @@ pub enum ErrorCode {
     ParameterUnsupported,
     /// The agent is working: `wait` for it (or `send --force`).
     Working,
-    /// The agent is waiting on a question: `answer` it, or press `keys`.
+    /// The agent is waiting on a question: `answer` it, or press `keys`. With
+    /// `reason: prompt_hidden`, muxel can't see its input box.
     Blocked,
+    /// Text is in the way in the agent's input box: `reason` says what kind.
+    DraftPresent,
     /// The agent is still starting: try again in a moment.
     Starting,
     /// Input is refused while the pane is held for closing. Reads still work.
@@ -458,6 +461,18 @@ pub enum ErrorCode {
     UnsupportedRequest,
 }
 
+/// `reason` of a [`ErrorCode::Blocked`]: the agent's input box isn't on its screen. It
+/// isn't ready, or it's asking something, and Enter would pick an answer.
+pub const PROMPT_HIDDEN: &str = "prompt_hidden";
+/// `reason` of a [`ErrorCode::DraftPresent`]: a prompt muxel pasted, most often for
+/// an earlier `send`, had its Enter withheld.
+pub const LEFTOVER_PASTE: &str = "leftover_paste";
+/// `reason` of a [`ErrorCode::DraftPresent`]: the input box holds text.
+pub const TYPED_TEXT: &str = "typed_text";
+/// `reason` of a [`ErrorCode::DraftPresent`]: a key or paste went in, and the input
+/// box may not show it yet. Trying again in a few seconds can pass.
+pub const RECENT_INPUT: &str = "recent_input";
+
 /// A failed request: what to tell the user, and its [`ErrorCode`] when it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -498,6 +513,33 @@ impl Error {
     pub fn after_paste(mut self) -> Self {
         self.pasted = Some(true);
         self
+    }
+}
+
+/// What a `send` without options would have got when an agent's status was read:
+/// that it was admitted, or its refusal's code, with a reason if it has one. `send`
+/// checks again, and also sees another muxel's claim on an agent the two share.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendCheck {
+    pub admitted: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_code"
+    )]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<Result<(), Error>> for SendCheck {
+    fn from(checked: Result<(), Error>) -> Self {
+        let refusal = checked.err();
+        Self {
+            admitted: refusal.is_none(),
+            code: refusal.as_ref().and_then(|error| error.code),
+            reason: refusal.and_then(|error| error.reason),
+        }
     }
 }
 
@@ -678,6 +720,9 @@ pub struct AgentInfo {
     /// that the prompt and reply beside it may be from an earlier one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Only in `status`, and only for a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<SendCheck>,
     /// A prompt sent through `muxel ctl` whose turn hasn't ended yet.
     pub awaiting_reply: bool,
     /// What the agent's own screen says is still running beside its turn.
@@ -1641,7 +1686,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
         }
         "status" => {
-            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status."
+            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does."
         }
         "show" => {
             "usage: muxel ctl show AGENT [--full]\nShow the last prompt, reply and pending question; --full includes the whole reply. The agent's session_id is the conversation the prompt and the reply are from, and the one to pin a send to that answers them. It doesn't say which one the question is from. Without a session_id, don't pin a send to this text: it can be from a conversation the agent has left."
@@ -1650,7 +1695,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -2286,7 +2331,11 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   Remote projects are currently refused.
   `new` opens terminal panes; browser presets, including a browser default, are
   not supported yet and receive a refusal.
-- `muxel ctl status [AGENT]` - one agent's status, or every agent's.
+- `muxel ctl status [AGENT]` - one agent's status, or every agent's. A terminal's
+  `send` says what a `send` without options would get at that moment:
+  `admitted: true`, or `admitted: false` with the refusal's `code` and, if it has
+  one, its `reason`. `send` checks again, and also sees whether muxel on another
+  computer is mid-turn with the agent.
 - `muxel ctl show AGENT [--full]` - the agent's last prompt, its last reply (the
   final message; `--full` for everything it wrote that turn), and, when it is
   blocked, the `question` it's asking with its numbered `options` (each a `key`,
@@ -2540,7 +2589,27 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 `keys`, and host connection failures have a `code`:
 
 - `working`, `blocked`, `starting` - not now: `wait`, answer its question, or try
-  again in a moment.
+  again in a moment. `blocked` with `reason: prompt_hidden` means muxel can't see
+  Claude's or Codex's input box: the agent isn't ready, or it's asking something and
+  Enter would pick an answer. See `screen`. A choice there is the user's, so don't
+  press `keys` in it unasked. If nothing is asked, try again shortly. When the agent
+  is at its prompt and muxel still doesn't see that, `--force` types anyway.
+  With `pasted: true` your prompt is in the agent, but Enter was withheld. Don't send
+  it again: once `screen` shows it in the input box with nothing over it, press
+  `keys AGENT enter`.
+- `draft_present` - text is, or may be, in the way in Claude's or Codex's input
+  box, and your prompt would be added to it and submitted with it. Nothing was
+  typed. By its `reason`:
+  - `typed_text`: the box holds text, most likely the user's half-written message.
+    Leave it to them.
+  - `recent_input`: a key or paste went in less than about three seconds ago, or it
+    or the agent's answer to it is still on its way, so the box may not show it
+    yet. Try again in a few seconds.
+  - `leftover_paste`: a prompt muxel pasted earlier, most often for a `send`, had
+    its Enter withheld. See `screen`, and send once that prompt was sent or
+    cleared. A box that looks empty can still be the one from before the paste:
+    wait a few seconds, look again, and send without `--force`, which would submit
+    both prompts together.
 - `not_running`, `exited` - the agent isn't running; the user has to open it.
 - `claimed_elsewhere` - another request holds the shared tmux claim, or another
   `send` to the agent hasn't pressed Enter yet.
@@ -3149,6 +3218,7 @@ mod tests {
             (ErrorCode::NotRunning, "not_running"),
             (ErrorCode::Exited, "exited"),
             (ErrorCode::ClaimedElsewhere, "claimed_elsewhere"),
+            (ErrorCode::DraftPresent, "draft_present"),
             (ErrorCode::LaunchMismatch, "launch_mismatch"),
             (ErrorCode::SessionMismatch, "session_mismatch"),
             (ErrorCode::InputChanged, "input_changed"),
@@ -3314,6 +3384,7 @@ mod tests {
             status_since: None,
             launch_id: None,
             session_id: None,
+            send: None,
             awaiting_reply: false,
             background: None,
             turn_over: false,
@@ -3335,6 +3406,41 @@ mod tests {
         assert_eq!(json["launch_id"], id(42).to_string());
         assert_eq!(json["session_id"], "019b-aa");
         assert_eq!(serde_json::from_value::<AgentInfo>(json).unwrap(), info);
+    }
+
+    #[test]
+    fn a_send_check_is_admitted_or_carries_its_refusal() {
+        use super::SendCheck;
+        let json = |checked: Result<(), Error>| {
+            let check = SendCheck::from(checked);
+            let json = serde_json::to_value(&check).unwrap();
+            assert_eq!(
+                serde_json::from_value::<SendCheck>(json.clone()).unwrap(),
+                check
+            );
+            json
+        };
+        assert_eq!(json(Ok(())), serde_json::json!({"admitted": true}));
+        assert_eq!(
+            json(Err(Error::new(ErrorCode::Working, "at work"))),
+            serde_json::json!({"admitted": false, "code": "working"})
+        );
+        assert_eq!(
+            json(Err(
+                Error::new(ErrorCode::DraftPresent, "text").with_reason(super::TYPED_TEXT)
+            )),
+            serde_json::json!({"admitted": false, "code": "draft_present", "reason": "typed_text"})
+        );
+        // A newer muxel's code, which this one doesn't know.
+        let newer = serde_json::json!({"admitted": false, "code": "newer_code"});
+        assert_eq!(
+            serde_json::from_value::<SendCheck>(newer).unwrap(),
+            SendCheck {
+                admitted: false,
+                code: None,
+                reason: None
+            }
+        );
     }
 
     #[test]
@@ -3379,6 +3485,7 @@ mod tests {
             ErrorCode::NotRunning,
             ErrorCode::Exited,
             ErrorCode::ClaimedElsewhere,
+            ErrorCode::DraftPresent,
             ErrorCode::LaunchMismatch,
             ErrorCode::SessionMismatch,
             ErrorCode::InputChanged,

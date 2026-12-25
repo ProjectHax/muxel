@@ -1754,6 +1754,41 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **A send looks first** — before an unforced `ctl send` types into Claude or
+  Codex, muxel lets the pane catch up with its output and looks at what is where
+  the prompt would go. It types nothing while something is in the way:
+  - Its input box isn't on the screen (`blocked`, with the reason `prompt_hidden`).
+    The agent is starting, say, or a menu, a permission request or another question is
+    there instead, and Enter would pick an answer. muxel waits half a second for the
+    box before it refuses. If the box is gone once the prompt was pasted, the Enter is
+    withheld: `pasted: true` says that the prompt is in the agent and wasn't sent. So
+    it is at a question muxel knows only from the agent's title or report (`blocked`
+    without that reason). In a pane too low for the whole box, muxel can't read it and
+    refuses too. `--force` types anyway. In tmux, muxel sees the other panes of a split
+    window with the agent's, so there a missing box doesn't stop it. It refuses at a
+    menu, a permission request or a plan to approve that it knows by its shape, and
+    when Codex's title says that it asks.
+  - Text is in the box, and Enter would submit both (`draft_present`). The reason
+    `typed_text` means your half-written message, say, or a pasted image. The
+    agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of
+    an earlier send, whose Enter was withheld: it is or may be there still. That
+    lasts until the next Enter, or until muxel has seen the box empty. While muxel
+    can't read the box, the reason is `prompt_hidden` instead.
+  - The box may be behind (`draft_present`, with the reason `recent_input`): a key
+    or paste went in during the last three seconds or is still on its way, or what
+    the agent wrote since isn't on screen yet. A script can try again.
+
+  While another `send` from this muxel hasn't pressed its Enter, the refusal is
+  `claimed_elsewhere`. In tmux a leftover prompt and recent input refuse also where
+  muxel can't read the box. Text with the cursor before it that isn't dim
+  counts as the agent's own suggestion until something is typed, and in a terminal
+  without colour always. `--force` passes all of these. Shells and other agents
+  take a `send` as before.
+- **Ask first whether a send would go in** — `ctl status` gives each terminal a
+  `send`: `admitted`, or the `code` an unforced `send` would be refused with at that
+  moment, and its `reason` if it has one. It goes by what the pane shows and doesn't
+  ask tmux whether another muxel has claimed the agent. `send` looks again, and
+  does ask.
 - **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in

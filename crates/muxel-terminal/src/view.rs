@@ -4779,6 +4779,78 @@ impl TerminalView {
             )
     }
 
+    /// The agent here, if it's one whose input box can be read.
+    fn send_agent(&self) -> Option<crate::send_check::Agent> {
+        match self.title_provider {
+            TitleProvider::Claude => Some(crate::send_check::Agent::Claude),
+            TitleProvider::Codex => Some(crate::send_check::Agent::Codex),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::send_refusal`] looks at the screen here, which has to be up
+    /// to date for that.
+    pub fn checks_sends(&self) -> bool {
+        self.send_agent().is_some()
+    }
+
+    /// Why an unforced `muxel ctl send` would type nothing here. Always `None`
+    /// for an agent other than Claude and Codex, and for a shell. Not to be asked
+    /// while a send is under way: it can forget a prompt that is still to be drawn.
+    pub fn send_refusal(&self) -> Option<crate::SendRefusal> {
+        let refusal = self.session.send_screen().refusal(
+            self.send_agent()?,
+            self.session.delivers_through_tmux(),
+            self.session.since_enter(),
+        );
+        // Then the box was seen empty, also of a prompt left there. Text that is in
+        // it later is somebody else's.
+        if refusal.is_none() {
+            self.session.leftover_gone();
+        }
+        refusal
+    }
+
+    /// What the input box of the agent here holds. `None` is never an empty box: muxel
+    /// can't read one, since a question is in its place, say, or the agent is starting,
+    /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
+    /// either agent, which somebody can have started there.
+    pub fn input_box(&self) -> Option<crate::InputBox> {
+        use crate::send_check::Agent::{Claude, Codex};
+        let (screen, since) = (self.session.send_screen(), self.session.since_enter());
+        if self.title_provider == TitleProvider::Other {
+            let mut read = [Claude, Codex]
+                .into_iter()
+                .filter_map(|agent| screen.framed_input_box(agent, since));
+            // One that reads as both is neither for sure.
+            return read.next().filter(|_| read.next().is_none());
+        }
+        screen.input_box(self.send_agent()?, since)
+    }
+
+    /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.
+    /// Never for another program.
+    pub fn prompt_hidden(&self) -> bool {
+        self.send_agent().is_some_and(|agent| {
+            let through_tmux = self.session.delivers_through_tmux();
+            let screen = self.session.send_screen();
+            screen.refusal(agent, through_tmux, Default::default())
+                == Some(crate::SendRefusal::PromptHidden)
+        })
+    }
+
+    /// Whether the Claude or Codex that `prompt` was just pasted into can have the Enter
+    /// for it. A question may have come up over its input box. Never for another program,
+    /// a shell too, whichever agent somebody started there.
+    pub fn takes_enter(&self, prompt: &str) -> bool {
+        self.send_agent().is_some_and(|agent| {
+            let through_tmux = self.session.delivers_through_tmux();
+            self.session
+                .send_screen()
+                .takes_enter(agent, through_tmux, prompt)
+        })
+    }
+
     /// Whether the child has drawn anything a person can see. Agent TUIs often
     /// emit control sequences immediately, then spend seconds starting before
     /// their first text; those bytes must not dismiss loading UI.
@@ -11261,6 +11333,31 @@ mod provider_switch_tests {
                     "shown: {shown}"
                 );
             }
+        }
+
+        /// Since 0.179 Codex draws a line above and under its editor.
+        #[test]
+        fn codex_markers_do_not_match_in_a_draft_between_two_lines() {
+            let asking = markers(&["Allow this command"]);
+            let line = "─".repeat(40);
+            let editor = |draft: &str, footer: &str| {
+                format!("Earlier output\n\n{line}\n› {draft}\n{line}\n  {footer}")
+            };
+            let quoting = "Explain this:\n  › Allow this command";
+            let own_footer = editor(quoting, "my-status · main");
+            let footer = editor(quoting, "gpt-5.4 high · scratch");
+            for (screen, shown) in [(&own_footer, true), (&footer, true), (&footer, false)] {
+                assert_eq!(
+                    codex_sample_with(screen, 4, shown, &[], &asking),
+                    AgentStatus::Idle,
+                    "shown: {shown}\n{screen}"
+                );
+            }
+            let asked = footer.replace("Earlier output", "Allow this command?");
+            assert_eq!(
+                codex_sample_with(&asked, 4, true, &[], &asking),
+                AgentStatus::Blocked
+            );
         }
 
         #[test]

@@ -1,0 +1,592 @@
+//! What an unforced send does, and `status` says it would, when the agent's input box
+//! isn't on its screen or text is already in it.
+
+use super::super::MuxelApp;
+use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::SUBMIT_DELAY_MS;
+use super::pending_input_tests::{self, add_shell, add_terminal, answered, poll_app};
+use super::request_tests::{ask, ask_during};
+use gpui::{TestAppContext, WindowHandle};
+use muxel_core::control::{Command, ErrorCode};
+use muxel_terminal::{AgentStatus, CommandSpec, InputBox, TerminalSession};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// A pane over a program that shows and reads nothing, which muxel takes for
+/// `program`.
+struct Agent {
+    program: &'static str,
+    pane: Uuid,
+    session: Arc<TerminalSession>,
+}
+
+fn with_agents(test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent)) {
+    for program in ["claude", "codex"] {
+        with_agent(program, true, &test);
+    }
+}
+
+/// Without `by_muxel`, somebody started the agent in a shell.
+fn with_agent(
+    program: &'static str,
+    by_muxel: bool,
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent),
+) {
+    with_app_drawing(false, |cx, window| {
+        let wait = ["/D", "/Q", "/C", "title agent& ping -n 120 127.0.0.1 >nul"];
+        let spec = CommandSpec::program("cmd.exe", wait.map(String::from).to_vec())
+            .with_status_program(by_muxel.then(|| program.into()));
+        let (pane, session) = add_terminal(cx, window, spec);
+        // ConPTY passes on the title above and clears the screen as it does.
+        // Let both by, so that they can't replace what the test draws.
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            session.title().is_some()
+        });
+        // cmd starts ping right after the title. Killed at that moment, ping can outlive
+        // the pane's console.
+        std::thread::sleep(Duration::from_millis(100));
+        window
+            .update(cx, |app, _, _| {
+                if by_muxel {
+                    app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
+                }
+            })
+            .unwrap();
+        let agent = Agent {
+            program,
+            pane,
+            session: session.clone(),
+        };
+        test(cx, window, agent);
+        session.kill();
+    });
+}
+
+impl Agent {
+    /// An unforced send to it.
+    fn command(&self) -> Command {
+        Command::Send {
+            agent: self.pane.to_string(),
+            text: "a prompt".into(),
+            force: false,
+            launch_id: None,
+            session_id: None,
+        }
+    }
+
+    /// The agent at rest, with `screen` on it and the cursor at `(row, column)`.
+    fn draw(&self, screen: &str, (row, column): (usize, usize)) {
+        let title = match self.program {
+            "codex" => "demo | Ready",
+            _ => "✳ demo",
+        };
+        let screen = screen.replace('\n', "\r\n");
+        self.session.process_probe_output(
+            format!(
+                "\x1b]0;{title}\x07\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[{row};{column}H"
+            )
+            .as_bytes(),
+        );
+    }
+
+    /// The agent's input box with `input` in it.
+    fn draw_box(&self, input: &str) {
+        let rule = "─".repeat(40);
+        // Codex shows its suggestion while the box is empty.
+        let hint = match input {
+            "" => "\x1b[2mAsk Codex to do anything\x1b[22m",
+            _ => "",
+        };
+        let (row, screen) = match self.program {
+            "codex" => (
+                1,
+                format!("› {input}{hint}\n\n  GPT-6.1-Sol low · Context 100% left"),
+            ),
+            _ => (2, format!("{rule}\n❯ {input}\n{rule}\n  ? for shortcuts")),
+        };
+        self.draw(&screen, (row, 3 + input.len()));
+    }
+
+    /// A menu instead of the input box, with the cursor hidden.
+    fn open_menu(&self) {
+        let menu = match self.program {
+            "codex" => {
+                "  Where should the new conversation run?\n\n› 1. Use current Git worktree\n  2. Create new Git worktree\n\n  enter select · esc back"
+            }
+            _ => {
+                "   Select model\n\n     1.  Default (recommended)\n   ❯ 2.  Opus 5.5\n\n   Enter to set as default · Esc to cancel"
+            }
+        };
+        self.draw(&format!("{menu}\x1b[?25l"), (1, 1));
+    }
+
+    /// Have the pane read the agent's status, as it does with output of the agent, but
+    /// at most every 50 ms.
+    fn read_status(&self, cx: &mut TestAppContext) {
+        std::thread::sleep(Duration::from_millis(60));
+        self.session.clear_bell();
+        cx.run_until_parked();
+    }
+
+    /// Send a prompt, running `after_paste` between its paste and its Enter.
+    fn send(
+        &self,
+        cx: &mut TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        force: bool,
+        after_paste: impl FnOnce(&mut TestAppContext),
+    ) -> Value {
+        let before = self.session.input_rev();
+        let send = json!({"cmd":"send","agent":self.pane,"text":"a prompt","force":force});
+        let mut after_paste = Some(after_paste);
+        ask_during(cx, window, 1, send, |cx| {
+            if self.session.input_rev() != before
+                && let Some(after_paste) = after_paste.take()
+            {
+                after_paste(cx);
+            }
+        })
+    }
+
+    /// What `status` says a send would get.
+    fn check(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Value {
+        let status = ask(cx, window, 1, json!({"cmd":"status","agent":self.pane}));
+        status["result"]["send"].clone()
+    }
+
+    /// An unforced send types nothing, for `code` and `reason`.
+    fn refuses(
+        &self,
+        cx: &mut TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        code: &str,
+        reason: &str,
+    ) {
+        let before = self.session.input_rev();
+        assert_eq!(
+            self.check(cx, window),
+            json!({"admitted": false, "code": code, "reason": reason}),
+            "{}",
+            self.program
+        );
+        let reply = self.send(cx, window, false, |_| ());
+        assert_eq!(self.session.input_rev(), before, "it typed: {reply}");
+        assert_eq!(reply["code"], code, "{}: {reply}", self.program);
+        assert_eq!(reply["reason"], reason, "{reply}");
+        assert!(reply.get("pasted").is_none(), "{reply}");
+    }
+
+    /// Send a prompt whose Enter is withheld, because a key goes in after the paste.
+    fn leave_a_prompt(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+        self.draw_box("");
+        let typed_meanwhile = |_: &mut TestAppContext| self.session.write_user_input(b"\x1b");
+        let withheld = self.send(cx, window, false, typed_meanwhile);
+        assert_eq!(withheld["code"], "input_changed", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+    }
+
+    fn accepts(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+        assert_eq!(
+            self.check(cx, window),
+            json!({"admitted": true}),
+            "{}",
+            self.program
+        );
+        let reply = self.send(cx, window, false, |_| ());
+        assert_eq!(reply["result"]["pasted"], true, "{}: {reply}", self.program);
+    }
+}
+
+/// Its Enter would submit the user's half sentence with the script's prompt.
+#[test]
+fn a_prompt_is_not_added_to_a_half_typed_message() {
+    with_agents(|cx, window, agent| {
+        agent.session.write_user_input(b"half a message");
+        agent.draw_box("half a message");
+        agent.refuses(cx, window, "draft_present", "typed_text");
+
+        let forced = agent.send(cx, window, true, |_| ());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// In a shell muxel doesn't know which agent somebody started there.
+#[test]
+fn a_box_is_read_wherever_its_agent_was_started() {
+    for (program, by_muxel) in [
+        ("claude", true),
+        ("codex", true),
+        ("claude", false),
+        ("codex", false),
+    ] {
+        with_agent(program, by_muxel, |cx, window, agent| {
+            let read = |cx: &mut TestAppContext| {
+                window
+                    .update(cx, |app, _, cx| {
+                        app.terminal_view(agent.pane).unwrap().read(cx).input_box()
+                    })
+                    .unwrap()
+            };
+            agent.draw_box("half a message");
+            let text = Some(InputBox::Text("half a message".into()));
+            assert_eq!(read(cx), text, "{}", agent.program);
+            agent.draw_box("");
+            assert_eq!(read(cx), Some(InputBox::Empty), "{}", agent.program);
+            agent.open_menu();
+            assert_eq!(read(cx), None, "{}", agent.program);
+            agent.draw("PS C:\\work> dir", (1, 16));
+            assert_eq!(read(cx), None, "{}", agent.program);
+            // A shell's own prompt can look like that of a Codex with nothing under it.
+            agent.draw("› dir", (1, 6));
+            let takes_enter = window
+                .update(cx, |app, _, cx| {
+                    let view = app.terminal_view(agent.pane).unwrap().read(cx);
+                    view.takes_enter("dir")
+                })
+                .unwrap();
+            let codex = by_muxel && agent.program == "codex";
+            assert_eq!(takes_enter, codex, "{}", agent.program);
+        });
+    }
+}
+
+/// The next version of an agent can ask something in a way muxel has never seen.
+#[test]
+fn a_send_does_not_type_where_muxel_sees_no_input_box() {
+    with_agents(|cx, window, agent| {
+        agent.draw("something of the user's own\n\n> ", (3, 3));
+        agent.refuses(cx, window, "blocked", "prompt_hidden");
+
+        let forced = agent.send(cx, window, true, |_| ());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// An agent can hide its cursor for a moment while it draws.
+#[test]
+fn a_send_waits_a_moment_for_the_input_box() {
+    with_agents(|cx, window, agent| {
+        let step = |cx: &mut TestAppContext, times| {
+            for _ in 0..times {
+                cx.executor().advance_clock(Duration::from_millis(25));
+                cx.run_until_parked();
+            }
+        };
+        let hide_cursor = || agent.session.process_probe_output(b"\x1b[?25l");
+        agent.draw_box("");
+        hide_cursor();
+        let before = agent.session.input_rev();
+        let _reply = pending_input_tests::ask(cx, window, agent.command());
+        step(cx, 10);
+        assert_eq!(agent.session.input_rev(), before, "{}", agent.program);
+        agent.draw_box("");
+        step(cx, 2);
+        assert_ne!(agent.session.input_rev(), before, "{}", agent.program);
+
+        hide_cursor();
+        step(cx, SUBMIT_DELAY_MS / 25 + 10);
+        assert!(!agent.session.has_submitted_turn(), "{}", agent.program);
+        agent.draw_box("a prompt");
+        step(cx, 2);
+        assert!(agent.session.has_submitted_turn(), "{}", agent.program);
+    });
+}
+
+/// It shows nothing under its prompt that a menu's choice couldn't have as well.
+#[test]
+fn a_codex_that_has_just_started_gets_an_enter_only_for_the_prompt() {
+    for (then, sent) in [("a prompt", true), ("1. Trust and continue", false)] {
+        with_agent("codex", true, |cx, window, agent| {
+            let draw = |input: &str| {
+                let screen = format!("  >_ OpenAI Codex (v0.167.2)\n\n› {input}");
+                agent.draw(&screen, (3, 3 + input.len()));
+            };
+            draw("");
+            let reply = agent.send(cx, window, false, |_| draw(then));
+            assert_eq!(reply["result"]["pasted"] == true, sent, "{then}: {reply}");
+            assert_eq!(reply["reason"] == "prompt_hidden", !sent, "{then}: {reply}");
+        });
+    }
+}
+
+/// muxel can't tell what is at a shell's prompt, so a send types into it as it
+/// always has.
+#[test]
+fn a_shell_takes_a_send_whatever_is_typed_at_its_prompt() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        session.write_user_input(b"rem half");
+        // The shell counts as working while it draws that.
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, cx| {
+                    let view = app.terminals[&pane].read(cx);
+                    view.screen_has("rem half") && view.status() != AgentStatus::Working
+                })
+                .unwrap()
+        });
+        let check = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["send"].take()
+        };
+        assert_eq!(check(cx), json!({"admitted": true}));
+        // The same question from a script that runs in this very pane.
+        let own = window
+            .read_with(cx, |app, cx| {
+                app.control_status(app.workspace.instance(pane).unwrap(), Some(pane), 0, cx)
+            })
+            .unwrap();
+        assert_eq!(own.send.unwrap().code, Some(ErrorCode::SelfTarget));
+        let send = json!({"cmd":"send","agent":pane,"text":"rem more"});
+        let sent = ask(cx, window, 1, send);
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        window
+            .update(cx, |app, _, _| app.settings.control_allow_shells = false)
+            .unwrap();
+        assert_eq!(
+            check(cx),
+            json!({"admitted": false, "code": "command_permission_required"})
+        );
+        session.kill();
+    });
+}
+
+#[test]
+fn a_send_does_not_pick_from_an_open_menu() {
+    with_agents(|cx, window, agent| {
+        agent.open_menu();
+        agent.refuses(cx, window, "blocked", "prompt_hidden");
+
+        let forced = agent.send(cx, window, true, |_| ());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// A pane without focus can be a quarter of a second behind what its agent wrote.
+#[test]
+fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
+    with_agents(|cx, window, agent| {
+        agent.draw_box("");
+        // The pane shows none of an update that hasn't ended.
+        agent.session.process_probe_output(b"\x1b[?2026h");
+        agent.open_menu();
+        let before = agent.session.input_rev();
+        let reply = pending_input_tests::ask(cx, window, agent.command());
+        cx.run_until_parked();
+        agent.session.process_probe_output(b"\x1b[?2026l");
+        let reply = answered(cx, reply);
+        assert_eq!(agent.session.input_rev(), before, "it typed: {reply:?}");
+        assert_eq!(reply.reason.as_deref(), Some("prompt_hidden"), "{reply:?}");
+    });
+}
+
+/// A person can open a menu between a send's paste and its Enter.
+#[test]
+fn a_menu_that_opens_after_the_paste_gets_no_enter() {
+    with_agents(|cx, window, agent| {
+        agent.draw_box("");
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.open_menu();
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["reason"], "prompt_hidden", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        // Told only that it was refused, a script would send it a second time.
+        let told = withheld["error"].as_str().unwrap();
+        assert!(told.contains("Don't send it again"), "{withheld}");
+
+        agent.draw_box("");
+        let forced = agent.send(cx, window, true, |_| agent.open_menu());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// Claude asks whether it may run a command.
+const PERMISSION_REQUEST: &str = " Bash command\n\n   cargo test --workspace\n   Run the test suite\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in [project]\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend · ctrl+e to explain";
+
+/// Its choices name no Enter, but Enter picks Yes. Claude can also ask between a send's
+/// paste and its Enter, for work it has in the background, say.
+#[test]
+fn a_send_does_not_answer_a_permission_request() {
+    with_agent("claude", true, |cx, window, agent| {
+        let ask = |_: &mut TestAppContext| {
+            agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
+        };
+        ask(cx);
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "it typed: {refused}");
+        assert_eq!(refused["code"], "blocked", "{refused}");
+        assert!(refused.get("pasted").is_none(), "{refused}");
+
+        agent.draw_box("");
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |cx| {
+            pasted = agent.session.input_rev();
+            ask(cx);
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+
+        agent.draw_box("");
+        let forced = agent.send(cx, window, true, ask);
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// Codex says in its title that it waits for an answer, whatever its question looks like.
+#[test]
+fn a_question_only_the_title_tells_of_gets_no_enter() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("");
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |cx| {
+            pasted = agent.session.input_rev();
+            let asking = b"\x1b]0;[ ! ] Action Required | demo\x07";
+            agent.session.process_probe_output(asking);
+            agent.read_status(cx);
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+    });
+}
+
+#[test]
+fn a_prompt_that_quotes_a_permission_request_is_sent() {
+    with_agents(|cx, window, agent| {
+        let quoted = PERMISSION_REQUEST.trim().replace('\n', "\n ");
+        agent.draw_box("");
+        let sent = agent.send(cx, window, false, |cx| {
+            let rule = "─".repeat(40);
+            let rows = quoted.lines().count();
+            let (row, screen) = match agent.program {
+                "codex" => (
+                    rows,
+                    format!("› {quoted}\n\n  GPT-6.1-Sol low · Context 100% left"),
+                ),
+                _ => (
+                    rows + 1,
+                    format!("{rule}\n❯ {quoted}\n{rule}\n  ? for shortcuts"),
+                ),
+            };
+            agent.draw(&screen, (row, 10));
+            cx.run_until_parked();
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{}: {sent}", agent.program);
+    });
+}
+
+/// Of two scripts that send at the same moment, both would find the box empty. And a
+/// pane the first one never let go of would refuse every send after it.
+#[test]
+fn a_send_waiting_for_its_pane_has_it_to_itself_until_it_ends() {
+    with_agents(|cx, window, agent| {
+        let status = |cx: &TestAppContext| {
+            window
+                .read_with(cx, |app, cx| {
+                    let instance = app.workspace.instance(agent.pane).unwrap();
+                    app.control_status(instance, None, 0, cx).send.unwrap().code
+                })
+                .unwrap()
+        };
+        for quitting in [false, true] {
+            agent.draw_box("");
+            // The pane shows none of an update that hasn't ended.
+            agent.session.process_probe_output(b"\x1b[?2026h");
+            agent.open_menu();
+            let first = pending_input_tests::ask(cx, window, agent.command());
+            assert_eq!(status(cx), Some(ErrorCode::ClaimedElsewhere));
+            let second = pending_input_tests::ask(cx, window, agent.command());
+            let second = second.try_recv().expect("the second waits as well");
+            assert_eq!(second.code, Some(ErrorCode::ClaimedElsewhere), "{second:?}");
+
+            if quitting {
+                window
+                    .update(cx, |app, _, _| {
+                        app.pending_inputs.depart();
+                        // The restart is called off. What it interrupted stays so.
+                        app.pending_inputs.resume();
+                    })
+                    .unwrap();
+            }
+            agent.session.process_probe_output(b"\x1b[?2026l");
+            let first = answered(cx, first);
+            let ended_by = match quitting {
+                true => ErrorCode::Departing,
+                false => ErrorCode::Blocked,
+            };
+            assert_eq!(first.code, Some(ended_by), "{first:?}");
+            poll_app(cx, |cx| {
+                cx.executor().advance_clock(Duration::from_millis(25));
+                status(cx) == Some(ErrorCode::Blocked)
+            });
+        }
+    });
+}
+
+/// Its prompt is in the input box and its Enter still to come. A script told that
+/// an old prompt is there might clear the box.
+#[test]
+fn a_send_under_way_is_not_taken_for_a_leftover_prompt() {
+    with_agents(|cx, window, agent| {
+        agent.draw_box("");
+        let mut meanwhile = None;
+        let sent = agent.send(cx, window, false, |cx| {
+            agent.draw_box("a prompt");
+            let codes = window.update(cx, |app, _, cx| {
+                let instance = app.workspace.instance(agent.pane).unwrap();
+                let status = app.control_status(instance, None, 0, cx).send.unwrap();
+                let second = app.control_send(agent.pane, "more".into(), false, None, None, cx);
+                (status.code, second.err().and_then(|error| error.code))
+            });
+            meanwhile = Some(codes.unwrap());
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        let claimed = Some(ErrorCode::ClaimedElsewhere);
+        assert_eq!(meanwhile, Some((claimed, claimed)), "{}", agent.program);
+    });
+}
+
+/// The second prompt would be added to the first, and its Enter submit both.
+#[test]
+fn a_prompt_whose_enter_was_withheld_is_not_submitted_with_the_next_one() {
+    with_agents(|cx, window, agent| {
+        agent.leave_a_prompt(cx, window);
+        agent.draw_box("a prompt");
+        agent.refuses(cx, window, "draft_present", "leftover_paste");
+
+        // The user submits it, and the box is empty again.
+        agent.session.mark_turn_submitted();
+        agent.session.write_user_input(b"\r");
+        agent.draw_box("");
+        window
+            .update(cx, |app, _, _| app.control_turns.clear())
+            .unwrap();
+        agent.accepts(cx, window);
+    });
+}
+
+/// A script told that its own prompt is still there might clear the box.
+#[test]
+fn text_typed_after_a_leftover_prompt_was_cleared_is_not_called_one() {
+    with_agents(|cx, window, agent| {
+        agent.leave_a_prompt(cx, window);
+        // Sooner, an empty box may be the one from before the paste.
+        std::thread::sleep(Duration::from_millis(3100));
+        agent.draw_box("");
+        assert_eq!(agent.check(cx, window), json!({"admitted": true}));
+
+        agent.session.write_user_input(b"half a message");
+        agent.draw_box("half a message");
+        agent.refuses(cx, window, "draft_present", "typed_text");
+    });
+}
