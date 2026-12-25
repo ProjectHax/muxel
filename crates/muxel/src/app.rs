@@ -25978,22 +25978,19 @@ impl MuxelApp {
     }
 
     /// `window` came to the front, or left it, or something that acted on
-    /// another window's pane is done. Tell the agent with its keyboard, and in
-    /// front make that pane the active one again: that is one pane for the whole
-    /// app, and another window may have had it since. With the keyboard on no
-    /// pane, as after a click on the toolbar, it's the one this window used last.
-    /// Nothing was picked, so nothing is marked as seen.
+    /// another window's pane is done. In front, make the pane with its keyboard the
+    /// active one again: that is one pane for the whole app, and another window
+    /// may have had it since. With the keyboard on no pane, as after a click on
+    /// the toolbar, it's the one this window used last. Nothing was picked, so
+    /// nothing is marked as seen. A terminal tells its agent about the keyboard.
     fn follow_window_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = window.is_window_active();
-        if active {
-            self.take_back_keyboard(window, cx);
+        if !window.is_window_active() {
+            return;
         }
-        let keyboard = self.pane_with_keyboard(window, cx);
-        if active && !self.active_pane_in_use(window) {
+        self.take_back_keyboard(window, cx);
+        if !self.active_pane_in_use(window) {
+            let keyboard = self.pane_with_keyboard(window, cx);
             self.active_instance = keyboard.or_else(|| self.project_pane(self.window_pid(window)));
-        }
-        if let Some(view) = keyboard.and_then(|iid| self.terminals.get(&iid)) {
-            view.read(cx).session().report_focus(active);
         }
     }
 
@@ -31448,10 +31445,19 @@ impl MuxelApp {
         let Some(view) = self.terminals.get(&iid) else {
             return cue.into_any_element();
         };
+        // The terminal isn't drawn yet, and has to know which window its pane is in.
+        let terminal = view.clone();
+        let follow = canvas(
+            move |_, window, cx| {
+                terminal.update(cx, |view, cx| view.follow_focus_window(window, cx));
+            },
+            |_, _, _, _| {},
+        );
         cue.track_focus(&view.read(cx).focus_handle(cx))
             .key_context("Terminal")
             .on_action(|_: &SendTab, _, _| {})
             .on_action(|_: &SendBackTab, _, _| {})
+            .child(follow.absolute())
             .into_any_element()
     }
 

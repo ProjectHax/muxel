@@ -2589,6 +2589,139 @@ fn only_the_agent_in_the_window_in_front_is_told_it_has_focus() {
     });
 }
 
+/// Two terminals beside each other in `pid`, both started from `window`.
+fn two_in_one_project(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    pid: Uuid,
+) -> [(Uuid, Arc<TerminalSession>); 2] {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let [a, b] = [(); 2].map(|()| {
+                let (iid, view) = live_terminal(app, pid, window, cx);
+                (iid, view.read(cx).session().clone())
+            });
+            let mut layout = Some(PaneNode::leaf(a.0));
+            assert!(split(&mut layout, a.0, SplitDirection::Horizontal, b.0));
+            app.workspace.project_mut(pid).unwrap().layout = layout;
+            [a, b]
+        })
+    })
+    .unwrap()
+}
+
+/// Move `pid` from the main window to one of its own.
+fn to_its_own_window(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    pid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(main, |_, window, cx| {
+        let display = cx.displays().into_iter().next().expect("a test display");
+        app.update(cx, |app, cx| {
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let own = app.secondary_windows.iter().find(|own| own.pid == pid);
+        own.expect("the project's window").handle
+    })
+}
+
+/// Move pane `iid` from `window` to one of its own.
+fn to_a_popout(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    iid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.pop_out_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| app.popouts[&iid].window.into())
+}
+
+/// Go on in `iid`, as a click on it does.
+fn click_on(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWindowHandle, iid: Uuid) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Agents only call for you while you're elsewhere.
+#[test]
+fn an_agent_docked_out_of_sight_is_told_it_lost_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "repo"));
+        let [_, (iid, agent)] = two_in_one_project(cx, &app, main, pid);
+        let popout = to_a_popout(cx, &app, main, iid);
+        to_front(cx, popout);
+        assert!(agent.is_focused());
+        app.update(cx, |app, _| app.main_view = MainView::Dashboard);
+        dock_behind(cx, &app, popout, iid);
+        cx.run_until_parked();
+        assert!(!agent.is_focused());
+    });
+}
+
+/// Another agent can dock it while you're in a third window.
+#[test]
+fn an_agent_docked_behind_another_window_is_told_once_you_go_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        let [_, (iid, agent)] = two_in_one_project(cx, &app, main, here);
+        let third = to_its_own_window(cx, &app, main, there);
+        let popout = to_a_popout(cx, &app, main, iid);
+        to_front(cx, popout);
+        to_front(cx, third);
+        dock_behind(cx, &app, popout, iid);
+        cx.run_until_parked();
+        let behind = agent.is_focused();
+        to_front(cx, main);
+        assert_eq!([behind, agent.is_focused()], [false, true]);
+    });
+}
+
+/// A minimized window draws nothing. gpui compares frames, so if none came in between, it
+/// says nothing when the window is back.
+#[test]
+fn a_pane_has_the_keyboard_again_when_its_window_comes_back() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "repo"));
+        let [(popped, there), (docked, here)] = two_in_one_project(cx, &app, main, pid);
+        to_front(cx, main);
+        click_on(cx, &app, main, docked);
+        let popout = to_a_popout(cx, &app, main, popped);
+        let told = [(main, here), (popout, there)].map(|(window, agent)| {
+            to_front(cx, window);
+            let before = agent.is_focused();
+            // A test draws a frame after every change, so only what the pane was told
+            // as the window left can be played here.
+            agent.report_focus(false);
+            cx.update_window(window, |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            [before, agent.is_focused()]
+        });
+        assert_eq!(told, [[true, true]; 2]);
+    });
+}
+
 #[test]
 fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
     with_app_drawing(true, |cx, main| {
@@ -2784,12 +2917,22 @@ fn pop_out(
     popout
 }
 
-/// Dock `iid` as the button in its window does. That window closes, and the
-/// main one comes to the front.
+/// [`dock_behind`], and the main window comes to the front.
 fn dock(
     cx: &mut TestAppContext,
     app: &Entity<MuxelApp>,
     main: AnyWindowHandle,
+    popout: AnyWindowHandle,
+    iid: Uuid,
+) {
+    dock_behind(cx, app, popout, iid);
+    to_front(cx, main);
+}
+
+/// Dock `iid` as the button in its window does. That window closes.
+fn dock_behind(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
     popout: AnyWindowHandle,
     iid: Uuid,
 ) {
@@ -2798,7 +2941,6 @@ fn dock(
         window.remove_window();
     })
     .unwrap();
-    to_front(cx, main);
 }
 
 /// Type in the main window: which of the two terminals gets it.
@@ -3542,6 +3684,30 @@ fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
             })
         });
         assert_eq!(left, [[true; 3]; 2]);
+    });
+}
+
+/// Its terminal isn't drawn yet, so nothing but the spinner shows where it went.
+#[test]
+fn an_agent_that_changes_windows_while_it_starts_is_told_that_you_left() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, own] = two_terminals(cx, &app, main);
+        let third = app.update(cx, |app, _| add_project(app, main, "third window"));
+        let third = to_its_own_window(cx, &app, main, third);
+        let iid = open_a_tab(cx, &app, &own, Start::Silent);
+        let agent = app.read_with(cx, |app, cx| app.terminals[&iid].read(cx).session().clone());
+        cx.update_window(own.window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        click_on(cx, &app, main, iid);
+        // That you're there waits for its first draw. So say it here, or the test
+        // couldn't see that it's taken back.
+        agent.report_focus(true);
+        to_front(cx, third);
+        assert!(!agent.is_focused());
     });
 }
 
