@@ -2350,10 +2350,10 @@ impl MuxelApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
-                    // A trust question or a change of conversation may be in output
-                    // the pane hasn't parsed. An agent that never stops drawing
-                    // isn't asking one. `--force` goes into a question, but never
-                    // into another conversation.
+                    // A trust question, a menu or a change of conversation may be in
+                    // output the pane hasn't parsed. An agent that never stops
+                    // drawing isn't asking anything. `--force` goes into a question
+                    // or a menu, but never into another conversation.
                     if pin.is_some() || (!force && attempt.is_some()) {
                         catch_up(&session, cx).await;
                     }
@@ -2372,6 +2372,20 @@ impl MuxelApp {
                             app.control_trust_guard(iid, force, cx).map(|()| live)
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
+                        // So can a menu.
+                        if !force
+                            && app
+                                .terminal_view(iid)
+                                .is_some_and(|view| view.read(cx).menu_over_prompt())
+                        {
+                            return Err(ctl::Error::new(
+                                ErrorCode::Blocked,
+                                "a menu opened in the agent after the paste, so Enter was withheld: \
+                                 check its `screen`",
+                            )
+                            .with_reason(ctl::PROMPT_HIDDEN)
+                            .after_paste());
+                        }
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {

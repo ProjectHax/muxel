@@ -267,6 +267,27 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
     });
 }
 
+/// A person can open a menu between a send's paste and its Enter.
+#[test]
+fn a_menu_that_opens_after_the_paste_gets_no_enter() {
+    with_agents(|cx, window, agent| {
+        agent.draw_box("");
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.open_menu();
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["reason"], "prompt_hidden", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+
+        agent.draw_box("");
+        let forced = agent.send(cx, window, true, |_| agent.open_menu());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
 /// Of two scripts that send at the same moment, both would find the box empty. And a
 /// pane the first one never let go of would refuse every send after it.
 #[test]

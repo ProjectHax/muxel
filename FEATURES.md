@@ -1759,7 +1759,8 @@ feature is added or changed, update the matching entry here in the same change**
   the prompt would go. It types nothing while something is in the way:
   - A menu is open instead, where Enter would pick a choice (`blocked`, with the
     reason `prompt_hidden`). muxel knows a menu by its shape: a highlighted choice
-    in a list, with what Enter and Esc do as the last thing on screen.
+    in a list, with what Enter and Esc do as the last thing on screen. One that
+    opens after the paste gets no Enter (the same refusal, with `pasted: true`).
   - Text is in the box, and Enter would submit both (`draft_present`). The reason
     `typed_text` means your half-written message, say, or a pasted image. The
     agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of

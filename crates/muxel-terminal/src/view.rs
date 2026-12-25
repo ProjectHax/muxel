@@ -4809,6 +4809,17 @@ impl TerminalView {
         refusal
     }
 
+    /// Whether a menu has opened over the prompt `muxel ctl send` just pasted
+    /// here, so that its Enter would pick a choice.
+    pub fn menu_over_prompt(&self) -> bool {
+        self.send_agent().is_some_and(|agent| {
+            let through_tmux = self.session.delivers_through_tmux();
+            self.session
+                .send_screen()
+                .menu_over_prompt(agent, through_tmux)
+        })
+    }
+
     /// Whether the child has drawn anything a person can see. Agent TUIs often
     /// emit control sequences immediately, then spend seconds starting before
     /// their first text; those bytes must not dismiss loading UI.

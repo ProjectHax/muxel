@@ -108,6 +108,15 @@ impl SendScreen {
         })
     }
 
+    /// Whether a menu opened over the prompt a send has just pasted, for the look
+    /// before its Enter. A list that Codex opens under the prompt, to complete a
+    /// name in it, can look like one, but the cursor stays in the prompt. Over a
+    /// menu Codex hides it.
+    pub(crate) fn menu_over_prompt(&self, agent: Agent, through_tmux: bool) -> bool {
+        let list = agent == Agent::Codex && self.screen.cursor_visible;
+        !list && self.refusal(agent, through_tmux, SinceEnter::default()) == Some(SendRefusal::Menu)
+    }
+
     /// What the agent's input box holds, or `None` if it can't be read.
     /// `typed`: whether something was typed in a terminal that would show the
     /// agent's suggestion dim, so that any other text is a draft.
@@ -535,6 +544,23 @@ mod tests {
                     "{in_tmux}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_list_under_the_pasted_prompt_is_no_menu_over_it() {
+        for menu in MENUS {
+            for agent in [Claude, Codex] {
+                assert!(drawn(menu).menu_over_prompt(agent, false), "{menu}");
+            }
+        }
+        let list = "› Tidy up with $review▌\n  review        Look over the changes\n  review-docs   Look over the docs\n\n  Press enter to insert or esc to close";
+        assert!(!drawn(list).menu_over_prompt(Codex, false), "{list}");
+        // Without the cursor there it could be either, and gets no Enter.
+        let hidden = list.replace('▌', "");
+        assert!(drawn(&hidden).menu_over_prompt(Codex, false), "{hidden}");
+        for (agent, sample) in boxes("a prompt▌") {
+            assert!(!drawn(&sample).menu_over_prompt(agent, false), "{sample}");
         }
     }
 
