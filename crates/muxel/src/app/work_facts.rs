@@ -22,6 +22,9 @@ fn report_source(
         TerminalStatusReason::ProgramStatus(_) => CloseEvidence::Program,
         TerminalStatusReason::ProgramStatusError => CloseEvidence::ProviderError,
         TerminalStatusReason::ProviderHook => CloseEvidence::Hook,
+        TerminalStatusReason::ProviderTitle if session.titles_are_passed_on() => {
+            CloseEvidence::Quiet
+        }
         TerminalStatusReason::ProviderTitle => CloseEvidence::Title,
         TerminalStatusReason::ProviderScreen => CloseEvidence::Screen,
         TerminalStatusReason::BackgroundWork => CloseEvidence::Background,

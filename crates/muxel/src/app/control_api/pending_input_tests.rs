@@ -4,12 +4,14 @@ use super::super::{
     MuxelApp, Quit,
     popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
     register_actions,
+    session_discovery::inject_codex_tmux_title_reader,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{
-    CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
+    AgentStatus, CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView,
+    TmuxInputRoute,
 };
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -1055,6 +1057,366 @@ fn a_pane_started_again_types_only_into_a_session_that_it_made() {
             assert_eq!(session.prompt_input_rev() != before, typed, "{host:?}");
         });
     }
+}
+
+/// A pane with Codex in tmux: a client that sends the titles tmux passes on.
+fn add_codex_in_tmux(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
+    add_agent_in_tmux(cx, window, "codex", Some("own"), &[])
+}
+
+/// `titles_of` is the session muxel has tmux pass titles on for, and `blocked` are the
+/// preset's markers for a question.
+fn add_agent_in_tmux(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    program: &str,
+    titles_of: Option<&str>,
+    blocked: &[&str],
+) -> (Uuid, Arc<TerminalSession>) {
+    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+        Err(std::io::Error::other("nothing is typed here"))
+    });
+    let spec = CommandSpec::program(
+        "cmd.exe",
+        ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+    )
+    .with_status_program(Some(program.into()))
+    .with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
+    .with_titles_of(titles_of.map(String::from))
+    .with_tmux_input(route);
+    add_terminal(cx, window, spec)
+}
+
+/// The titles of its own session start with `$1:own:`.
+fn show_title(cx: &mut TestAppContext, session: &TerminalSession, title: &str) {
+    session.process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
+    // Have the view read it.
+    session.clear_bell();
+    cx.run_until_parked();
+}
+
+/// Its pane is gone then, and the split goes on: tmux sends an empty title.
+#[test]
+fn a_codex_that_ends_beside_a_tmux_split_mid_turn_has_not_finished_it() {
+    use ctl::WaitOutcome::{Exited, Finished};
+    let id = "00000000-0000-4000-8000-000000000001";
+    let (ready, working) = (
+        format!("$1:own:{id} | Ready"),
+        format!("$1:own:{id} | Working ⠋"),
+    );
+    let asking = format!("$1:own:[ ! ] Action Required | {id}");
+    for (last, outcome) in [
+        (working.as_str(), Exited),
+        (asking.as_str(), Exited),
+        (ready.as_str(), Finished),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_codex_in_tmux(cx, window);
+            show_title(cx, &session, &ready);
+            session.mark_prompt_submitted();
+            for title in [working.as_str(), last, "$1:own:"] {
+                show_title(cx, &session, title);
+            }
+            let info = window
+                .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
+                .unwrap();
+            assert_eq!(
+                ctl::wait_outcome(info.status, false),
+                Some(outcome),
+                "{last}"
+            );
+            if outcome == Finished {
+                return;
+            }
+            // Everything ctl says of the pane agrees, and nothing is typed into it.
+            assert_eq!(info.launch_id, None);
+            let before = session.input_rev();
+            for command in [
+                send_command(pane),
+                Command::Keys {
+                    agent: pane.to_string(),
+                    keys: vec!["x".into()],
+                    force: true,
+                },
+            ] {
+                let refused = ask(cx, window, command).try_recv();
+                let code = refused.ok().and_then(|response| response.code);
+                assert_eq!(code, Some(ErrorCode::Exited), "{last}");
+            }
+            assert_eq!(session.input_rev(), before);
+        });
+    }
+}
+
+/// Closing the pane ends its session. The client may be showing another one, so a title
+/// never says that nothing would be lost.
+#[test]
+fn closing_a_codex_in_tmux_asks_whatever_its_title_says() {
+    use muxel_core::recoverable_close::{CloseDecision, decide};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        let id = "00000000-0000-4000-8000-000000000001";
+        for (title, state) in [
+            (format!("$1:own:{id} | Ready"), ctl::AgentState::Idle),
+            (format!("$1:own:{id} | Working"), ctl::AgentState::Working),
+            // Somebody has switched the client to an idle Codex.
+            (format!("$2:other:{id} | Ready"), ctl::AgentState::Working),
+            (format!("{id} | Ready"), ctl::AgentState::Working),
+            (format!("$1:own:{id} | Ready"), ctl::AgentState::Done),
+        ] {
+            show_title(cx, &session, &title);
+            window
+                .read_with(cx, |app, cx| {
+                    let facts = app.close_facts(pane, cx);
+                    assert_eq!(facts.status, state, "{title}");
+                    assert_eq!(decide(facts, true), CloseDecision::Ask, "{title}");
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// Muxel has tmux pass on Codex's titles alone. Where somebody's own tmux.conf passes
+/// Grok's on, they count as they do without tmux.
+#[test]
+fn closing_a_grok_in_tmux_goes_by_its_title() {
+    use muxel_core::recoverable_close::{CloseDecision, decide};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "grok", None, &[]);
+        for (title, decision) in [
+            ("grok", CloseDecision::Hold { forced: false }),
+            ("/ - Thinking - grok", CloseDecision::Ask),
+        ] {
+            show_title(cx, &session, title);
+            window
+                .read_with(cx, |app, cx| {
+                    assert_eq!(decide(app.close_facts(pane, cx), true), decision, "{title}");
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// Resumed by a restart, Codex says Ready, Starting and Ready, and has done nothing.
+#[test]
+fn a_codex_restored_in_tmux_keeps_the_turn_it_finished_before() {
+    use muxel_core::AgentActivityState::{Done, Working};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.observe(None, Working, 100);
+                activity.observe(Some(Working), Done, 200);
+            })
+            .unwrap();
+        for (state, shown) in [
+            ("Ready", AgentStatus::Idle),
+            ("Starting ⠼", AgentStatus::Working),
+            ("Ready", AgentStatus::Idle),
+        ] {
+            let title = format!("$1:own:00000000-0000-4000-8000-000000000001 | {state}");
+            show_title(cx, &session, &title);
+            window
+                .update(cx, |app, window, cx| {
+                    assert_eq!(app.terminals[&pane].read(cx).status(), shown, "{state}");
+                    app.tick(window, cx);
+                    let activity = &app.workspace.instance(pane).unwrap().activity;
+                    assert_eq!(
+                        (
+                            activity.work_started_at,
+                            activity.completed_at,
+                            activity.current_state()
+                        ),
+                        (Some(100), Some(200), Some(Done)),
+                        "{state}"
+                    );
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// Codex worked when muxel attached, and has a turn from before saved. The one it works on
+/// is another, also when it ends before muxel's first look, which comes once a second.
+#[test]
+fn a_turn_in_tmux_that_muxel_joins_is_told_when_it_ends() {
+    use muxel_core::AgentActivityState::{Done, Working};
+    for seen_working in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_codex_in_tmux(cx, window);
+            window
+                .update(cx, |app, _, _| {
+                    let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                    activity.observe(None, Working, 100);
+                    activity.observe(Some(Working), Done, 200);
+                    app.restoring_activity.insert(pane);
+                    app.terminal_launches.insert(pane, (Instant::now(), true));
+                })
+                .unwrap();
+            for (state, saved) in [("Working ⠼", Working), ("Ready", Done)] {
+                let title = format!("$1:own:00000000-0000-4000-8000-000000000001 | {state}");
+                show_title(cx, &session, &title);
+                if saved == Working && !seen_working {
+                    continue;
+                }
+                window
+                    .update(cx, |app, window, cx| {
+                        // Nobody looks at it, and the test shows no desktop notification.
+                        app.window_active = false;
+                        app.notifications_enabled = false;
+                        app.tick(window, cx);
+                        let activity = &app.workspace.instance(pane).unwrap().activity;
+                        assert_eq!(activity.current_state(), Some(saved), "{state}");
+                    })
+                    .unwrap();
+            }
+            window
+                .read_with(cx, |app, _| {
+                    let activity = &app.workspace.instance(pane).unwrap().activity;
+                    assert!(
+                        activity.completed_at > Some(200),
+                        "{seen_working}: {activity:?}"
+                    );
+                    let told = |n: &&super::super::Notification| n.instance == Some(pane);
+                    let times = app.notifications.iter().filter(told).count();
+                    assert_eq!(times, 1, "seen working: {seen_working}");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The client may show another window, and a provider's voice would send that one's text off.
+/// Without tmux the screen is the agent's.
+#[test]
+fn a_turn_that_only_a_tmux_title_ends_is_not_read_out_by_itself() {
+    for (titles_of, read) in [(Some("own"), false), (None, true)] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_agent_in_tmux(cx, window, "codex", titles_of, &[]);
+            let mark = titles_of.map_or("", |_| "$1:own:");
+            for state in ["Working ⠼", "Ready"] {
+                let title = format!("{mark}00000000-0000-4000-8000-000000000001 | {state}");
+                show_title(cx, &session, &title);
+            }
+            window
+                .update(cx, |app, _, cx| {
+                    app.workspace.instance_mut(pane).unwrap().program = Some("codex".into());
+                    app.settings.read_aloud_auto = muxel_core::ReadAloudAuto::All;
+                    assert_eq!(app.auto_read_wanted(pane, false, cx), read, "{titles_of:?}");
+                    // What was queued before a restart isn't read off the new terminal.
+                    app.readings.queue.push_back(pane);
+                    app.reset_terminal_runtime(pane);
+                    assert!(!app.readings.queue.contains(&pane));
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The client may show another window or a split, so what it shows is no question of the
+/// agent's because a title says that it asks. A marker of the preset's counts as before.
+#[test]
+fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
+    for marked in [false, true] {
+        with_app_drawing(true, |cx, window| {
+            let markers: &[&str] = if marked { &["1. No"] } else { &[] };
+            let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), markers);
+            session.process_probe_output(b"\x1b[2J\x1b[HContinue?\r\n  1. No\r\n  2. Yes\r\n");
+            // Muxel searches the screen for a marker every 50 ms at most.
+            std::thread::sleep(Duration::from_millis(60));
+            show_title(
+                cx,
+                &session,
+                "$1:own:[ ! ] Action Required | 00000000-0000-4000-8000-000000000001",
+            );
+            let show = Command::Show {
+                agent: pane.to_string(),
+                full: false,
+            };
+            let shown = window
+                .update(cx, |app, _, cx| {
+                    let answer = app.control_command(show, None, None, cx);
+                    let super::Answer::Sessions(prepare) = answer else {
+                        panic!("show took no screen");
+                    };
+                    app.answer_sessions(prepare(), cx)
+                })
+                .unwrap();
+            assert_eq!(shown["agent"]["status"], "blocked");
+            assert_eq!(shown["question"].is_null(), !marked, "{shown}");
+            let answered = ask(
+                cx,
+                window,
+                Command::Answer {
+                    agent: pane.to_string(),
+                    option: "1".into(),
+                    force: false,
+                },
+            );
+            let mut response = None;
+            poll_app(cx, |_| {
+                response = answered.try_recv().ok();
+                response.is_some()
+            });
+            // Only an answer that is let through gets as far as tmux, which finds no pane here.
+            let code = marked.then_some(ErrorCode::TmuxPaneUnresolved);
+            assert_eq!(response.unwrap().code, code, "marker: {marked}");
+        });
+    }
+}
+
+/// After `/resume` the title names another conversation. Restart would open the old one, so
+/// muxel asks the agent's pane, and doesn't take the title's word.
+#[test]
+fn another_conversation_in_a_tmux_title_has_the_pane_asked() {
+    let [saved, resumed] = [1, 2].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sessions = asked.clone();
+        let _reader = inject_codex_tmux_title_reader(Arc::new(move |session, _| {
+            sessions.lock().unwrap().push(session.to_string());
+            None
+        }));
+        window
+            .update(cx, |app, _, _| {
+                app.terminal_launches.insert(pane, (Instant::now(), true));
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                instance.preset = muxel_core::AgentPreset::codex().name;
+                instance.use_tmux = true;
+                instance.session_started = true;
+                instance.session_id = Some(saved.clone());
+                instance.tmux_session = Some("own".into());
+                instance.tmux_socket = Some(muxel_core::tmux::Socket::Private);
+            })
+            .unwrap();
+        let cases: [(String, &[&str]); 3] = [
+            (format!("$1:own:{saved} | Ready"), &[]),
+            // The client shows another session.
+            (format!("$2:other:{resumed} | Ready"), &[]),
+            // Its own was renamed. Another one can have the saved name now, but no other has
+            // the number.
+            (format!("$1:renamed:{resumed} | Ready"), &["$1"]),
+        ];
+        for (title, found) in cases {
+            show_title(cx, &session, &title);
+            window
+                .update(cx, |app, _, cx| app.sync_provider_session_ids(cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*asked.lock().unwrap(), found, "{title}");
+        }
+        window
+            .read_with(cx, |app, _| {
+                let instance = app.workspace.instance(pane).unwrap();
+                assert_eq!(instance.session_id.as_ref(), Some(&saved));
+            })
+            .unwrap();
+    });
 }
 
 #[test]

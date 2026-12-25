@@ -4761,7 +4761,7 @@ pub fn run_muxel_ctl(exe: &str, args: &[&str]) -> std::io::Result<std::process::
 
 /// The title of the agent's own pane in local `session` (`#{pane_title}`): what its
 /// program last set with OSC 0/2. A tmux client forwards none of those titles
-/// unless `set-titles` is on, which muxel leaves to the user's own tmux config.
+/// unless `set-titles` is on, which muxel turns on for Codex's sessions alone.
 /// Blocking and bounded to two seconds; `None` when the session or server is
 /// gone. Never `capture-pane`.
 pub fn tmux_pane_title(socket: &Socket, session: &str) -> Option<String> {
