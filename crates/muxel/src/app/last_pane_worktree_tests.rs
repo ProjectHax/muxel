@@ -1,8 +1,8 @@
 //! When a worktree's last pane closes, it goes only if git says the project has
 //! all of its work.
-use super::WorktreeDisposeAction;
 use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
 use super::merge_into_tests::{answer, set_up_submodule, there};
+use super::{SessionLeft, WorktreeDisposeAction};
 use crate::test_support::{git_out, short_temp_path};
 use gpui::TestAppContext;
 
@@ -206,6 +206,27 @@ fn closing_a_remote_pane_leaves_this_machines_folder_alone() {
         assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         assert!(!said(cx, main, "Worktree kept"), "it was checked here");
     });
+}
+
+/// The session that a pane has on record outlives a pane that closes by itself, unless
+/// it's known to have ended.
+#[test]
+fn a_worktree_that_a_session_may_still_use_is_kept() {
+    for left in [None, Some(SessionLeft::Ended)] {
+        with_app(|cx, main, fx| {
+            let wt = merged(cx, main, fx);
+            main.update(cx, |app, _, cx| {
+                let mut pane = muxel_core::Instance::shell(fx.pid);
+                pane.worktree_id = Some(wt.wid);
+                pane.tmux_session = Some("agent".into());
+                let iid = pane.id;
+                app.workspace.add_instance(pane);
+                app.session_left.extend(left.map(|left| (iid, left)));
+                app.close_pane(iid, "test", false, cx);
+            });
+            assert_eq!(there(cx, main, fx, &wt), [left.is_none(); 3]);
+        });
+    }
 }
 
 /// Staging everything would commit the conflict markers.

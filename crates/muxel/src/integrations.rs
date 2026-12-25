@@ -3507,10 +3507,12 @@ mod tmux_server_origin_tests {
 #[cfg(all(test, unix))]
 mod tmux_probe_tests {
     use super::{
-        ensure_tmux_server, kill_tmux_session_confirmed, local_tmux_has_session_confirmed,
-        local_tmux_root, restart_local_tmux, run_local_tmux_input, run_tmux_input, tmux_on,
+        RepoLoc, ensure_tmux_server, kill_tmux_session_confirmed, local_tmux_has_session_confirmed,
+        local_tmux_root, restart_local_tmux, run_local_tmux_input, run_tmux_input,
+        session_still_there, tmux_on,
     };
     use muxel_core::tmux::{SERVER_MARK_ENV, SessionTarget, Socket};
+    use muxel_terminal::{CommandSpec, PtyChunk, TerminalSession};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -3644,6 +3646,41 @@ mod tmux_probe_tests {
         }
         assert!(server.stop());
         assert!(!server.has("work"), "server gone");
+    }
+
+    /// A detached client and one whose program ended both end with 0.
+    #[test]
+    fn only_its_server_knows_whether_a_session_runs_without_its_client() {
+        let Some(server) = Server::new() else {
+            return;
+        };
+        server.start(&["agent"]);
+        let detach: &[&str] = &["detach-client", "-s", "=agent"];
+        let interrupt: &[&str] = &["send-keys", "-t", "=agent:", "C-c"];
+        for (end, runs) in [(detach, true), (interrupt, false)] {
+            let mut args = server.0.args();
+            args.extend(["attach-session", "-t", "=agent"].map(String::from));
+            let mut spec = CommandSpec::program("tmux", args);
+            spec.env_remove.push("TMUX".into());
+            let (_client, output) = TerminalSession::spawn(spec, 80, 24).unwrap();
+            let until = deadline();
+            let mut sent = false;
+            let code = loop {
+                if let Ok(PtyChunk::Exit { code, .. }) = output.try_recv() {
+                    break code;
+                }
+                let tmux = |args: &[&str]| tmux_on(&server.0).args(args).output().unwrap();
+                if !sent && !tmux(&["list-clients", "-t", "=agent"]).stdout.is_empty() {
+                    sent = tmux(end).status.success();
+                }
+                assert!(Instant::now() < until, "{end:?}: the client is still there");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(code, Some(0), "{end:?}");
+            let here = RepoLoc::Local(std::env::temp_dir());
+            let answer = session_still_there(&here, &server.target("agent"), deadline());
+            assert_eq!(answer.unwrap(), runs, "{end:?}");
+        }
     }
 
     #[test]
@@ -4138,6 +4175,33 @@ pub fn remote_tmux_launch_target(
             .iter()
             .any(|row| &row.socket == socket && row.name == resolved.name))
     })
+}
+
+/// Whether `session`, whose client has ended, still runs where `loc` is. It doesn't only
+/// if tmux says so; anything else is an error. Run on a background executor.
+pub fn session_still_there(
+    loc: &RepoLoc,
+    session: &SessionTarget,
+    deadline: Instant,
+) -> Result<bool> {
+    let session = profile_tmux_target(session);
+    let RepoLoc::Remote(conn) = loc else {
+        let has =
+            |socket: &Socket| local_tmux_has_session_confirmed(socket, &session.name, deadline);
+        let owner = resolve_tmux_owner_with(&session, has)?;
+        return owner.socket.as_ref().map_or(Ok(false), has);
+    };
+    // The last line on stdout is tmux's: a login can print there, and ssh on stderr.
+    let has = muxel_core::tmux::has_session_args(&session.name);
+    let ask = format!("exec 2>&1; {}", ssh::session_tmux_command(&session, &has));
+    let out = run_tmux_output_until(remote_ssh_command(conn, ask), deadline)?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let said = said.lines().last().unwrap_or_default();
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) if muxel_core::tmux::has_session_absent(said) => Ok(false),
+        _ => bail!("{said} {}", ssh_error_message(&out)),
+    }
 }
 
 /// [`ssh::list_session_names_command_on`] `sockets` on the host, within `deadline`.
