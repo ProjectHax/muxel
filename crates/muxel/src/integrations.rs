@@ -2353,7 +2353,7 @@ fn verified_ref(loc: &RepoLoc, args: &[&str]) -> Result<Option<String>> {
 }
 
 /// Merge local branch `branch` into whatever is checked out at `loc` (the base).
-/// Aborts a failed merge, so the repo isn't left mid-merge.
+/// Undoes a failed merge, so the repo isn't left mid-merge (see [`undo_merge`]).
 pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     refuse_mid_merge(loc)?;
     // Git's own spelling: `heads/<branch>` where a tag shares the name, since
@@ -2364,10 +2364,93 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     let out =
         git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
     if !out.status.success() {
-        let _ = git_write_output(loc, &["merge", "--abort"]);
-        bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let note = undo_merge(loc, &name).unwrap_or_else(|why| {
+            Some(tf(
+                "Git couldn't undo the merge, so the project may still be in the middle of it: {error}",
+                &[("error", &format!("{why:#}"))],
+            ))
+        });
+        let note = note.map(|note| format!("\n{note}")).unwrap_or_default();
+        bail!("git merge: {said}{note}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Undo a merge of `branch` at `loc` that didn't go through, and return what else there
+/// is to say. A hook can take minutes before it refuses one, and `git merge --abort`
+/// drops what somebody has staged by then, up to that very moment. So git takes back
+/// only the tree muxel has looked at, and where it can't, the merge stays open.
+fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
+    // Git began none, or this is somebody else's.
+    let Some(merged) = verified_ref(loc, &["MERGE_HEAD"])? else {
+        return Ok(None);
+    };
+    let ours = git_output(loc, &["merge-base", "--is-ancestor", &merged, branch])?;
+    if !ours.status.success() {
+        return Ok(None);
+    }
+    let files = |args: &[&str]| -> Result<Vec<String>> {
+        let list = [
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ];
+        let out = git_read(loc, &[&list[..], args].concat())?;
+        Ok(out.split_terminator('\0').map(str::to_string).collect())
+    };
+    let abort = || git_run_loc(loc, &["merge", "--abort"]);
+    // On a conflict no hook has run, so nobody had the time.
+    if !files(&["--diff-filter=U"])?.is_empty() {
+        abort()?;
+        return Ok(None);
+    }
+    let mut note = None;
+    let looked = match verified_ref(loc, &["AUTO_MERGE"])? {
+        // The tree git staged for the merge. It keeps that since 2.33.
+        Some(tree) => tree,
+        // All that is staged, and nobody can say what of it the merge brought.
+        None => {
+            let tree = git_run_loc(loc, &["write-tree"])?;
+            if !files(&["--cached", "HEAD"])?.is_empty() {
+                let name = format!("muxel: before undoing the merge of {branch}");
+                let copy = git_run_loc(loc, &["stash", "create", &name])?;
+                git_run_loc(loc, &["stash", "store", "-m", &name, &copy])?;
+                note = Some(tf(
+                    "This version of git can't tell what else was staged in the project meanwhile, so a copy of all of it is in the stash: {name}",
+                    &[("name", &name)],
+                ));
+            }
+            tree
+        }
+    };
+    let staged = files(&["--cached", &looked])?;
+    if verified_ref(loc, &["MERGE_AUTOSTASH"])?.is_some() {
+        // What `merge.autoStash` put aside only comes back when the merge ends in git.
+        if staged.is_empty() {
+            abort()?;
+            return Ok(note);
+        }
+    } else {
+        // A hook can have written a file again with the same text, which is no change.
+        let _ = git_write_output(loc, &["update-index", "-q", "--refresh"]);
+        match git_run_loc(loc, &["read-tree", "-m", "-u", &looked, "HEAD"]) {
+            Ok(_) => {
+                git_run_loc(loc, &["merge", "--quit"])?;
+                return Ok(note);
+            }
+            Err(why) if staged.is_empty() => return Err(why),
+            Err(_) => {}
+        }
+    }
+    Ok(Some(tf(
+        "The merge is still open in the project, since undoing it could lose what was staged meanwhile: {files}. Commit it, or unstage those and run git merge --abort.",
+        &[("files", &staged.join(", "))],
+    )))
 }
 
 /// What a worktree holds that the branch it was merged into doesn't.
@@ -8330,6 +8413,136 @@ mod tests {
         remove_worktree(&repo, &worktree).expect("remove the worktree");
         delete_branch(&repo, "muxel/test");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Merge `topic` into `main`, with an edit in the project and a hook that refuses the
+    /// merge. The hook does `meanwhile` first, as somebody could in the minutes one can
+    /// take. Returns the error.
+    fn refused_merge(
+        repo: &crate::test_support::TestRepo,
+        hook: &str,
+        meanwhile: &str,
+        config: &[&str],
+    ) -> String {
+        repo.git(&["config", "core.autocrlf", "false"]);
+        repo.commit(
+            &[("notes.txt", "first\n"), ("other.txt", "other\n")],
+            "seed",
+        );
+        repo.git(&["switch", "-q", "-c", "topic"]);
+        repo.commit(&[("notes.txt", "first\nsecond\n")], "topic work");
+        repo.git(&["switch", "-q", "main"]);
+        repo.commit(&[("main.txt", "main\n")], "main work");
+        std::fs::write(repo.path().join("other.txt"), "edited\n").unwrap();
+        if !config.is_empty() {
+            repo.git(&[&["config"], config].concat());
+        }
+        let hooks = repo.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let shown = hooks.to_string_lossy().replace('\\', "/");
+        repo.git(&["config", "core.hooksPath", &shown]);
+        let hook = hooks.join(hook);
+        std::fs::write(&hook, format!("#!/bin/sh\n{meanwhile}\nexit 1\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        merge_branch(&loc, "topic").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn what_is_staged_before_a_hook_refuses_a_merge_stays_staged() {
+        for hook in ["pre-merge-commit", "commit-msg"] {
+            let repo = crate::test_support::TestRepo::init();
+            let said = refused_merge(&repo, hook, "echo hand > new.txt; git add new.txt", &[]);
+            let status = repo.git(&["status", "--porcelain"]);
+            assert_eq!(status, "A  new.txt\n M other.txt", "{hook}: {said}");
+            assert!(!repo.path().join(".git/MERGE_HEAD").exists(), "{hook}");
+            assert!(!said.contains("still"), "{said}");
+        }
+    }
+
+    /// `git merge --abort` drops the first and the last, and refuses the second.
+    #[test]
+    fn a_refused_merge_that_cannot_be_undone_alone_stays_open_and_says_so() {
+        let cases = [
+            (
+                "notes.txt",
+                "echo hand >> notes.txt; git add notes.txt",
+                "still open",
+            ),
+            (
+                "notes.txt",
+                "echo hand >> notes.txt",
+                "still be in the middle",
+            ),
+            (
+                "new.txt",
+                "echo hand > new.txt; git add new.txt",
+                "still open",
+            ),
+        ];
+        for (file, meanwhile, says) in cases {
+            let repo = crate::test_support::TestRepo::init();
+            let auto_stash = ["merge.autoStash", "true"];
+            let config = if file == "new.txt" {
+                &auto_stash[..]
+            } else {
+                &[]
+            };
+            let said = refused_merge(&repo, "commit-msg", meanwhile, config);
+            assert!(said.contains(says) && said.contains(file), "{said}");
+            assert!(repo.path().join(".git/MERGE_HEAD").exists(), "{meanwhile}");
+            let kept = std::fs::read_to_string(repo.path().join(file)).unwrap();
+            assert!(kept.ends_with("hand\n"), "{meanwhile}: {kept}");
+        }
+    }
+
+    /// As git before 2.33, which doesn't keep what it staged for the merge.
+    const NO_AUTO_MERGE: [&str; 2] = ["pull.twohead", "resolve"];
+
+    /// The second takes main's own file away again, so that just what the branch has is
+    /// staged.
+    #[test]
+    fn a_copy_is_stashed_when_git_cannot_tell_what_a_refused_merge_staged() {
+        let cases = [
+            (
+                "echo hand > new.txt; git add new.txt",
+                "main.txt\nnew.txt\nnotes.txt\nother.txt",
+            ),
+            ("git rm -q main.txt", "notes.txt\nother.txt"),
+        ];
+        for (meanwhile, copied) in cases {
+            let repo = crate::test_support::TestRepo::init();
+            let said = refused_merge(&repo, "commit-msg", meanwhile, &NO_AUTO_MERGE);
+            assert!(said.contains("in the stash"), "{said}");
+            let staged = repo.git(&["ls-tree", "--name-only", "stash@{0}^2"]);
+            assert_eq!(staged, copied);
+            assert_eq!(repo.git(&["status", "--porcelain"]), "M other.txt");
+            assert!(!repo.path().join(".git/MERGE_HEAD").exists());
+        }
+    }
+
+    /// The first hook stages one file and leaves a second hook, which stages another as
+    /// soon as the copy is in the stash.
+    #[test]
+    fn what_is_staged_while_a_refused_merge_is_undone_stays_staged() {
+        let repo = crate::test_support::TestRepo::init();
+        let meanwhile = "echo hand > new.txt; git add new.txt
+cat > .git/hooks/reference-transaction <<'END'
+#!/bin/sh
+if [ \"$1\" = committed ] && grep -q refs/stash; then
+  echo late > late.txt; git add late.txt
+fi
+END
+chmod +x .git/hooks/reference-transaction";
+        let said = refused_merge(&repo, "commit-msg", meanwhile, &NO_AUTO_MERGE);
+        assert_eq!(repo.git(&["show", "stash@{0}:new.txt"]), "hand");
+        let status = repo.git(&["status", "--porcelain"]);
+        assert_eq!(status, "A  late.txt\n M other.txt", "{said}");
+        assert!(!repo.path().join(".git/MERGE_HEAD").exists());
     }
 
     #[test]
