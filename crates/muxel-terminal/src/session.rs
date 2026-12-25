@@ -1356,6 +1356,10 @@ impl CommandSpec {
     }
 }
 
+/// The fewest columns a terminal gets, however narrow its pane: a wide character
+/// takes two. With one, the emulator would rewrap it forever, a new row each time.
+const MIN_COLS: u16 = alacritty_terminal::term::MIN_COLUMNS as u16;
+
 /// How long the requested size must hold steady before we actually resize. A
 /// pane close / divider drag produces a burst of size changes; coalescing them
 /// into one resize avoids repeated SIGWINCHes that make TUIs redraw (and can
@@ -2361,7 +2365,7 @@ impl TerminalSession {
     ) -> Result<Arc<Self>> {
         let launched_at = SystemTime::now();
         let launched = Instant::now();
-        let cols = cols.max(1);
+        let cols = cols.max(MIN_COLS);
         let rows = rows.max(1);
 
         if instance_id.is_some() && crate::profile::is_enabled() {
@@ -3993,7 +3997,7 @@ impl TerminalSession {
     /// lands without invalidating every cached terminal.
     #[must_use]
     pub fn resize(&self, cols: u16, rows: u16) -> bool {
-        let cols = cols.max(1);
+        let cols = cols.max(MIN_COLS);
         let rows = rows.max(1);
         let mut st = self.resize.lock();
         if st.applied == (cols, rows) {
@@ -9904,6 +9908,34 @@ mod clipboard_refusal_tests {
             "each refusal must reach the user-facing error handler"
         );
         assert!(refused[0].contains("U+0000"));
+    }
+}
+
+#[cfg(test)]
+mod narrow_pane_tests {
+    use super::{CommandSpec, Dimensions, TerminalSession};
+
+    /// With a single column, rewrapping the first row never ended.
+    #[test]
+    fn a_wide_character_always_fits() {
+        let spec = || {
+            if cfg!(windows) {
+                CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+            } else {
+                CommandSpec::program("/bin/cat", vec![])
+            }
+        };
+        let columns = |session: &TerminalSession| session.term.lock().columns();
+        let (session, _rx) = TerminalSession::spawn(spec(), 20, 5).expect("spawn");
+        session.process_probe_output("漢字 and a🦀b\r\n".as_bytes());
+        for cols in [3, 1, 20, 0] {
+            session.apply_test_resize(cols, 5);
+            assert_eq!(columns(&session), usize::from(cols.max(2)), "{cols}");
+        }
+        session.kill();
+        let (session, _rx) = TerminalSession::spawn(spec(), 1, 5).expect("spawn");
+        assert_eq!(columns(&session), 2);
+        session.kill();
     }
 }
 

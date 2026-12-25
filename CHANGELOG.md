@@ -21,6 +21,8 @@ All notable changes to muxel are documented here. This project adheres to
 - **A workflow run whose worktree takes too long to make leaves nothing behind** —
   a slow checkout, such as a large Git LFS download, left its branch and a
   locked worktree that git refused to remove.
+- **A very narrow terminal no longer freezes** — one column wide, with a wide
+  character on its screen, it used up all memory.
 
 ## [0.4.6] — 2026-12-23
 
