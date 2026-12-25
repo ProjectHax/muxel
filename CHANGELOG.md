@@ -13,6 +13,11 @@ All notable changes to muxel are documented here. This project adheres to
 - **Moving or resizing the window no longer freezes it while the disk is busy** —
   saving where the window is could wait for the disk to finish the save before
   it.
+- **Closing the command palette or Find in project gives the keyboard back** —
+  to the pane, or a box in it, that you were typing in. It was left on nothing
+  until you clicked a pane, also after a command that opens nothing.
+- **A pane you click while its project is being restored has the keyboard once
+  it starts** — only the project's first pane got it.
 
 ## [0.4.6] — 2026-12-23
 

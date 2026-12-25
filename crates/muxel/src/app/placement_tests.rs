@@ -2620,9 +2620,9 @@ fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
             assert_eq!(active(cx), Some(windows[1].iid));
             cx.simulate_keystrokes(main, "escape");
             assert_eq!(active(cx), Some(windows[0].iid));
+            assert_eq!(focused(cx, main), Some(windows[0].keyboard.clone()));
         }
-        // Not by its key: closing them leaves the keyboard on nothing.
-        app.update(cx, |app, cx| app.clear_active_terminal(cx));
+        cx.simulate_keystrokes(main, "ctrl-shift-k");
         assert_eq!(have_history(&windows), [false, true]);
     });
 }
@@ -3669,11 +3669,9 @@ fn ctrl_p_opens_the_palette_before_the_program_is_there() {
         let opened = two_terminals(cx, &app, main).map(|on| {
             open_a_tab(cx, &app, &on, Start::NotThereYet);
             cx.simulate_keystrokes(on.window, "ctrl-p");
-            app.update(cx, |app, cx| {
-                let open = app.show_search_palette;
-                app.close_search_palette(cx);
-                open
-            })
+            let open = app.read_with(cx, |app, _| app.show_search_palette);
+            cx.simulate_keystrokes(main, "escape");
+            open
         });
         assert_eq!(opened, [true; 2]);
     });

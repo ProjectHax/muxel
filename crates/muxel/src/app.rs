@@ -95,6 +95,8 @@ mod hotbar;
 mod idle_redraw_tests;
 #[cfg(test)]
 mod issue_palette_tests;
+#[cfg(test)]
+mod keyboard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod last_pane_worktree_tests;
 mod libraries_ui;
@@ -13909,12 +13911,7 @@ impl MuxelApp {
                 let mut preparations = Vec::new();
                 let mut order = Vec::new();
                 let mut cancelled = false;
-                for (index, iid) in instances[wave_start..wave_end]
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(offset, iid)| (wave_start + offset, iid))
-                {
+                for iid in instances[wave_start..wave_end].iter().copied() {
                     Self::await_codex_restore_lookup(&this, iid, cx).await;
                     let prepared = Self::restore_step(&this, pid, cx, |this, window, cx| {
                         let _phase = ui_profile::phase("activation", "prepare-pane", Some(iid));
@@ -13937,7 +13934,7 @@ impl MuxelApp {
                     };
                     if let Some(prepared) = prepared {
                         owned_tokens.push((iid, prepared.meta.token));
-                        order.push((index, iid));
+                        order.push(iid);
                         preparations.push(prepared);
                     }
                 }
@@ -13945,14 +13942,14 @@ impl MuxelApp {
                 let launches = order
                     .into_iter()
                     .zip(preparations)
-                    .map(|((index, iid), prepared)| {
+                    .map(|(iid, prepared)| {
                         let token = prepared.meta.token;
                         let started = prepared.meta.started;
                         let this = this.clone();
                         let task = cx.spawn(async move |cx| {
                             Self::run_terminal_preparation(&this, prepared, cx).await
                         });
-                        (index, iid, token, started, task)
+                        (iid, token, started, task)
                     })
                     .collect::<Vec<_>>();
                 // The wave's workers are already running. Await every one, even
@@ -13960,7 +13957,7 @@ impl MuxelApp {
                 // stop ConPTY creation, it only frees the pane to be started a
                 // second time beside it. Awaiting in pane order controls
                 // admission/focus order, not concurrency.
-                for (index, iid, token, started, task) in launches {
+                for (iid, token, started, task) in launches {
                     let remaining = TERMINAL_LAUNCH_DEADLINE.saturating_sub(started.elapsed());
                     // Boxed so the handle can move to a task of its own if the
                     // deadline passes first.
@@ -13977,14 +13974,7 @@ impl MuxelApp {
                         let this = this.clone();
                         cx.spawn(async move |cx| {
                             if let Some((meta, result)) = task.await {
-                                Self::land_restored_launch(
-                                    &this,
-                                    pid,
-                                    index == 0,
-                                    meta,
-                                    result,
-                                    cx,
-                                );
+                                Self::land_restored_launch(&this, pid, meta, result, cx);
                             }
                         })
                         .detach();
@@ -13993,14 +13983,12 @@ impl MuxelApp {
                     let Some((meta, result)) = result else {
                         continue;
                     };
-                    let current =
-                        Self::land_restored_launch(&this, pid, index == 0, meta, result, cx)
-                            && this
-                                .read_with(cx, |this, _| {
-                                    this.deferred_activation_generation.get(&pid)
-                                        == Some(&generation)
-                                })
-                                .unwrap_or(false);
+                    let current = Self::land_restored_launch(&this, pid, meta, result, cx)
+                        && this
+                            .read_with(cx, |this, _| {
+                                this.deferred_activation_generation.get(&pid) == Some(&generation)
+                            })
+                            .unwrap_or(false);
                     cancelled |= !current;
                 }
                 if cancelled {
@@ -14179,7 +14167,6 @@ impl MuxelApp {
     fn land_restored_launch(
         this: &WeakEntity<Self>,
         pid: Uuid,
-        first: bool,
         meta: TerminalSpawnMeta,
         result: anyhow::Result<TerminalLaunch>,
         cx: &mut impl AppContext,
@@ -14187,7 +14174,7 @@ impl MuxelApp {
         let (iid, token) = (meta.instance_id, meta.token);
         if let ProjectRoute::Run(window) = project_route(Self::shown_window(this, pid, cx), false)
             && Self::update_in_window(this, window, cx, |this, window, cx| {
-                this.install_restored_launch(first, meta, result, window, cx)
+                this.install_restored_launch(meta, result, window, cx)
             })
             .is_some()
         {
@@ -14226,7 +14213,6 @@ impl MuxelApp {
     /// showing its project.
     fn install_restored_launch(
         &mut self,
-        first: bool,
         meta: TerminalSpawnMeta,
         result: anyhow::Result<TerminalLaunch>,
         window: &mut Window,
@@ -14237,10 +14223,10 @@ impl MuxelApp {
         // A re-activation of the shown project adopts the result. The token
         // check inside still drops one a restart or a closed pane superseded.
         self.finish_terminal_spawn(meta, result, window, cx);
-        // `focus_instance` puts a not-yet-created pane on the app root. Focus
-        // the first visible pane only if that neutral focus is still present; a
-        // modal/input wins.
-        if first && self.focus_handle.is_focused(window) {
+        // `focus_instance` puts a not-yet-created pane on the app root. Focus the
+        // pane only if that neutral focus is still present, since a modal/input
+        // wins, and if it's the one picked last: any of them can have been clicked.
+        if self.focus_handle.is_focused(window) {
             // Restoring keyboard focus is not user attendance. Keep an unseen
             // completion and its age latched.
             self.focus_launched(iid, false, window, cx);
@@ -20970,13 +20956,64 @@ impl MuxelApp {
             .map(|p| list_project_files(&p.root_path))
             .unwrap_or_default();
         self.update_search_results(String::new(), cx);
-        let handle = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        let field = self.search_input.read(cx).focus_handle(cx);
+        self.enter_palette(field, window, cx);
         cx.notify();
     }
 
-    fn close_search_palette(&mut self, cx: &mut Context<Self>) {
+    /// The palette or Find in project takes the main window's keyboard for its
+    /// `field`. [`Self::leave_palette`] gives it back.
+    fn enter_palette(&mut self, field: FocusHandle, window: &mut Window, cx: &mut App) {
+        if let Some(focus) = window.focused(cx)
+            && focus != field
+            && focus != self.given_up_focus
+        {
+            let here = window.window_handle().window_id();
+            self.gave_up.insert(here, focus.downgrade());
+        }
+        window.focus(&field, cx);
+    }
+
+    /// Give the keyboard back to what had it before the palette's `field`, if that
+    /// field still has it: a pane, or a box such as a page's address bar. If that is
+    /// no longer shown, or it was on nothing, the pane in use gets it. The active
+    /// pane stays as it is, since what was picked can be for one in another window.
+    fn leave_palette(&mut self, field: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if !field.is_focused(window) {
+            return;
+        }
+        let active = self.active_instance;
+        let before = self
+            .gave_up
+            .remove(&window.window_handle().window_id())
+            .and_then(|focus| focus.upgrade())
+            .filter(|focus| {
+                !self.is_window_root(focus, window, cx)
+                    && self.window_root(window, cx).contains(focus, window)
+            });
+        match before {
+            Some(focus) => window.focus(&focus, cx),
+            None => self.focus_main_pane(window, cx),
+        }
+        self.active_instance = active;
+    }
+
+    /// Give the main window's keyboard to its pane in use, or put it on nothing
+    /// while something covers the panes.
+    fn focus_main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = (!self.main_panes_covered())
+            .then(|| self.project_pane(self.workspace.active_project))
+            .flatten();
+        match pane {
+            Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
+            None => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn close_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_search_palette = false;
+        let field = self.search_input.read(cx).focus_handle(cx);
+        self.leave_palette(field, window, cx);
         // The words of a dictation go to the active pane when it stops.
         if self.stt_state != SttState::Recording {
             self.active_instance = self.project_pane(self.workspace.active_project);
@@ -21437,6 +21474,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         self.show_search_palette = false;
+        // First, so that what was picked can move it on, as its shortcut would.
+        let field = self.search_input.read(cx).focus_handle(cx);
+        self.leave_palette(field, window, cx);
         match item {
             SearchItem::FocusInstance(iid) => self.show_agent(iid, window, cx),
             // Files git ignores aren't listed, so one may be there already.
@@ -21485,13 +21525,15 @@ impl MuxelApp {
             .active()
             .map(|p| read_project_contents(&p.root_path))
             .unwrap_or_default();
-        let handle = self.find_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        let field = self.find_input.read(cx).focus_handle(cx);
+        self.enter_palette(field, window, cx);
         cx.notify();
     }
 
-    fn close_find_panel(&mut self, cx: &mut Context<Self>) {
+    fn close_find_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_find_panel = false;
+        let field = self.find_input.read(cx).focus_handle(cx);
+        self.leave_palette(field, window, cx);
         if self.stt_state != SttState::Recording {
             self.active_instance = self.project_pane(self.workspace.active_project);
         }
@@ -21548,6 +21590,8 @@ impl MuxelApp {
 
     fn activate_find_hit(&mut self, hit: FindHit, window: &mut Window, cx: &mut Context<Self>) {
         self.show_find_panel = false;
+        let field = self.find_input.read(cx).focus_handle(cx);
+        self.leave_palette(field, window, cx);
         let Some(pid) = self.workspace.active_project else {
             return;
         };
@@ -21801,13 +21845,7 @@ impl MuxelApp {
             .focus_handle(cx)
             .is_focused(window)
         {
-            let pane = (!self.main_panes_covered())
-                .then(|| self.project_pane(self.workspace.active_project))
-                .flatten();
-            match pane {
-                Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
-                None => window.focus(&self.focus_handle, cx),
-            }
+            self.focus_main_pane(window, cx);
         }
         cx.notify();
     }
@@ -35014,13 +35052,13 @@ impl MuxelApp {
         palette_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| this.close_search_palette(cx)),
+                cx.listener(|this, _e, window, cx| this.close_search_palette(window, cx)),
             )
             // No "enter" here: the input sends it as `PressEnter` and also lets
             // the key through, so taking both would run the command twice.
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.close_search_palette(cx),
+                    "escape" => this.close_search_palette(window, cx),
                     "down" => this.move_search_selection(1, cx),
                     "up" => this.move_search_selection(-1, cx),
                     _ => {}
@@ -35123,12 +35161,12 @@ impl MuxelApp {
         palette_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| this.close_find_panel(cx)),
+                cx.listener(|this, _e, window, cx| this.close_find_panel(window, cx)),
             )
             // No "enter" here either: the input's `PressEnter` opens the match.
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.close_find_panel(cx),
+                    "escape" => this.close_find_panel(window, cx),
                     "down" => this.move_find_selection(1, cx),
                     "up" => this.move_find_selection(-1, cx),
                     _ => {}
