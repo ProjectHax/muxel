@@ -429,14 +429,15 @@ fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<Muxel
     assert!(app.show_run_dialog);
 }
 
-/// Closing the palette, Find in project or Run task gives the keyboard back to the
-/// pane you were in. If that ended meanwhile, no other one gets it.
+/// Closing the palette, Find in project, Run task or the terminal search gives the
+/// keyboard back to the pane you were in. If that ended meanwhile, no other one gets it.
 #[test]
 fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
     for open in [
         MuxelApp::open_search_palette,
         MuxelApp::open_find_panel,
         open_run_task,
+        MuxelApp::open_term_search,
     ] {
         in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
             let two = panes.get("two").iid;
@@ -659,6 +660,37 @@ fn close_pane_never_closes_one_hidden_behind_a_maximized_pane() {
         click_beside_the_panes(cx, main, panes);
         cx.simulate_keystrokes(main, CLOSE_PANE);
         assert_eq!(panes.closed(cx), "closed: one");
+    });
+}
+
+/// Behind the maximized one it would be the active pane, and Close pane would close it
+/// unseen.
+#[test]
+fn a_pane_that_comes_back_after_a_close_takes_the_maximize_along() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let one = panes.get("one");
+        let button = drawn(cx, "max", one).center();
+        press(cx, one, button, MouseButton::Left);
+        cx.simulate_keystrokes(main, "ctrl-alt-z");
+        let maximized = panes.app.read_with(cx, |app, _| app.maximized);
+        assert_eq!(maximized, Some(panes.get("three").iid));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: three, typed in: three, closed: "
+        );
+    });
+}
+
+/// It was the active one already, but the keyboard was on nothing.
+#[test]
+fn a_pane_you_maximize_after_a_click_beside_the_panes_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        click_beside_the_panes(cx, main, panes);
+        let two = panes.get("two");
+        let button = drawn(cx, "max", two).center();
+        press(cx, two, button, MouseButton::Left);
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
     });
 }
 

@@ -25628,7 +25628,8 @@ impl MuxelApp {
     fn toggle_maximize(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
-        if !unmaximize && !self.is_picked(iid, window) {
+        let on_nothing = self.window_root(window).is_focused(window);
+        if !unmaximize && (on_nothing || !self.is_picked(iid, window)) {
             self.focus_instance(iid, window, cx);
         }
         cx.notify();
@@ -28333,14 +28334,16 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Close the search bar, clear the highlight, and refocus the terminal.
+    /// Close the search bar and clear the highlight. If you were typing in it, the
+    /// keyboard goes where it does after any other box: see [`Self::pass_keyboard_on`].
     fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.active_session(cx) {
             session.set_search("");
         }
         self.term_search = None;
-        if let Some(iid) = self.active_instance {
-            self.focus_instance(iid, window, cx);
+        let field = self.term_search_input.read(cx).focus_handle(cx);
+        if field.is_focused(window) {
+            self.pass_keyboard_on(window, cx);
         }
         self.notify_active_terminal(cx);
         cx.notify();
