@@ -2245,7 +2245,11 @@ feature is added or changed, update the matching entry here in the same change**
   doesn't pull your typing into it. Automatic refresh waits for IME composition to
   finish. Cancellation that restores the clean text allows refresh; committed text
   stays local. Dirty buffers show
-  **Reload / Keep mine** instead of being overwritten. Explicit **Reload** discards
+  **Reload / Keep mine** instead of being overwritten. A save reads the file again
+  first, so it can't replace what an agent wrote a moment ago: it writes nothing and
+  shows the same choice, also for **Save** in the question that closing asks. A file
+  that was only touched, or holds the pane's own text, asks nothing, and a pane
+  without edits takes the new text. Explicit **Reload** discards
   local edits, including any active composition. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning; saving over one that can no longer be read as text waits for its

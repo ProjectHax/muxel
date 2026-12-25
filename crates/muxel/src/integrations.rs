@@ -1,7 +1,7 @@
 //! Side-effecting wrappers around the `git` and `tmux` CLIs — the I/O half of
 //! muxel-core's pure tmux/worktree helpers.
 
-use crate::editor::{ExternalChange, MAX_EDITOR_BYTES, Unreadable};
+use crate::editor::{ExternalChange, MAX_EDITOR_BYTES, Unreadable, read_text_file};
 use crate::i18n::{t, tf};
 #[cfg(test)]
 use crate::test_support::{GitStopReason, GitTimingReceipt, GitTimings};
@@ -544,8 +544,27 @@ pub(crate) fn save_remote_text(
     Ok(change)
 }
 
+/// [`save_remote_text`], for a file on this computer.
+pub(crate) fn save_local_text(
+    path: &Path,
+    known: &Mutex<String>,
+    kept_over: Option<&Unreadable>,
+    text: &str,
+) -> Result<Option<ExternalChange>> {
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    let max_bytes = MAX_EDITOR_BYTES.max(known.len() as u64);
+    let now = read_text_file(path, max_bytes);
+    let change = change_since(now, &known, kept_over, text)?;
+    if change.is_none() {
+        std::fs::write(path, text)?;
+        *known = text.to_string();
+    }
+    Ok(change)
+}
+
 /// What happened to a file since it held `known`, which saving `text` would
 /// undo. A file that's gone has nothing to lose; `Err` when that can't be told.
+/// An empty page is no text to put in the place of a file that can't be shown.
 fn change_since(
     now: std::result::Result<Option<String>, Unreadable>,
     known: &str,
@@ -556,7 +575,7 @@ fn change_since(
         Ok(Some(now)) if now != known && now != text => Ok(Some(ExternalChange::Modified(now))),
         Ok(_) => Ok(None),
         Err(Unreadable::Failed(error)) => bail!(error),
-        Err(reason) if Some(&reason) == kept_over => Ok(None),
+        Err(reason) if Some(&reason) == kept_over && !text.is_empty() => Ok(None),
         Err(reason) => Ok(Some(ExternalChange::Unavailable(reason))),
     }
 }
@@ -7287,6 +7306,21 @@ mod tests {
             change(Err(Unreadable::Failed("no connection".into()))),
             Err(error) if error == "no connection"
         ));
+    }
+
+    /// Nothing opens a file past the editor's limit, but one can grow past it there.
+    #[test]
+    fn a_text_that_grew_past_the_editors_limit_still_saves() {
+        let path = std::env::temp_dir().join(format!("muxel-grown-{}", uuid::Uuid::new_v4()));
+        let grown = "a".repeat(MAX_EDITOR_BYTES as usize + 1);
+        let known = Mutex::new("a".to_string());
+        std::fs::write(&path, "a").unwrap();
+        for text in [grown.as_str(), "b"] {
+            let saved = save_local_text(&path, &known, None, text);
+            assert!(matches!(saved, Ok(None)));
+            assert!(std::fs::read_to_string(&path).unwrap() == text);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// [`remote_ops::branches`]' Unix command, run here by a Unix shell as ssh

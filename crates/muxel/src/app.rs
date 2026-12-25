@@ -100,6 +100,8 @@ mod keyboard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod last_pane_worktree_tests;
 mod libraries_ui;
+#[cfg(test)]
+mod local_save_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
 pub(crate) mod markdown_links;
@@ -7850,7 +7852,7 @@ struct EditorSnapshot {
     show_rendered: bool,
     remote_pending: bool,
     unreadable: Option<Unreadable>,
-    remote_text: Arc<Mutex<String>>,
+    known_text: Arc<Mutex<String>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
     diff_dir: Option<PathBuf>,
 }
@@ -7869,7 +7871,7 @@ impl EditorSnapshot {
             show_rendered: e.show_rendered(),
             remote_pending: e.remote_pending(),
             unreadable: e.unreadable().cloned(),
-            remote_text: e.remote_text(),
+            known_text: e.known_text(),
             diff_dir: e.diff_dir().map(|p| p.to_path_buf()),
         }
     }
@@ -7890,7 +7892,7 @@ impl EditorSnapshot {
                 self.show_rendered,
                 self.remote_pending,
                 self.unreadable,
-                self.remote_text,
+                self.known_text,
                 config,
                 window,
                 cx,
@@ -20495,7 +20497,7 @@ impl MuxelApp {
         }
     }
 
-    /// Pane `iid`'s remote file changed since its editor read it, so a save wrote
+    /// Pane `iid`'s file changed since its editor read it, so a save wrote
     /// nothing: its pane now asks which version to keep.
     fn refuse_stale_save(&mut self, iid: Uuid, change: ExternalChange, cx: &mut Context<Self>) {
         let Some(editor) = self.open_editor_view(iid) else {
@@ -20505,12 +20507,31 @@ impl MuxelApp {
         if let Some(reason) = editor.read(cx).save_block().cloned() {
             return self.refuse_save(iid, reason, cx);
         }
-        self.add_event(
-            NotifKind::Error,
-            t("Save failed"),
-            t("The file changed on the remote host. Choose Reload or Keep mine in its pane."),
-        );
+        let changed = if self.on_a_host(iid) {
+            t("The file changed on the remote host. Choose Reload or Keep mine in its pane.")
+        } else {
+            t("The file changed on disk. Choose Reload or Keep mine in its pane.")
+        };
+        self.add_event(NotifKind::Error, t("Save failed"), changed);
         cx.notify();
+    }
+
+    /// Whether pane `iid`'s files are on an SSH host.
+    fn on_a_host(&self, iid: Uuid) -> bool {
+        self.workspace
+            .instance(iid)
+            .and_then(|inst| self.workspace.project(inst.project_id))
+            .is_some_and(|project| project.is_remote())
+    }
+
+    /// Whether `path`, picked in a dialog here, is the file open in editor `iid`.
+    fn is_own_file(&self, iid: Uuid, path: &Path, cx: &App) -> bool {
+        let Some(editor) = self.open_editor_view(iid) else {
+            return false;
+        };
+        let spelled_out = |path: &Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        let own = editor.read(cx).path().map(spelled_out);
+        !self.on_a_host(iid) && own == Some(spelled_out(path))
     }
 
     /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's
@@ -21633,6 +21654,8 @@ impl MuxelApp {
         match path {
             Some(p) => {
                 let text = ed.read(cx).text(cx);
+                let known = ed.read(cx).known_text();
+                let kept_over = ed.read(cx).kept_over();
                 // Remote project: write over SSH (background); mark saved + toast
                 // only on success.
                 let pid = self.workspace.instance(iid).map(|i| i.project_id);
@@ -21665,8 +21688,6 @@ impl MuxelApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let known = ed.read(cx).remote_text();
-                    let kept_over = ed.read(cx).kept_over();
                     let saved = text.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
@@ -21707,8 +21728,16 @@ impl MuxelApp {
                     .detach();
                     return;
                 }
-                match std::fs::write(&p, &text) {
-                    Ok(()) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                match integrations::save_local_text(&p, &known, kept_over.as_ref(), &text) {
+                    Ok(None) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                    // No edits to choose between: the pane takes the new text.
+                    Ok(Some(ExternalChange::Modified(_))) if !ed.read(cx).is_dirty(cx) => {
+                        let owner = self.editor_secondary_window(iid).or(self.main_window);
+                        in_window(owner, window, cx, |window, cx| {
+                            ed.update(cx, |e, cx| e.reload_if_clean(window, cx));
+                        });
+                    }
+                    Ok(Some(change)) => self.refuse_stale_save(iid, change, cx),
                     Err(e) => self.add_event(NotifKind::Error, t("Save failed"), e.to_string()),
                 }
                 cx.notify();
@@ -21771,6 +21800,14 @@ impl MuxelApp {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;
             };
+            let own = view.read_with(cx, |this, cx| this.is_own_file(iid, &path, cx));
+            if own.unwrap_or(false) {
+                // Then it's a save like any other, and may have to ask.
+                Self::in_project_or_main(&view, None, cx, |this, window, cx| {
+                    this.save_editor(iid, window, cx)
+                });
+                return;
+            }
             let _ = view.update(cx, |this, cx| {
                 let Some(ed) = this.open_editor_view(iid) else {
                     return;
@@ -21780,12 +21817,12 @@ impl MuxelApp {
                     return;
                 }
                 let text = ed.read(cx).text(cx);
-                if let Err(e) = std::fs::write(&path, text) {
+                if let Err(e) = std::fs::write(&path, &text) {
                     this.add_event(NotifKind::Error, t("Save failed"), e.to_string());
                     cx.notify();
                     return;
                 }
-                ed.update(cx, |e, cx| e.set_path(path.clone(), cx));
+                ed.update(cx, |e, cx| e.saved_as(path.clone(), text, cx));
                 if let Some(inst) = this.workspace.instance_mut(iid) {
                     inst.editor_path = Some(path.clone());
                     inst.title = path

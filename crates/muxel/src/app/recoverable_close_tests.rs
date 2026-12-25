@@ -3352,7 +3352,7 @@ fn dirty_editor_cancel_and_save_failure_preserve_the_draft_until_discarded() {
                 show_rendered: false,
                 remote_pending: false,
                 unreadable: None,
-                remote_text: Default::default(),
+                known_text: Default::default(),
                 diff_dir: None,
             };
             let editor = snapshot.build(app.editor_config(), window, cx);

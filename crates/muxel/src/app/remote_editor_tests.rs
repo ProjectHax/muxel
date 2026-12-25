@@ -308,7 +308,7 @@ fn a_save_over_someone_elses_change_asks_which_version_to_keep() {
                 });
                 let known = |app: &MuxelApp, cx: &App| {
                     let editor = app.editors[&iid].read(cx);
-                    editor.remote_text().lock().unwrap().clone()
+                    editor.known_text().lock().unwrap().clone()
                 };
                 assert_eq!(known(app, cx), "opened\n");
 
