@@ -18,12 +18,13 @@
 
 use super::control_api::{ControlTurn, SUBMIT_DELAY_MS};
 use super::pending_input::PendingKind;
+use super::workflows_labels::start_refusal_label;
 use super::*;
 use crate::editor::{DiskStamp, disk_stamp};
 use crate::workflow_command::{self, CommandJob, CommandResult};
 use crate::workflow_engine::{
     ChangeSummary, Delivery, Engine, Host, Notice, Now, PaneSample, PrepareJob, ProjectFacts,
-    PublishJob, RunWorkspace, StepSpawn, Ticket, VerdictJob,
+    PublishJob, RunWorkspace, StartRefusal, StepSpawn, Ticket, VerdictJob,
 };
 use crate::workflow_git::{self, RunBase};
 use muxel_cloud::store::TaskHome;
@@ -31,7 +32,7 @@ use muxel_core::cloud::tasks::Task;
 use muxel_core::control::{AgentState, StartupBlockerKind, StartupFailure, StartupTurnState};
 use muxel_core::library::{SharedWorkflowState, SharedWorkflowStatus};
 use muxel_core::workflow::run::{
-    DeliveryFailure, InterruptReason, PublishStage, RunOutcome, RunWorktree,
+    DeliveryFailure, InterruptReason, PublishStage, RunOutcome, RunWorktree, SkipReason,
 };
 use muxel_core::workflow::step::{DeliveryFact, PaneFact};
 use muxel_core::workflow::verdict::{Verdict, verdict_from_reply, verdict_from_report};
@@ -377,6 +378,16 @@ fn alert_for(notice: &Notice) -> Option<WorkflowAlert> {
             kind: NotifKind::Blocked,
             attention: true,
             focus: Some(*pane),
+        }),
+        Notice::Backlog { name, .. } => Some(WorkflowAlert {
+            title: tf(
+                "Workflow “{name}” could not start",
+                &[("name", name.as_str())],
+            ),
+            body: start_refusal_label(&StartRefusal::Skip(SkipReason::Backlog)),
+            kind: NotifKind::Error,
+            attention: false,
+            focus: None,
         }),
         Notice::Finished {
             name,
@@ -1117,8 +1128,9 @@ impl MuxelApp {
 
     /// Remove worktree `wid`, in which a run saw no change. It looked only at what
     /// is checked out there, and the author can have committed to the run's branch
-    /// and then left it. If that would leave work on no branch, or git can't tell,
-    /// it stays, the feed says so, and this is `false`.
+    /// and then left it, or worked in a submodule. So git isn't forced. If git doesn't
+    /// remove it or can't tell what is in it, or if work would be left on no branch, it
+    /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
@@ -1127,8 +1139,16 @@ impl MuxelApp {
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
         let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
         let work = integrations::work_only_there(&root, &made.path, branch, base);
-        if work.as_ref().is_ok_and(|work| work.is_none()) {
-            self.discard_worktree(wid, cx);
+        if let Ok(work) = &work
+            && work.is_none()
+        {
+            // With submodules it stays, and so does what somebody opened in it.
+            if !work.submodules {
+                self.close_worktree_panes(wid, cx);
+                // An answer waiting on these panes has nothing left to act on.
+                self.take_deferred_worktree_dispose(made.project_id, wid);
+            }
+            self.remove_landed_worktree_unasked(&made, work.submodules, cx);
             // Git refuses a locked one.
             return self.workspace.worktree(wid).is_none();
         }
@@ -1860,6 +1880,17 @@ mod tests {
         assert!(failed.title.contains(NAME));
         assert_eq!(failed.kind, NotifKind::Error);
         assert!(failed.attention);
+    }
+
+    #[test]
+    fn a_full_backlog_says_which_workflow_and_what_to_do() {
+        let alert = alert_for(&Notice::Backlog {
+            workflow: WORKFLOW,
+            name: NAME.to_string(),
+        })
+        .expect("reported");
+        assert!(alert.title.contains(NAME));
+        assert!(alert.body.contains("then discard some"));
     }
 
     #[test]

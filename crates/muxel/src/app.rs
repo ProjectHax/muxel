@@ -23561,6 +23561,20 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// The kept worktrees of `project` with none of its panes in them. The sidebar shows
+    /// the others above their panes.
+    fn kept_without_panes(&self, project: &Project) -> Vec<Uuid> {
+        let panes = project.instances();
+        let in_use: HashSet<Uuid> = panes
+            .iter()
+            .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
+            .collect();
+        let kept = self.workspace.worktrees.iter();
+        kept.filter(|w| w.project_id == project.id && w.detached && !in_use.contains(&w.id))
+            .map(|w| w.id)
+            .collect()
+    }
+
     /// Commit everything in the worktree a question is about. Not with a conflict
     /// that nobody has marked resolved, as staging it would commit its markers. Nor
     /// with no branch checked out, as only the worktree would hold the commit.
@@ -35028,14 +35042,7 @@ impl MuxelApp {
                 }
 
                 // Kept (detached) worktrees: a subheader with no instances.
-                let detached: Vec<Uuid> = self
-                    .workspace
-                    .worktrees
-                    .iter()
-                    .filter(|w| w.project_id == pid && w.detached)
-                    .map(|w| w.id)
-                    .collect();
-                for wid in detached {
+                for wid in self.kept_without_panes(project) {
                     list = list.child(self.sidebar_worktree_subheader(wid, &entity, cx));
                 }
             }

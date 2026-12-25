@@ -1127,7 +1127,11 @@ feature is added or changed, update the matching entry here in the same change**
   passes review. A choice that would make workflows run after each other in a
   circle is not offered.
 - **Worktree or in place** — each run gets a new git worktree, or works in the
-  project folder itself.
+  project folder itself. A worktree in which a run changed nothing is removed again,
+  unless submodules are set up in it, since they can hold commits of their own.
+  **Discard worktree…** in the sidebar removes it then. With five worktrees left
+  from earlier runs, the workflow starts no more. The feed says so once: merge what
+  you need from them, then discard some.
 - **Draft pull request on pass** — when every review passes, open a draft pull
   request for the run's changes (a worktree run with at least one review).
 - **Task on changes** — when a review still wants changes at the end of a run,

@@ -39,7 +39,7 @@ fn refusal_message(reason: SkipReason) -> &'static str {
         SkipReason::Paused => "all workflows are paused: resume them first",
         SkipReason::DailyLimit => "that workflow has already used its runs for today",
         SkipReason::Backlog => {
-            "too many worktrees from earlier runs of that workflow are still kept: merge or discard some first"
+            "too many worktrees from earlier runs of that workflow are still kept: merge what you need from them, then discard some"
         }
         SkipReason::Busy => "another workflow is running in place on that project",
         SkipReason::Unchanged => "the project has not changed since that workflow's last run",

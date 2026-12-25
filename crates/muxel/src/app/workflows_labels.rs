@@ -558,8 +558,7 @@ pub(super) fn start_refusal_label(refusal: &StartRefusal) -> String {
             t("This workflow has used its runs for today.").to_string()
         }
         StartRefusal::Skip(SkipReason::Backlog) => {
-            t("Too many worktrees from earlier runs are still kept. Merge or discard some first.")
-                .to_string()
+            t("Too many worktrees from earlier runs are still kept. Merge what you need from them, then discard some.").to_string()
         }
         StartRefusal::Skip(SkipReason::Unchanged) => {
             t("The project has not changed since the last run.").to_string()
