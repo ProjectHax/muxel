@@ -1917,7 +1917,8 @@ mod real_tmux_tests {
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(data) = stdin {
-            child.stdin.take().unwrap().write_all(data)?;
+            // As there, tmux's answer decides: it can refuse and exit without reading this.
+            let _ = child.stdin.take().unwrap().write_all(data);
         }
         child.wait_with_output()
     }
