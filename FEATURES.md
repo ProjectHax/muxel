@@ -1759,8 +1759,12 @@ feature is added or changed, update the matching entry here in the same change**
   the prompt would go. It types nothing while something is in the way:
   - A menu is open instead, where Enter would pick a choice (`blocked`, with the
     reason `prompt_hidden`). muxel knows a menu by its shape: a highlighted choice
-    in a list, with what Enter and Esc do as the last thing on screen. One that
-    opens after the paste gets no Enter (the same refusal, with `pasted: true`).
+    in a list, with what Enter and Esc do as the last thing on screen. Under Claude's
+    numbered choices, as in its permission requests, Esc is enough. One that opens after
+    the paste gets no Enter (the same refusal, with `pasted: true`). Nor does a
+    question muxel knows only from the agent's title or report (`blocked` without that
+    reason). In a tmux window that is split, muxel reads the other panes with the
+    agent's, and can miss a menu.
   - Text is in the box, and Enter would submit both (`draft_present`). The reason
     `typed_text` means your half-written message, say, or a pasted image. The
     agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of

@@ -200,7 +200,8 @@ fn codex_input_rows(screen: &Screen) -> Option<Range<usize>> {
 
 /// Whether the screen ends in a menu: a highlighted choice, another choice in
 /// line with it, and under them, as the last thing on screen, what Enter and
-/// Esc do. An agent always draws a row of its own under its input box, so a
+/// Esc do. Claude's numbered choices need only Esc there, as in its permission
+/// requests. An agent always draws a row of its own under its input box, so a
 /// menu quoted in a reply or a draft is never the last thing on screen.
 fn menu_open(rows: &[&str]) -> bool {
     let Some(last) = rows.iter().rposition(|row| !row.is_empty()) else {
@@ -217,19 +218,29 @@ fn menu_open(rows: &[&str]) -> bool {
         keys.split(|ch: char| !ch.is_alphanumeric())
             .any(|word| word == key)
     };
-    if !names("enter") || !names("esc") {
+    if !names("esc") {
         return false;
     }
-    let above = &rows[last.saturating_sub(MENU_ROWS)..=last];
-    let Some((picked, column)) = above.iter().enumerate().rev().find_map(|(row, text)| {
-        let column = highlighted(text)?;
-        (text.chars().count() > column).then_some((row, column))
-    }) else {
+    let reach = last.saturating_sub(MENU_ROWS);
+    let above = &rows[reach..=last];
+    let marked = |(row, text): (usize, &&str)| Some((row, highlighted(text)?));
+    let Some((picked, column)) = above.iter().enumerate().rev().find_map(marked) else {
         return false;
     };
+    // Nothing behind the last mark: an empty input box.
+    let choice: String = above[picked].chars().skip(column).collect();
+    let numbered = choice
+        .split_once(". ")
+        .is_some_and(|(number, _)| number.parse::<u8>().is_ok());
+    // Codex's menus name Enter, and a row under its input box can name Esc alone.
+    let request = numbered && above[picked].trim_start().starts_with('❯');
+    if choice.is_empty() || !(names("enter") || request) {
+        return false;
+    }
     // Between two drawn lines it's an input box, and the rows under it are a status
     // line, which can hold any words. One line alone can be part of a menu.
-    let under_a_line = picked > 0 && above[picked - 1].starts_with(['─', '━']);
+    let over = (reach + picked).checked_sub(1).map(|row| rows[row]);
+    let under_a_line = over.is_some_and(|row| row.starts_with(['─', '━']));
     if under_a_line && above[picked + 1..].iter().any(|row| rule(row)) {
         return false;
     }
@@ -260,7 +271,7 @@ fn highlighted(row: &str) -> Option<usize> {
 mod tests {
     use super::{
         Agent::{self, Claude, Codex},
-        SETTLE, SendRefusal, SendScreen, SinceEnter,
+        MENU_ROWS, SETTLE, SendRefusal, SendScreen, SinceEnter,
     };
     use crate::session::{CommandSpec, PtyReceiver, TerminalSession};
     use crate::startup::Screen;
@@ -353,7 +364,7 @@ mod tests {
     /// Claude Code 2.1.322's `/model`.
     const MODEL_PICKER: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n   Select model\n   Switch between Claude models. Your pick becomes the default for new sessions.\n\n     1.  Default (recommended)  Fable 5.2\n     2.  Opus 5.5               For complex work and everyday tasks\n     3.  Fable 5.2              For your toughest challenges\n   ❯ 4.  Sonnet 5.5 ✔           Most efficient for simpler tasks\n     5.  Haiku 5.5              Fastest for quick answers\n     ▸   More models\n\n   ○ Low effort ←/→ to adjust\n\n   Use /fast to turn on Fast mode (Opus 5.5).\n\n   Enter to set as default · s to use this session only · Esc to cancel";
 
-    const MENUS: [&str; 7] = [
+    const MENUS: [&str; 9] = [
         NEW_CONVERSATION,
         MODEL_PICKER,
         "  Trust this folder?\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit",
@@ -362,6 +373,9 @@ mod tests {
         // Claude draws a line across this one.
         "Alpha or Beta?\n\n❯ 1. Alpha\n  2. Beta\n  3. Type something.\n────────────────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
         "Alpha or Beta?\n\n  1. Alpha\n  2. Beta\n  3. Type something.\n────────────────────\n❯ 4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+        // Claude's permission requests don't name Enter.
+        " Bash command\n\n   cargo test --workspace\n   Run the test suite\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in [project]\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend · ctrl+e to explain",
+        " Create file\n note.txt\n\n Do you want to create note.txt?\n   1. Yes\n ❯ 2. Yes, and switch to accept edits\n   3. No\n\n Esc to cancel · Tab to\n amend",
     ];
 
     const NOTHING: SinceEnter = SinceEnter {
@@ -585,7 +599,8 @@ mod tests {
     fn a_menu_that_is_only_quoted_is_not_one() {
         for menu in MENUS {
             // In a reply above the box, also while the agent hides its cursor.
-            for (agent, below) in empty_boxes() {
+            let blank = [(Claude, claude("▌")), (Codex, codex("▌"))];
+            for (agent, below) in empty_boxes().into_iter().chain(blank) {
                 let quoted = format!("{menu}\n\n{below}");
                 assert_eq!(check(agent, &quoted, NOTHING), None, "{quoted}");
                 let hidden = quoted.replace('▌', "");
@@ -595,6 +610,48 @@ mod tests {
             for (agent, sample) in boxes(&format!("{}▌", menu.replace('\n', "\n  "))) {
                 let refusal = check(agent, &sample, typed(SETTLE));
                 assert_ne!(refusal, Some(SendRefusal::Menu), "{sample}");
+            }
+        }
+    }
+
+    /// A prompt is often a numbered list, and the row under the input box can name Esc.
+    #[test]
+    fn a_numbered_prompt_is_no_menu_over_itself() {
+        let claude_rows = [
+            "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents",
+            "⏸ manual mode on · esc to interrupt · ← 2 agents",
+            "⏸ manual mode on · ? for shortcuts · ← for agents",
+        ];
+        let codex_rows = [
+            "Waiting for startup  · esc cancel",
+            "esc again to edit previous message",
+            "GPT-6.1-Sol low · Reply ok · Context 98% left · C:\\work\\demo-app",
+            "Daybreak Blue default · Context 98% left · C:\\work\\demo-app · ← for agents",
+            "? for shortcuts      98% context left",
+        ];
+        // Up to a prompt that begins higher up than a menu would.
+        for steps in 2..=MENU_ROWS + 3 {
+            let steps = (1..=steps).map(|step| format!("{step}. Do this"));
+            let input = format!("{}▌", steps.collect::<Vec<_>>().join("\n  "));
+            let mut boxes: Vec<(Agent, String)> = Vec::new();
+            for row in claude_rows {
+                boxes.push((
+                    Claude,
+                    format!("● ok\n\n{RULE}\n❯ {input}\n{RULE}\n  {row}"),
+                ));
+            }
+            for row in codex_rows {
+                boxes.push((Codex, format!("• ok\n\n› {input}\n\n  {row}")));
+                boxes.push((Codex, format!("• ok\n\n{RULE}\n› {input}\n{RULE}\n  {row}")));
+            }
+            for (agent, sample) in boxes {
+                // An agent can hide its cursor while it draws.
+                for sample in [sample.replace('▌', ""), sample] {
+                    let screen = drawn(&sample);
+                    assert!(!screen.menu_over_prompt(agent, false), "{sample}");
+                    let refusal = screen.refusal(agent, false, typed(SETTLE));
+                    assert_ne!(refusal, Some(SendRefusal::Menu), "{sample}");
+                }
             }
         }
     }

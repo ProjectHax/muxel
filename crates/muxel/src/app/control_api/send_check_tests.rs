@@ -288,6 +288,91 @@ fn a_menu_that_opens_after_the_paste_gets_no_enter() {
     });
 }
 
+/// Claude asks whether it may run a command.
+const PERMISSION_REQUEST: &str = " Bash command\n\n   cargo test --workspace\n   Run the test suite\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in [project]\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend · ctrl+e to explain";
+
+/// Its choices name no Enter, but Enter picks Yes. Claude can also ask between a send's
+/// paste and its Enter, for work it has in the background, say.
+#[test]
+fn a_send_does_not_answer_a_permission_request() {
+    with_agents(|cx, window, agent| {
+        if agent.program != "claude" {
+            return;
+        }
+        let ask = |_: &mut TestAppContext| {
+            agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
+        };
+        ask(cx);
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "it typed: {refused}");
+        assert_eq!(refused["code"], "blocked", "{refused}");
+        assert!(refused.get("pasted").is_none(), "{refused}");
+
+        agent.draw_box("");
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |cx| {
+            pasted = agent.session.input_rev();
+            ask(cx);
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+
+        agent.draw_box("");
+        let forced = agent.send(cx, window, true, ask);
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// Codex says in its title that it waits for an answer, whatever its question looks like.
+#[test]
+fn a_question_only_the_title_tells_of_gets_no_enter() {
+    with_agents(|cx, window, agent| {
+        if agent.program != "codex" {
+            return;
+        }
+        agent.draw_box("");
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |cx| {
+            pasted = agent.session.input_rev();
+            let asking = b"\x1b]0;[ ! ] Action Required | demo\x07";
+            agent.session.process_probe_output(asking);
+            // Has the pane read its title, as output of its program does.
+            agent.session.clear_bell();
+            cx.run_until_parked();
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+    });
+}
+
+#[test]
+fn a_prompt_that_quotes_a_permission_request_is_sent() {
+    with_agents(|cx, window, agent| {
+        let quoted = PERMISSION_REQUEST.trim().replace('\n', "\n ");
+        agent.draw_box("");
+        let sent = agent.send(cx, window, false, |cx| {
+            let rule = "─".repeat(40);
+            let rows = quoted.lines().count();
+            let (row, screen) = match agent.program {
+                "codex" => (
+                    rows,
+                    format!("› {quoted}\n\n  GPT-6.1-Sol low · Context 100% left"),
+                ),
+                _ => (
+                    rows + 1,
+                    format!("{rule}\n❯ {quoted}\n{rule}\n  ? for shortcuts"),
+                ),
+            };
+            agent.draw(&screen, (row, 10));
+            cx.run_until_parked();
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{}: {sent}", agent.program);
+    });
+}
+
 /// Of two scripts that send at the same moment, both would find the box empty. And a
 /// pane the first one never let go of would refuse every send after it.
 #[test]

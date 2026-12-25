@@ -2105,6 +2105,35 @@ impl MuxelApp {
         .with_reason("folder_trust"))
     }
 
+    /// What can be over the prompt an unforced `send` just pasted: Enter would pick
+    /// an answer there. Only Claude and Codex are asked, since elsewhere the prompt
+    /// itself can read as a question.
+    fn control_enter_guard(&self, iid: Uuid, force: bool, cx: &App) -> CtlResult<()> {
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
+            return Ok(());
+        };
+        if view.menu_over_prompt() {
+            return Err(ctl::Error::new(
+                ErrorCode::Blocked,
+                "a menu opened in the agent after the paste, so Enter was withheld: \
+                 check its `screen`",
+            )
+            .with_reason(ctl::PROMPT_HIDDEN)
+            .after_paste());
+        }
+        let instance = self.workspace.instance(iid);
+        match instance.and_then(|instance| self.control_state(instance, cx)) {
+            Some(AgentState::Blocked) => Err(ctl::Error::new(
+                ErrorCode::Blocked,
+                "the agent asked something after the paste, so Enter was withheld: see \
+                 `show`, then `answer` it or press `keys`",
+            )
+            .after_paste()),
+            _ => Ok(()),
+        }
+    }
+
     fn control_send(
         &mut self,
         iid: Uuid,
@@ -2372,20 +2401,8 @@ impl MuxelApp {
                             app.control_trust_guard(iid, force, cx).map(|()| live)
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
-                        // So can a menu.
-                        if !force
-                            && app
-                                .terminal_view(iid)
-                                .is_some_and(|view| view.read(cx).menu_over_prompt())
-                        {
-                            return Err(ctl::Error::new(
-                                ErrorCode::Blocked,
-                                "a menu opened in the agent after the paste, so Enter was withheld: \
-                                 check its `screen`",
-                            )
-                            .with_reason(ctl::PROMPT_HIDDEN)
-                            .after_paste());
-                        }
+                        // So can a menu, or another question.
+                        app.control_enter_guard(iid, force, cx)?;
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {
