@@ -2,7 +2,7 @@
 //! choices open instead of the input box, or text already in it. Startup input
 //! and the checks after Enter have their own readers in [`crate::startup`].
 
-use crate::startup::{Screen, codex_footer};
+use crate::startup::{CODEX_MARKERS, Screen, codex_footer};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -177,7 +177,7 @@ fn codex_input_rows(screen: &Screen) -> Option<Range<usize>> {
         return None;
     }
     let rows: Vec<&str> = screen.text.lines().collect();
-    let prompt = |row: &&str| row.starts_with('›') && highlighted(row).is_some();
+    let prompt = |row: &&str| row.starts_with(CODEX_MARKERS) && highlighted(row).is_some();
     let top = rows.iter().rposition(prompt)?;
     let below = &rows[top + 1..];
     let edge = below
@@ -263,7 +263,8 @@ fn rule(row: &str) -> bool {
 /// The column of the text after the mark both agents put before the highlighted
 /// choice, which is also their prompt mark.
 fn highlighted(row: &str) -> Option<usize> {
-    let after = row.trim_start().strip_prefix(['›', '❯'])?;
+    let mark = |ch: char| ch == '❯' || CODEX_MARKERS.contains(&ch);
+    let after = row.trim_start().strip_prefix(mark)?;
     (after.is_empty() || after.starts_with(char::is_whitespace)).then(|| indent(row) + 2)
 }
 
@@ -470,6 +471,27 @@ mod tests {
                     let untouched = check(agent, &sample, NOTHING);
                     assert_eq!(untouched, Some(SendRefusal::TypedText), "{sample}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn codexs_box_reads_the_same_at_its_highest_effort() {
+        let hint = "▌«Ask Codex to do anything»";
+        for (input, refusal) in [
+            (hint, None),
+            ("fix the login bug▌", Some(SendRefusal::TypedText)),
+        ] {
+            for sample in [codex(input), codex_179(input)] {
+                let sample = sample.replace("Sol low", "Sol ultra");
+                let mut look = drawn(&sample);
+                look.screen.text = look.screen.text.replace('›', "»");
+                look.undimmed = look.undimmed.replace('›', "»");
+                assert_eq!(
+                    look.refusal(Codex, false, typed(SETTLE)),
+                    refusal,
+                    "{sample}"
+                );
             }
         }
     }
