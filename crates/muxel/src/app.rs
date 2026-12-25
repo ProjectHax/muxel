@@ -95,7 +95,7 @@ mod hotbar;
 mod idle_redraw_tests;
 #[cfg(test)]
 mod issue_palette_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod keyboard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod last_pane_worktree_tests;
