@@ -3687,6 +3687,30 @@ fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
     });
 }
 
+/// Its terminal isn't drawn yet, so nothing but the spinner shows where it went.
+#[test]
+fn an_agent_that_changes_windows_while_it_starts_is_told_that_you_left() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, own] = two_terminals(cx, &app, main);
+        let third = app.update(cx, |app, _| add_project(app, main, "third window"));
+        let third = to_its_own_window(cx, &app, main, third);
+        let iid = open_a_tab(cx, &app, &own, Start::Silent);
+        let agent = app.read_with(cx, |app, cx| app.terminals[&iid].read(cx).session().clone());
+        cx.update_window(own.window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        click_on(cx, &app, main, iid);
+        // That you're there waits for its first draw. So say it here, or the test
+        // couldn't see that it's taken back.
+        agent.report_focus(true);
+        to_front(cx, third);
+        assert!(!agent.is_focused());
+    });
+}
+
 /// Nobody can see yet what a key or a paste would answer. Tab doesn't take the
 /// keyboard to a button either, where the next Enter would press it. The program
 /// hears that it has the keyboard only once it can have asked for that.

@@ -4511,10 +4511,11 @@ impl TerminalView {
         self.report_focus(here);
     }
 
-    /// Watch the keyboard of `window`, which shows the terminal now. It may have
-    /// had it here since before this first draw, and the window it left is no longer
-    /// watched, so the program hears what changed once the draw is done.
-    fn follow_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Watch the keyboard of `window`, which shows the terminal now, or its pane if
+    /// that is still starting. It may have had it here since before this first draw,
+    /// and the window it left is no longer watched, so the program hears what changed
+    /// once the draw is done.
+    pub fn follow_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_window.id == window.window_handle().window_id() {
             return;
         }

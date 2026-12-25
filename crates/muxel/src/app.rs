@@ -31101,10 +31101,19 @@ impl MuxelApp {
         let Some(view) = self.terminals.get(&iid) else {
             return cue.into_any_element();
         };
+        // The terminal isn't drawn yet, and has to know which window its pane is in.
+        let terminal = view.clone();
+        let follow = canvas(
+            move |_, window, cx| {
+                terminal.update(cx, |view, cx| view.follow_focus_window(window, cx));
+            },
+            |_, _, _, _| {},
+        );
         cue.track_focus(&view.read(cx).focus_handle(cx))
             .key_context("Terminal")
             .on_action(|_: &SendTab, _, _| {})
             .on_action(|_: &SendBackTab, _, _| {})
+            .child(follow.absolute())
             .into_any_element()
     }
 
