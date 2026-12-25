@@ -2410,13 +2410,20 @@ fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
         Ok(out.split_terminator('\0').map(str::to_string).collect())
     };
     let abort = || git_run_loc(loc, &["merge", "--abort"]);
+    let auto_merge = verified_ref(loc, &["AUTO_MERGE"])?;
+    // `rerere.autoUpdate` stages a conflict that was resolved before. The index still
+    // tells that there was one. Where git keeps no tree, the copy below covers it.
+    let resolved_again = || -> Result<bool> {
+        let undo = git_read(loc, &["ls-files", "--resolve-undo", "--", ":/"])?;
+        Ok(auto_merge.is_some() && !undo.is_empty())
+    };
     // On a conflict no hook has run, so nobody had the time.
-    if !files(&["--diff-filter=U"])?.is_empty() {
+    if !files(&["--diff-filter=U"])?.is_empty() || resolved_again()? {
         abort()?;
         return Ok(None);
     }
     let mut note = None;
-    let looked = match verified_ref(loc, &["AUTO_MERGE"])? {
+    let looked = match auto_merge {
         // The tree git staged for the merge. It keeps that since 2.33.
         Some(tree) => tree,
         // All that is staged, and nobody can say what of it the merge brought.
@@ -8619,6 +8626,32 @@ mod tests {
             let kept = std::fs::read_to_string(repo.path().join(file)).unwrap();
             assert!(kept.ends_with("hand\n"), "{meanwhile}: {kept}");
         }
+    }
+
+    /// Git stages the resolution it knows and stops, with no file left unmerged. No hook
+    /// has run, so nothing there is anybody else's.
+    #[test]
+    fn a_conflict_that_rerere_resolved_again_is_aborted() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.git(&["config", "core.autocrlf", "false"]);
+        repo.commit(&[("notes.txt", "first\n")], "seed");
+        repo.git(&["switch", "-q", "-c", "topic"]);
+        repo.commit(&[("notes.txt", "topic\n")], "topic work");
+        repo.git(&["switch", "-q", "main"]);
+        repo.commit(&[("notes.txt", "main\n")], "main work");
+        repo.git(&["config", "rerere.enabled", "true"]);
+        repo.git(&["config", "rerere.autoUpdate", "true"]);
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let main = repo_head(repo.path()).unwrap();
+        merge_branch(&loc, "topic").unwrap_err();
+        let _ = git_write_output(&loc, &["merge", "topic"]).unwrap();
+        repo.commit(&[("notes.txt", "both\n")], "resolved by hand");
+        repo.git(&["reset", "-q", "--hard", &main]);
+
+        let said = merge_branch(&loc, "topic").unwrap_err().to_string();
+        assert!(!said.contains("still"), "{said}");
+        assert_eq!(repo.git(&["status", "--porcelain"]), "", "{said}");
+        assert!(!repo.path().join(".git/MERGE_HEAD").exists(), "{said}");
     }
 
     /// As git before 2.33, which doesn't keep what it staged for the merge.
