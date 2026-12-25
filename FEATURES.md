@@ -1772,14 +1772,15 @@ feature is added or changed, update the matching entry here in the same change**
     `typed_text` means your half-written message, say, or a pasted image. The
     agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of
     an earlier send, whose Enter was withheld: it is or may be there still. That
-    lasts until the next Enter, or until muxel has seen the box empty.
+    lasts until the next Enter, or until muxel has seen the box empty. While muxel
+    can't read the box, the reason is `prompt_hidden` instead.
   - The box may be behind (`draft_present`, with the reason `recent_input`): a key
     or paste went in during the last three seconds or is still on its way, or what
     the agent wrote since isn't on screen yet. A script can try again.
 
   While another `send` from this muxel hasn't pressed its Enter, the refusal is
-  `claimed_elsewhere`. Where muxel can't read the box, only a menu, a leftover
-  prompt and recent input refuse. Text with the cursor before it that isn't dim
+  `claimed_elsewhere`. In tmux a leftover prompt and recent input refuse also where
+  muxel can't read the box. Text with the cursor before it that isn't dim
   counts as the agent's own suggestion until something is typed, and in a terminal
   without colour always. `--force` passes all of these. Shells and other agents
   take a `send` as before.

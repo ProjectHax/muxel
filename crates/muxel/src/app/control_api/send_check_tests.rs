@@ -95,10 +95,15 @@ impl Agent {
     /// The agent's input box with `input` in it.
     fn draw_box(&self, input: &str) {
         let rule = "─".repeat(40);
+        // Codex shows its suggestion while the box is empty.
+        let hint = match input {
+            "" => "\x1b[2mAsk Codex to do anything\x1b[22m",
+            _ => "",
+        };
         let (row, screen) = match self.program {
             "codex" => (
                 1,
-                format!("› {input}\n\n  GPT-6.1-Sol low · Context 100% left"),
+                format!("› {input}{hint}\n\n  GPT-6.1-Sol low · Context 100% left"),
             ),
             _ => (2, format!("{rule}\n❯ {input}\n{rule}\n  ? for shortcuts")),
         };

@@ -80,8 +80,9 @@ pub enum InputBox {
     /// Blank, or holding only the agent's own suggestion.
     Empty,
     /// Looks empty, but isn't for sure: it may not show the last key, paste or output
-    /// yet, or somebody typed, and without colour a draft can't be told from the
-    /// agent's suggestion while the cursor is at its start.
+    /// yet, or somebody typed and what they typed can look like this. With the cursor at
+    /// its start, that's a draft in a terminal without colour, and one that begins with
+    /// blank lines in a Codex before 0.179.
     Settling,
     /// Text that hasn't been sent, as it is drawn: a row to a line, without the prompt
     /// mark and the indent.
@@ -218,7 +219,11 @@ impl SendScreen {
             InputBox::Empty
         };
         if drawn.trim().is_empty() {
-            return Some(empty);
+            // Codex shows its suggestion in an empty box. Without one, and without a line
+            // under the box, the rows there can be the rest of a draft.
+            let edge = self.screen.text.lines().nth(rows.end);
+            let sure = since.typed.is_none() || edge.is_some_and(rule);
+            return Some(if sure { empty } else { InputBox::Settling });
         }
         // An agent leaves the cursor before its suggestion, and draws it dim where it
         // can. A draft looks the same but for the dim, with the cursor at its start.
@@ -250,8 +255,9 @@ fn codex_prompt_row(rows: &[&str]) -> Option<usize> {
 }
 
 /// Codex's input box: from its prompt mark to its lower edge, with the cursor inside.
-/// That is the line Codex draws there since 0.179, or else the top of its status lines.
-/// Text in the box can look like any of these, but starts two columns in.
+/// That is the line Codex draws there since 0.179, or else the top of its status lines,
+/// the last thing it draws. Text in the box can look like any of these, but starts two
+/// columns in.
 pub(crate) fn codex_input_rows(screen: &Screen) -> Option<Range<usize>> {
     if !screen.cursor_visible || !screen.bracketed_paste {
         return None;
@@ -266,10 +272,13 @@ pub(crate) fn codex_input_rows(screen: &Screen) -> Option<Range<usize>> {
             let status = below
                 .iter()
                 .rposition(|row| codex_footer(row) || row.trim() == CODEX_ESC_HINT)?;
-            let blank = below[..status]
-                .iter()
-                .rposition(|row| row.trim().is_empty());
-            Some(blank.map_or(status, |blank| blank + 1))
+            let blank = |row: &&str| row.trim().is_empty();
+            let top = below[..status].iter().rposition(blank)? + 1;
+            // With more under it, it's a row of the draft over a status line muxel doesn't
+            // know. tmux's own status line starts at the screen's edge.
+            let mut under = below[status..].iter().skip_while(|row| !blank(row));
+            let last = !under.any(|row| !blank(row) && indent(row) >= 2);
+            last.then_some(top)
         })?;
     let input = top..top + 1 + edge;
     let indented = |row: &&str| row.trim().is_empty() || indent(row) >= 2;
@@ -967,13 +976,26 @@ mod tests {
     fn a_draft_that_looks_like_the_lower_edge_of_codexs_box_is_still_a_draft() {
         for input in [
             "▌\n  Why do I have 5% context left?",
+            "▌\n\n  Why do I have 5% context left?",
+            "▌\n\n  Fix the login bug.",
             "▌\n  ────────────────────\n  Keep the line above.",
         ] {
             for sample in [codex(input), codex_179(input)] {
                 let refusal = check(Codex, &sample, typed(SETTLE));
                 assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
             }
+            // Without an edge that muxel knows, it's at least never empty for sure.
+            for sample in open_boxes(input) {
+                let read = drawn(&sample).input_box(Codex, typed(SETTLE));
+                assert!(
+                    matches!(read, None | Some(InputBox::Settling)),
+                    "{read:?}\n{sample}"
+                );
+            }
         }
+        // Over a status line muxel doesn't know, a send doesn't go in either.
+        let [_, status] = open_boxes("▌\n  Why do I have 5% context left?");
+        assert_no_prompt(Codex, &status, false);
     }
 
     #[test]
