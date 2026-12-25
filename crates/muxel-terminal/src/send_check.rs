@@ -54,11 +54,27 @@ pub(crate) struct SinceEnter {
     pub undrawn: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InputBox {
+impl SinceEnter {
+    /// Whether the input box may not show it all yet.
+    fn recent(&self) -> bool {
+        self.under_way
+            || [self.typed, self.pasted]
+                .into_iter()
+                .flatten()
+                .any(|age| age < SETTLE)
+    }
+}
+
+/// What an agent's input box holds, as its screen shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputBox {
     /// Blank, or holding only the agent's own suggestion, as far as can be told.
     Empty,
-    Text,
+    /// Looks empty, but may not show the last key, paste or output yet.
+    Settling,
+    /// Text that hasn't been sent, as it is drawn: a row to a line, without the prompt
+    /// mark and the indent.
+    Text(String),
 }
 
 /// A terminal's screen, with what it draws dim told apart.
@@ -73,7 +89,8 @@ pub(crate) struct SendScreen {
 }
 
 impl SendScreen {
-    /// Through tmux, tmux's own status line can be the last row.
+    /// Where the input box can't be read, a send still goes in, as long as nothing was
+    /// typed just now. Through tmux, tmux's own status line can be the last row.
     pub(crate) fn refusal(
         &self,
         agent: Agent,
@@ -82,24 +99,19 @@ impl SendScreen {
     ) -> Option<SendRefusal> {
         let rows: Vec<&str> = self.screen.text.lines().map(str::trim_end).collect();
         let above_status = &rows[..rows.len().saturating_sub(1)];
-        let input_box = self.input_box(agent, since.typed.is_some());
+        let input_box = self.input_box(agent, since);
         // A menu takes the place of the input box.
         if input_box.is_none() && (menu_open(&rows) || (through_tmux && menu_open(above_status))) {
             return Some(SendRefusal::Menu);
         }
-        let recent = since.under_way
-            || [since.typed, since.pasted]
-                .into_iter()
-                .flatten()
-                .any(|age| age < SETTLE);
         let found = match input_box {
-            Some(InputBox::Text) => Some(SendRefusal::TypedText),
-            Some(InputBox::Empty) => (recent || since.undrawn && since.typed.is_some())
-                .then_some(SendRefusal::RecentInput),
+            Some(InputBox::Text(_)) => Some(SendRefusal::TypedText),
+            Some(InputBox::Settling) => Some(SendRefusal::RecentInput),
+            Some(InputBox::Empty) => None,
             // Refusing for anything typed since Enter would never end by itself:
             // a key that puts in no text would hold off every later send.
             None if since.pasted.is_some() => Some(SendRefusal::LeftoverPaste),
-            None => recent.then_some(SendRefusal::RecentInput),
+            None => since.recent().then_some(SendRefusal::RecentInput),
         };
         found.map(|refusal| match since.pasted {
             Some(_) => SendRefusal::LeftoverPaste,
@@ -116,9 +128,8 @@ impl SendScreen {
         !list && self.refusal(agent, through_tmux, SinceEnter::default()) == Some(SendRefusal::Menu)
     }
 
-    /// What the agent's input box holds, or `None` if it can't be read. `typed`:
-    /// whether something was typed since the last Enter.
-    fn input_box(&self, agent: Agent, typed: bool) -> Option<InputBox> {
+    /// What the agent's input box holds, or `None` if it can't be read.
+    pub(crate) fn input_box(&self, agent: Agent, since: SinceEnter) -> Option<InputBox> {
         let rows = match agent {
             Agent::Claude => self
                 .screen
@@ -132,17 +143,27 @@ impl SendScreen {
                 .enumerate()
                 .skip(rows.start)
                 .take(rows.len())
-                // Past the prompt mark on the first row.
+                // Past the prompt mark on the first row, and the indent.
                 .map(|(row, line)| {
                     let mark = if row == rows.start { prefix + 1 } else { 0 };
-                    line.chars().skip(mark).collect::<String>()
+                    let mut line = line.trim_end().chars().skip(mark).peekable();
+                    for _ in mark..prefix + 2 {
+                        line.next_if(|ch| ch.is_whitespace());
+                    }
+                    line.collect::<String>()
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
         let drawn = inside(&self.screen.text);
+        let typed = since.typed.is_some();
+        let empty = if since.recent() || since.undrawn && typed {
+            InputBox::Settling
+        } else {
+            InputBox::Empty
+        };
         if drawn.trim().is_empty() {
-            return Some(InputBox::Empty);
+            return Some(empty);
         }
         // Only an agent that can draw its suggestion dim tells it from a draft. It shows
         // that in the box and its lower edge: colour elsewhere can be a tmux status line.
@@ -161,9 +182,9 @@ impl SendScreen {
         let suggestion =
             at_start && (!(typed && can_dim) || inside(&self.undimmed).trim().is_empty());
         Some(if suggestion && !label {
-            InputBox::Empty
+            empty
         } else {
-            InputBox::Text
+            InputBox::Text(drawn.trim_end().to_owned())
         })
     }
 }
@@ -272,7 +293,7 @@ fn highlighted(row: &str) -> Option<usize> {
 mod tests {
     use super::{
         Agent::{self, Claude, Codex},
-        MENU_ROWS, SETTLE, SendRefusal, SendScreen, SinceEnter,
+        InputBox, MENU_ROWS, SETTLE, SendRefusal, SendScreen, SinceEnter,
     };
     use crate::session::{CommandSpec, PtyReceiver, TerminalSession};
     use crate::startup::Screen;
@@ -547,6 +568,48 @@ mod tests {
             };
             let refusal = screen.refusal(agent, false, typed(SETTLE));
             assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+        }
+    }
+
+    #[test]
+    fn the_box_gives_its_text_as_drawn_or_says_that_it_cannot_be_read() {
+        let read = |agent, sample: &str, since| drawn(sample).input_box(agent, since);
+        let text = |text: &str| Some(InputBox::Text(text.into()));
+        for (input, expected) in [
+            ("fix the login bug▌", "fix the login bug"),
+            (
+                "fix the login bug   \n    and add a test▌",
+                "fix the login bug\n  and add a test",
+            ),
+            ("\n  \n  ▌fix it", "\n\nfix it"),
+            ("[Pasted text #1 +12 lines]▌", "[Pasted text #1 +12 lines]"),
+        ] {
+            for (agent, sample) in boxes(input) {
+                for since in [typed(SETTLE), typed(Duration::ZERO)] {
+                    assert_eq!(read(agent, &sample, since), text(expected), "{sample}");
+                }
+                let other = if agent == Claude { Codex } else { Claude };
+                assert_eq!(read(other, &sample, NOTHING), None, "{sample}");
+            }
+        }
+        for (agent, sample) in empty_boxes() {
+            let pasted = SinceEnter {
+                pasted: Some(Duration::ZERO),
+                ..NOTHING
+            };
+            let settling = Some(InputBox::Settling);
+            assert_eq!(read(agent, &sample, NOTHING), Some(InputBox::Empty));
+            assert_eq!(read(agent, &sample, typed(SETTLE)), Some(InputBox::Empty));
+            assert_eq!(read(agent, &sample, typed(Duration::ZERO)), settling);
+            assert_eq!(read(agent, &sample, pasted), settling);
+        }
+        // A question, a box in Claude's shell mode, a hidden cursor.
+        let shell_mode = format!("{RULE}\n! ls▌\n{RULE}\n  ! for shell mode");
+        let hidden = claude("");
+        for sample in MENUS.into_iter().chain([shell_mode.as_str(), &hidden]) {
+            for agent in [Claude, Codex] {
+                assert_eq!(read(agent, sample, NOTHING), None, "{sample}");
+            }
         }
     }
 

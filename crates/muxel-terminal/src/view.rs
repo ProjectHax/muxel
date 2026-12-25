@@ -4793,8 +4793,10 @@ impl TerminalView {
     }
 
     /// Why an unforced `muxel ctl send` would type nothing here. Always `None`
-    /// for an agent other than Claude and Codex, and for a shell. Not to be asked
-    /// while a send is under way: it can forget a prompt that is still to be drawn.
+    /// for an agent other than Claude and Codex, and for a shell, and mostly where
+    /// muxel can't read the input box: [`Self::input_box`] tells that from an empty
+    /// one. Not to be asked while a send is under way: it can forget a prompt that is
+    /// still to be drawn.
     pub fn send_refusal(&self) -> Option<crate::SendRefusal> {
         let refusal = self.session.send_screen().refusal(
             self.send_agent()?,
@@ -4807,6 +4809,26 @@ impl TerminalView {
             self.session.leftover_gone();
         }
         refusal
+    }
+
+    /// What the input box of the agent here holds. `None` is never an empty box: muxel
+    /// can't read one, since a question is in its place, say, or the agent is starting,
+    /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
+    /// either agent, which somebody can have started there.
+    pub fn input_box(&self) -> Option<crate::InputBox> {
+        use crate::send_check::Agent::{self, Claude, Codex};
+        let agents: &[Agent] = match self.title_provider {
+            TitleProvider::Claude => &[Claude],
+            TitleProvider::Codex => &[Codex],
+            TitleProvider::Other => &[Claude, Codex],
+            _ => &[],
+        };
+        let (screen, since) = (self.session.send_screen(), self.session.since_enter());
+        let mut read = agents
+            .iter()
+            .filter_map(|agent| screen.input_box(*agent, since));
+        // One that reads as both is neither for sure.
+        read.next().filter(|_| read.next().is_none())
     }
 
     /// Whether a menu has opened over the prompt `muxel ctl send` just pasted

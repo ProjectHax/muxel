@@ -2082,6 +2082,7 @@ impl MuxelApp {
         SendAdmission {
             state,
             just_submitted,
+            // None as well where muxel can't read the input box: a script's text goes in there.
             refusal: view.filter(|_| !force).and_then(TerminalView::send_refusal),
             force,
         }

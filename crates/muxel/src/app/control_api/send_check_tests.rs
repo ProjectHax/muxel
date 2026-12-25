@@ -7,7 +7,7 @@ use super::pending_input_tests::{self, add_shell, add_terminal, answered, poll_a
 use super::request_tests::{ask, ask_during};
 use gpui::{TestAppContext, WindowHandle};
 use muxel_core::control::{Command, ErrorCode};
-use muxel_terminal::{AgentStatus, CommandSpec, TerminalSession};
+use muxel_terminal::{AgentStatus, CommandSpec, InputBox, TerminalSession};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,11 +22,19 @@ struct Agent {
 }
 
 fn with_agents(test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent)) {
+    with_agents_started(true, test);
+}
+
+/// Without `by_muxel`, somebody started the agent in a shell.
+fn with_agents_started(
+    by_muxel: bool,
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent),
+) {
     for program in ["claude", "codex"] {
         with_app_drawing(false, |cx, window| {
             let wait = ["/D", "/Q", "/C", "title agent& ping -n 120 127.0.0.1 >nul"];
             let spec = CommandSpec::program("cmd.exe", wait.map(String::from).to_vec())
-                .with_status_program(Some(program.into()));
+                .with_status_program(by_muxel.then(|| program.into()));
             let (pane, session) = add_terminal(cx, window, spec);
             // ConPTY passes on the title above and clears the screen as it does.
             // Let both by, so that they can't replace what the test draws.
@@ -36,7 +44,9 @@ fn with_agents(test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent)
             });
             window
                 .update(cx, |app, _, _| {
-                    app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
+                    if by_muxel {
+                        app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
+                    }
                 })
                 .unwrap();
             let agent = Agent {
@@ -183,6 +193,31 @@ fn a_prompt_is_not_added_to_a_half_typed_message() {
         let forced = agent.send(cx, window, true, |_| ());
         assert_eq!(forced["result"]["pasted"], true, "{forced}");
     });
+}
+
+/// In a shell muxel doesn't know which agent somebody started there.
+#[test]
+fn a_box_is_read_wherever_its_agent_was_started() {
+    for by_muxel in [true, false] {
+        with_agents_started(by_muxel, |cx, window, agent| {
+            let read = |cx: &mut TestAppContext| {
+                window
+                    .update(cx, |app, _, cx| {
+                        app.terminal_view(agent.pane).unwrap().read(cx).input_box()
+                    })
+                    .unwrap()
+            };
+            agent.draw_box("half a message");
+            let text = Some(InputBox::Text("half a message".into()));
+            assert_eq!(read(cx), text, "{}", agent.program);
+            agent.draw_box("");
+            assert_eq!(read(cx), Some(InputBox::Empty), "{}", agent.program);
+            agent.open_menu();
+            assert_eq!(read(cx), None, "{}", agent.program);
+            agent.draw("PS C:\\work> dir", (1, 16));
+            assert_eq!(read(cx), None, "{}", agent.program);
+        });
+    }
 }
 
 /// Nothing on such a screen would ever show that the box is empty again, so a
