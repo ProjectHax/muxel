@@ -1,8 +1,9 @@
-//! What an unforced send does, and `status` says it would, when a menu is open
-//! instead of the agent's input box or text is already in it.
+//! What an unforced send does, and `status` says it would, when the agent's input box
+//! isn't on its screen or text is already in it.
 
 use super::super::MuxelApp;
 use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::SUBMIT_DELAY_MS;
 use super::pending_input_tests::{self, add_shell, add_terminal, answered, poll_app};
 use super::request_tests::{ask, ask_during};
 use gpui::{TestAppContext, WindowHandle};
@@ -22,42 +23,46 @@ struct Agent {
 }
 
 fn with_agents(test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent)) {
-    with_agents_started(true, test);
+    for program in ["claude", "codex"] {
+        with_agent(program, true, &test);
+    }
 }
 
 /// Without `by_muxel`, somebody started the agent in a shell.
-fn with_agents_started(
+fn with_agent(
+    program: &'static str,
     by_muxel: bool,
     test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Agent),
 ) {
-    for program in ["claude", "codex"] {
-        with_app_drawing(false, |cx, window| {
-            let wait = ["/D", "/Q", "/C", "title agent& ping -n 120 127.0.0.1 >nul"];
-            let spec = CommandSpec::program("cmd.exe", wait.map(String::from).to_vec())
-                .with_status_program(by_muxel.then(|| program.into()));
-            let (pane, session) = add_terminal(cx, window, spec);
-            // ConPTY passes on the title above and clears the screen as it does.
-            // Let both by, so that they can't replace what the test draws.
-            poll_app(cx, |cx| {
-                cx.executor().advance_clock(Duration::from_millis(250));
-                session.title().is_some()
-            });
-            window
-                .update(cx, |app, _, _| {
-                    if by_muxel {
-                        app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
-                    }
-                })
-                .unwrap();
-            let agent = Agent {
-                program,
-                pane,
-                session: session.clone(),
-            };
-            test(cx, window, agent);
-            session.kill();
+    with_app_drawing(false, |cx, window| {
+        let wait = ["/D", "/Q", "/C", "title agent& ping -n 120 127.0.0.1 >nul"];
+        let spec = CommandSpec::program("cmd.exe", wait.map(String::from).to_vec())
+            .with_status_program(by_muxel.then(|| program.into()));
+        let (pane, session) = add_terminal(cx, window, spec);
+        // ConPTY passes on the title above and clears the screen as it does.
+        // Let both by, so that they can't replace what the test draws.
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            session.title().is_some()
         });
-    }
+        // cmd starts ping right after the title. Killed at that moment, ping can outlive
+        // the pane's console.
+        std::thread::sleep(Duration::from_millis(100));
+        window
+            .update(cx, |app, _, _| {
+                if by_muxel {
+                    app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
+                }
+            })
+            .unwrap();
+        let agent = Agent {
+            program,
+            pane,
+            session: session.clone(),
+        };
+        test(cx, window, agent);
+        session.kill();
+    });
 }
 
 impl Agent {
@@ -107,10 +112,18 @@ impl Agent {
                 "  Where should the new conversation run?\n\n› 1. Use current Git worktree\n  2. Create new Git worktree\n\n  enter select · esc back"
             }
             _ => {
-                "   Select model\n\n   ❯ 1.  Default (recommended)\n     2.  Opus 5.5\n\n   Enter to set as default · Esc to cancel"
+                "   Select model\n\n     1.  Default (recommended)\n   ❯ 2.  Opus 5.5\n\n   Enter to set as default · Esc to cancel"
             }
         };
         self.draw(&format!("{menu}\x1b[?25l"), (1, 1));
+    }
+
+    /// Have the pane read the agent's status, as it does with output of the agent, but
+    /// at most every 50 ms.
+    fn read_status(&self, cx: &mut TestAppContext) {
+        std::thread::sleep(Duration::from_millis(60));
+        self.session.clear_bell();
+        cx.run_until_parked();
     }
 
     /// Send a prompt, running `after_paste` between its paste and its Enter.
@@ -198,8 +211,13 @@ fn a_prompt_is_not_added_to_a_half_typed_message() {
 /// In a shell muxel doesn't know which agent somebody started there.
 #[test]
 fn a_box_is_read_wherever_its_agent_was_started() {
-    for by_muxel in [true, false] {
-        with_agents_started(by_muxel, |cx, window, agent| {
+    for (program, by_muxel) in [
+        ("claude", true),
+        ("codex", true),
+        ("claude", false),
+        ("codex", false),
+    ] {
+        with_agent(program, by_muxel, |cx, window, agent| {
             let read = |cx: &mut TestAppContext| {
                 window
                     .update(cx, |app, _, cx| {
@@ -216,19 +234,77 @@ fn a_box_is_read_wherever_its_agent_was_started() {
             assert_eq!(read(cx), None, "{}", agent.program);
             agent.draw("PS C:\\work> dir", (1, 16));
             assert_eq!(read(cx), None, "{}", agent.program);
+            // A shell's own prompt can look like that of a Codex with nothing under it.
+            agent.draw("› dir", (1, 6));
+            let takes_enter = window
+                .update(cx, |app, _, cx| {
+                    let view = app.terminal_view(agent.pane).unwrap().read(cx);
+                    view.takes_enter("dir")
+                })
+                .unwrap();
+            let codex = by_muxel && agent.program == "codex";
+            assert_eq!(takes_enter, codex, "{}", agent.program);
         });
     }
 }
 
-/// Nothing on such a screen would ever show that the box is empty again, so a
-/// script that stopped the agent's turn with Esc could never send to it.
+/// The next version of an agent can ask something in a way muxel has never seen.
 #[test]
-fn esc_in_a_box_muxel_cannot_read_holds_no_send_off() {
+fn a_send_does_not_type_where_muxel_sees_no_input_box() {
     with_agents(|cx, window, agent| {
         agent.draw("something of the user's own\n\n> ", (3, 3));
-        agent.session.write_user_input(b"\x1b");
-        agent.accepts(cx, window);
+        agent.refuses(cx, window, "blocked", "prompt_hidden");
+
+        let forced = agent.send(cx, window, true, |_| ());
+        assert_eq!(forced["result"]["pasted"], true, "{forced}");
     });
+}
+
+/// An agent can hide its cursor for a moment while it draws.
+#[test]
+fn a_send_waits_a_moment_for_the_input_box() {
+    with_agents(|cx, window, agent| {
+        let step = |cx: &mut TestAppContext, times| {
+            for _ in 0..times {
+                cx.executor().advance_clock(Duration::from_millis(25));
+                cx.run_until_parked();
+            }
+        };
+        let hide_cursor = || agent.session.process_probe_output(b"\x1b[?25l");
+        agent.draw_box("");
+        hide_cursor();
+        let before = agent.session.input_rev();
+        let _reply = pending_input_tests::ask(cx, window, agent.command());
+        step(cx, 10);
+        assert_eq!(agent.session.input_rev(), before, "{}", agent.program);
+        agent.draw_box("");
+        step(cx, 2);
+        assert_ne!(agent.session.input_rev(), before, "{}", agent.program);
+
+        hide_cursor();
+        step(cx, SUBMIT_DELAY_MS / 25 + 10);
+        assert!(!agent.session.has_submitted_turn(), "{}", agent.program);
+        agent.draw_box("a prompt");
+        step(cx, 2);
+        assert!(agent.session.has_submitted_turn(), "{}", agent.program);
+    });
+}
+
+/// It shows nothing under its prompt that a menu's choice couldn't have as well.
+#[test]
+fn a_codex_that_has_just_started_gets_an_enter_only_for_the_prompt() {
+    for (then, sent) in [("a prompt", true), ("1. Trust and continue", false)] {
+        with_agent("codex", true, |cx, window, agent| {
+            let draw = |input: &str| {
+                let screen = format!("  >_ OpenAI Codex (v0.167.2)\n\n› {input}");
+                agent.draw(&screen, (3, 3 + input.len()));
+            };
+            draw("");
+            let reply = agent.send(cx, window, false, |_| draw(then));
+            assert_eq!(reply["result"]["pasted"] == true, sent, "{then}: {reply}");
+            assert_eq!(reply["reason"] == "prompt_hidden", !sent, "{then}: {reply}");
+        });
+    }
 }
 
 /// muxel can't tell what is at a shell's prompt, so a send types into it as it
@@ -316,6 +392,9 @@ fn a_menu_that_opens_after_the_paste_gets_no_enter() {
         assert_eq!(withheld["code"], "blocked", "{withheld}");
         assert_eq!(withheld["reason"], "prompt_hidden", "{withheld}");
         assert_eq!(withheld["pasted"], true, "{withheld}");
+        // Told only that it was refused, a script would send it a second time.
+        let told = withheld["error"].as_str().unwrap();
+        assert!(told.contains("Don't send it again"), "{withheld}");
 
         agent.draw_box("");
         let forced = agent.send(cx, window, true, |_| agent.open_menu());
@@ -330,10 +409,7 @@ const PERMISSION_REQUEST: &str = " Bash command\n\n   cargo test --workspace\n  
 /// paste and its Enter, for work it has in the background, say.
 #[test]
 fn a_send_does_not_answer_a_permission_request() {
-    with_agents(|cx, window, agent| {
-        if agent.program != "claude" {
-            return;
-        }
+    with_agent("claude", true, |cx, window, agent| {
         let ask = |_: &mut TestAppContext| {
             agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
         };
@@ -345,6 +421,7 @@ fn a_send_does_not_answer_a_permission_request() {
         assert!(refused.get("pasted").is_none(), "{refused}");
 
         agent.draw_box("");
+        agent.read_status(cx);
         let mut pasted = 0;
         let withheld = agent.send(cx, window, false, |cx| {
             pasted = agent.session.input_rev();
@@ -363,19 +440,14 @@ fn a_send_does_not_answer_a_permission_request() {
 /// Codex says in its title that it waits for an answer, whatever its question looks like.
 #[test]
 fn a_question_only_the_title_tells_of_gets_no_enter() {
-    with_agents(|cx, window, agent| {
-        if agent.program != "codex" {
-            return;
-        }
+    with_agent("codex", true, |cx, window, agent| {
         agent.draw_box("");
         let mut pasted = 0;
         let withheld = agent.send(cx, window, false, |cx| {
             pasted = agent.session.input_rev();
             let asking = b"\x1b]0;[ ! ] Action Required | demo\x07";
             agent.session.process_probe_output(asking);
-            // Has the pane read its title, as output of its program does.
-            agent.session.clear_bell();
-            cx.run_until_parked();
+            agent.read_status(cx);
         });
         assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
         assert_eq!(withheld["code"], "blocked", "{withheld}");

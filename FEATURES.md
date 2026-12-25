@@ -1757,14 +1757,17 @@ feature is added or changed, update the matching entry here in the same change**
 - **A send looks first** — before an unforced `ctl send` types into Claude or
   Codex, muxel lets the pane catch up with its output and looks at what is where
   the prompt would go. It types nothing while something is in the way:
-  - A menu is open instead, where Enter would pick a choice (`blocked`, with the
-    reason `prompt_hidden`). muxel knows a menu by its shape: a highlighted choice
-    in a list, with what Enter and Esc do as the last thing on screen. Under Claude's
-    numbered choices, as in its permission requests, Esc is enough. One that opens after
-    the paste gets no Enter (the same refusal, with `pasted: true`). Nor does a
-    question muxel knows only from the agent's title or report (`blocked` without that
-    reason). In a tmux window that is split, muxel reads the other panes with the
-    agent's, and can miss a menu.
+  - Its input box isn't on the screen (`blocked`, with the reason `prompt_hidden`).
+    The agent is starting, say, or a menu, a permission request or another question is
+    there instead, and Enter would pick an answer. muxel waits half a second for the
+    box before it refuses. If the box is gone once the prompt was pasted, the Enter is
+    withheld: `pasted: true` says that the prompt is in the agent and wasn't sent. So
+    it is at a question muxel knows only from the agent's title or report (`blocked`
+    without that reason). In a pane too low for the whole box, muxel can't read it and
+    refuses too. `--force` types anyway. In tmux, muxel sees the other panes of a split
+    window with the agent's, so there a missing box doesn't stop it. It refuses at a
+    menu, a permission request or a plan to approve that it knows by its shape, and
+    when Codex's title says that it asks.
   - Text is in the box, and Enter would submit both (`draft_present`). The reason
     `typed_text` means your half-written message, say, or a pasted image. The
     agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of

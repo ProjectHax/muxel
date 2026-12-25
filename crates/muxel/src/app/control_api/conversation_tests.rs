@@ -3,7 +3,7 @@
 
 use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::super::{MuxelApp, claude_test_home};
-use super::pending_input_tests::{add_terminal, codex_that_writes, poll_app};
+use super::pending_input_tests::{add_terminal, agent_that_writes, poll_app};
 use super::request_tests::{ask, ask_during};
 use super::{Answer, ControlTurn, Hold, Pin, SUBMIT_DELAY_MS, SendInFlight};
 use crate::control::Incoming;
@@ -935,7 +935,8 @@ fn a_change_between_the_paste_and_enter_withholds_enter() {
 #[test]
 fn a_change_the_pane_has_not_read_yet_withholds_enter() {
     with_app_drawing(false, |cx, window| {
-        let (spec, folder) = codex_that_writes(&format!("\x1b]0;{B} | Ready\x07"));
+        let (spec, folder) =
+            agent_that_writes("codex", "ready\r\n", &format!("\x1b]0;{B} | Ready\x07"));
         let agent = Agent::over(cx, window, "codex", |_| spec);
         start(cx, window, &agent, "codex");
         let pasted = agent.session.input_rev() + 1;
@@ -966,7 +967,8 @@ fn a_change_the_pane_has_not_read_yet_withholds_enter() {
 #[test]
 fn a_change_the_pane_has_not_read_yet_stops_the_paste() {
     with_app_drawing(false, |cx, window| {
-        let (spec, folder) = codex_that_writes(&format!("\x1b]0;{B} | Ready\x07"));
+        let (spec, folder) =
+            agent_that_writes("codex", "ready\r\n", &format!("\x1b]0;{B} | Ready\x07"));
         let agent = Agent::over(cx, window, "codex", |_| spec);
         start(cx, window, &agent, "codex");
         std::fs::write(folder.join("ask"), "").unwrap();

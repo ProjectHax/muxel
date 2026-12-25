@@ -375,6 +375,7 @@ pub(super) struct HeldSend {
     pending: PendingInput,
     session: Arc<TerminalSession>,
     input_epoch: u64,
+    force: bool,
     pinned: bool,
     then: Box<OnCaughtUp>,
 }
@@ -665,11 +666,12 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
             _ => {}
         }
         match admission.refusal {
-            Some(SendRefusal::Menu) => {
+            Some(SendRefusal::PromptHidden) => {
                 return Err(ctl::Error::new(
                     ErrorCode::Blocked,
-                    "a menu is open in the agent, and Enter would pick one of its choices: see \
-                     `screen`, and send once the menu is closed (or pass --force)",
+                    "the agent isn't ready or is asking something: its input box isn't on the \
+                     screen, as far as muxel can see. See `screen`, and try again shortly (or \
+                     pass --force to type anyway)",
                 )
                 .with_reason(ctl::PROMPT_HIDDEN));
             }
@@ -1202,12 +1204,14 @@ impl MuxelApp {
                 pending,
                 session,
                 input_epoch,
+                force,
                 pinned,
                 then,
             }) => {
                 pending.attach_caller(reply, written, ctl::Response::err(departing()));
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    catch_up(&session, cx).await;
+                    let ready = |view: &TerminalView| force || !view.prompt_hidden();
+                    catch_up(&this, iid, &session, ready, cx).await;
                     let read = if pinned {
                         read_hook(&this, iid, cx).await
                     } else {
@@ -1998,6 +2002,7 @@ impl MuxelApp {
             pending,
             input_epoch: session.input_epoch(),
             session,
+            force,
             pinned,
             then,
         })
@@ -2082,7 +2087,7 @@ impl MuxelApp {
         SendAdmission {
             state,
             just_submitted,
-            // None as well where muxel can't read the input box: a script's text goes in there.
+            // Always None for an agent whose input box muxel has no reader for.
             refusal: view.filter(|_| !force).and_then(TerminalView::send_refusal),
             force,
         }
@@ -2106,19 +2111,24 @@ impl MuxelApp {
         .with_reason("folder_trust"))
     }
 
-    /// What can be over the prompt an unforced `send` just pasted: Enter would pick
-    /// an answer there. Only Claude and Codex are asked, since elsewhere the prompt
-    /// itself can read as a question.
-    fn control_enter_guard(&self, iid: Uuid, force: bool, cx: &App) -> CtlResult<()> {
+    /// Something can be over the `prompt` that an unforced `send` just pasted, and Enter
+    /// would pick an answer there. Only Claude and Codex are asked, since elsewhere the
+    /// prompt itself can read as a question.
+    fn control_enter_guard(&self, iid: Uuid, prompt: &str, force: bool, cx: &App) -> CtlResult<()> {
         let view = self.terminal_view(iid).map(|view| view.read(cx));
         let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
             return Ok(());
         };
-        if view.menu_over_prompt() {
+        if !view.takes_enter(prompt) {
+            let agent = ctl::short_id(iid);
             return Err(ctl::Error::new(
                 ErrorCode::Blocked,
-                "a menu opened in the agent after the paste, so Enter was withheld: \
-                 check its `screen`",
+                format!(
+                    "the prompt was pasted into the agent but not sent: muxel can't see it in \
+                     the input box, and something may have opened over it. Don't send it again. \
+                     See `screen`, and once the prompt is there with nothing over it, press \
+                     `keys {agent} enter`"
+                ),
             )
             .with_reason(ctl::PROMPT_HIDDEN)
             .after_paste());
@@ -2380,12 +2390,15 @@ impl MuxelApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
-                    // A trust question, a menu or a change of conversation may be in
-                    // output the pane hasn't parsed. An agent that never stops
-                    // drawing isn't asking anything. `--force` goes into a question
-                    // or a menu, but never into another conversation.
+                    // A question or a change of conversation may be in output the pane
+                    // hasn't parsed. An agent that never stops drawing isn't asking
+                    // anything. `--force` goes into a question, but never into another
+                    // conversation.
                     if pin.is_some() || (!force && attempt.is_some()) {
-                        catch_up(&session, cx).await;
+                        let ready = |view: &TerminalView| {
+                            force || !view.checks_sends() || view.takes_enter(&text)
+                        };
+                        catch_up(&this, iid, &session, ready, cx).await;
                     }
                     // As late as it can be: the next update presses Enter.
                     let read = match &pin {
@@ -2402,8 +2415,8 @@ impl MuxelApp {
                             app.control_trust_guard(iid, force, cx).map(|()| live)
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
-                        // So can a menu, or another question.
-                        app.control_enter_guard(iid, force, cx)?;
+                        // So can any other question.
+                        app.control_enter_guard(iid, &text, force, cx)?;
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {
@@ -2897,10 +2910,24 @@ fn departing() -> ctl::Error {
 }
 
 /// Let a pane parse the output it has, for half a second at most: one without
-/// focus does that up to 250 ms late.
-async fn catch_up(session: &TerminalSession, cx: &gpui::AsyncApp) {
+/// focus does that up to 250 ms late. In that time its agent can also get `ready`: it
+/// hides its cursor while it draws, say.
+async fn catch_up(
+    this: &WeakEntity<MuxelApp>,
+    iid: Uuid,
+    session: &TerminalSession,
+    ready: impl Fn(&TerminalView) -> bool,
+    cx: &gpui::AsyncApp,
+) {
     for _ in 0..20 {
-        if !session.output_unparsed() {
+        if !session.output_unparsed()
+            && this
+                .read_with(cx, |app, cx| {
+                    app.terminal_view(iid)
+                        .is_none_or(|view| ready(view.read(cx)))
+                })
+                .unwrap_or(true)
+        {
             break;
         }
         cx.background_executor()
@@ -5611,7 +5638,7 @@ mod runtime_control_tests {
             &|force| state(None, true, force),
             &|force| ctl::check_self_target(Some(pane), pane, force),
             &|force| SendInFlight::begin(pane, force).map(drop),
-            &|force| screen(SendRefusal::Menu, force),
+            &|force| screen(SendRefusal::PromptHidden, force),
             &|force| screen(SendRefusal::LeftoverPaste, force),
             &|force| screen(SendRefusal::TypedText, force),
             &|force| screen(SendRefusal::RecentInput, force),

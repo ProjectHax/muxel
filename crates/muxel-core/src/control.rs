@@ -404,7 +404,7 @@ pub enum ErrorCode {
     /// The agent is working: `wait` for it (or `send --force`).
     Working,
     /// The agent is waiting on a question: `answer` it, or press `keys`. With
-    /// `reason: prompt_hidden`, it shows a menu instead of its input box.
+    /// `reason: prompt_hidden`, muxel can't see its input box.
     Blocked,
     /// Text is in the way in the agent's input box: `reason` says what kind.
     DraftPresent,
@@ -461,8 +461,8 @@ pub enum ErrorCode {
     UnsupportedRequest,
 }
 
-/// `reason` of a [`ErrorCode::Blocked`]: a menu is open where the agent's input
-/// box goes, and Enter would pick one of its choices.
+/// `reason` of a [`ErrorCode::Blocked`]: the agent's input box isn't on its screen. It
+/// isn't ready, or it's asking something, and Enter would pick an answer.
 pub const PROMPT_HIDDEN: &str = "prompt_hidden";
 /// `reason` of a [`ErrorCode::DraftPresent`]: a prompt muxel pasted, most often for
 /// an earlier `send`, had its Enter withheld.
@@ -1695,7 +1695,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means a menu is open and Enter would pick one of its choices (with pasted: true it opened after the paste, so Enter was withheld and the text may be in the input box), and draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -2589,11 +2589,14 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 `keys`, and host connection failures have a `code`:
 
 - `working`, `blocked`, `starting` - not now: `wait`, answer its question, or try
-  again in a moment. `blocked` with `reason: prompt_hidden` means Claude or Codex
-  shows a menu instead of its input box, and Enter would pick one of its choices.
-  See `screen`. The choice is the user's, so don't press `keys` in it unasked.
-  With `pasted: true` the menu opened after the paste. Enter was withheld, and your
-  prompt may be in the input box under it.
+  again in a moment. `blocked` with `reason: prompt_hidden` means muxel can't see
+  Claude's or Codex's input box: the agent isn't ready, or it's asking something and
+  Enter would pick an answer. See `screen`. A choice there is the user's, so don't
+  press `keys` in it unasked. If nothing is asked, try again shortly. When the agent
+  is at its prompt and muxel still doesn't see that, `--force` types anyway.
+  With `pasted: true` your prompt is in the agent, but Enter was withheld. Don't send
+  it again: once `screen` shows it in the input box with nothing over it, press
+  `keys AGENT enter`.
 - `draft_present` - text is, or may be, in the way in Claude's or Codex's input
   box, and your prompt would be added to it and submitted with it. Nothing was
   typed. By its `reason`:

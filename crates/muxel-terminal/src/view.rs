@@ -4793,10 +4793,8 @@ impl TerminalView {
     }
 
     /// Why an unforced `muxel ctl send` would type nothing here. Always `None`
-    /// for an agent other than Claude and Codex, and for a shell, and mostly where
-    /// muxel can't read the input box: [`Self::input_box`] tells that from an empty
-    /// one. Not to be asked while a send is under way: it can forget a prompt that is
-    /// still to be drawn.
+    /// for an agent other than Claude and Codex, and for a shell. Not to be asked
+    /// while a send is under way: it can forget a prompt that is still to be drawn.
     pub fn send_refusal(&self) -> Option<crate::SendRefusal> {
         let refusal = self.session.send_screen().refusal(
             self.send_agent()?,
@@ -4816,29 +4814,38 @@ impl TerminalView {
     /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
     /// either agent, which somebody can have started there.
     pub fn input_box(&self) -> Option<crate::InputBox> {
-        use crate::send_check::Agent::{self, Claude, Codex};
-        let agents: &[Agent] = match self.title_provider {
-            TitleProvider::Claude => &[Claude],
-            TitleProvider::Codex => &[Codex],
-            TitleProvider::Other => &[Claude, Codex],
-            _ => &[],
-        };
+        use crate::send_check::Agent::{Claude, Codex};
         let (screen, since) = (self.session.send_screen(), self.session.since_enter());
-        let mut read = agents
-            .iter()
-            .filter_map(|agent| screen.input_box(*agent, since));
-        // One that reads as both is neither for sure.
-        read.next().filter(|_| read.next().is_none())
+        if self.title_provider == TitleProvider::Other {
+            let mut read = [Claude, Codex]
+                .into_iter()
+                .filter_map(|agent| screen.framed_input_box(agent, since));
+            // One that reads as both is neither for sure.
+            return read.next().filter(|_| read.next().is_none());
+        }
+        screen.input_box(self.send_agent()?, since)
     }
 
-    /// Whether a menu has opened over the prompt `muxel ctl send` just pasted
-    /// here, so that its Enter would pick a choice.
-    pub fn menu_over_prompt(&self) -> bool {
+    /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.
+    /// Never for another program.
+    pub fn prompt_hidden(&self) -> bool {
+        self.send_agent().is_some_and(|agent| {
+            let through_tmux = self.session.delivers_through_tmux();
+            let screen = self.session.send_screen();
+            screen.refusal(agent, through_tmux, Default::default())
+                == Some(crate::SendRefusal::PromptHidden)
+        })
+    }
+
+    /// Whether the Claude or Codex that `prompt` was just pasted into can have the Enter
+    /// for it. A question may have come up over its input box. Never for another program,
+    /// a shell too, whichever agent somebody started there.
+    pub fn takes_enter(&self, prompt: &str) -> bool {
         self.send_agent().is_some_and(|agent| {
             let through_tmux = self.session.delivers_through_tmux();
             self.session
                 .send_screen()
-                .menu_over_prompt(agent, through_tmux)
+                .takes_enter(agent, through_tmux, prompt)
         })
     }
 
