@@ -786,15 +786,20 @@ impl Screen {
         )
     }
 
-    /// Status leaves out Codex's editor, draft or placeholder, even while the
-    /// cursor is hidden: from the last prompt at column zero down to the footer
-    /// below it. Draft rows are drawn two columns in, a pasted `›` with them, so
-    /// a row at column zero in between means the two frame something else.
-    /// Then, or without the footer, or with the cursor shown outside the
-    /// editor, nothing is left out.
+    /// Status leaves out Codex's editor, draft or placeholder. With the cursor in it,
+    /// that's the input box a `ctl send` reads. While the cursor is hidden, it goes from
+    /// the last prompt at column zero down to the footer below it. Draft rows are
+    /// drawn two columns in, a pasted `›` with them, so a row at column zero in
+    /// between means the two frame something else, unless it's the line that Codex
+    /// draws under its editor since 0.179. Then, or without the footer, or with the
+    /// cursor shown outside the editor, nothing is left out.
     pub(crate) fn codex_status_context(&self) -> Option<String> {
+        use crate::send_check::{codex_input_rows, rule};
         if !self.bracketed_paste {
             return None;
+        }
+        if let Some(editor) = codex_input_rows(self) {
+            return Some(self.context_without_rows(editor));
         }
         let rows: Vec<_> = self.text.lines().collect();
         let bottom = rows.iter().rposition(|row| codex_footer(row))?;
@@ -802,6 +807,9 @@ impl Screen {
             row.strip_prefix(CODEX_MARKERS)
                 .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
         })?;
+        let edge = bottom - 1;
+        let lined = edge > top && rows[edge].starts_with('─') && rule(rows[edge]);
+        let bottom = if lined { edge } else { bottom };
         if !rows[top + 1..bottom]
             .iter()
             .all(|row| row.is_empty() || row.starts_with(char::is_whitespace))

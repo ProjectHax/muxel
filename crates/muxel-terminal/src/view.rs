@@ -11250,6 +11250,31 @@ mod provider_switch_tests {
             }
         }
 
+        /// Since 0.179 Codex draws a line above and under its editor.
+        #[test]
+        fn codex_markers_do_not_match_in_a_draft_between_two_lines() {
+            let asking = markers(&["Allow this command"]);
+            let line = "─".repeat(40);
+            let editor = |draft: &str, footer: &str| {
+                format!("Earlier output\n\n{line}\n› {draft}\n{line}\n  {footer}")
+            };
+            let quoting = "Explain this:\n  › Allow this command";
+            let own_footer = editor(quoting, "my-status · main");
+            let footer = editor(quoting, "gpt-5.4 high · scratch");
+            for (screen, shown) in [(&own_footer, true), (&footer, true), (&footer, false)] {
+                assert_eq!(
+                    codex_sample_with(screen, 4, shown, &[], &asking),
+                    AgentStatus::Idle,
+                    "shown: {shown}\n{screen}"
+                );
+            }
+            let asked = footer.replace("Earlier output", "Allow this command?");
+            assert_eq!(
+                codex_sample_with(&asked, 4, true, &[], &asking),
+                AgentStatus::Blocked
+            );
+        }
+
         #[test]
         fn pasted_permission_transcript_in_composer_is_not_blocked() {
             let text = "Claude Code\n────────────\n❯ Do you want to proceed?\n  1. Yes\n  3. No\n  Esc to cancel\n────────────\n? for shortcuts";
