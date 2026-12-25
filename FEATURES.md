@@ -2282,13 +2282,21 @@ feature is added or changed, update the matching entry here in the same change**
   doesn't pull your typing into it. Automatic refresh waits for IME composition to
   finish. Cancellation that restores the clean text allows refresh; committed text
   stays local. Dirty buffers show
-  **Reload / Keep mine** instead of being overwritten. Explicit **Reload** discards
-  local edits, including any active composition. Closing asks to save composing text,
+  **Reload / Keep mine** instead of being overwritten. A save reads the file again
+  first, so it can't replace what an agent wrote a moment ago: it writes nothing and
+  shows the same choice, also for **Save** in the question that closing asks. A file
+  that was only touched, or holds the pane's own text, asks nothing, and a pane
+  without edits takes the new text. Explicit **Reload** reads the file once more and
+  discards local edits, including any active composition; they stay if there is no text
+  to take. Closing asks to save composing text,
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning; saving over one that can no longer be read as text waits for its
-  **Keep open**. On an empty pane without edits, **Keep open** shows why the file can't
-  be read instead, and saving stays refused. The same behavior works in main,
-  secondary, and popped-out editor windows.
+  **Keep open**, which counts for the version it was shown with; only with a file too
+  large to read, a save can't tell which version it is.
+  An empty pane is never saved over such a file. If the file never held any text,
+  **Keep open** shows why it can't be read instead; if you emptied one that did, the
+  pane stays unsaved. The same behavior works in main, secondary, and popped-out editor
+  windows.
 - **Resources open beside their pane** — a file, diff or web page opened from a
   pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
   new-window link) opens as a tab in the pane next to it, whatever that pane

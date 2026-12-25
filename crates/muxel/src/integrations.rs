@@ -1,7 +1,7 @@
 //! Side-effecting wrappers around the `git` and `tmux` CLIs — the I/O half of
 //! muxel-core's pure tmux/worktree helpers.
 
-use crate::editor::{ExternalChange, MAX_EDITOR_BYTES, Unreadable};
+use crate::editor::{ExternalChange, Unreadable, max_bytes, read_text_file};
 use crate::i18n::{t, tf};
 #[cfg(test)]
 use crate::test_support::{GitStopReason, GitTimingReceipt, GitTimings};
@@ -324,7 +324,7 @@ fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>,
         Some(TextReply::TooLarge) => Err(Unreadable::TooLarge),
         Some(TextReply::Bytes(bytes)) => String::from_utf8(bytes)
             .map(Some)
-            .map_err(|_| Unreadable::NotText),
+            .map_err(|error| Unreadable::not_text(error.as_bytes())),
         None => Err(Unreadable::Failed(
             "unexpected reply from the remote host".into(),
         )),
@@ -528,35 +528,54 @@ pub fn write_remote_file(loc: &RepoLoc, abs_path: &str, content: &str) -> Result
 pub(crate) fn save_remote_text(
     loc: &RepoLoc,
     abs_path: &str,
-    known: &Mutex<String>,
+    known: &Mutex<Option<String>>,
     kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
     let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
-    // An earlier save may have taken the file past what the editor opens.
-    let max_bytes = MAX_EDITOR_BYTES.max(known.len() as u64);
-    let now = read_remote_text(loc, abs_path, max_bytes);
-    let change = change_since(now, &known, kept_over, text)?;
+    let now = read_remote_text(loc, abs_path, max_bytes(known.as_deref()));
+    let change = change_since(now, known.as_deref(), kept_over, text)?;
     if change.is_none() {
         write_remote_file(loc, abs_path, text)?;
-        *known = text.to_string();
+        *known = Some(text.to_string());
+    }
+    Ok(change)
+}
+
+/// [`save_remote_text`], for a file on this computer. The caller has the lock: the UI
+/// thread saves too, and must not wait for it.
+pub(crate) fn save_local_text(
+    path: &Path,
+    known: &mut Option<String>,
+    kept_over: Option<&Unreadable>,
+    text: &str,
+) -> Result<Option<ExternalChange>> {
+    let now = read_text_file(path, max_bytes(known.as_deref()));
+    let change = change_since(now, known.as_deref(), kept_over, text)?;
+    if change.is_none() {
+        std::fs::write(path, text)?;
+        *known = Some(text.to_string());
     }
     Ok(change)
 }
 
 /// What happened to a file since it held `known`, which saving `text` would
-/// undo. A file that's gone has nothing to lose; `Err` when that can't be told.
+/// undo. Where nothing is known, that's whatever it holds, also if it's empty. A file
+/// that's gone has nothing to lose; `Err` when that can't be told. An empty page is no
+/// text to put in the place of a file that can't be shown.
 fn change_since(
     now: std::result::Result<Option<String>, Unreadable>,
-    known: &str,
+    known: Option<&str>,
     kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
     match now {
-        Ok(Some(now)) if now != known && now != text => Ok(Some(ExternalChange::Modified(now))),
+        Ok(Some(now)) if known != Some(now.as_str()) && now != text => {
+            Ok(Some(ExternalChange::Modified(now)))
+        }
         Ok(_) => Ok(None),
         Err(Unreadable::Failed(error)) => bail!(error),
-        Err(reason) if Some(&reason) == kept_over => Ok(None),
+        Err(reason) if Some(&reason) == kept_over && !text.is_empty() => Ok(None),
         Err(reason) => Ok(Some(ExternalChange::Unavailable(reason))),
     }
 }
@@ -7457,7 +7476,7 @@ mod tests {
         std::fs::write(&file, "11 bytes..\n").unwrap();
         assert_eq!(read(), Err(Unreadable::TooLarge));
         std::fs::write(&file, b"\xa4\xa4\xa4\xe5\n").unwrap();
-        assert_eq!(read(), Err(Unreadable::NotText));
+        assert_eq!(read(), Err(Unreadable::not_text(b"\xa4\xa4\xa4\xe5\n")));
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert_eq!(
@@ -7526,7 +7545,8 @@ mod tests {
 
     #[test]
     fn a_save_goes_ahead_only_over_the_text_it_was_edited_from() {
-        let change = |now| change_since(now, "opened", None, "mine").map_err(|e| e.to_string());
+        let opened = Some("opened");
+        let change = |now| change_since(now, opened, None, "mine").map_err(|e| e.to_string());
         let some = |text: &str| Ok(Some(text.to_string()));
         // Untouched, already saved by a try that lost its answer, or deleted.
         for now in [some("opened"), some("mine"), Ok(None)] {
@@ -7537,21 +7557,46 @@ mod tests {
                 change(some(theirs)),
                 Ok(Some(ExternalChange::Modified(now))) if now == theirs
             ));
+            // Whatever is there is somebody's where nothing was known of it.
+            assert!(matches!(
+                change_since(some(theirs), None, None, "mine"),
+                Ok(Some(ExternalChange::Modified(now))) if now == theirs
+            ));
         }
-        for reason in [Unreadable::TooLarge, Unreadable::NotText] {
+        for now in [some("mine"), Ok(None)] {
+            assert!(matches!(change_since(now, None, None, "mine"), Ok(None)));
+        }
+        let other = Unreadable::not_text(b"\xff\xfe1\0");
+        for reason in [Unreadable::TooLarge, Unreadable::not_text(b"\xff\xfe2\0")] {
             assert!(matches!(
                 change(Err(reason.clone())),
                 Ok(Some(ExternalChange::Unavailable(now))) if now == reason
             ));
             // The answer holds for what was asked about, and only that.
-            let kept = |now| change_since(now, "opened", Some(&reason), "mine");
+            let kept = |now| change_since(now, opened, Some(&reason), "mine");
             assert!(matches!(kept(Err(reason.clone())), Ok(None)));
             assert!(matches!(kept(some("theirs")), Ok(Some(_))));
+            assert!(matches!(kept(Err(other.clone())), Ok(Some(_))));
         }
         assert!(matches!(
             change(Err(Unreadable::Failed("no connection".into()))),
             Err(error) if error == "no connection"
         ));
+    }
+
+    /// Nothing opens a file past the editor's limit, but one can grow past it there.
+    #[test]
+    fn a_text_that_grew_past_the_editors_limit_still_saves() {
+        let path = std::env::temp_dir().join(format!("muxel-grown-{}", uuid::Uuid::new_v4()));
+        let grown = "a".repeat(crate::editor::MAX_EDITOR_BYTES as usize + 1);
+        let mut known = Some("a".to_string());
+        std::fs::write(&path, "a").unwrap();
+        for text in [grown.as_str(), "b"] {
+            let saved = save_local_text(&path, &mut known, None, text);
+            assert!(matches!(saved, Ok(None)));
+            assert!(std::fs::read_to_string(&path).unwrap() == text);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// [`remote_ops::branches`]' Unix command, run here by a Unix shell as ssh

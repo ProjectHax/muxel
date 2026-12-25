@@ -100,6 +100,8 @@ mod keyboard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod last_pane_worktree_tests;
 mod libraries_ui;
+#[cfg(test)]
+mod local_save_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
 pub(crate) mod markdown_links;
@@ -7878,12 +7880,14 @@ struct EditorSnapshot {
     language: String,
     cursor: Option<Position>,
     dirty: bool,
+    clean_text: gpui_component::input::Rope,
     external_change: Option<ExternalChange>,
     disk_stamp: Option<DiskStamp>,
     show_rendered: bool,
     remote_pending: bool,
+    on_host: bool,
     unreadable: Option<Unreadable>,
-    remote_text: Arc<Mutex<String>>,
+    known_text: Arc<Mutex<Option<String>>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
     diff_dir: Option<PathBuf>,
 }
@@ -7897,12 +7901,14 @@ impl EditorSnapshot {
             language: e.language(),
             cursor: Some(e.cursor(cx)),
             dirty: e.is_dirty(cx),
+            clean_text: e.clean_text(),
             external_change: e.external_change(),
             disk_stamp: e.disk_stamp(),
             show_rendered: e.show_rendered(),
             remote_pending: e.remote_pending(),
+            on_host: e.on_host(),
             unreadable: e.unreadable().cloned(),
-            remote_text: e.remote_text(),
+            known_text: e.known_text(),
             diff_dir: e.diff_dir().map(|p| p.to_path_buf()),
         }
     }
@@ -7918,12 +7924,14 @@ impl EditorSnapshot {
                 self.language,
                 self.cursor,
                 self.dirty,
+                self.clean_text,
                 self.external_change,
                 self.disk_stamp,
                 self.show_rendered,
                 self.remote_pending,
+                self.on_host,
                 self.unreadable,
-                self.remote_text,
+                self.known_text,
                 config,
                 window,
                 cx,
@@ -7936,7 +7944,7 @@ impl EditorSnapshot {
 /// window, and restored if the window fails to open).
 enum PopoutContent {
     Terminal(Entity<TerminalView>),
-    Editor(EditorSnapshot),
+    Editor(Box<EditorSnapshot>),
     /// Just the URL: the native webview child belongs to the window that built
     /// it, so the pane is re-created in its new window rather than moved. With
     /// it go the queues the page's new-window links arrive on, shared by the
@@ -9734,8 +9742,8 @@ impl MuxelApp {
                     .background_executor()
                     .spawn(async move {
                         jobs.into_iter()
-                            .filter_map(|(iid, path, known)| {
-                                read_disk_change(&path, known)
+                            .filter_map(|(iid, path, known, max_bytes)| {
+                                read_disk_change(&path, known, max_bytes)
                                     .map(|change| (iid, path, known, change))
                             })
                             .collect::<Vec<_>>()
@@ -20565,12 +20573,18 @@ impl MuxelApp {
         let Some(loc) = self.repo_loc(pid) else {
             return;
         };
+        let known = ed.read(cx).known_text();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
             let content = cx
                 .background_executor()
                 .spawn(async move {
-                    integrations::read_remote_text(&loc, &abs, crate::editor::MAX_EDITOR_BYTES)
+                    // Off the UI thread: a save can have the lock for a while.
+                    let max_bytes = {
+                        let known = known.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::editor::max_bytes(known.as_deref())
+                    };
+                    integrations::read_remote_text(&loc, &abs, max_bytes)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -20666,7 +20680,7 @@ impl MuxelApp {
         }
     }
 
-    /// Pane `iid`'s remote file changed since its editor read it, so a save wrote
+    /// Pane `iid`'s file changed since its editor read it, so a save wrote
     /// nothing: its pane now asks which version to keep.
     fn refuse_stale_save(&mut self, iid: Uuid, change: ExternalChange, cx: &mut Context<Self>) {
         let Some(editor) = self.open_editor_view(iid) else {
@@ -20676,12 +20690,27 @@ impl MuxelApp {
         if let Some(reason) = editor.read(cx).save_block().cloned() {
             return self.refuse_save(iid, reason, cx);
         }
-        self.add_event(
-            NotifKind::Error,
-            t("Save failed"),
-            t("The file changed on the remote host. Choose Reload or Keep mine in its pane."),
-        );
+        let changed = if editor.read(cx).on_host() {
+            t("The file changed on the remote host. Choose Reload or Keep mine in its pane.")
+        } else {
+            t("The file changed on disk. Choose Reload or Keep mine in its pane.")
+        };
+        self.add_event(NotifKind::Error, t("Save failed"), changed);
         cx.notify();
+    }
+
+    /// Whether `path`, picked in a dialog here, is the file open in editor `iid`.
+    fn is_own_file(&self, iid: Uuid, path: &Path, cx: &App) -> bool {
+        let Some(editor) = self.open_editor_view(iid) else {
+            return false;
+        };
+        // A host's file isn't looked up here.
+        if editor.read(cx).on_host() {
+            return false;
+        }
+        let spelled_out = |path: &Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        let own = editor.read(cx).path().map(spelled_out);
+        own == Some(spelled_out(path))
     }
 
     /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's
@@ -21032,7 +21061,7 @@ impl MuxelApp {
             .collect()
     }
 
-    fn resource_poll_jobs(&self, cx: &App) -> Vec<(Uuid, PathBuf, Option<DiskStamp>)> {
+    fn resource_poll_jobs(&self, cx: &App) -> Vec<(Uuid, PathBuf, Option<DiskStamp>, u64)> {
         self.open_editor_resources()
             .into_iter()
             .filter_map(|(iid, editor)| {
@@ -21042,16 +21071,20 @@ impl MuxelApp {
                     .and_then(|instance| self.workspace.project(instance.project_id))
                     .is_some_and(|project| !project.is_remote());
                 let editor = editor.read(cx);
-                (local && editor.is_pollable_text()).then(|| {
-                    (
-                        iid,
-                        editor
-                            .path()
-                            .expect("pollable editor has a path")
-                            .to_path_buf(),
-                        editor.disk_stamp(),
-                    )
-                })
+                if !local || !editor.is_pollable_text() {
+                    return None;
+                }
+                Some((
+                    iid,
+                    editor
+                        .path()
+                        .expect("pollable editor has a path")
+                        .to_path_buf(),
+                    editor.disk_stamp(),
+                    // Not while it's being saved. Its stamp stays, so the next poll sees
+                    // what changed.
+                    editor.max_bytes()?,
+                ))
             })
             .collect()
     }
@@ -21804,6 +21837,8 @@ impl MuxelApp {
         match path {
             Some(p) => {
                 let text = ed.read(cx).text(cx);
+                let known = ed.read(cx).known_text();
+                let kept_over = ed.read(cx).kept_over();
                 // Remote project: write over SSH (background); mark saved + toast
                 // only on success.
                 let pid = self.workspace.instance(iid).map(|i| i.project_id);
@@ -21836,8 +21871,6 @@ impl MuxelApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let known = ed.read(cx).remote_text();
-                    let kept_over = ed.read(cx).kept_over();
                     let saved = text.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
@@ -21878,8 +21911,24 @@ impl MuxelApp {
                     .detach();
                     return;
                 }
-                match std::fs::write(&p, &text) {
-                    Ok(()) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                let saved = {
+                    // The save of a pane that closes is on its way, on another thread. It
+                    // says itself how it went, and when there are newer edits.
+                    let Some(mut known) = crate::editor::try_known(&known) else {
+                        return;
+                    };
+                    integrations::save_local_text(&p, &mut known, kept_over.as_ref(), &text)
+                };
+                match saved {
+                    Ok(None) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                    // No edits to choose between: the pane takes the new text.
+                    Ok(Some(ExternalChange::Modified(_))) if !ed.read(cx).is_dirty(cx) => {
+                        let owner = self.editor_secondary_window(iid).or(self.main_window);
+                        in_window(owner, window, cx, |window, cx| {
+                            ed.update(cx, |e, cx| e.reload_if_clean(window, cx));
+                        });
+                    }
+                    Ok(Some(change)) => self.refuse_stale_save(iid, change, cx),
                     Err(e) => self.add_event(NotifKind::Error, t("Save failed"), e.to_string()),
                 }
                 cx.notify();
@@ -21942,6 +21991,14 @@ impl MuxelApp {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;
             };
+            let own = view.read_with(cx, |this, cx| this.is_own_file(iid, &path, cx));
+            if own.unwrap_or(false) {
+                // Then it's a save like any other, and may have to ask.
+                Self::in_project_or_main(&view, None, cx, |this, window, cx| {
+                    this.save_editor(iid, window, cx)
+                });
+                return;
+            }
             let _ = view.update(cx, |this, cx| {
                 let Some(ed) = this.open_editor_view(iid) else {
                     return;
@@ -21951,12 +22008,12 @@ impl MuxelApp {
                     return;
                 }
                 let text = ed.read(cx).text(cx);
-                if let Err(e) = std::fs::write(&path, text) {
+                if let Err(e) = std::fs::write(&path, &text) {
                     this.add_event(NotifKind::Error, t("Save failed"), e.to_string());
                     cx.notify();
                     return;
                 }
-                ed.update(cx, |e, cx| e.set_path(path.clone(), cx));
+                ed.update(cx, |e, cx| e.saved_as(path.clone(), text, cx));
                 if let Some(inst) = this.workspace.instance_mut(iid) {
                     inst.editor_path = Some(path.clone());
                     inst.title = path
@@ -26622,7 +26679,7 @@ impl MuxelApp {
         let content = if let Some(view) = self.terminals.remove(&iid) {
             PopoutContent::Terminal(view)
         } else if let Some(ed) = self.editors.remove(&iid) {
-            PopoutContent::Editor(EditorSnapshot::capture(&ed, cx))
+            PopoutContent::Editor(Box::new(EditorSnapshot::capture(&ed, cx)))
         } else if let Some(bv) = self.browsers.remove(&iid) {
             let requested = bv.update(cx, |v, _| v.hand_over_new_window_requests());
             PopoutContent::Browser(

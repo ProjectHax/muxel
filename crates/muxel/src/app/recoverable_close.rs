@@ -1727,7 +1727,7 @@ impl MuxelApp {
         let text = editor.read(cx).text(cx);
         let was_untitled = editor.read(cx).path().is_none();
         let expected = text.clone();
-        let known = editor.read(cx).remote_text();
+        let known = editor.read(cx).known_text();
         let kept_over = editor.read(cx).kept_over();
         let saved_path = path.clone();
         let loc = self
@@ -1759,6 +1759,11 @@ impl MuxelApp {
                                 &text,
                             )
                         }
+                        _ if in_project => {
+                            let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                            let kept_over = kept_over.as_ref();
+                            integrations::save_local_text(&path, &mut known, kept_over, &text)
+                        }
                         _ => std::fs::write(path, text)
                             .map(|()| None)
                             .map_err(anyhow::Error::from),
@@ -1777,7 +1782,7 @@ impl MuxelApp {
                     Ok(None) if editor.read(cx).text(cx) == expected => {
                         editor.update(cx, |editor, cx| {
                             if was_untitled {
-                                editor.set_path(saved_path.clone(), cx);
+                                editor.saved_as(saved_path.clone(), expected.clone(), cx);
                             } else {
                                 editor.mark_saved(&expected, cx);
                             }

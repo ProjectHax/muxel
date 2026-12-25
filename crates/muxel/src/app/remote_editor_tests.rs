@@ -5,7 +5,7 @@ use super::{
     ConfirmAction, EditorSnapshot, ExternalChange, Instance, MuxelApp, OpenFocus, PaneNode,
     Project, ResourceOrigin, Unreadable,
 };
-use crate::theme;
+use crate::{integrations, theme};
 use gpui::{App, Context, EntityInputHandler, TestAppContext, Window, WindowHandle};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -254,7 +254,7 @@ fn a_remote_file_that_isnt_text_says_so_and_never_saves() {
             .update(cx, |app, window, cx| {
                 for reason in [
                     Unreadable::TooLarge,
-                    Unreadable::NotText,
+                    Unreadable::not_text(b"\xff"),
                     Unreadable::Failed("no connection".into()),
                 ] {
                     let iid = open_remote(app, pid, "/remote-project/data", window, cx);
@@ -308,9 +308,9 @@ fn a_save_over_someone_elses_change_asks_which_version_to_keep() {
                 });
                 let known = |app: &MuxelApp, cx: &App| {
                     let editor = app.editors[&iid].read(cx);
-                    editor.remote_text().lock().unwrap().clone()
+                    editor.known_text().lock().unwrap().clone()
                 };
-                assert_eq!(known(app, cx), "opened\n");
+                assert_eq!(known(app, cx).as_deref(), Some("opened\n"));
 
                 app.notifications.clear();
                 let theirs = ExternalChange::Modified("theirs\n".into());
@@ -319,14 +319,14 @@ fn a_save_over_someone_elses_change_asks_which_version_to_keep() {
                 assert!(editor.read(cx).is_dirty(cx));
                 assert_eq!(editor.read(cx).text(cx), "mine opened\n");
                 // Until the user answers, another save is refused the same way.
-                assert_eq!(known(app, cx), "opened\n");
+                assert_eq!(known(app, cx).as_deref(), Some("opened\n"));
 
                 // The question moves with the pane to another window.
                 let moved =
                     EditorSnapshot::capture(&editor, cx).build(app.editor_config(), window, cx);
                 app.editors.insert(iid, moved.clone());
                 moved.update(cx, |editor, cx| editor.keep_mine(cx));
-                assert_eq!(known(app, cx), "theirs\n");
+                assert_eq!(known(app, cx).as_deref(), Some("theirs\n"));
                 assert_eq!(moved.read(cx).text(cx), "mine opened\n");
                 assert!(moved.read(cx).is_dirty(cx));
             })
@@ -376,6 +376,9 @@ fn typing_before_a_remote_file_arrives_keeps_the_typing_and_offers_the_file() {
                     if let Some(ExternalChange::Modified(text)) = change {
                         assert_eq!(Some(text.as_str()), offered);
                     }
+                    // With nothing there to lose, that's what is known of it.
+                    let known = editor.known_text().lock().unwrap().clone();
+                    assert_eq!(known.as_deref(), offered.is_none().then_some(""));
                     app.close_instance_inner(iid, "test", cx);
                 })
                 .unwrap();
@@ -439,6 +442,106 @@ fn keep_open_lets_a_save_replace_a_remote_file_that_cant_be_read() {
             })
             .unwrap();
     });
+}
+
+/// Move pane `iid` to another window.
+fn move_pane(app: &mut MuxelApp, iid: Uuid, window: &mut Window, cx: &mut App) {
+    let moved = EditorSnapshot::capture(&app.editors[&iid], cx);
+    let moved = moved.build(app.editor_config(), window, cx);
+    app.editors.insert(iid, moved);
+}
+
+/// A pane with a host's file, saved on this computer by Save As.
+fn saved_here(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
+    let pid = remote_project(cx, window);
+    let folder = muxel_store::data_dir().unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let here = folder.join("mode.txt");
+    let iid = window
+        .update(cx, |app, window, cx| {
+            let iid = open_remote(app, pid, "/remote-project/mode.txt", window, cx);
+            let text = Ok(Some("dev\n".into()));
+            app.apply_remote_editor_content(iid, "/remote-project/mode.txt", text, window, cx);
+            type_text(app, iid, "mine ", window, cx);
+            // It's still a host's file after the move.
+            move_pane(app, iid, window, cx);
+            app.save_editor_as(iid, cx);
+            iid
+        })
+        .unwrap();
+    let picked = here.clone();
+    cx.simulate_new_path_selection(|_| Some(picked));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&here).unwrap(), "mine dev\n");
+    iid
+}
+
+/// Save As writes on this computer, and the next save goes to the host. What was
+/// saved here says nothing about the file there.
+#[test]
+fn a_local_save_as_never_counts_as_the_hosts_version() {
+    with_app(|cx, window| {
+        let iid = saved_here(cx, window);
+        let folder = muxel_store::data_dir().unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                type_text(app, iid, "private ", window, cx);
+                let editor = app.editors[&iid].clone();
+                let known = editor.read(cx).known_text();
+                let text = editor.read(cx).text(cx);
+                // Stands for the host's file, which is compared in the same way.
+                let there = folder.join("on-the-host.txt");
+                for theirs in ["mine dev\n", "dev\n", ""] {
+                    std::fs::write(&there, theirs).unwrap();
+                    let mut known = known.lock().unwrap();
+                    let change = integrations::save_local_text(&there, &mut known, None, &text);
+                    let asks = matches!(
+                        change.unwrap(),
+                        Some(ExternalChange::Modified(now)) if now == theirs
+                    );
+                    assert!(asks, "it was saved over {theirs:?} on the host");
+                }
+
+                // **Reload** takes the host's version, not the file saved here.
+                let theirs = ExternalChange::Modified("theirs\n".into());
+                app.refuse_stale_save(iid, theirs, cx);
+                editor.update(cx, |editor, cx| editor.reload_external_change(window, cx));
+                assert_eq!(editor.read(cx).text(cx), "theirs\n");
+            })
+            .unwrap();
+    });
+}
+
+/// Nor does it say that the host's file was empty. A page you emptied since then stays
+/// unsaved after **Keep open**.
+#[test]
+fn a_page_emptied_after_a_local_save_as_stays_unsaved() {
+    for moved in [false, true] {
+        with_app(|cx, window| {
+            let iid = saved_here(cx, window);
+            window
+                .update(cx, |app, window, cx| {
+                    let all = 0..app.editors[&iid].read(cx).text(cx).len();
+                    let input = app.editors[&iid].read(cx).input_for_test();
+                    input.update(cx, |input, cx| {
+                        input.replace_text_in_range(Some(all), "", window, cx);
+                    });
+                    if moved {
+                        move_pane(app, iid, window, cx);
+                    }
+                    let reason = Unreadable::not_text(b"\xff\xfeh\0i\0");
+                    let theirs = ExternalChange::Unavailable(reason.clone());
+                    app.refuse_stale_save(iid, theirs, cx);
+                    let editor = app.editors[&iid].clone();
+                    editor.update(cx, |editor, cx| editor.keep_mine(cx));
+                    let editor = editor.read(cx);
+                    assert!(editor.is_dirty(cx), "moved: {moved}");
+                    assert!(editor.unreadable().is_none(), "moved: {moved}");
+                    assert_eq!(editor.kept_over(), Some(reason), "moved: {moved}");
+                })
+                .unwrap();
+        });
+    }
 }
 
 /// The buffer is only a placeholder until the file arrives: Save As would write
