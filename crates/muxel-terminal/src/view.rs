@@ -2603,8 +2603,8 @@ impl FocusWindow {
         let view = cx.weak_entity();
         let closed = cx.on_window_closed(move |cx, closed| {
             let _ = view.update(cx, |view, _| {
-                if closed == id && view.session.is_focused() {
-                    view.session.report_focus(false);
+                if closed == id && view.has_keyboard() {
+                    view.report_focus(false);
                 }
             });
         });
@@ -4493,11 +4493,15 @@ impl TerminalView {
         &self.session
     }
 
+    /// Whether the terminal's pane has the keyboard, also before the terminal is drawn.
+    fn has_keyboard(&self) -> bool {
+        self.undrawn_focus.unwrap_or(self.session.is_focused())
+    }
+
     /// The terminal got its window's keyboard, or lost it. More than one thing says so,
     /// and the program is told once.
     fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let was_here = self.undrawn_focus.unwrap_or(self.session.is_focused());
-        if here == was_here {
+        if here == self.has_keyboard() {
             return;
         }
         profile::focus_changed(self.instance_id, here);
@@ -4524,12 +4528,16 @@ impl TerminalView {
 
     /// Tell the program, if it asked, whether its pane has the keyboard. A pane
     /// that gets it before its terminal is drawn says so with the first draw:
-    /// what the program prints by then is what asks.
+    /// what the program prints by then is what asks. Losing it again doesn't wait
+    /// for that: the window can be minimized or closed by then.
     fn report_focus(&mut self, focused: bool) {
-        match &mut self.undrawn_focus {
-            Some(waiting) => *waiting = focused,
-            None => self.session.report_focus(focused),
+        if let Some(waiting) = &mut self.undrawn_focus {
+            *waiting = focused;
+            if focused {
+                return;
+            }
         }
+        self.session.report_focus(focused);
     }
 
     /// Snapshot evidence before the caller pastes. This never marks a turn as
@@ -5272,7 +5280,8 @@ impl Render for TerminalView {
         if self.undrawn_focus.take() == Some(true) {
             self.session.report_focus(true);
         }
-        // A window that was minimized is back without a frame that says so.
+        // A minimized window may be back without having drawn a frame as it left. gpui
+        // compares frames, so then it doesn't say that the keyboard is here again.
         if window.is_window_active() && self.focus_handle.is_focused(window) {
             self.keyboard_moved(true, window, cx);
         }

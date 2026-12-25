@@ -2695,8 +2695,8 @@ fn an_agent_docked_behind_another_window_is_told_once_you_go_there() {
     });
 }
 
-/// A minimized window draws nothing. gpui compares frames, so it says nothing when the
-/// window is back.
+/// A minimized window draws nothing. gpui compares frames, so if none came in between, it
+/// says nothing when the window is back.
 #[test]
 fn a_pane_has_the_keyboard_again_when_its_window_comes_back() {
     with_visual_app(|app, cx| {
