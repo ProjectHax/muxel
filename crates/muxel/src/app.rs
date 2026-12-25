@@ -20900,17 +20900,20 @@ impl MuxelApp {
                     .and_then(|instance| self.workspace.project(instance.project_id))
                     .is_some_and(|project| !project.is_remote());
                 let editor = editor.read(cx);
-                (local && editor.is_pollable_text()).then(|| {
-                    (
-                        iid,
-                        editor
-                            .path()
-                            .expect("pollable editor has a path")
-                            .to_path_buf(),
-                        editor.disk_stamp(),
-                        editor.max_bytes(),
-                    )
-                })
+                if !local || !editor.is_pollable_text() {
+                    return None;
+                }
+                Some((
+                    iid,
+                    editor
+                        .path()
+                        .expect("pollable editor has a path")
+                        .to_path_buf(),
+                    editor.disk_stamp(),
+                    // Not while it's being saved. Its stamp stays, so the next poll sees
+                    // what changed.
+                    editor.max_bytes()?,
+                ))
             })
             .collect()
     }
@@ -21737,7 +21740,15 @@ impl MuxelApp {
                     .detach();
                     return;
                 }
-                match integrations::save_local_text(&p, &known, kept_over.as_ref(), &text) {
+                let saved = {
+                    // The save of a pane that closes is on its way, on another thread. It
+                    // says itself how it went, and when there are newer edits.
+                    let Some(mut known) = crate::editor::try_known(&known) else {
+                        return;
+                    };
+                    integrations::save_local_text(&p, &mut known, kept_over.as_ref(), &text)
+                };
+                match saved {
                     Ok(None) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
                     // No edits to choose between: the pane takes the new text.
                     Ok(Some(ExternalChange::Modified(_))) if !ed.read(cx).is_dirty(cx) => {

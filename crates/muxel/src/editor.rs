@@ -12,7 +12,7 @@ use gpui_component::{ActiveTheme, Sizable};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::SystemTime;
 
 /// Files larger than this, local or remote, aren't opened as text.
@@ -23,6 +23,17 @@ pub const MAX_EDITOR_BYTES: u64 = 8 * 1024 * 1024;
 /// may have taken it past what opens.
 pub(crate) fn max_bytes(known: Option<&str>) -> u64 {
     MAX_EDITOR_BYTES.max(known.map_or(0, |known| known.len() as u64))
+}
+
+/// What a file is known to hold (see `EditorView::known_text`), for the UI thread, which
+/// never waits for it. `None` while a save on another thread has it. That says nothing
+/// about the file: whoever asked does nothing for now.
+pub(crate) fn try_known(known: &Mutex<Option<String>>) -> Option<MutexGuard<'_, Option<String>>> {
+    match known.try_lock() {
+        Ok(known) => Some(known),
+        Err(TryLockError::Poisoned(known)) => Some(known.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Why a file can't be shown as text. Its pane says so in place of the text: an
@@ -137,8 +148,8 @@ pub struct EditorView {
     /// What the file held when this editor last read or wrote it, or was told to
     /// write over it. `None` where that isn't known, which is not an empty file. A save
     /// compares it with what the file holds by then, and has the lock while it runs
-    /// (see `integrations::save_remote_text`). Over SSH that takes a while, so there
-    /// the UI thread replaces this rather than locking it.
+    /// (see `integrations::save_remote_text`). That takes a while over SSH or on a slow
+    /// drive, so the UI thread replaces this or uses [`try_known`].
     known_text: Arc<Mutex<Option<String>>>,
     #[cfg(all(test, windows))]
     last_input_window: std::cell::Cell<Option<WindowId>>,
@@ -637,7 +648,10 @@ impl EditorView {
         if self.dirty {
             return;
         }
-        let Ok(Some(content)) = read_text_file(&path, self.max_bytes()) else {
+        let Some(max_bytes) = self.max_bytes() else {
+            return;
+        };
+        let Ok(Some(content)) = read_text_file(&path, max_bytes) else {
             return;
         };
         #[cfg(all(test, windows))]
@@ -659,6 +673,12 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A save is on its way, and this may be half of what it writes. Leave the old
+        // stamp, so the next poll looks again.
+        let known = self.known_text.clone();
+        let Some(known) = try_known(&known) else {
+            return;
+        };
         match change {
             DiskChange::Content { stamp, content } => {
                 if self.is_composing(window, cx) {
@@ -669,7 +689,7 @@ impl EditorView {
                 self.check_unreported_edits(cx);
                 self.disk_stamp = Some(stamp);
                 if self.dirty && content != *self.input.read(cx).value() {
-                    let touched = self.knows(&content);
+                    let touched = known.as_deref() == Some(content.as_str());
                     self.external_change = (!touched).then_some(ExternalChange::Modified(content));
                 } else {
                     self.external_change = None;
@@ -877,25 +897,18 @@ impl EditorView {
         self.known_text.clone()
     }
 
-    /// Whether the file held `text` when this editor last read or wrote it.
-    fn knows(&self, text: &str) -> bool {
-        let known = self.known_text.lock().unwrap_or_else(|e| e.into_inner());
-        known.as_deref() == Some(text)
-    }
-
-    /// How much of its file on this computer this editor reads (see [`max_bytes`]).
-    pub(crate) fn max_bytes(&self) -> u64 {
-        let known = self.known_text.lock().unwrap_or_else(|e| e.into_inner());
-        max_bytes(known.as_deref())
+    /// How much of its file on this computer this editor reads (see [`max_bytes`]), or
+    /// `None` while a save has it (see [`try_known`]).
+    pub(crate) fn max_bytes(&self) -> Option<u64> {
+        try_known(&self.known_text).map(|known| max_bytes(known.as_deref()))
     }
 
     /// Whether the page is empty and its file is known to have been too, so that nothing
-    /// was deleted here. A save over SSH can have the lock for a while: then it's no.
+    /// was deleted here. While a save has it (see [`try_known`]) it's no.
     fn was_always_empty(&self, cx: &App) -> bool {
-        let known = self.known_text.try_lock();
         self.input.read(cx).text().len() == 0
             && self.clean_text.len() == 0
-            && known.is_ok_and(|known| known.as_deref() == Some(""))
+            && try_known(&self.known_text).is_some_and(|known| known.as_deref() == Some(""))
     }
 
     pub(crate) fn unreadable(&self) -> Option<&Unreadable> {
@@ -985,19 +998,21 @@ impl EditorView {
 
     /// Explicit Reload discards all local text, including an active composition.
     pub(crate) fn reload_external_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ExternalChange::Modified(mut content)) = self.external_change.take() else {
+        if !matches!(self.external_change, Some(ExternalChange::Modified(_))) {
             return;
-        };
+        }
         // The file may have changed again since the question came. Nothing polls an
         // SVG, so that wouldn't show later either.
+        let mut now = None;
         if let Some(path) = self.path.as_deref().filter(|_| !self.on_host) {
-            match read_disk_change(path, None, self.max_bytes()) {
-                Some(DiskChange::Content {
-                    stamp,
-                    content: now,
-                }) => {
+            // A save is on its way. It settles the question, or asks it again.
+            let Some(max_bytes) = self.max_bytes() else {
+                return;
+            };
+            match read_disk_change(path, None, max_bytes) {
+                Some(DiskChange::Content { stamp, content }) => {
                     self.disk_stamp = Some(stamp);
-                    content = now;
+                    now = Some(content);
                 }
                 // There's no text to take in place of the edits, so they stay.
                 change => {
@@ -1006,6 +1021,10 @@ impl EditorView {
                 }
             }
         }
+        let Some(ExternalChange::Modified(offered)) = self.external_change.take() else {
+            return;
+        };
+        let content = now.unwrap_or(offered);
         // End composition even if the chosen disk text already equals the input.
         self.input
             .update(cx, |input, cx| input.unmark_text(window, cx));

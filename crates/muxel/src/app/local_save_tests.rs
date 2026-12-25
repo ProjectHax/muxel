@@ -7,6 +7,7 @@ use crate::editor::{EditorView, MAX_EDITOR_BYTES, read_disk_change};
 use gpui::{Context, EntityInputHandler, TestAppContext, Window, WindowHandle};
 use muxel_core::Project;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -357,6 +358,73 @@ fn a_file_is_read_as_far_as_its_pane_has_saved_it() {
             });
         });
     }
+}
+
+/// Run `during` while another thread has what the pane knows of its file, as the save
+/// of a pane that closes does on a slow drive. Nothing in it may wait for that.
+fn while_saving(notes: &mut Notes, during: impl FnOnce(&mut Notes)) {
+    let known = notes.editor(|editor, _, _| editor.known_text());
+    let (started, has_started) = mpsc::channel();
+    let (done, is_done) = mpsc::channel();
+    let saving = std::thread::spawn(move || {
+        let _known = known.lock().unwrap();
+        started.send(()).unwrap();
+        is_done.recv_timeout(Duration::from_secs(20)).is_ok()
+    });
+    has_started.recv().unwrap();
+    during(notes);
+    let _ = done.send(());
+    assert!(saving.join().unwrap(), "it waited for the save");
+}
+
+/// The poll runs on the thread that draws, so it leaves out a pane that is being saved.
+/// Once that is through, it sees what changed.
+#[test]
+fn the_poll_waits_for_no_save() {
+    for theirs in [&b"theirs\n"[..], b"\xff\xfeh\0i\0"] {
+        Notes::open("one\n", |notes| {
+            notes.types("mine ");
+            notes.rewritten(theirs);
+            // Read just before the save began, and only shown after that.
+            let read = read_disk_change(&notes.path, None, MAX_EDITOR_BYTES).unwrap();
+            while_saving(notes, |notes| {
+                notes.polled();
+                notes.editor(|editor, window, cx| {
+                    editor.apply_disk_change(read, window, cx);
+                    assert!(editor.external_change().is_none(), "it asked meanwhile");
+                });
+            });
+            notes.polled();
+            notes.editor(|editor, _, _| assert!(editor.external_change().is_some()));
+        });
+    }
+}
+
+/// Nor do the save keys and **Reload**. That save says how it went.
+#[test]
+fn a_save_and_reload_wait_for_no_other_save() {
+    Notes::open("one\n", |notes| {
+        notes.types("mine ");
+        notes.rewritten("theirs\n");
+        while_saving(notes, |notes| {
+            assert!(notes.save(Way::Save).is_empty());
+            notes.editor(|editor, _, cx| assert!(editor.is_dirty(cx), "it looks saved"));
+        });
+        assert_eq!(notes.on_disk(), "theirs\n");
+        assert_eq!(notes.save(Way::Save).len(), 1);
+        while_saving(notes, |notes| {
+            notes.editor(|editor, window, cx| {
+                editor.reload_external_change(window, cx);
+                let asked = editor.external_change();
+                assert!(matches!(asked, Some(ExternalChange::Modified(_))));
+                assert!(editor.is_dirty(cx));
+            });
+        });
+        notes.editor(|editor, window, cx| {
+            editor.reload_external_change(window, cx);
+            assert_eq!(editor.text(cx), "theirs\n");
+        });
+    });
 }
 
 /// Deleting everything is an edit too. It's never saved over a file that can't be

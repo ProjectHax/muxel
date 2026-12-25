@@ -493,7 +493,8 @@ fn a_local_save_as_never_counts_as_the_hosts_version() {
                 let there = folder.join("on-the-host.txt");
                 for theirs in ["mine dev\n", "dev\n", ""] {
                     std::fs::write(&there, theirs).unwrap();
-                    let change = integrations::save_local_text(&there, &known, None, &text);
+                    let mut known = known.lock().unwrap();
+                    let change = integrations::save_local_text(&there, &mut known, None, &text);
                     let asks = matches!(
                         change.unwrap(),
                         Some(ExternalChange::Modified(now)) if now == theirs

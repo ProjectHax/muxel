@@ -1760,7 +1760,9 @@ impl MuxelApp {
                             )
                         }
                         _ if in_project => {
-                            integrations::save_local_text(&path, &known, kept_over.as_ref(), &text)
+                            let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                            let kept_over = kept_over.as_ref();
+                            integrations::save_local_text(&path, &mut known, kept_over, &text)
                         }
                         _ => std::fs::write(path, text)
                             .map(|()| None)

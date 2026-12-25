@@ -2256,9 +2256,10 @@ feature is added or changed, update the matching entry here in the same change**
   with a warning; saving over one that can no longer be read as text waits for its
   **Keep open**, which counts for the version it was shown with; only with a file too
   large to read, a save can't tell which version it is.
-  An empty pane is never saved over such a file. If it never held any text,
-  **Keep open** shows why the file can't be read instead; if you emptied it, it stays
-  unsaved. The same behavior works in main, secondary, and popped-out editor windows.
+  An empty pane is never saved over such a file. If the file never held any text,
+  **Keep open** shows why it can't be read instead; if you emptied one that did, the
+  pane stays unsaved. The same behavior works in main, secondary, and popped-out editor
+  windows.
 - **Resources open beside their pane** — a file, diff or web page opened from a
   pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
   new-window link) opens as a tab in the pane next to it, whatever that pane

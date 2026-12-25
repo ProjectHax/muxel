@@ -542,14 +542,14 @@ pub(crate) fn save_remote_text(
     Ok(change)
 }
 
-/// [`save_remote_text`], for a file on this computer.
+/// [`save_remote_text`], for a file on this computer. The caller has the lock: the UI
+/// thread saves too, and must not wait for it.
 pub(crate) fn save_local_text(
     path: &Path,
-    known: &Mutex<Option<String>>,
+    known: &mut Option<String>,
     kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
-    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
     let now = read_text_file(path, max_bytes(known.as_deref()));
     let change = change_since(now, known.as_deref(), kept_over, text)?;
     if change.is_none() {
@@ -7324,10 +7324,10 @@ mod tests {
     fn a_text_that_grew_past_the_editors_limit_still_saves() {
         let path = std::env::temp_dir().join(format!("muxel-grown-{}", uuid::Uuid::new_v4()));
         let grown = "a".repeat(crate::editor::MAX_EDITOR_BYTES as usize + 1);
-        let known = Mutex::new(Some("a".to_string()));
+        let mut known = Some("a".to_string());
         std::fs::write(&path, "a").unwrap();
         for text in [grown.as_str(), "b"] {
-            let saved = save_local_text(&path, &known, None, text);
+            let saved = save_local_text(&path, &mut known, None, text);
             assert!(matches!(saved, Ok(None)));
             assert!(std::fs::read_to_string(&path).unwrap() == text);
         }
