@@ -10115,12 +10115,13 @@ mod focus_report_tests {
     /// A program whose pane is still starting and has the keyboard, and another
     /// window. The program asked for reports before it printed anything.
     struct Starting {
-        cx: TestAppContext,
         pane: WindowHandle<Pane>,
         other: WindowHandle<Shows>,
         terminal: Entity<TerminalView>,
         session: Arc<TerminalSession>,
         queue: mpsc::Receiver<PtyInput>,
+        // Dropped last: gpui panics if an app goes while something still holds a view.
+        cx: TestAppContext,
     }
 
     impl Starting {
@@ -10167,12 +10168,12 @@ mod focus_report_tests {
             *session.reply_writer.lock() = writer(None);
             session.process_probe_output(b"\x1b[?1004h");
             let mut starting = Self {
-                cx,
                 pane,
                 other,
                 terminal,
                 session,
                 queue,
+                cx,
             };
             assert_eq!(starting.heard(), [0, 0]);
             starting
