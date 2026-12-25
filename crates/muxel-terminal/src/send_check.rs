@@ -1,0 +1,714 @@
+//! What an unforced `muxel ctl send` to Claude or Codex would run into: a list of
+//! choices open instead of the input box, or text already in it. Startup input
+//! and the checks after Enter have their own readers in [`crate::startup`].
+
+use crate::startup::{Screen, codex_footer};
+use std::ops::Range;
+use std::time::Duration;
+
+/// How long after a key or paste an input box that looks empty may still be the
+/// one from before it: an agent can draw what it was given late.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// The row Codex draws in place of its status line after Esc in an empty box.
+const CODEX_ESC_HINT: &str = "esc again to edit previous message";
+
+/// How both agents begin the label they show in place of pasted text or an image.
+const PASTE_LABELS: [&str; 2] = ["[Pasted ", "[Image #"];
+
+/// Most rows a menu's highlighted choice can be above its key hints.
+const MENU_ROWS: usize = 24;
+
+/// Why an unforced `muxel ctl send` types nothing into Claude or Codex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    /// A list of choices is open where the input box goes: Enter would pick one.
+    Menu,
+    /// The last prompt muxel pasted never got its Enter, and is or may be in the
+    /// input box still.
+    LeftoverPaste,
+    /// The input box holds text, which the prompt would be added to.
+    TypedText,
+    /// A key or paste went in moments ago, and the input box may not show it yet.
+    RecentInput,
+}
+
+/// The agents whose input box can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agent {
+    Claude,
+    Codex,
+}
+
+/// What went into a terminal since its last Enter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SinceEnter {
+    /// How long ago the last key or paste was. A bare Esc doesn't count: it puts
+    /// in no text, and text it brings back is drawn.
+    pub typed: Option<Duration>,
+    /// How long ago ctl pasted a prompt.
+    pub pasted: Option<Duration>,
+    /// ctl's input is still on its way through tmux.
+    pub under_way: bool,
+    /// The program wrote output that isn't on the screen yet.
+    pub undrawn: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputBox {
+    /// Blank, or holding only the agent's own suggestion, as far as can be told.
+    Empty,
+    Text,
+}
+
+/// A terminal's screen, with what it draws dim told apart.
+pub(crate) struct SendScreen {
+    pub screen: Screen,
+    /// `screen.text` with a space for every dim cell.
+    pub undimmed: String,
+    /// The first row with colour or dim text in it.
+    pub coloured: Option<usize>,
+}
+
+impl SendScreen {
+    /// Through tmux, tmux's own status line can be the last row.
+    pub(crate) fn refusal(
+        &self,
+        agent: Agent,
+        through_tmux: bool,
+        since: SinceEnter,
+    ) -> Option<SendRefusal> {
+        let rows: Vec<&str> = self.screen.text.lines().map(str::trim_end).collect();
+        let above_status = &rows[..rows.len().saturating_sub(1)];
+        let in_colour = self
+            .coloured
+            .is_some_and(|row| !through_tmux || row < above_status.len());
+        let input_box = self.input_box(agent, in_colour && since.typed.is_some());
+        // A menu takes the place of the input box.
+        if input_box.is_none() && (menu_open(&rows) || (through_tmux && menu_open(above_status))) {
+            return Some(SendRefusal::Menu);
+        }
+        let recent = since.under_way
+            || [since.typed, since.pasted]
+                .into_iter()
+                .flatten()
+                .any(|age| age < SETTLE);
+        let found = match input_box {
+            Some(InputBox::Text) => Some(SendRefusal::TypedText),
+            Some(InputBox::Empty) => (recent || since.undrawn && since.typed.is_some())
+                .then_some(SendRefusal::RecentInput),
+            // Refusing for anything typed since Enter would never end by itself:
+            // a key that puts in no text would hold off every later send.
+            None if since.pasted.is_some() => Some(SendRefusal::LeftoverPaste),
+            None => recent.then_some(SendRefusal::RecentInput),
+        };
+        found.map(|refusal| match since.pasted {
+            Some(_) => SendRefusal::LeftoverPaste,
+            None => refusal,
+        })
+    }
+
+    /// What the agent's input box holds, or `None` if it can't be read.
+    /// `typed`: whether something was typed in a terminal that would show the
+    /// agent's suggestion dim, so that any other text is a draft.
+    fn input_box(&self, agent: Agent, typed: bool) -> Option<InputBox> {
+        let rows = match agent {
+            Agent::Claude => self
+                .screen
+                .claude_input_rows(true)
+                .or_else(|| self.screen.claude_input_rows(false)),
+            Agent::Codex => codex_input_rows(&self.screen),
+        }?;
+        let prefix = self.screen.text.lines().nth(rows.start).map_or(0, indent);
+        let inside = |text: &str| {
+            text.lines()
+                .enumerate()
+                .skip(rows.start)
+                .take(rows.len())
+                // Past the prompt mark on the first row.
+                .map(|(row, line)| {
+                    let mark = if row == rows.start { prefix + 1 } else { 0 };
+                    line.chars().skip(mark).collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let drawn = inside(&self.screen.text);
+        if drawn.trim().is_empty() {
+            return Some(InputBox::Empty);
+        }
+        // A label is the user's however it is drawn.
+        let label = PASTE_LABELS.iter().any(|label| drawn.contains(label));
+        let at_start = usize::try_from(self.screen.cursor_row) == Ok(rows.start)
+            && self.screen.cursor_column == prefix + 2;
+        // An agent leaves the cursor before its suggestion, and draws it dim where it
+        // can. A draft looks the same but for the dim, with the cursor at its start.
+        let suggestion = at_start && (!typed || inside(&self.undimmed).trim().is_empty());
+        Some(if suggestion && !label {
+            InputBox::Empty
+        } else {
+            InputBox::Text
+        })
+    }
+}
+
+/// Codex's input box: from the last prompt mark at the screen's edge (an earlier
+/// one is a message already sent) to its lower edge, with the cursor inside. That is
+/// the line Codex draws there since 0.179, or else the top of its status lines.
+/// Text in the box can look like any of these, but starts two columns in.
+fn codex_input_rows(screen: &Screen) -> Option<Range<usize>> {
+    if !screen.cursor_visible || !screen.bracketed_paste {
+        return None;
+    }
+    let rows: Vec<&str> = screen.text.lines().collect();
+    let prompt = |row: &&str| row.starts_with('›') && highlighted(row).is_some();
+    let top = rows.iter().rposition(prompt)?;
+    let below = &rows[top + 1..];
+    let edge = below
+        .iter()
+        .position(|row| indent(row) == 0 && rule(row))
+        .or_else(|| {
+            let status = below
+                .iter()
+                .rposition(|row| codex_footer(row) || row.trim() == CODEX_ESC_HINT)?;
+            let blank = below[..status]
+                .iter()
+                .rposition(|row| row.trim().is_empty());
+            Some(blank.map_or(status, |blank| blank + 1))
+        })?;
+    let input = top..top + 1 + edge;
+    usize::try_from(screen.cursor_row)
+        .is_ok_and(|cursor| input.contains(&cursor))
+        .then_some(input)
+}
+
+/// Whether the screen ends in a menu: a highlighted choice, another choice in
+/// line with it, and under them, as the last thing on screen, what Enter and
+/// Esc do. An agent always draws a row of its own under its input box, so a
+/// menu quoted in a reply or a draft is never the last thing on screen.
+fn menu_open(rows: &[&str]) -> bool {
+    let Some(last) = rows.iter().rposition(|row| !row.is_empty()) else {
+        return false;
+    };
+    // A narrow terminal wraps the hints.
+    let hints = rows[..=last]
+        .iter()
+        .rposition(|row| row.is_empty() || rule(row))
+        .map_or(0, |edge| edge + 1)
+        .max(last.saturating_sub(2));
+    let keys = rows[hints..=last].join(" ").to_lowercase();
+    let names = |key: &str| {
+        keys.split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word == key)
+    };
+    if !names("enter") || !names("esc") {
+        return false;
+    }
+    let above = &rows[last.saturating_sub(MENU_ROWS)..=last];
+    let Some((picked, column)) = above.iter().enumerate().rev().find_map(|(row, text)| {
+        let column = highlighted(text)?;
+        (text.chars().count() > column).then_some((row, column))
+    }) else {
+        return false;
+    };
+    // Between two drawn lines it's an input box, and the rows under it are a status
+    // line, which can hold any words. One line alone can be part of a menu.
+    let under_a_line = picked > 0 && above[picked - 1].starts_with(['─', '━']);
+    if under_a_line && above[picked + 1..].iter().any(|row| rule(row)) {
+        return false;
+    }
+    let in_line = |row: &&str| indent(row) == column && row.chars().count() > column;
+    let listed = |row: &&&str| !row.is_empty();
+    above[..picked].iter().rev().take_while(listed).any(in_line)
+        || above[picked + 1..].iter().take_while(listed).any(in_line)
+}
+
+fn indent(row: &str) -> usize {
+    row.chars().take_while(|ch| ch.is_whitespace()).count()
+}
+
+/// A line drawn across the screen.
+fn rule(row: &str) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 8 && row.chars().all(|ch| ch == '─' || ch == '━')
+}
+
+/// The column of the text after the mark both agents put before the highlighted
+/// choice, which is also their prompt mark.
+fn highlighted(row: &str) -> Option<usize> {
+    let after = row.trim_start().strip_prefix(['›', '❯'])?;
+    (after.is_empty() || after.starts_with(char::is_whitespace)).then(|| indent(row) + 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Agent::{self, Claude, Codex},
+        SETTLE, SendRefusal, SendScreen, SinceEnter,
+    };
+    use crate::session::{CommandSpec, PtyReceiver, TerminalSession};
+    use crate::startup::Screen;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const RULE: &str =
+        "────────────────────────────────────────────────────────────────────────────────";
+
+    /// A screen written out: `«»` around what is drawn dim, and `▌` just before
+    /// the cell the cursor is on. Without `▌` the cursor is hidden.
+    fn drawn(sample: &str) -> SendScreen {
+        let (mut text, mut undimmed) = (String::new(), String::new());
+        let (mut dim, mut row, mut column, mut cursor) = (false, 0, 0, None);
+        for ch in sample.chars() {
+            match ch {
+                '«' => dim = true,
+                '»' => dim = false,
+                '▌' => cursor = Some((row, column)),
+                '\n' => {
+                    text.push(ch);
+                    undimmed.push(ch);
+                    (row, column) = (row + 1, 0);
+                }
+                _ => {
+                    text.push(ch);
+                    undimmed.push(if dim { ' ' } else { ch });
+                    column += 1;
+                }
+            }
+        }
+        let (cursor_row, cursor_column) = cursor.unwrap_or((0, 0));
+        SendScreen {
+            screen: Screen {
+                text,
+                cursor_column,
+                cursor_row,
+                cursor_visible: cursor.is_some(),
+                bracketed_paste: true,
+            },
+            undimmed,
+            coloured: Some(0),
+        }
+    }
+
+    /// Claude Code 2.1.322 after a `/model` it kept.
+    fn claude(input: &str) -> String {
+        format!(
+            "❯ /model\n  ⎿  Kept model as Sonnet 5.5\n\n{RULE}\n❯ {input}\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+        )
+    }
+
+    /// Codex 0.167.2 after a turn.
+    fn codex(input: &str) -> String {
+        format!(
+            "«› »Reply with the single word ok.\n\n«• »ok\n\n  «Worked for 5s • 13:20»\n\n› {input}\n\n  GPT-6.1-Sol low · Reply ok · Context 98% left · C:\\work\\demo-app"
+        )
+    }
+
+    /// Codex 0.179.0, which draws rules around its box and a user's own status line.
+    fn codex_179(input: &str) -> String {
+        format!(
+            "  >_ OpenAI Codex (v0.179.0)\n     C:\\work\\demo-app\n\n  Local  ctrl+x b cycle\n\n{RULE}\n› {input}\n{RULE}\n  my-status · 239k · main\n  ← for agents · ? for shortcuts                      ⚠ 3 warnings · f2 to view"
+        )
+    }
+
+    /// Every box muxel can read, holding `input`.
+    fn boxes(input: &str) -> [(Agent, String); 3] {
+        [
+            (Claude, claude(input)),
+            (Codex, codex(input)),
+            (Codex, codex_179(input)),
+        ]
+    }
+
+    /// The same, holding only the agent's own hint.
+    fn empty_boxes() -> [(Agent, String); 3] {
+        let codex_hint = "▌«Ask Codex to do anything»";
+        [
+            (Claude, claude("▌«Try \"write a test for <filepath>\"»")),
+            (Codex, codex(codex_hint)),
+            (Codex, codex_179(codex_hint)),
+        ]
+    }
+
+    /// Codex 0.179.0 after `/new` in a git checkout.
+    const NEW_CONVERSATION: &str = "• steady\n\n  Worked for 3s • 08:32\n\n  Where should the new conversation run?\n\n› 1. Use current Git worktree  Keep using the current working directory\n  2. Create new Git worktree   Create a separate checkout of this repository in\n                               another directory\n\n  enter select · esc back";
+
+    /// Claude Code 2.1.322's `/model`.
+    const MODEL_PICKER: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n   Select model\n   Switch between Claude models. Your pick becomes the default for new sessions.\n\n     1.  Default (recommended)  Fable 5.2\n     2.  Opus 5.5               For complex work and everyday tasks\n     3.  Fable 5.2              For your toughest challenges\n   ❯ 4.  Sonnet 5.5 ✔           Most efficient for simpler tasks\n     5.  Haiku 5.5              Fastest for quick answers\n     ▸   More models\n\n   ○ Low effort ←/→ to adjust\n\n   Use /fast to turn on Fast mode (Opus 5.5).\n\n   Enter to set as default · s to use this session only · Esc to cancel";
+
+    const MENUS: [&str; 7] = [
+        NEW_CONVERSATION,
+        MODEL_PICKER,
+        "  Trust this folder?\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit",
+        "  Would you like to choose Alpha or Beta?\n\n  › 1. Alpha (Recommended)  Choose Alpha for this request.\n    2. Beta                 Choose Beta for this request.\n\n  tab to add notes | enter to submit answer | esc to interrupt",
+        "❯ 1. Alpha\n     Choose Alpha.\n  2. Beta\n     Choose Beta.\n\nEnter to select · ↑/↓ to\nnavigate · Esc to cancel",
+        // Claude draws a line across this one.
+        "Alpha or Beta?\n\n❯ 1. Alpha\n  2. Beta\n  3. Type something.\n────────────────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+        "Alpha or Beta?\n\n  1. Alpha\n  2. Beta\n  3. Type something.\n────────────────────\n❯ 4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+    ];
+
+    const NOTHING: SinceEnter = SinceEnter {
+        typed: None,
+        pasted: None,
+        under_way: false,
+        undrawn: false,
+    };
+
+    fn typed(age: Duration) -> SinceEnter {
+        SinceEnter {
+            typed: Some(age),
+            ..NOTHING
+        }
+    }
+
+    fn check(agent: Agent, sample: &str, since: SinceEnter) -> Option<SendRefusal> {
+        drawn(sample).refusal(agent, false, since)
+    }
+
+    #[test]
+    fn an_empty_box_takes_a_prompt() {
+        let others = [
+            (Claude, claude("▌")),
+            (Claude, claude("▌«Name the next prime after 13.»")),
+            (
+                Codex,
+                "› ▌«Ask Codex to do anything»\n\n  ? for shortcuts      98% context left".into(),
+            ),
+            // The status line with a shortcut row under it.
+            (
+                Codex,
+                format!("{}\n  ? for shortcuts", codex("▌«Ask Codex to do anything»")),
+            ),
+            // After Esc.
+            (
+                Codex,
+                "› ▌«Ask Codex to do anything»\n\n  esc again to edit previous message".into(),
+            ),
+            // A long folder wraps the status line, and Codex adds its own notices.
+            (
+                Codex,
+                "                    ⚠ weekly limit: 13% left · resets at 16:22 on 11 Dec · /status\n\n› ▌«Ask Codex to do anything»\n\n  GPT-6.2-Astra xhigh · Finish the docs · Context 77% left · C:\\work\\demo-app ·\n  docs/setup · Main [default]\n  ← for agents · ? for shortcuts                      ⚠ 4 warnings · f2 to view"
+                    .into(),
+            ),
+            // A suggestion with brackets in it isn't a label for a paste.
+            (Claude, claude("▌«Fix the params in pages/[slug].tsx»")),
+        ];
+        for (agent, sample) in empty_boxes().into_iter().chain(others) {
+            assert_eq!(check(agent, &sample, NOTHING), None, "{sample}");
+            assert_eq!(check(agent, &sample, typed(SETTLE)), None, "{sample}");
+            // The key may not be drawn yet.
+            let undrawn = SinceEnter {
+                undrawn: true,
+                ..typed(SETTLE)
+            };
+            let under_way = SinceEnter {
+                under_way: true,
+                ..NOTHING
+            };
+            for since in [typed(Duration::ZERO), undrawn, under_way] {
+                assert_eq!(
+                    check(agent, &sample, since),
+                    Some(SendRefusal::RecentInput),
+                    "{since:?}\n{sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_in_the_box_is_a_draft_wherever_the_cursor_is() {
+        for input in [
+            "fix the login bug▌",
+            "fix the ▌login bug",
+            "▌fix the login bug",
+            "/mo▌",
+            "fix the login bug\n  and add a test▌",
+            "\n  ▌fix the login bug",
+        ] {
+            for (agent, sample) in boxes(input) {
+                for since in [typed(SETTLE * 100), typed(Duration::ZERO)] {
+                    assert_eq!(
+                        check(agent, &sample, since),
+                        Some(SendRefusal::TypedText),
+                        "{since:?}\n{sample}"
+                    );
+                }
+                // Claude puts a prompt back in its box after Esc, with the cursor at
+                // its end.
+                if !input.starts_with('▌') {
+                    let untouched = check(agent, &sample, NOTHING);
+                    assert_eq!(untouched, Some(SendRefusal::TypedText), "{sample}");
+                }
+            }
+        }
+    }
+
+    /// An agent can stop drawing its suggestion dim, and an old tmux can't show it.
+    /// Taken for a draft, it would refuse every send to an agent nobody has touched.
+    #[test]
+    fn a_suggestion_that_is_not_dim_takes_a_prompt_until_something_is_typed() {
+        for (agent, sample) in boxes("▌Try \"write a test for <filepath>\"") {
+            assert_eq!(check(agent, &sample, NOTHING), None, "{sample}");
+            let refusal = check(agent, &sample, typed(SETTLE));
+            assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+        }
+    }
+
+    /// Claude's suggestion looks typed there. Held against the send, it would refuse
+    /// every later one: nothing but an Enter would make it go.
+    #[test]
+    fn without_colour_a_suggestion_holds_a_prompt_off_only_for_a_moment() {
+        for (agent, sample) in boxes("▌Try \"write a test for <filepath>\"") {
+            let bottom = sample.lines().count() - 1;
+            let read = |coloured, through_tmux, since| {
+                let screen = SendScreen {
+                    coloured,
+                    ..drawn(&sample)
+                };
+                screen.refusal(agent, through_tmux, since)
+            };
+            // The last row can be tmux's own, which is in colour anyway.
+            for (coloured, through_tmux) in [(None, false), (None, true), (Some(bottom), true)] {
+                let read = |since| read(coloured, through_tmux, since);
+                assert_eq!(read(NOTHING), None, "{sample}");
+                assert_eq!(read(typed(SETTLE)), None, "{sample}");
+                let recent = Some(SendRefusal::RecentInput);
+                assert_eq!(read(typed(Duration::ZERO)), recent, "{sample}");
+            }
+            let refusal = read(Some(bottom), false, typed(SETTLE));
+            assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+        }
+        for (agent, sample) in boxes("fix the login bug▌") {
+            let screen = SendScreen {
+                coloured: None,
+                ..drawn(&sample)
+            };
+            let refusal = screen.refusal(agent, false, typed(SETTLE));
+            assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+        }
+    }
+
+    #[test]
+    fn a_label_for_pasted_text_or_an_image_is_a_draft_however_it_is_drawn() {
+        for label in [
+            "[Pasted Content 1024 chars]",
+            "[Pasted text #1 +12 lines]",
+            "[Image #1]",
+        ] {
+            for input in [
+                format!("{label}▌"),
+                format!("▌{label}"),
+                format!("«{label}»▌"),
+                format!("▌«{label}»"),
+            ] {
+                for (agent, sample) in boxes(&input) {
+                    assert_eq!(
+                        check(agent, &sample, NOTHING),
+                        Some(SendRefusal::TypedText),
+                        "{sample}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_menu_takes_no_prompt() {
+        for menu in MENUS {
+            for agent in [Claude, Codex] {
+                assert_eq!(
+                    check(agent, menu, NOTHING),
+                    Some(SendRefusal::Menu),
+                    "{menu}"
+                );
+                // The rest of the screen is blank.
+                let screen = format!("{menu}\n\n   \n");
+                assert_eq!(
+                    check(agent, &screen, NOTHING),
+                    Some(SendRefusal::Menu),
+                    "{menu}"
+                );
+                let in_tmux = format!("{menu}\n\n[0] 0:codex*           \"host\" 13:20 22-Dec-26");
+                assert_eq!(
+                    drawn(&in_tmux).refusal(agent, true, NOTHING),
+                    Some(SendRefusal::Menu),
+                    "{in_tmux}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_that_is_only_quoted_is_not_one() {
+        for menu in MENUS {
+            // In a reply above the box, also while the agent hides its cursor.
+            for (agent, below) in empty_boxes() {
+                let quoted = format!("{menu}\n\n{below}");
+                assert_eq!(check(agent, &quoted, NOTHING), None, "{quoted}");
+                let hidden = quoted.replace('▌', "");
+                assert_eq!(check(agent, &hidden, NOTHING), None, "{hidden}");
+            }
+            // In a draft.
+            for (agent, sample) in boxes(&format!("{}▌", menu.replace('\n', "\n  "))) {
+                let refusal = check(agent, &sample, typed(SETTLE));
+                assert_ne!(refusal, Some(SendRefusal::Menu), "{sample}");
+            }
+        }
+    }
+
+    /// Codex's status line can name a branch, or say what the conversation is about.
+    #[test]
+    fn a_status_line_with_a_menus_keys_in_it_does_not_make_the_box_a_menu() {
+        let empty = codex_179("▌«Ask Codex to do anything»").replace("main", "fix-enter-esc");
+        assert_eq!(check(Codex, &empty, NOTHING), None, "{empty}");
+        // While Codex hides its cursor.
+        let hidden = empty.replace('▌', "");
+        assert_eq!(check(Codex, &hidden, NOTHING), None, "{hidden}");
+
+        let draft = codex("fix the login bug\n  and add a test▌")
+            .replace("· Reply ok ·", "· Fix enter and esc ·");
+        let refusal = check(Codex, &draft, NOTHING);
+        assert_eq!(refusal, Some(SendRefusal::TypedText), "{draft}");
+    }
+
+    #[test]
+    fn a_draft_that_looks_like_the_lower_edge_of_codexs_box_is_still_a_draft() {
+        for input in [
+            "▌\n  Why do I have 5% context left?",
+            "▌\n  ────────────────────\n  Keep the line above.",
+        ] {
+            for sample in [codex(input), codex_179(input)] {
+                let refusal = check(Codex, &sample, typed(SETTLE));
+                assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pasted_conversation_in_codexs_box_is_still_a_draft() {
+        let input = "Why did this stop?\n  › run the tests\n\n  • Done.\n\n  › ▌";
+        for sample in [codex(input), codex_179(input)] {
+            let refusal = check(Codex, &sample, typed(SETTLE));
+            assert_eq!(refusal, Some(SendRefusal::TypedText), "{sample}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_can_be_typed_past_and_half_a_menu_take_a_prompt() {
+        let recap = format!(
+            "  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n  ↑↓ choose · enter select · esc dismiss · type to continue\n\n{RULE}\n› ▌«Ask Codex to do anything»\n{RULE}\n  my-status · main\n  ← for agents · ? for shortcuts"
+        );
+        for screen in [
+            recap.as_str(),
+            // Hints with nothing to pick from, and a list with no hints.
+            "  Press enter to continue · esc to go back",
+            "› 1. Use current Git worktree\n  2. Create new Git worktree",
+            "",
+        ] {
+            assert_eq!(check(Codex, screen, NOTHING), None, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_box_that_cannot_be_read_holds_a_prompt_off_only_for_a_moment() {
+        for (agent, sample) in [
+            (Claude, format!("{RULE}\n! ls▌\n{RULE}\n  ! for shell mode")),
+            (
+                Codex,
+                "› ▌something\n\n  a footer muxel doesn't know".into(),
+            ),
+        ] {
+            assert_eq!(check(agent, &sample, NOTHING), None, "{sample}");
+            assert_eq!(check(agent, &sample, typed(SETTLE)), None, "{sample}");
+            assert_eq!(
+                check(agent, &sample, typed(Duration::ZERO)),
+                Some(SendRefusal::RecentInput),
+                "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompt_left_without_its_enter_is_in_the_way_until_its_box_is_empty() {
+        let left = Some(SendRefusal::LeftoverPaste);
+        let pasted = |age| SinceEnter {
+            pasted: Some(age),
+            ..typed(age)
+        };
+        for (agent, sample) in boxes("the first prompt▌") {
+            assert_eq!(check(agent, &sample, pasted(SETTLE * 100)), left);
+            // A box muxel can't read.
+            let hidden = sample.replace('▌', "");
+            assert_eq!(check(agent, &hidden, pasted(SETTLE * 100)), left);
+        }
+        for (agent, sample) in empty_boxes() {
+            // Perhaps the box from before the paste.
+            assert_eq!(check(agent, &sample, pasted(Duration::ZERO)), left);
+            assert_eq!(check(agent, &sample, pasted(SETTLE)), None);
+        }
+    }
+
+    /// A terminal over a program that only echoes its input.
+    fn terminal() -> (Arc<TerminalSession>, PtyReceiver) {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+        );
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        TerminalSession::spawn(spec, 80, 24).unwrap()
+    }
+
+    /// Codex's empty box, as 0.167.2 writes it.
+    const EMPTY_CODEX: &str = "\x1b[?2004h\x1b[2J\x1b[H\x1b[1m›\x1b[22m \x1b[2mAsk Codex to do anything\x1b[22m\x1b[3;3HGPT-6.1-Sol low · Context 100% left\x1b[1;3H\x1b[?25h";
+
+    #[test]
+    fn a_terminal_tells_a_dim_placeholder_from_typed_text() {
+        let (session, _output) = terminal();
+        session.process_output(EMPTY_CODEX.as_bytes());
+        let read = || session.send_screen().refusal(Codex, false, typed(SETTLE));
+        assert_eq!(read(), None);
+        // No dim anywhere, as in a terminal without colour.
+        let plain = EMPTY_CODEX.replace("\x1b[2mAsk", "Ask");
+        session.process_output(plain.as_bytes());
+        assert_eq!(read(), None);
+        for colour in ["\x1b[36m", "\x1b[48;5;236m", "\x1b[2m"] {
+            let status_line = format!("{colour}GPT");
+            session.process_output(plain.replace("GPT", &status_line).as_bytes());
+            assert_eq!(read(), Some(SendRefusal::TypedText), "{colour:?}");
+            session.process_output(b"\x1b[m");
+        }
+        session.kill();
+    }
+
+    #[test]
+    fn a_key_counts_until_the_next_enter_and_esc_or_the_mouse_never() {
+        let (session, _output) = terminal();
+        let since = || {
+            let since = session.since_enter();
+            (since.typed.is_some(), since.pasted.is_some())
+        };
+        session.write_input(b"\x1b");
+        session.report_mouse_button(2, 0, 1, true, false, false, false);
+        assert_eq!(since(), (false, false));
+
+        session.write_input(b"x");
+        assert_eq!(since(), (true, false));
+        session.write_input(b"\x1b");
+        assert_eq!(since(), (true, false));
+        session.mark_turn_submitted();
+        session.write_input(b"\r");
+        assert_eq!(since(), (false, false));
+
+        let write = |input| {
+            let write = session.control_write(input);
+            assert!(matches!(write.ready(), Some(Ok(()))));
+        };
+        write(crate::ControlInput::Paste("a prompt".into()));
+        assert_eq!(since(), (true, true));
+        write(crate::ControlInput::Submit);
+        assert_eq!(since(), (false, false));
+        session.kill();
+    }
+}

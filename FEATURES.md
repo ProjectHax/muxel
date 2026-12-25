@@ -1754,6 +1754,32 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **A send looks first** — before an unforced `ctl send` types into Claude or
+  Codex, muxel lets the pane catch up with its output and looks at what is where
+  the prompt would go. It types nothing while something is in the way:
+  - A menu is open instead, where Enter would pick a choice (`blocked`, with the
+    reason `prompt_hidden`). muxel knows a menu by its shape: a highlighted choice
+    in a list, with what Enter and Esc do as the last thing on screen.
+  - Text is in the box, and Enter would submit both (`draft_present`). The reason
+    `typed_text` means your half-written message, say, or a pasted image. The
+    agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of
+    an earlier send, whose Enter was withheld: it is or may be there still. That
+    lasts until the next Enter, or until muxel has seen the box empty.
+  - The box may be behind (`draft_present`, with the reason `recent_input`): a key
+    or paste went in during the last three seconds or is still on its way, or what
+    the agent wrote since isn't on screen yet. A script can try again.
+
+  While another `send` from this muxel hasn't pressed its Enter, the refusal is
+  `claimed_elsewhere`. Where muxel can't read the box, only a menu, a leftover
+  prompt and recent input refuse. Text with the cursor before it that isn't dim
+  counts as the agent's own suggestion until something is typed, and in a terminal
+  without colour always. `--force` passes all of these. Shells and other agents
+  take a `send` as before.
+- **Ask first whether a send would go in** — `ctl status` gives each terminal a
+  `send`: `admitted`, or the `code` an unforced `send` would be refused with at that
+  moment, and its `reason` if it has one. It goes by what the pane shows and doesn't
+  ask tmux whether another muxel has claimed the agent. `send` looks again, and
+  does ask.
 - **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in

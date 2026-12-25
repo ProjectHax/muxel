@@ -4777,6 +4777,38 @@ impl TerminalView {
             )
     }
 
+    /// The agent here, if it's one whose input box can be read.
+    fn send_agent(&self) -> Option<crate::send_check::Agent> {
+        match self.title_provider {
+            TitleProvider::Claude => Some(crate::send_check::Agent::Claude),
+            TitleProvider::Codex => Some(crate::send_check::Agent::Codex),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::send_refusal`] looks at the screen here, which has to be up
+    /// to date for that.
+    pub fn checks_sends(&self) -> bool {
+        self.send_agent().is_some()
+    }
+
+    /// Why an unforced `muxel ctl send` would type nothing here. Always `None`
+    /// for an agent other than Claude and Codex, and for a shell. Not to be asked
+    /// while a send is under way: it can forget a prompt that is still to be drawn.
+    pub fn send_refusal(&self) -> Option<crate::SendRefusal> {
+        let refusal = self.session.send_screen().refusal(
+            self.send_agent()?,
+            self.session.delivers_through_tmux(),
+            self.session.since_enter(),
+        );
+        // Then the box was seen empty, also of a prompt left there. Text that is in
+        // it later is somebody else's.
+        if refusal.is_none() {
+            self.session.leftover_gone();
+        }
+        refusal
+    }
+
     /// Whether the child has drawn anything a person can see. Agent TUIs often
     /// emit control sequences immediately, then spend seconds starting before
     /// their first text; those bytes must not dismiss loading UI.

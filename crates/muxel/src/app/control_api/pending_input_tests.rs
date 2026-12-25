@@ -145,7 +145,7 @@ fn reply(client: TcpStream) -> Response {
     serde_json::from_str(&line).expect("muxel returned no control reply")
 }
 
-fn ask(
+pub(super) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     command: Command,
@@ -167,6 +167,17 @@ fn ask(
         })
         .unwrap();
     response
+}
+
+/// The reply, once the pane has caught up with its output and the app has answered.
+pub(super) fn answered(cx: &mut TestAppContext, reply: mpsc::Receiver<Response>) -> Response {
+    let mut answer = None;
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    answer.unwrap()
 }
 
 #[test]
@@ -863,7 +874,13 @@ fn send_almost_due(
     };
     let before = session.input_rev();
     let reply = ask(cx, window, command);
-    poll_app(cx, |_| session.input_rev() != before);
+    poll_app(cx, |cx| {
+        let pasted = session.input_rev() != before;
+        if !pasted {
+            cx.executor().advance_clock(Duration::from_millis(25));
+        }
+        pasted
+    });
     let pasted = session.input_rev();
     cx.executor()
         .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS - 50));
@@ -886,14 +903,8 @@ fn assert_enter_withheld(
     reply: mpsc::Receiver<Response>,
     pasted: u64,
 ) {
-    let mut late = None;
-    poll_app(cx, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(25));
-        late = reply.try_recv().ok();
-        late.is_some()
-    });
+    let late = answered(cx, reply);
     assert_eq!(session.input_rev(), pasted, "Enter answered the question");
-    let late = late.unwrap();
     assert_eq!(late.pasted, Some(true), "{late:?}");
     assert_eq!(late.reason.as_deref(), Some("folder_trust"), "{late:?}");
 }
@@ -954,12 +965,23 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
         session.clear_bell();
         cx.run_until_parked();
         let info = window
-            .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
+            .read_with(cx, |app, cx| {
+                app.control_status(app.workspace.instance(pane).unwrap(), None, 0, cx)
+            })
             .unwrap();
         assert_eq!(info.status, Some(ctl::AgentState::Blocked));
         assert_eq!(info.blocked_by, Some(ctl::StartupBlockerKind::FolderTrust));
+        assert_eq!(
+            info.send,
+            Some(ctl::SendCheck {
+                admitted: false,
+                code: Some(ErrorCode::Blocked),
+                reason: Some("folder_trust".into()),
+            })
+        );
         for command in [send(false), answer(false)] {
-            let refused = ask(cx, window, command).try_recv().unwrap();
+            let reply = ask(cx, window, command);
+            let refused = answered(cx, reply);
             assert_eq!(refused.code, Some(ErrorCode::Blocked), "{refused:?}");
             assert_eq!(refused.reason.as_deref(), Some("folder_trust"));
             assert_eq!(refused.pasted, None, "{refused:?}");

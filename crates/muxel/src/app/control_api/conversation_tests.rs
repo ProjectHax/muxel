@@ -5,7 +5,7 @@ use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::super::{MuxelApp, claude_test_home};
 use super::pending_input_tests::{add_terminal, codex_that_writes, poll_app};
 use super::request_tests::{ask, ask_during};
-use super::{Answer, ControlTurn, Pin, SUBMIT_DELAY_MS};
+use super::{Answer, ControlTurn, Hold, Pin, SUBMIT_DELAY_MS, SendInFlight};
 use crate::control::Incoming;
 use crate::session_binding;
 use gpui::{AppContext as _, TestAppContext, WindowHandle};
@@ -463,7 +463,11 @@ fn a_change_between_the_request_and_the_paste_types_nothing() {
                         session_id: A.into(),
                         read: None,
                     };
-                    app.control_send(agent.pane, "text".into(), true, None, Some(pin), cx)
+                    let hold = Hold {
+                        in_flight: SendInFlight::begin(agent.pane, true).unwrap(),
+                        pin: Some(pin),
+                    };
+                    app.control_send(agent.pane, "text".into(), true, None, Some(hold), cx)
                 })
                 .unwrap()
                 .expect("the send was refused in its own conversation");

@@ -1855,6 +1855,13 @@ fn next_input_state(state: u64, submitted: Option<bool>) -> u64 {
     (revision << 1) | u64::from(draft)
 }
 
+/// See [`crate::send_check::SinceEnter`].
+#[derive(Clone, Copy, Default)]
+struct InputSinceEnter {
+    typed: Option<Instant>,
+    pasted: Option<Instant>,
+}
+
 /// A clickable link the pointer is ctrl-hovering: a span of columns on one
 /// buffer line (negative = history, so the underline scrolls with the content)
 /// plus the URI a click would open.
@@ -2157,6 +2164,8 @@ pub struct TerminalSession {
     input_state: AtomicU64,
     /// Revision of local input attempts that withhold a control send's first Enter.
     prompt_input_rev: AtomicU64,
+    /// Input since the last Enter, for ctl's check before a send.
+    since_enter: Mutex<InputSinceEnter>,
     /// Coalesced wakeup for the view's runtime reducer. Capacity one makes a
     /// burst of keys/resizes one reconciliation request instead of an event log.
     runtime_trigger: async_channel::Sender<()>,
@@ -2823,6 +2832,7 @@ impl TerminalSession {
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
             prompt_input_rev: AtomicU64::new(0),
+            since_enter: Mutex::default(),
             runtime_trigger,
             runtime_events,
             content_gen: AtomicU64::new(1),
@@ -3270,7 +3280,7 @@ impl TerminalSession {
         self.check_input_gate()?;
         // A local edit withholds ctl's delayed Enter even if the PTY refuses
         // it. The departure fence separately tracks bytes the writer accepted.
-        self.admit_input(!data.is_empty());
+        self.admit_input(!data.is_empty(), data != b"\x1b");
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
@@ -3289,13 +3299,18 @@ impl TerminalSession {
         }
     }
 
-    fn admit_input(&self, nonempty: bool) {
+    /// `typed` unless it puts nothing in the program's input box, as a bare Esc, or
+    /// hasn't yet, as input tmux still has to take.
+    fn admit_input(&self, nonempty: bool, typed: bool) {
         self.scroll_input_to_bottom();
         if nonempty {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
             self.advance_input(Some(submitted_enter), true);
             if submitted_enter {
+                *self.since_enter.lock() = InputSinceEnter::default();
                 self.trigger_runtime();
+            } else if typed {
+                self.since_enter.lock().typed = Some(Instant::now());
             }
             self.mark_interactive();
         }
@@ -3346,6 +3361,7 @@ impl TerminalSession {
             }
         }
         self.turn_submitted.store(true, Ordering::Relaxed);
+        *self.since_enter.lock() = InputSinceEnter::default();
         self.advance_input(Some(true), true);
         self.mark_interactive();
         self.trigger_runtime();
@@ -3375,6 +3391,7 @@ impl TerminalSession {
         input: crate::ControlInput,
         tracked: bool,
     ) -> crate::ControlWrite {
+        use crate::control_input::Landing;
         use crate::{ControlInput, ControlWrite, ControlWriteError};
         let Some(tmux) = &self.tmux_input else {
             let written = match &input {
@@ -3394,35 +3411,67 @@ impl TerminalSession {
                 ControlInput::Submit => self.try_submit_input(b"\r"),
                 ControlInput::SubmitKey => self.try_submit(b"\r", false),
             };
+            if written.is_ok() && matches!(input, ControlInput::Paste(_)) {
+                self.paste_landed();
+            }
             return ControlWrite::done(
                 written.map_err(|error| ControlWriteError::Closed(error.to_string())),
             );
         };
         let epoch = self.input_epoch();
         let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
-        let mut submit = None;
-        let nonempty = match &input {
-            ControlInput::Paste(text) => !text.is_empty(),
-            ControlInput::Keys { keys, .. } => !keys.is_empty(),
+        let (nonempty, landing) = match &input {
+            ControlInput::Paste(text) => (!text.is_empty(), Some(Landing::Paste)),
+            ControlInput::Keys { keys, .. } => {
+                let typed = !matches!(keys[..], [] | [muxel_core::control::Key::Escape]);
+                (!keys.is_empty(), typed.then_some(Landing::Keys))
+            }
             ControlInput::Submit | ControlInput::SubmitKey => {
-                submit = Some((
-                    Arc::downgrade(self),
-                    SystemTime::now(),
-                    input == ControlInput::Submit,
-                ));
-                true
+                let prompt = input == ControlInput::Submit;
+                (true, Some(Landing::Submission(SystemTime::now(), prompt)))
             }
         };
-        match tmux.deliver(input, epoch, submit, tracked, || {
+        let landing = landing.map(|landing| (Arc::downgrade(self), landing));
+        match tmux.deliver(input, epoch, landing, tracked, || {
             if submitted {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
             } else {
-                self.admit_input(nonempty);
+                self.admit_input(nonempty, false);
             }
         }) {
             Ok(write) => write,
             Err(error) => ControlWrite::done(Err(error)),
+        }
+    }
+
+    /// A prompt ctl pasted is in the input box, or may be.
+    pub(crate) fn paste_landed(&self) {
+        let now = Some(Instant::now());
+        *self.since_enter.lock() = InputSinceEnter {
+            typed: now,
+            pasted: now,
+        };
+    }
+
+    /// Keys ctl pressed went to the program, or may have.
+    pub(crate) fn keys_landed(&self) {
+        self.since_enter.lock().typed = Some(Instant::now());
+    }
+
+    /// The prompt ctl pasted last isn't in the input box any more.
+    pub(crate) fn leftover_gone(&self) {
+        self.since_enter.lock().pasted = None;
+    }
+
+    /// What went in since the last Enter.
+    pub(crate) fn since_enter(&self) -> crate::send_check::SinceEnter {
+        let since = *self.since_enter.lock();
+        crate::send_check::SinceEnter {
+            typed: since.typed.map(|at| at.elapsed()),
+            pasted: since.pasted.map(|at| at.elapsed()),
+            under_way: self.pending_tmux_input(),
+            undrawn: self.output_unparsed(),
         }
     }
 
@@ -4345,6 +4394,42 @@ impl TerminalSession {
 
     /// Capture input geometry and modes with the same grid generation.
     pub(crate) fn startup_screen(&self) -> crate::startup::Screen {
+        self.capture_screen(|_| ())
+    }
+
+    /// [`Self::startup_screen`], with the text its program drew dim told apart.
+    pub(crate) fn send_screen(&self) -> crate::send_check::SendScreen {
+        use alacritty_terminal::term::cell::Flags;
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        let (mut undimmed, mut row, mut coloured) = (String::new(), 0, None);
+        let screen = self.capture_screen(|cell| {
+            let Some(cell) = cell else {
+                undimmed.push('\n');
+                row += 1;
+                return;
+            };
+            let dim = cell.flags.contains(Flags::DIM);
+            undimmed.push(if dim { ' ' } else { cell.c });
+            if dim
+                || cell.fg != Color::Named(NamedColor::Foreground)
+                || cell.bg != Color::Named(NamedColor::Background)
+            {
+                coloured.get_or_insert(row);
+            }
+        });
+        crate::send_check::SendScreen {
+            screen,
+            undimmed,
+            coloured,
+        }
+    }
+
+    /// Capture the screen, showing `each` cell in reading order and `None` at
+    /// the end of a row.
+    fn capture_screen(
+        &self,
+        mut each: impl FnMut(Option<&alacritty_terminal::term::cell::Cell>),
+    ) -> crate::startup::Screen {
         use alacritty_terminal::index::{Column, Line, Point as GridPoint};
         self.with_term(|term| {
             let grid = term.grid();
@@ -4353,15 +4438,15 @@ impl TerminalSession {
             let mut s = String::with_capacity(rows * (cols + 1));
             for row in 0..rows {
                 for col in 0..cols {
-                    s.push(
-                        grid[GridPoint {
-                            line: Line(row as i32),
-                            column: Column(col),
-                        }]
-                        .c,
-                    );
+                    let cell = &grid[GridPoint {
+                        line: Line(row as i32),
+                        column: Column(col),
+                    }];
+                    s.push(cell.c);
+                    each(Some(cell));
                 }
                 s.push('\n');
+                each(None);
             }
             let cursor = grid.cursor.point;
             crate::startup::Screen {

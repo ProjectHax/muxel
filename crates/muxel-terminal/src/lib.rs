@@ -30,6 +30,7 @@ mod program_status;
 mod pty_spawn;
 mod replies;
 mod search;
+mod send_check;
 mod session;
 #[cfg(windows)]
 mod shell_process;
@@ -52,6 +53,7 @@ pub use portable_pty::win::{set_console_directory, set_force_system_console};
 pub use present_flag::{mark_present_needed, take_present_needed};
 pub use profile::startup_event;
 pub use program_status::ProgramStatusKind;
+pub use send_check::SendRefusal;
 pub use session::{
     CommandSpec, InputFence, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY,
     PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, ShellCloseCheck,
