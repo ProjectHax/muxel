@@ -8644,11 +8644,30 @@ impl GitCommandDone {
 struct PasswordPrompt {
     /// The host being connected/verified (drives the displayed host name).
     host_id: Uuid,
-    /// Who owns the entered secret — the host's referenced identity, else the host.
-    /// The entered password is cached/reused under this id (shared across hosts on
-    /// the same identity).
-    owner_id: Uuid,
+    /// What the password was for when the prompt opened: who owns the entered secret
+    /// (the host's referenced identity, else the host), and the connection. The
+    /// entered password is cached/reused under the owner's id (shared across hosts
+    /// on the same identity). `None` if the host was gone already.
+    asked_for: Option<(Uuid, SshConnection)>,
     action: PasswordAction,
+}
+
+/// Where a connection to a host goes, and how it logs in there.
+#[derive(PartialEq)]
+struct SshConnection {
+    auth: SshAuth,
+    target: String,
+    args: Vec<String>,
+}
+
+impl SshConnection {
+    fn to(host: &RemoteHost) -> Self {
+        Self {
+            auth: host.auth,
+            target: ssh::target(host),
+            args: ssh::base_args(host),
+        }
+    }
 }
 
 enum PasswordAction {
@@ -11065,6 +11084,14 @@ impl MuxelApp {
         }
     }
 
+    /// Whose password host `id` takes now, and the connection it is for. `None` if
+    /// the host is gone.
+    fn password_goes_to(&self, id: Uuid) -> Option<(Uuid, SshConnection)> {
+        let host = self.remotes.iter().find(|h| h.id == id)?;
+        let connection = SshConnection::to(&host.effective(&self.identities));
+        Some((host.secret_owner(&self.identities), connection))
+    }
+
     /// Open the password prompt for a host without a saved password.
     fn prompt_password(
         &mut self,
@@ -11073,15 +11100,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owner_id = self
-            .remotes
-            .iter()
-            .find(|h| h.id == host_id)
-            .map(|h| h.secret_owner(&self.identities))
-            .unwrap_or(host_id);
         self.password_prompt = Some(PasswordPrompt {
             host_id,
-            owner_id,
+            asked_for: self.password_goes_to(host_id),
             action,
         });
         self.password_prompt_input
@@ -11115,7 +11136,13 @@ impl MuxelApp {
             PasswordAction::Connect(pid) => {
                 // Hold the password in memory for the session (keyed by the secret
                 // owner, so every host on this identity reuses it) and spawn the panes.
-                self.session_passwords.insert(p.owner_id, pw);
+                // The host can have changed since the prompt opened, in floating
+                // Settings or by a sync. The password was typed for the old settings,
+                // so it isn't kept for the new ones, and the panes ask again if they need one.
+                let now = self.password_goes_to(p.host_id);
+                if let Some((owner, _)) = p.asked_for.filter(|asked| now.as_ref() == Some(asked)) {
+                    self.session_passwords.insert(owner, pw);
+                }
                 self.ensure_project_terminals_deferred(pid, window, cx);
             }
             PasswordAction::Verify(host) => {
@@ -37183,8 +37210,7 @@ impl MuxelApp {
         let Some(now) = self.remotes.iter().find(|h| h.id == id) else {
             return;
         };
-        let connection = |h: &RemoteHost| (h.auth, ssh::target(h), ssh::base_args(h));
-        if connection(now) != connection(&host) {
+        if SshConnection::to(now) != SshConnection::to(&host) {
             if self.settings_ui.selected_remote == Some(id) {
                 let why =
                     t("This host's settings have changed, so it wasn't tested. Test it again.");

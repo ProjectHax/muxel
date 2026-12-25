@@ -2606,7 +2606,9 @@ feature is added or changed, update the matching entry here in the same change**
   Service / macOS Keychain / Windows Credential Manager), never in muxel's config,
   and fed to ssh via `sshpass`. Password auth requires `sshpass` (Linux/macOS only;
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
-  which work everywhere.
+  which work everywhere. A password you type is only used for the address and login
+  it was asked for. If those change while the prompt is open, muxel asks again when
+  the new ones need a password that isn't saved.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host without tmux starts nothing in that pane, which says so:

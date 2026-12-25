@@ -2,10 +2,12 @@
 //! is open on one of their items.
 
 use super::default_preset_tests::with_app;
-use super::{ConfirmAction, MuxelApp, PaletteCommand, SshRetry};
+use super::{ConfirmAction, MuxelApp, PaletteCommand, PasswordAction, SshRetry};
 use crate::settings_view::RemoteTestState;
 use gpui::{Context, Window};
-use muxel_core::{Loop, LoopSchedule, Project, RemoteHost, Runner, Settings, SshAuth};
+use muxel_core::{
+    Identity, Loop, LoopSchedule, Project, RemoteHost, RemoteRef, Runner, Settings, SshAuth,
+};
 use uuid::Uuid;
 
 /// Three runners, and the id of the second.
@@ -132,6 +134,65 @@ fn a_password_is_not_tried_on_a_host_that_changed_meanwhile() {
             let state = &app.settings_ui.s_test;
             assert!(matches!(state, RemoteTestState::Failed(_)));
             app.settings_ui.s_test = RemoteTestState::Idle;
+        }
+    });
+}
+
+/// The same for a project that waits for its host's password.
+#[test]
+fn a_password_is_kept_only_for_the_connection_it_was_asked_for() {
+    // What changed, and whether the prompt comes back.
+    type Change = fn(&mut Settings);
+    let kept: [(&str, bool, Change); 2] = [
+        ("nothing", false, |_| {}),
+        ("its name", false, |s| s.remotes[0].name = "new".into()),
+    ];
+    let dropped: [(&str, bool, Change); 4] = [
+        ("its address", true, |s| {
+            s.remotes[0].hostname = "elsewhere.example".into()
+        }),
+        ("its login's user", true, |s| {
+            s.identities[0].user = "other".into()
+        }),
+        ("its login", true, |s| s.remotes[0].identity_id = None),
+        ("the host is gone", false, |s| s.remotes.clear()),
+    ];
+    with_app(&Settings::default(), |app, window, cx| {
+        let root = muxel_store::data_dir().unwrap();
+        let kept = kept.map(|change| (true, change));
+        let dropped = dropped.map(|change| (false, change));
+        for (kept, (what, asks_again, change)) in kept.into_iter().chain(dropped) {
+            let mut login = Identity::new("login");
+            login.user = "me".into();
+            login.auth = SshAuth::Password;
+            let mut host = RemoteHost::new("box", "box.example");
+            host.auth = SshAuth::Password;
+            host.identity_id = Some(login.id);
+            let (id, owner) = (host.id, login.id);
+            app.identities = vec![login];
+            app.remotes = vec![host];
+            // A new one each time, which hasn't connected yet. With a password it
+            // would, so only a project that asks again is on the host.
+            let project = Project::new("remote", root.clone());
+            let project = app.workspace.add_project(project);
+            app.workspace.project_mut(project).unwrap().remote = asks_again.then(|| RemoteRef {
+                host_id: id,
+                remote_root: "/srv".into(),
+            });
+            let connect = PasswordAction::Connect(project);
+            app.prompt_password(id, connect, window, cx);
+            app.password_prompt_input
+                .update(cx, |s, cx| s.set_value("typed", window, cx));
+
+            let mut synced = app.settings_base();
+            change(&mut synced);
+            app.cloud_adopt_fields(&synced);
+            app.confirm_password_prompt(window, cx);
+            let password = app.session_passwords.remove(&owner);
+            assert_eq!(password.is_some(), kept, "{what}");
+            assert!(app.session_passwords.is_empty(), "{what}");
+            let prompt = app.password_prompt.take();
+            assert_eq!(prompt.is_some(), asks_again, "{what}");
         }
     });
 }
