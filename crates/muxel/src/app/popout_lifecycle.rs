@@ -81,6 +81,7 @@ mod tests {
                 started: Instant::now(),
                 post_run: PostRunAction::Exit,
                 given_up: false,
+                in_tmux: false,
             },
         )]);
         let beat = |runs: &mut HashMap<_, _>, docked: &HashMap<_, _>, popouts: &HashMap<_, _>| {

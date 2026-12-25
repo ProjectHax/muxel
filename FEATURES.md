@@ -1051,11 +1051,14 @@ feature is added or changed, update the matching entry here in the same change**
   or readiness times out; it never replays a submitted task automatically.
 - **Post-run policy** — leave the agent running, or exit it once it finishes its
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
-  copy, also while its agent goes on in tmux after somebody detached it, or
-  attached to it again. That one isn't closed after its run. A loop whose agent
-  starts through a deferred launch (Claude's launch check) is tracked from the moment it fires and adopts only the terminal that
-  launch installs; if the pane is relaunched first or the launch starts
-  nothing, the run ends without closing anything. A launch that fails and
+  copy. Nor does one whose agent may go on in tmux after somebody detached it, the
+  connection was lost or the pane was restarted, until tmux says that the session
+  has ended, the pane is closed or the cap is reached. Attaching to it again
+  doesn't change that, and its pane isn't closed after a turn there. A loop whose
+  agent starts through a deferred launch (Claude's launch check) is tracked from
+  the moment it fires and adopts only the terminal that launch installs; if the
+  pane is relaunched first or the launch starts nothing, the run ends without
+  closing anything. A launch that fails and
   leaves a fallback shell showing the error holds the loop until the runtime
   cap, so a missing program can't open a pane at every fire. A run finishes
   once the agent has been seen working after the loop's prompt (checked every
@@ -1069,8 +1072,8 @@ feature is added or changed, update the matching entry here in the same change**
   conversation known before the first submitted turn: the one muxel launched
   the pane into (a Claude loop's minted session id), or the first one an agent
   such as Codex names. A later first identity cannot establish which
-  conversation received that prompt. Switching conversations or reopening
-  its pane stops tracking the old run without closing the new one. At the
+  conversation received that prompt. Switching conversations, or reopening
+  its pane outside tmux, stops tracking the old run without closing the new one. At the
   runtime cap, uncertain or unidentified runs stop tracking without closing the
   pane, so later scheduled runs can fire. If a prompt preceded the agent naming
   its conversation, even an Exit-policy loop leaves its pane open for a human

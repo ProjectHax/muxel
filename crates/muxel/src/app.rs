@@ -767,6 +767,9 @@ const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a client runs before it counts as attached to tmux where muxel can't
 /// see it. Only a question of `ssh` that nobody answers takes longer.
 const UNSEEN_TMUX: Duration = Duration::from_secs(60);
+/// How long a new client must stay before it counts as attached (rather than one
+/// that's about to fail again on a still-down host).
+const RECONNECT_SETTLE_SECS: u64 = 4;
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -5537,6 +5540,9 @@ struct LoopRun {
     post_run: PostRunAction,
     /// Its task wasn't started ([`Self::give_up`]).
     given_up: bool,
+    /// The terminal it started is a tmux client, which the agent can outlive. Known once
+    /// that one is installed: the pane's next client can be of the other kind.
+    in_tmux: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5556,6 +5562,7 @@ impl LoopRun {
             started: std::time::Instant::now(),
             post_run,
             given_up: false,
+            in_tmux: false,
         }
     }
 
@@ -5565,15 +5572,6 @@ impl LoopRun {
     /// the same question again, but not a person asking for another run.
     fn give_up(&mut self) {
         self.given_up = true;
-        self.post_run = PostRunAction::Leave;
-    }
-
-    /// Its agent goes on in `terminal`, a new client of the session it was detached from.
-    /// What happens there is the person's from here, as in [`Self::give_up`]. The run
-    /// only holds the schedule, so that no second agent starts beside this one.
-    fn attached_again(&mut self, terminal: Uuid) {
-        self.launch = LoopLaunch::Installed(terminal);
-        self.seen_working = false;
         self.post_run = PostRunAction::Leave;
     }
 
@@ -5705,6 +5703,7 @@ mod loop_cleanup_tests {
             started: Instant::now(),
             post_run: PostRunAction::Exit,
             given_up: false,
+            in_tmux: false,
         }
     }
 
@@ -10968,10 +10967,13 @@ impl MuxelApp {
 
     /// Whether `pane` starts in tmux on `host`. `RemoteHost::use_tmux` is the gate: it
     /// also answers "never" for a Windows host, which has no tmux to attach to. A pane that
-    /// goes back to its session needs tmux, whatever the settings say by now.
+    /// goes back to its session needs tmux, whatever the settings say by now, and so does one
+    /// with a loop's run that may still be at work in there.
     fn starts_in_tmux(&self, pane: &Instance, host: &RemoteHost) -> bool {
-        let goes_back =
-            self.attaching.contains(&pane.id) || self.reconnecting.contains_key(&pane.id);
+        let run = self.running_loops.get(&pane.id);
+        let goes_back = self.attaching.contains(&pane.id)
+            || self.reconnecting.contains_key(&pane.id)
+            || run.is_some_and(|run| run.in_tmux);
         goes_back || host.use_tmux(pane.use_tmux)
     }
 
@@ -11794,6 +11796,8 @@ impl MuxelApp {
                 // tmux client, that's the client, not the remote or server side.
                 .with_memory_limit(self.settings.pane_memory_limit_bytes()),
         );
+        #[cfg(all(test, windows))]
+        let spec = remote_reconnect_tests::launched(spec);
         Ok((spec, task_launch_hash))
     }
 
@@ -12487,12 +12491,15 @@ impl MuxelApp {
         if self.running_loops.get(&iid).map(|run| run.launch) != Some(LoopLaunch::Deferred(token)) {
             return;
         }
-        let installed = self
-            .terminal_view(iid)
-            .filter(|_| launched)
-            .map(|view| view.read(cx).session().id);
+        let installed = self.terminal_view(iid).filter(|_| launched).map(|view| {
+            let session = view.read(cx).session();
+            (session.id, session.delivers_through_tmux())
+        });
         match (installed, self.running_loops.get_mut(&iid)) {
-            (Some(id), Some(run)) => run.launch = LoopLaunch::Installed(id),
+            (Some((id, in_tmux)), Some(run)) => {
+                run.launch = LoopLaunch::Installed(id);
+                run.in_tmux = in_tmux;
+            }
             _ => {
                 self.running_loops.remove(&iid);
             }
@@ -17631,9 +17638,6 @@ impl MuxelApp {
         // every second (rebuilding every button) is what strands gpui-component
         // tooltips: a repaint landing as the cursor leaves a button drops the
         // hover-out event, leaving the tooltip stuck until another one shows.
-        // How long a reattached pane must stay alive before it counts as reconnected
-        // (rather than a respawn that's about to fail again on a still-down host).
-        const RECONNECT_SETTLE_SECS: u64 = 4;
         let mut dirty = self.report_pane_notices(cx);
         let mut status_notify_generation = None;
         let mut status_transition_count = 0;
@@ -17743,26 +17747,6 @@ impl MuxelApp {
             dirty |= changed;
             if changed {
                 dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
-            }
-            // A reconnecting remote pane that's stayed alive since its last respawn
-            // has reattached — clear the state and say so, once.
-            if self.reconnecting.contains_key(&iid)
-                && !exited
-                && self
-                    .terminal_launches
-                    .get(&iid)
-                    .is_some_and(|&(at, _)| at.elapsed().as_secs() >= RECONNECT_SETTLE_SECS)
-            {
-                self.reconnecting.remove(&iid);
-                match self.host_outages.reconnected(iid, Instant::now()) {
-                    Some(update) => self.show_outage(update),
-                    None => self.add_event(
-                        NotifKind::Success,
-                        tf("{title}: reconnected", &[("title", &title)]),
-                        t("The remote session picked up where it left off.").to_string(),
-                    ),
-                }
-                dirty = true;
             }
             // Record each process exit exactly once in the durable event log —
             // the GUI often runs with stderr discarded, and an auto-closed pane
@@ -17951,7 +17935,7 @@ impl MuxelApp {
             );
             // No session can be there, nor one to go back to. Without a wish of the pane's
             // own, that switch decides.
-            self.attaching.remove(&iid);
+            self.forget_connection(iid);
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.use_tmux = false;
                 instance.tmux_session = None;
@@ -18104,47 +18088,36 @@ impl MuxelApp {
         self.last_activity_labels.retain(|iid, _| {
             terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some()
         });
+        dirty |= self.settle_new_clients(cx);
         let live: HashSet<Uuid> = self.terminals.keys().copied().collect();
         self.exit_logged.retain(|iid| live.contains(iid));
+        // In a window of its own nobody tries again.
+        let popouts = &self.popouts;
+        let popped_out = |iid: &Uuid| popouts.get(iid).and_then(PopOut::terminal_view);
+        let ended = |view: &Entity<TerminalView>| view.read(cx).exited();
         let closed_mid_outage: Vec<Uuid> = self
             .reconnecting
             .keys()
-            .filter(|iid| !live.contains(iid))
+            .filter(|&iid| !live.contains(iid) && popped_out(iid).is_none_or(ended))
             .copied()
             .collect();
+        // A pane can be without a terminal until its project has connected, or Claude's launch
+        // check is through.
+        let workspace = &self.workspace;
+        self.reconnecting.retain(|iid, _| {
+            workspace.instance(*iid).is_some() && !popped_out(iid).is_some_and(ended)
+        });
         for iid in closed_mid_outage {
             if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
                 self.show_outage(update);
                 dirty = true;
             }
         }
-        self.reconnecting.retain(|iid, _| live.contains(iid));
         let workspace = &self.workspace;
         self.session_left
             .retain(|iid, _| workspace.instance(*iid).is_some());
-        let (docked, popouts) = (&self.terminals, &self.popouts);
-        let launches = &self.terminal_launches;
-        let runs = &mut self.running_loops;
-        self.attaching.retain(|iid| {
-            // An ssh that can't reach its host stays for a while too, but draws nothing,
-            // and one that can't start leaves a shell on this machine in its place.
-            let there = terminal_view_in(*iid, docked, popouts, PopOut::terminal_view)
-                .map(|view| view.read(cx))
-                .filter(|view| {
-                    !view.exited() && view.has_visible_content() && view.launch_error().is_none()
-                })
-                .filter(|_| {
-                    launches
-                        .get(iid)
-                        .is_some_and(|&(at, _)| at.elapsed().as_secs() >= RECONNECT_SETTLE_SECS)
-                });
-            if let Some(view) = there
-                && let Some(run) = runs.get_mut(iid)
-            {
-                run.attached_again(view.session().id);
-            }
-            there.is_none() && workspace.instance(*iid).is_some()
-        });
+        self.attaching
+            .retain(|iid| workspace.instance(*iid).is_some());
         if self
             .auto_message_popup
             .is_some_and(|iid| !live.contains(&iid))
@@ -18486,19 +18459,24 @@ impl MuxelApp {
     /// Watch in-flight loop runs using current evidence from their owned launch
     /// and submitted conversation. A replacement is untracked, never closed.
     fn process_running_loops(&mut self, cx: &mut Context<Self>) {
-        // A detached client looks like a finished turn. Its agent was left running, so its
-        // loop still has a run, up to the cap.
-        let detached = self.running_loops.iter().filter(|(iid, run)| {
-            run.started.elapsed() < MAX_LOOP_RUNTIME && self.may_be_detached(**iid, cx)
-        });
-        let detached: Vec<_> = detached.map(|(iid, _)| *iid).collect();
-        let held = self.closing.keys().copied().chain(detached);
-        let held: Vec<_> = held
-            .filter_map(|iid| self.running_loops.remove(&iid).map(|run| (iid, run)))
-            .collect();
+        let runs = std::mem::take(&mut self.running_loops);
+        self.process_loop_runs(runs, cx);
+    }
+
+    /// [`Self::process_running_loops`] for `runs`, taken out of the map. Between two heartbeats
+    /// that's only one whose session has ended. A sample too many would end others: output
+    /// counts as work here, so a command that has printed something and runs on would look
+    /// finished at the next one.
+    fn process_loop_runs(&mut self, runs: HashMap<Uuid, LoopRun>, cx: &mut Context<Self>) {
+        // An agent that goes on alone holds its loop, or another one would start beside it. A
+        // turn in that pane is the person's by now, and ends nothing before the cap.
+        let (held, mut runs): (HashMap<_, _>, HashMap<_, _>) =
+            runs.into_iter().partition(|(iid, run)| {
+                self.closing.contains_key(iid) || self.may_run_alone(*iid, run, cx)
+            });
         let launching = &self.terminal_launching;
         let close = loop_heartbeat(
-            &mut self.running_loops,
+            &mut runs,
             &self.terminals,
             &self.popouts,
             PopOut::terminal_view,
@@ -18515,13 +18493,30 @@ impl MuxelApp {
                 )
             },
         );
-        self.running_loops.extend(held);
+        runs.extend(
+            held.into_iter()
+                .filter(|(_, run)| run.started.elapsed() < MAX_LOOP_RUNTIME),
+        );
+        self.running_loops.extend(runs);
         for iid in close {
-            // At the cap. Closing the pane would end the agent.
-            if !self.may_be_detached(iid, cx) {
-                self.close_instance_inner(iid, "loop post-run", cx);
-            }
+            // One that has ended is left alone, as in any pane that closes by itself.
+            let ends_session = self.session_left.get(&iid) != Some(&SessionLeft::Ended);
+            self.close_pane(iid, "loop post-run", ends_session, cx);
         }
+    }
+
+    /// Whether the agent of `run`, in pane `iid`, may be at work in tmux without the run's
+    /// own client. Somebody detached that one, or it lost its connection, or the pane has a
+    /// new one by now.
+    fn may_run_alone(&self, iid: Uuid, run: &LoopRun, cx: &App) -> bool {
+        let own_client = self.terminal_view(iid).is_some_and(|view| {
+            let view = view.read(cx);
+            !view.exited() && run.launch == LoopLaunch::Installed(view.session().id)
+        });
+        run.in_tmux
+            && !own_client
+            && self.workspace.instance(iid).is_some()
+            && self.session_left.get(&iid) != Some(&SessionLeft::Ended)
     }
 
     /// Latch each loop run's Working from the status tick
@@ -18542,6 +18537,13 @@ impl MuxelApp {
                 view.working_after_submission(),
             );
         }
+    }
+
+    /// Track `run`, just started in pane `iid`. A deferred launch has no terminal yet:
+    /// see [`Self::settle_loop_launch`].
+    fn track_loop_run(&mut self, iid: Uuid, mut run: LoopRun, cx: &App) {
+        run.in_tmux = self.runs_in_tmux(iid, cx);
+        self.running_loops.insert(iid, run);
     }
 
     /// The launch a loop run just started in pane `iid` owns: its installed
@@ -18615,8 +18617,7 @@ impl MuxelApp {
         self.persist_settings();
         if let Some(iid) = self.spawn_loop_agent(&lp, &preset, window, cx) {
             if let Some(launch) = self.loop_launch(iid, cx) {
-                self.running_loops
-                    .insert(iid, LoopRun::new(lp.id, launch, lp.post_run));
+                self.track_loop_run(iid, LoopRun::new(lp.id, launch, lp.post_run), cx);
             }
             let project = self
                 .workspace
@@ -27640,6 +27641,7 @@ impl MuxelApp {
                 cx.notify();
                 return;
             }
+            self.forget_connection(iid);
             self.spawn_terminal(iid, window, cx);
             self.focus_instance(iid, window, cx);
             cx.notify();
@@ -27857,8 +27859,9 @@ impl MuxelApp {
     }
 
     /// `iid`'s session on its host has ended. If the pane starts without tmux now, it has
-    /// none any more, and there is none to connect to again.
+    /// none any more.
     fn forget_ended_session(&mut self, iid: Uuid) {
+        self.forget_connection(iid);
         let host = self.remote_host_for_instance(iid);
         if let Some(instance) = self.workspace.instance_mut(iid)
             && host.is_some_and(|host| !host.use_tmux(instance.use_tmux))
@@ -27866,8 +27869,15 @@ impl MuxelApp {
             instance.tmux_session = None;
             instance.tmux_socket = None;
             self.persist();
-            self.stop_reconnecting(iid);
         }
+    }
+
+    /// There is no session left that `iid` could connect to again, nor an agent of a loop's
+    /// run in it.
+    fn forget_connection(&mut self, iid: Uuid) {
+        self.stop_reconnecting(iid);
+        self.attaching.remove(&iid);
+        self.running_loops.remove(&iid);
     }
 
     /// Nobody tries to connect `iid` again, so the feed doesn't wait for it either.
@@ -27876,6 +27886,47 @@ impl MuxelApp {
         if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
             self.show_outage(update);
         }
+    }
+
+    /// Whether the new client of `iid`, docked or in a window of its own, is there: it has
+    /// stayed for a while. An ssh that can't reach its host stays for a while too, but draws
+    /// nothing, and one that can't start leaves a shell on this machine in its place.
+    fn new_client_is_there(&self, iid: Uuid, cx: &App) -> bool {
+        let launch = self.terminal_launches.get(&iid);
+        launch.is_some_and(|(at, _)| at.elapsed().as_secs() >= RECONNECT_SETTLE_SECS)
+            && !self.is_closing(iid)
+            && self.terminal_view(iid).is_some_and(|view| {
+                let view = view.read(cx);
+                !view.exited() && view.has_visible_content() && view.launch_error().is_none()
+            })
+    }
+
+    /// End the wait of each pane whose new client is there, and say so once for a
+    /// connection that was lost. Returns whether there was one.
+    fn settle_new_clients(&mut self, cx: &App) -> bool {
+        let waiting = self.reconnecting.keys().chain(&self.attaching);
+        let waiting = waiting.copied();
+        let there: Vec<_> = waiting
+            .filter(|&iid| self.new_client_is_there(iid, cx))
+            .collect();
+        for &iid in &there {
+            self.attaching.remove(&iid);
+            if self.reconnecting.remove(&iid).is_none() {
+                continue;
+            }
+            if let Some(update) = self.host_outages.reconnected(iid, Instant::now()) {
+                self.show_outage(update);
+            } else if self.remote_host_for_instance(iid).is_some() {
+                let instance = self.workspace.instance(iid);
+                let title = instance.map_or_else(String::new, |i| i.display_name().to_string());
+                self.add_event(
+                    NotifKind::Success,
+                    tf("{title}: reconnected", &[("title", &title)]),
+                    t("The remote session picked up where it left off.").to_string(),
+                );
+            }
+        }
+        !there.is_empty()
     }
 
     /// Finish in the window owning the project now, including a project redocked
@@ -29176,7 +29227,15 @@ impl MuxelApp {
                 }
                 let left = match running {
                     Ok(true) => SessionLeft::Running,
-                    Ok(false) => SessionLeft::Ended,
+                    Ok(false) => {
+                        this.session_left.insert(iid, SessionLeft::Ended);
+                        // A loop's run whose agent was seen working still closes the pane.
+                        if let Some(run) = this.running_loops.remove(&iid) {
+                            this.process_loop_runs(HashMap::from([(iid, run)]), cx);
+                        }
+                        this.forget_connection(iid);
+                        SessionLeft::Ended
+                    }
                     Err(error) => {
                         muxel_store::append_event_log(&format!(
                             "exit: [{iid}] couldn't ask for its tmux session — {error:#}"
