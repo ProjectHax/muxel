@@ -165,6 +165,21 @@ pub fn key_to_bytes(
     None
 }
 
+impl KeyModifiers {
+    pub(crate) fn is_platform_only(&self) -> bool {
+        self.platform && !self.control && !self.shift && !self.alt
+    }
+}
+
+/// Legacy xterm keys that survive tmux even when extended keys are disabled.
+pub(crate) fn agent_edit_key(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "a" => Some(b"\x1b[1;2P"), // Shift+F1 (xterm F13)
+        "c" => Some(b"\x1b[2;5~"), // Ctrl+Insert
+        _ => None,
+    }
+}
+
 fn backspace_bytes(mods: &KeyModifiers) -> Vec<u8> {
     if mods.platform {
         return vec![0x15];
@@ -276,6 +291,13 @@ mod tests {
             ..mods
         };
         assert_eq!(key_to_bytes("x", None, &shifted, false), None);
+    }
+
+    #[test]
+    fn agent_edit_keys_use_xterm_sequences() {
+        assert_eq!(agent_edit_key("a"), Some(b"\x1b[1;2P".as_slice()));
+        assert_eq!(agent_edit_key("c"), Some(b"\x1b[2;5~".as_slice()));
+        assert_eq!(agent_edit_key("v"), None);
     }
 
     #[test]

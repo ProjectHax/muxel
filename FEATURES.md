@@ -2186,6 +2186,11 @@ feature is added or changed, update the matching entry here in the same change**
   `Ctrl+W` (delete word) and `Cmd+Backspace` (macOS) sends `Ctrl+U` (delete to
   line start), matching iTerm2's natural text editing and Warp. Unhandled macOS
   `Cmd` chords do not fall through as literal text.
+- **Agent draft shortcuts (macOS)** — enable **Forward agent editing shortcuts**
+  in Settings → Agents and launch a pane from that preset. `Cmd+A` sends
+  Shift+F1 (xterm F13) and `Cmd+C` sends Ctrl+Insert. Enable this only for agents
+  that handle both keys. A selection made in muxel's terminal keeps priority for
+  `Cmd+C`. The setting is off by default and also works through tmux.
 - **Agent-first plain Ctrl+letter** — muxel app shortcuts that are plain
   `Ctrl+A`…`Ctrl+Z` (no Shift) do **not** fire while a terminal is focused, so
   agents receive them as normal C0 chords (Claude `Ctrl+S` stash, shell
