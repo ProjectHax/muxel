@@ -1117,8 +1117,9 @@ impl MuxelApp {
 
     /// Remove worktree `wid`, in which a run saw no change. It looked only at what
     /// is checked out there, and the author can have committed to the run's branch
-    /// and then left it. If that would leave work on no branch, or git can't tell,
-    /// it stays, the feed says so, and this is `false`.
+    /// and then left it, or worked in a submodule. So git isn't forced. If git doesn't
+    /// remove it or can't tell what is in it, or if work would be left on no branch, it
+    /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
@@ -1127,8 +1128,16 @@ impl MuxelApp {
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
         let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
         let work = integrations::work_only_there(&root, &made.path, branch, base);
-        if work.as_ref().is_ok_and(|work| work.is_none()) {
-            self.discard_worktree(wid, cx);
+        if let Ok(work) = &work
+            && work.is_none()
+        {
+            // With submodules it stays, and so does what somebody opened in it.
+            if !work.submodules {
+                self.close_worktree_panes(wid, cx);
+                // An answer waiting on these panes has nothing left to act on.
+                self.take_deferred_worktree_dispose(made.project_id, wid);
+            }
+            self.remove_landed_worktree_unasked(&made, work.submodules, cx);
             // Git refuses a locked one.
             return self.workspace.worktree(wid).is_none();
         }

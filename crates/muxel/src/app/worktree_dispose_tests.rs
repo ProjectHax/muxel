@@ -5,7 +5,7 @@ use super::merge_into_tests::set_up_submodule;
 use super::{WorktreeDispose, WorktreeDisposeAction};
 use crate::test_support::git_out;
 use gpui::TestAppContext;
-use muxel_core::Instance;
+use muxel_core::{Instance, PaneNode};
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -371,6 +371,87 @@ fn a_run_keeps_a_worktree_whose_branch_has_the_authors_commits() {
             assert_eq!(notice.starts_with("Worktree kept: "), !gone, "{notice}");
         });
     }
+}
+
+/// A worktree with a submodule set up in it. All that it has is in the project, too.
+fn landed_with_a_submodule(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    set_up_submodule(fx, &wt);
+    fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+    wt
+}
+
+/// Back at the commit it was set up with, a submodule looks untouched to `git status`.
+/// Its repository goes with the worktree all the same.
+#[test]
+fn a_run_keeps_a_worktree_with_a_commit_in_a_submodule() {
+    with_app(|cx, main, fx| {
+        let wt = landed_with_a_submodule(cx, main, fx);
+        let lib = wt.path.join("lib");
+        git_out(&lib, &["switch", "-q", "-c", "fix"]);
+        git_out(&lib, &["commit", "-q", "--allow-empty", "-m", "in there"]);
+        git_out(&wt.path, &["submodule", "--quiet", "update", "lib"]);
+        let status = git_out(&wt.path, &["status", "--porcelain"]);
+        assert_eq!(status.trim(), "");
+
+        let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        assert!(!gone);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(git_out(&lib, &["branch", "--list", "fix"]).contains("fix"));
+    });
+}
+
+/// Nobody looks into the submodule, so one that nobody worked in keeps the worktree, too,
+/// and what somebody has opened there. The sidebar shows it once.
+#[test]
+fn a_run_keeps_a_worktree_with_a_submodule_set_up() {
+    with_app(|cx, main, fx| {
+        let wt = landed_with_a_submodule(cx, main, fx);
+        let pane = main.update(cx, |app, _, _| {
+            let mut pane = Instance::shell(fx.pid);
+            pane.worktree_id = Some(wt.wid);
+            let iid = pane.id;
+            app.workspace.add_instance(pane);
+            app.workspace.project_mut(fx.pid).unwrap().layout = Some(PaneNode::leaf(iid));
+            iid
+        });
+
+        let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        assert!(!gone);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("Discard worktree"), "{notice}");
+        main.update(cx, |app, _, _| {
+            assert!(
+                app.workspace.instance(pane).is_some(),
+                "the pane in it closed"
+            );
+            let project = app.workspace.project(fx.pid).unwrap();
+            assert!(
+                app.kept_without_panes(project).is_empty(),
+                "it's there twice"
+            );
+            app.workspace.project_mut(fx.pid).unwrap().layout = None;
+            let project = app.workspace.project(fx.pid).unwrap();
+            assert_eq!(app.kept_without_panes(project), [wt.wid]);
+        });
+    });
+}
+
+#[test]
+fn a_run_removes_a_worktree_whose_submodule_is_not_set_up() {
+    with_app(|cx, main, fx| {
+        let lib = fx.b.path().to_string_lossy().replace('\\', "/");
+        let allow = "protocol.file.allow=always";
+        fx.a.git(&["-c", allow, "submodule", "--quiet", "add", &lib, "lib"]);
+        fx.a.git(&["commit", "-q", "-m", "add lib"]);
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+
+        let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        assert!(gone, "{}", last_notice(cx, main));
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
 }
 
 #[test]
