@@ -5,7 +5,9 @@ use super::{
     ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget, Workspace,
     WorkspaceMeta,
 };
-use gpui::{AppContext, Entity, Focusable, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{
+    AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext, Window, WindowHandle,
+};
 use muxel_core::control::ErrorCode;
 use muxel_core::{LeafData, PaneNode, SplitDirection, Worktree, add_tab};
 use muxel_terminal::{
@@ -2985,6 +2987,20 @@ impl Drop for FolderHolder {
 /// nothing can retry it through git and discarding must say where it is.
 #[test]
 fn discard_reports_a_worktree_folder_a_program_still_uses() {
+    reports_a_folder_in_use(|app, wid, _, cx| app.discard_worktree(wid, cx));
+}
+
+/// **Delete worktree** in the Changes panel meets the same folder.
+#[test]
+fn delete_reports_a_worktree_folder_a_program_still_uses() {
+    reports_a_folder_in_use(|app, wid, window, cx| {
+        let delete = ConfirmAction::DeleteWorktreeFromPanel { wid };
+        app.request_confirm("", "", "", delete, cx);
+        app.run_confirm(window, cx);
+    });
+}
+
+fn reports_a_folder_in_use(remove: fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>)) {
     with_app(|cx, window| {
         let pid = project(cx, window);
         let data = git_fixture_path(muxel_store::data_dir().unwrap());
@@ -3020,8 +3036,9 @@ fn discard_reports_a_worktree_folder_a_program_still_uses() {
             .unwrap();
         let _holder = FolderHolder::start(&path, &data.join("holder.ready"));
         window
-            .update(cx, |app, _, cx| app.discard_worktree(wid, cx))
+            .update(cx, |app, window, cx| remove(app, wid, window, cx))
             .unwrap();
+        cx.run_until_parked();
         assert!(path.is_dir(), "the held folder was deleted after all");
         let root = window
             .read_with(cx, |app, _| {
@@ -3049,7 +3066,7 @@ fn discard_reports_a_worktree_folder_a_program_still_uses() {
                              folder once that program has exited."
                         )
                     )],
-                    "discard left {shown} without saying so"
+                    "it left {shown} without saying so"
                 );
             })
             .unwrap();
