@@ -562,8 +562,8 @@ fn closing_find_in_project_leaves_the_keyboard_in_the_address_bar() {
     leave_half_an_address_for("ctrl-shift-f", |app| app.show_find_panel);
 }
 
-/// Each window has a bar of its own for the page. The main one's had the keyboard
-/// when the project went to another window, and has it when the project is back.
+/// Each window has a bar of its own for the page, and gets it back with the page. The
+/// project that comes back is typed in in its active pane, until the user clicks the bar.
 #[test]
 fn a_page_back_from_another_window_has_the_bar_it_left() {
     with_terminal(|cx, fx| {
@@ -574,19 +574,29 @@ fn a_page_back_from_another_window_has_the_bar_it_left() {
         cx.update(|window, _| window.activate_window());
         fx.focus(cx, fx.terminal);
         type_address(cx, &page, "example.test/th");
+        let bar = |cx: &mut VisualTestContext| {
+            page.read_with(cx, |page, _| page.address_input_for_test())
+        };
+        let left = bar(cx);
+        assert!(is_focused(cx, &left));
 
         fx.show_in_main(cx, other);
         own.show(fx, fx.pid);
         move_page(cx, fx, &page, address);
-        let pid = own.pid;
-        own.show(fx, pid);
-        fx.show_in_main(cx, fx.pid);
+        assert!(bar(cx) != left, "the other window has the main one's bar");
+        // "Bring back to main window", which closes that window.
+        fx.app
+            .update(cx, |app, cx| app.bring_project_to_main(fx.pid, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(bar(cx) == left, "the bar is another one");
         cx.update(|window, cx| {
-            window.activate_window();
-            assert!(page.read(cx).address_focused(window, cx));
-            fx.app
-                .update(cx, |app, _| app.active_instance = Some(fx.terminal));
+            let terminal = &fx.app.read(cx).terminals[&fx.terminal];
+            assert!(terminal.read(cx).focus_handle(cx).is_focused(window));
         });
+
+        press(cx, &left);
         assert_pastes_into_the_bar(cx, fx, &page);
     });
 }
