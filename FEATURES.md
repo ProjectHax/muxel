@@ -450,7 +450,22 @@ feature is added or changed, update the matching entry here in the same change**
   that reached into another project is still found and still resumes; it has to sit
   directly inside that store, which is what stops a stray path from rebinding a pane,
   and `/clear` or a fork may announce its new UUID before Claude has written the first
-  record. A Codex pane stays tied to its own directory. Remote Claude panes keep their
+  record. When Claude Code moves a conversation to a background session
+  (`/background`, or the left arrow on an empty prompt), it goes on there under a
+  new UUID, and the pane follows it: within thirty seconds while muxel runs, or at
+  the next launch. The pane reads that from the end of the old transcript, so a
+  Claude version that stops noting it there leaves the pane where it was. It also
+  stays there when another pane has the new conversation, and when you went back to
+  the old one with `/resume`, also after muxel was closed. A pane
+  whose conversation is in a background session opens it with `claude attach`,
+  with the flags the session already has. If that fails, the pane says so and
+  Restart resumes the conversation in the pane instead. Closing the pane leaves
+  the session running; `claude agents` lists it. A `/fork` copy runs in a background
+  session too, and leaves the pane in the original conversation. A `/clear`,
+  `/resume` or `/branch` inside a background session isn't followed. Restart opens
+  the session itself. If that fails, or once Claude no longer lists it, Restart opens
+  the conversation from before.
+  A Codex pane stays tied to its own directory. Remote Claude panes keep their
   starter binding. Claude bindings save the exact transcript path. Launch checks that
   path once and reads its current working directory on a worker; a pending hook's
   validated cwd still takes precedence for that launch. Legacy or moved
@@ -1892,8 +1907,9 @@ feature is added or changed, update the matching entry here in the same change**
   thread has no `session_id` until its first prompt. A Claude runs muxel's
   `SessionStart` hook, which also notes a fresh start. One given its own
   `--settings` doesn't run it (`own_settings`), and one whose hooks are turned
-  off stays unconfirmed, since muxel would never hear it leave. muxel can act only
-  on a change the agent has reported: a prompt sent in the moment around the
+  off stays unconfirmed, since muxel would never hear it leave. So does one whose
+  conversation is in a background session. muxel can act only on a change the
+  agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
@@ -2583,7 +2599,8 @@ feature is added or changed, update the matching entry here in the same change**
   anything to do yet says nothing, rather than filling the row with the agent's own
   name. Anything a pane
   already holds — a session or a conversation — is left out, so importing can never
-  put two panes on one agent. A session's name is read as it is, accents included,
+  put two panes on one agent. If a pane has got the conversation since the list was
+  made, Import opens that pane. A session's name is read as it is, accents included,
   even on a host that gives SSH commands no UTF-8 locale. Works for remote projects
   over their existing SSH connection; Windows hosts have no tmux and no
   conversations to find.

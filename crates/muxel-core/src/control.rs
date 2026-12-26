@@ -2376,7 +2376,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   it refuses:
   - `session_mismatch`, `reason` `conversation_unconfirmed`: muxel can't tell
     yet. Try again in a few seconds. If it stays that way, the agent is most
-    likely a Claude whose hooks are turned off, which muxel can never confirm.
+    likely a Claude whose hooks are turned off or whose conversation is in a
+    background session, which muxel can never confirm.
   - `session_mismatch`, `reason` `conversation_changed`: the agent is in another
     conversation. Read `status` and decide whether your text still belongs there.
     With `pasted: true`, muxel lost track of the conversation after the paste and
@@ -2540,7 +2541,8 @@ conversation. `show` also leaves it out beside text that can be from an earlier
 conversation. It's back once `show` has a prompt and a reply from the new one; for a
 Codex that takes a restart and a new prompt. A new Codex thread lacks one until its
 first prompt, so send that one without `--session-id`. A Claude lacks one for good
-when its hooks are turned off or it was given its own `--settings`.
+when its hooks are turned off, it was given its own `--settings` or its
+conversation is in a background session.
 
 ## Workflows
 

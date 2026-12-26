@@ -4,19 +4,22 @@
 //! The id muxel stores for a pane is the last one it learned, which the agent may
 //! have left since. Two agents say so when they do, if muxel runs them directly
 //! on this computer: Codex names its thread in the window title, and Claude runs
-//! muxel's `SessionStart` hook, whose record is a file. That file is read off the
-//! UI thread, as late as possible. The read counts only for the pane as it was
-//! then, so it's checked on the UI thread, in the update that types or answers.
+//! muxel's `SessionStart` hook, whose record is a file. When Claude moves the
+//! conversation to a background session, only the end of its transcript says so.
+//! Those files are read off the UI thread, as late as possible. The read counts only
+//! for the pane as it was then, so it's checked on the UI thread, in the update that
+//! types or answers.
 
 use super::{
-    Answer, App, CtlResult, MuxelApp, TerminalSession, is_claude_program, is_codex_program,
-    passes_own_settings,
+    Answer, App, CtlResult, MuxelApp, TerminalSession, home_dir, is_claude_program,
+    is_codex_program, passes_own_settings,
 };
 use crate::session_binding::{self, HandledClaudeRecord};
 use gpui::{AsyncApp, WeakEntity};
 use muxel_core::control::{self as ctl, AgentInfo, ErrorCode};
 use muxel_core::{Instance, InstanceKind};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -41,6 +44,9 @@ pub(super) struct ClaudeHook {
     launched_at: SystemTime,
     /// The last hook record muxel took from this launch.
     handled: Option<HandledClaudeRecord>,
+    transcript: Option<PathBuf>,
+    /// When the pane came to the conversation, by this launch or during it.
+    entered: SystemTime,
 }
 
 /// What the hook's files said for `hook`.
@@ -64,13 +70,29 @@ impl ClaudeHook {
             .unwrap_or_else(|error| {
                 log::warn!("could not read a Claude session hook record: {error}");
                 false
-            })
+            }) && !self.moved(&data)
         });
         #[cfg(all(test, windows))]
         super::conversation_tests::during_read();
         HookRead {
             hook: self,
             confirmed,
+        }
+    }
+
+    /// Whether Claude went on elsewhere with the conversation. The pane follows it
+    /// there a little later, or not at all if another pane has the new one.
+    /// If muxel can't tell, it may have.
+    fn moved(&self, data: &Path) -> bool {
+        let Some(transcript) = &self.transcript else {
+            return true;
+        };
+        match session_binding::claude_went_on(data, self.pane, &self.session_id, transcript) {
+            Ok(next) => next.is_some_and(|next| next.at >= self.entered),
+            Err(error) => {
+                log::warn!("could not read a Claude transcript: {error}");
+                true
+            }
         }
     }
 }
@@ -134,12 +156,24 @@ impl MuxelApp {
                 .get(&iid)
                 .filter(|(launch, _)| *launch == session.id)
                 .map(|(_, record)| record.clone());
+            let cwd = inst
+                .working_directory()
+                .unwrap_or(&self.workspace.project(inst.project_id)?.root_path);
+            let transcript = home_dir().and_then(|home| {
+                let saved = inst.session_path.as_deref();
+                session_binding::claude_transcript(&home, cwd, saved, &session_id)
+            });
+            let launched_at = session.launched_at();
             Some(Conversation::Hook(ClaudeHook {
                 pane: iid,
                 session_id,
                 launch: session.id,
-                launched_at: session.launched_at(),
+                launched_at,
                 handled,
+                transcript,
+                entered: inst
+                    .conversation_entered()
+                    .map_or(launched_at, |entered| entered.max(launched_at)),
             }))
         } else {
             None

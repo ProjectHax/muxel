@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
 use std::hash::{Hash as _, Hasher as _};
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -953,7 +953,8 @@ pub(crate) fn pane_env(
 /// is cleared from the server: one started
 /// from inside another pane (by a `tmux` typed in a shell pane, or by a muxel run
 /// there) has that pane's id, which a program started without `-e` would take as
-/// its own.
+/// its own. So is the folder of a Claude background session: with that, muxel's hook
+/// reports nothing.
 pub(crate) struct LocalTmuxLaunch {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -994,6 +995,7 @@ pub(crate) fn tmux_pane_args(
         &[
             MUXEL_INSTANCE_ID_ENV,
             muxel_core::control::TASK_LAUNCH_TOKEN_ENV,
+            muxel_core::child_env::CLAUDE_JOB_DIR_ENV,
         ],
     ));
     // The same profile values on the client cover user-defined
@@ -1079,7 +1081,195 @@ pub(crate) fn hook_instance_from_args(
 
 pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
     let data_dir = muxel_store::data_dir().context("could not determine muxel data directory")?;
-    write_claude_binding_from_reader(&data_dir, instance_id, std::io::stdin().lock())
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_HOOK_INPUT_BYTES + 1)
+        .read_to_end(&mut input)
+        .context("reading Claude SessionStart input")?;
+    // Claude's daemon runs every background session in the environment of whichever
+    // pane started the daemon, so the pane id here can be another pane's. A `/fork`
+    // copy starts there too, while the person stays in the original. A pane whose
+    // conversation Claude moved there learns it from the old transcript (see
+    // [`claude_continued_in`]).
+    if std::env::var_os(muxel_core::child_env::CLAUDE_JOB_DIR_ENV)
+        .is_some_and(|dir| !dir.is_empty())
+    {
+        return Ok(());
+    }
+    write_claude_binding_from_reader(&data_dir, instance_id, input.as_slice())
+}
+
+/// The short id `claude attach` takes for the background session that has the
+/// conversation `session`, while Claude lists it. It names the session's folder,
+/// and the conversation's id begins with it. The folder goes when someone
+/// deletes the session. One that has merely stopped keeps it, and attaching
+/// starts that one again.
+pub(crate) fn claude_background_session(home: &Path, session: &str) -> Option<String> {
+    let id = session.get(..8)?;
+    home.join(".claude/jobs")
+        .join(id)
+        .is_dir()
+        .then(|| id.to_owned())
+}
+
+/// Where the transcript of a pane's conversation `session` is: at the `saved` path,
+/// unless that is another conversation's.
+pub(crate) fn claude_transcript(
+    home: &Path,
+    cwd: &Path,
+    saved: Option<&Path>,
+    session: &str,
+) -> Option<PathBuf> {
+    let id = Uuid::parse_str(session).ok()?;
+    Some(
+        saved
+            .filter(|path| muxel_core::stored_claude_session_path(home, path, id))
+            .map_or_else(
+                || muxel_core::claude_session_path(home, cwd, session),
+                Path::to_path_buf,
+            ),
+    )
+}
+
+/// Where Claude went on with a conversation it moved to the background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeContinued {
+    pub session_id: String,
+    pub path: PathBuf,
+    pub at: SystemTime,
+}
+
+/// Where the conversation in `transcript` goes on, if Claude moved it to the
+/// background. It gets a new id there, and a `continued-in` line in the old
+/// transcript names it. Claude doesn't document that line. Without it, or if it
+/// changes, a pane stays where it was.
+///
+/// Only as the transcript's last word. Someone can go back to the old
+/// conversation later, and a message after the line says they did.
+///
+/// `Ok(None)` means that it stayed. An error means that muxel can't tell.
+pub(crate) fn claude_continued_in(transcript: &Path) -> std::io::Result<Option<ClaudeContinued>> {
+    let mut file = std::fs::File::open(transcript)?;
+    let len = file.metadata()?.len();
+    // Transcripts grow to hundreds of megabytes. The line is at the end, and
+    // so, mostly, is a message that settles it.
+    for tail in [64 * 1024, 1024 * 1024, 16 * 1024 * 1024] {
+        file.seek(SeekFrom::Start(len.saturating_sub(tail)))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(tail).read_to_end(&mut bytes)?;
+        for line in bytes.split(|byte| *byte == b'\n').rev() {
+            // The first line can be cut off, and the last still being written.
+            let Ok(line) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match line.get("type").and_then(Value::as_str) {
+                Some("user" | "assistant") => return Ok(None),
+                Some("continued-in") => return claude_continuation(&line, transcript),
+                _ => {}
+            }
+        }
+        if len <= tail {
+            return Ok(None);
+        }
+    }
+    Err(std::io::Error::other(
+        "no message near the transcript's end",
+    ))
+}
+
+fn claude_continuation(
+    line: &Value,
+    transcript: &Path,
+) -> std::io::Result<Option<ClaudeContinued>> {
+    let text = |key| line.get(key).and_then(Value::as_str);
+    let next = text("continuedInSessionId").filter(|id| Uuid::parse_str(id).is_ok());
+    let at = text("timestamp").and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    let (Some(from), Some(next), Some(at)) = (text("sessionId"), next, at) else {
+        return Err(std::io::Error::other("unknown form of a continued-in line"));
+    };
+    // A copied transcript could carry its original's line.
+    if transcript.file_stem().and_then(|stem| stem.to_str()) != Some(from) {
+        return Ok(None);
+    }
+    Ok(Some(ClaudeContinued {
+        session_id: next.to_owned(),
+        path: transcript.with_file_name(format!("{next}.jsonl")),
+        at: at.into(),
+    }))
+}
+
+/// Where Claude went on with `session`, the conversation of a running `pane`, as
+/// [`claude_continued_in`] reads it. The transcript doesn't have to be where muxel
+/// `expected` it. A `/cd` takes it to another project's folder, and somebody can
+/// restore a copy to the old one. With `CLAUDE_CONFIG_DIR` it was never there, and
+/// the pane's startup note has the path that Claude gave.
+///
+/// So the latest move in any of the conversation's transcripts counts, and one that
+/// can't be read is an error. No transcript anywhere means that the conversation
+/// hasn't had a message, so it stayed.
+pub(crate) fn claude_went_on(
+    data: &Path,
+    pane: Uuid,
+    session: &str,
+    expected: &Path,
+) -> std::io::Result<Option<ClaudeContinued>> {
+    let id = Uuid::parse_str(session).map_err(std::io::Error::other)?;
+    let mut transcripts = std::collections::BTreeSet::from([expected.to_path_buf()]);
+    transcripts.extend(claude_startup_transcript(data, pane, session));
+    let stores: std::collections::BTreeSet<_> = transcripts
+        .iter()
+        .filter_map(|transcript| Some(transcript.parent()?.parent()?.to_path_buf()))
+        .collect();
+    for projects in stores {
+        for transcript in muxel_core::claude_transcripts(&projects, id)? {
+            transcripts.insert(transcript?);
+        }
+    }
+    let mut latest: Option<ClaudeContinued> = None;
+    for transcript in &transcripts {
+        match claude_continued_in(transcript) {
+            Ok(next) => latest = latest.into_iter().chain(next).max_by_key(|next| next.at),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(latest)
+}
+
+/// Where the conversation in `transcript` went on, one step for each time it
+/// moved. A pane resumes the last one.
+///
+/// It ends before a conversation in `taken`, which another pane has: what comes
+/// after that is that pane's. A move from before `entered` doesn't count: the
+/// pane went back to the old conversation later. A new conversation without a
+/// transcript can't be resumed, and the old one still has everything up to
+/// there.
+pub(crate) fn claude_continuations(
+    transcript: &Path,
+    entered: Option<SystemTime>,
+    taken: &std::collections::HashSet<String>,
+) -> Vec<ClaudeContinued> {
+    let mut steps: Vec<ClaudeContinued> = Vec::new();
+    // Two conversations that name each other can't hold a launch up.
+    while steps.len() < 16 {
+        let from = steps.last().map_or(transcript, |step| &step.path);
+        match claude_continued_in(from) {
+            Ok(Some(next))
+                if next.path.is_file()
+                    && !taken.contains(&next.session_id)
+                    && entered.is_none_or(|entered| next.at >= entered) =>
+            {
+                steps.push(next);
+            }
+            Ok(_) => break,
+            Err(error) => {
+                log::debug!("could not read whether a Claude conversation moved: {error}");
+                break;
+            }
+        }
+    }
+    steps
 }
 
 /// The `--settings` file that has Claude run muxel's hook whenever it changes
@@ -1211,12 +1401,24 @@ pub(crate) fn claude_binding_path(data_dir: &Path, instance_id: Uuid) -> PathBuf
 }
 
 /// Where the hook writes that this pane's Claude started a new conversation.
-/// Only [`claude_hook_confirms`] reads it, as proof that the hook runs at all.
-/// It never changes a pane's binding, so it has a name of its own: another
+/// [`claude_hook_confirms`] reads it as proof that the hook runs at all, and
+/// [`claude_went_on`] for the transcript's path. It never changes a pane's binding, so it has a name of its own: another
 /// Claude started with the same settings can't rebind the pane by starting, nor
 /// replace a record muxel hasn't handled.
 fn claude_startup_path(data_dir: &Path, instance_id: Uuid) -> PathBuf {
     claude_binding_dir(data_dir).join(format!("{instance_id}.startup.json"))
+}
+
+/// Where Claude said it keeps the transcript of `session`, as it started that
+/// conversation in `pane`.
+fn claude_startup_transcript(data_dir: &Path, pane: Uuid, session: &str) -> Option<PathBuf> {
+    let note = read_claude_record(&claude_startup_path(data_dir, pane)).ok()??;
+    let event: Value = serde_json::from_slice(&note.bytes).ok()?;
+    let text = |key| event.get(key).and_then(Value::as_str);
+    if text("session_id") != Some(session) {
+        return None;
+    }
+    text("transcript_path").map(PathBuf::from)
 }
 
 /// Remove a pane's startup note: once the pane is closed for good, and before its
@@ -1597,6 +1799,9 @@ pub(crate) struct ClaudeLookupBinding {
     /// Old producers did not assign each publication a distinct record id.
     pub legacy: bool,
     pub cwd: PathBuf,
+    /// When the hook wrote it. An older muxel's hook didn't say, and then this is
+    /// the record's own write time.
+    pub recorded_at: Option<SystemTime>,
 }
 
 pub(crate) type ClaudeHookIdentity = std::result::Result<Option<String>, String>;
@@ -1609,6 +1814,7 @@ pub(crate) struct ClaudeLookupSnapshot {
 struct ClaudeRecord {
     identity: String,
     bytes: Vec<u8>,
+    modified: Option<SystemTime>,
 }
 
 fn read_claude_record(path: &Path) -> std::result::Result<Option<ClaudeRecord>, String> {
@@ -1634,6 +1840,7 @@ fn read_claude_record(path: &Path) -> std::result::Result<Option<ClaudeRecord>, 
     Ok(Some(ClaudeRecord {
         identity: claude_record_identity(&bytes, modified),
         bytes,
+        modified,
     }))
 }
 
@@ -1783,7 +1990,9 @@ pub(crate) fn claude_bindings_for_batch(
                         let projects = projects
                             .get_or_insert_with(|| home.join(".claude/projects").canonicalize());
                         match projects {
-                            Ok(projects) => Ok(validated_claude_binding(event, projects)),
+                            Ok(projects) => {
+                                Ok(validated_claude_binding(event, projects, record.modified))
+                            }
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                             Err(error) => Err(error.to_string()),
                         }
@@ -1800,7 +2009,11 @@ pub(crate) fn claude_bindings_for_batch(
     Ok(result)
 }
 
-fn validated_claude_binding(event: Value, projects: &Path) -> Option<ClaudeLookupBinding> {
+fn validated_claude_binding(
+    event: Value,
+    projects: &Path,
+    modified: Option<SystemTime>,
+) -> Option<ClaudeLookupBinding> {
     validate_claude_event(&event).ok()?;
     let session_id = event.get("session_id")?.as_str()?;
     let source = event.get("source")?.as_str()?;
@@ -1812,11 +2025,13 @@ fn validated_claude_binding(event: Value, projects: &Path) -> Option<ClaudeLooku
 
     // `/clear` and `/fork` may announce the new UUID before Claude writes its
     // first transcript record. Validate the existing project directory in that
-    // case; resumed sessions must already have a real transcript.
+    // case; resumed sessions must already have a real transcript, there or where
+    // a `/cd` has taken it since.
     let project = transcript.parent()?.canonicalize().ok()?;
     if project.parent()? != projects {
         return None;
     }
+    let mut path = transcript.to_path_buf();
     let pending_write = match transcript.canonicalize() {
         Ok(resolved) if resolved.is_file() && resolved.parent() == Some(project.as_path()) => false,
         Err(error)
@@ -1825,19 +2040,33 @@ fn validated_claude_binding(event: Value, projects: &Path) -> Option<ClaudeLooku
         {
             true
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let id = Uuid::parse_str(session_id).ok()?;
+            let copies = muxel_core::claude_transcripts(transcript.parent()?.parent()?, id).ok()?;
+            let copies: Vec<PathBuf> = copies.collect::<Result<_, _>>().ok()?;
+            // The one that Claude went on from last, or else the last one written.
+            path = copies.into_iter().max_by_key(|copy| {
+                let moved = claude_continued_in(copy).ok().flatten().map(|next| next.at);
+                let written = std::fs::metadata(copy).and_then(|file| file.modified());
+                (moved, written.ok())
+            })?;
+            false
+        }
         _ => return None,
     };
+    let stamp = claude_hook_stamp(&event);
     Some(ClaudeLookupBinding {
         id: session_id.to_string(),
-        path: transcript.to_path_buf(),
+        path,
         pending_write,
-        legacy: claude_hook_stamp(&event).is_none()
+        legacy: stamp.is_none()
             && event
                 .get("muxel_record_id")
                 .and_then(Value::as_str)
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .is_none(),
         cwd: PathBuf::from(event.get("cwd")?.as_str()?),
+        recorded_at: stamp.map(|stamp| stamp.recorded_at).or(modified),
     })
 }
 
@@ -2324,6 +2553,72 @@ mod tests {
         assert!(claim_claude_binding(&pending.data, pending.instance_id).is_none());
         std::fs::write(&shared, b"not json").unwrap();
         pending.drain();
+    }
+
+    /// The line Claude Code ends a transcript with as it moves the conversation
+    /// to the background, and what can follow it.
+    #[test]
+    fn a_conversation_goes_on_where_the_end_of_its_transcript_says() {
+        let root = temp_dir();
+        let [a, b, c] = [(); 3].map(|_| Uuid::new_v4().to_string());
+        let at = |id: &str| root.join(format!("{id}.jsonl"));
+        let moved = |from: &str, to: &str| {
+            json!({"type": "continued-in", "timestamp": "2026-12-24T10:00:00.000Z",
+                "sessionId": from, "continuedInSessionId": to})
+            .to_string()
+        };
+        let message = json!({"type": "user", "message": {"content": "hello"}}).to_string();
+        let state = json!({"type": "last-prompt", "sessionId": a}).to_string();
+        let to_b = moved(&a, &b);
+        let read = |lines: &[&String]| {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(at(&a), text).unwrap();
+            claude_continued_in(&at(&a))
+                .unwrap()
+                .map(|next| next.session_id)
+        };
+        assert_eq!(read(&[&message, &state]), None);
+        assert_eq!(read(&[&message, &to_b, &state]), Some(b.clone()));
+        // Someone went back to the old conversation.
+        assert_eq!(read(&[&message, &to_b, &state, &message, &state]), None);
+        // A copy of another conversation's transcript.
+        assert_eq!(read(&[&message, &moved(&c, &b)]), None);
+        // muxel can't tell, which isn't the same as a conversation that stayed: a line
+        // from a Claude that writes it differently, and no message near the end.
+        let other_form = json!({"type": "continued-in", "sessionId": a}).to_string();
+        let far_back = json!({"type": "attachment", "text": "x".repeat(17 << 20)}).to_string();
+        for end in [other_form, far_back] {
+            std::fs::write(at(&a), format!("{message}\n{end}\n")).unwrap();
+            assert!(claude_continued_in(&at(&a)).is_err());
+        }
+        // More after it than the first look at the end takes in.
+        let long = json!({"type": "attachment", "text": "x".repeat(200_000)}).to_string();
+        assert_eq!(read(&[&message, &to_b, &long]), Some(b.clone()));
+
+        // It moved again. That one counts once it has a transcript.
+        std::fs::write(at(&b), moved(&b, &c)).unwrap();
+        let steps = |entered: Option<SystemTime>, taken: &[&String]| {
+            let taken = taken.iter().map(|id| id.to_string()).collect();
+            claude_continuations(&at(&a), entered, &taken)
+                .into_iter()
+                .map(|step| step.session_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(None, &[]), [b.as_str()]);
+        std::fs::write(at(&c), &message).unwrap();
+        assert_eq!(steps(None, &[]), [b.as_str(), c.as_str()]);
+        // Another pane has one of them. What follows belongs to that pane.
+        assert_eq!(steps(None, &[&c]), [b.as_str()]);
+        assert!(steps(None, &[&b]).is_empty());
+        // The pane came to the old conversation before it moved, or after.
+        let moved_at = claude_continued_in(&at(&a)).unwrap().unwrap().at;
+        let hour = Duration::from_secs(3600);
+        assert_eq!(steps(Some(moved_at - hour), &[]).len(), 2);
+        assert!(steps(Some(moved_at + hour), &[]).is_empty());
+        // Two that name each other don't hold the launch up.
+        std::fs::write(at(&b), moved(&b, &a)).unwrap();
+        steps(None, &[]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3120,6 +3415,11 @@ mod tests {
             "-u",
             muxel_core::control::TASK_LAUNCH_TOKEN_ENV,
             ";",
+            "set-environment",
+            "-g",
+            "-u",
+            muxel_core::child_env::CLAUDE_JOB_DIR_ENV,
+            ";",
         ];
         // After `-u set -g mouse on ;`, before the session is created.
         let args = tmux_pane_args(
@@ -3240,7 +3540,7 @@ mod tests {
         assert_eq!(
             launch.args[2..8]
                 .iter()
-                .chain(launch.args[new - 10..new].iter())
+                .chain(launch.args[new - 15..new].iter())
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             [
@@ -3259,6 +3559,11 @@ mod tests {
                 "-g",
                 "-u",
                 muxel_core::control::TASK_LAUNCH_TOKEN_ENV,
+                ";",
+                "set-environment",
+                "-g",
+                "-u",
+                muxel_core::child_env::CLAUDE_JOB_DIR_ENV,
                 ";"
             ]
         );

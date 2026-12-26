@@ -3586,7 +3586,8 @@ fn tmux_server_command(socket: Socket, root: Option<&Path>) -> Command {
     tmux.args(muxel_core::tmux::start_server_args())
         .env(muxel_core::tmux::SERVER_MARK_ENV, "1")
         .env_remove(crate::session_binding::MUXEL_INSTANCE_ID_ENV)
-        .env_remove(muxel_core::control::TASK_LAUNCH_TOKEN_ENV);
+        .env_remove(muxel_core::control::TASK_LAUNCH_TOKEN_ENV)
+        .env_remove(muxel_core::child_env::CLAUDE_JOB_DIR_ENV);
     if root.is_some() {
         // A server first started by an isolated GUI must not make its profile
         // the global default for unrelated sessions. Local panes get these
@@ -3643,6 +3644,7 @@ mod tmux_server_environment_tests {
                 .collect();
             assert!(removed.contains(&OsStr::new(crate::session_binding::MUXEL_INSTANCE_ID_ENV)));
             assert!(removed.contains(&OsStr::new(muxel_core::control::TASK_LAUNCH_TOKEN_ENV)));
+            assert!(removed.contains(&OsStr::new(muxel_core::child_env::CLAUDE_JOB_DIR_ENV)));
             for key in [muxel_store::USER_DATA_DIR_ENV, crate::control::CONTROL_ENV] {
                 assert_eq!(removed.contains(&OsStr::new(key)), isolated);
             }

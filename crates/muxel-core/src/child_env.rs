@@ -18,6 +18,11 @@ pub const PROFILER_VARS: &[&str] = &[
     "MUXEL_PROFILE_MAX_BYTES",
 ];
 
+/// Claude Code sets it in every background session, to that session's folder.
+/// muxel's hook goes by it, so a muxel started from such a session mustn't pass its
+/// own on to every pane.
+pub const CLAUDE_JOB_DIR_ENV: &str = "CLAUDE_JOB_DIR";
+
 /// Profiler names are reserved as a family, including knobs introduced later.
 pub fn is_profiler_var(key: &OsStr) -> bool {
     const PREFIX: &[u8] = b"MUXEL_PROFILE";

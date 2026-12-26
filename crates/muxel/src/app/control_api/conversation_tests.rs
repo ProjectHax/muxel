@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::windows::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
@@ -135,7 +135,12 @@ impl Agent {
 
     /// Claude's `SessionStart` hook.
     fn hook(&self, source: &str, session_id: &str) {
-        let project = self.data.join("home/.claude/projects/fixture");
+        self.hook_in("home/.claude", source, session_id);
+    }
+
+    /// The same from a Claude that keeps its transcripts in `store`.
+    fn hook_in(&self, store: &str, source: &str, session_id: &str) {
+        let project = self.data.join(store).join("projects/fixture");
         let transcript = project.join(format!("{session_id}.jsonl"));
         if source == "resume" {
             // There already, unlike a new conversation's. muxel takes no record
@@ -897,6 +902,122 @@ fn a_launch_removes_the_startup_note_of_the_one_before() {
             })
             .unwrap();
     });
+}
+
+/// Write `session_id`'s transcript in `project`: a message, and where Claude `moved`
+/// the conversation to B, if it did.
+fn write_transcript(project: &Path, session_id: &str, moved: Option<SystemTime>) -> PathBuf {
+    let path = project.join(format!("{session_id}.jsonl"));
+    let mut lines = json!({"type":"user","sessionId":session_id}).to_string();
+    if let Some(at) = moved {
+        let at = chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339();
+        let line = json!({
+            "type":"continued-in","timestamp":at,
+            "sessionId":session_id,"continuedInSessionId":B,
+        });
+        lines += &format!("\n{line}");
+    }
+    std::fs::create_dir_all(project).unwrap();
+    std::fs::write(&path, lines + "\n").unwrap();
+    path
+}
+
+/// Claude moves a conversation to a background session without a word to its hook.
+/// Only the old transcript says so, and the pane follows a little later.
+#[test]
+fn a_claude_that_took_its_conversation_to_the_background_gets_no_pinned_send() {
+    with_agent("claude", |cx, window, agent| {
+        let project = agent.data.join("home/.claude/projects/fixture");
+        let write = move |session_id: &str, moved: Option<SystemTime>| {
+            write_transcript(&project, session_id, moved)
+        };
+        let saved = write(A, None);
+        write(B, None);
+        window
+            .update(cx, |app, _, _| {
+                app.workspace.instance_mut(agent.pane).unwrap().session_path = Some(saved);
+            })
+            .unwrap();
+        start(cx, window, &agent, "claude");
+        agent.accepts(cx, window, A);
+
+        // As the text goes in: Enter would send it off in B.
+        let before = agent.session.input_rev();
+        let move_it = write.clone();
+        agent.during_next_read(cx, window, move |_, _, _| {
+            move_it(A, Some(SystemTime::now()));
+        });
+        let withheld = ask(cx, window, 5, agent.send(A));
+        assert_eq!(agent.session.input_rev(), before + 1, "Enter: {withheld}");
+        assert_eq!(withheld["code"], "session_mismatch", "{withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+
+        // muxel still has A for the pane, then B.
+        for learned in [false, true] {
+            if learned {
+                agent.learn(cx, window, B);
+            }
+            assert_eq!(agent.reported(cx, window), Value::Null, "{learned}");
+            for session_id in [A, B] {
+                agent.refuses(cx, window, session_id, "conversation_unconfirmed");
+            }
+        }
+
+        // Someone went back to A, whose transcript still ends as it did.
+        let moved = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(5));
+        agent.hook("resume", A);
+        write(A, Some(moved));
+        agent.learn(cx, window, A);
+        assert_eq!(agent.reported(cx, window), A);
+        agent.accepts(cx, window, A);
+    });
+}
+
+/// The same when the transcript isn't where muxel has it saved. A `/cd` takes it to
+/// another project's folder, and with `CLAUDE_CONFIG_DIR` it's in another store. A
+/// copy restored to the old place says nothing about the other one. No transcript at
+/// all is a conversation that hasn't had a message, which can't move.
+#[test]
+fn a_pinned_send_reads_every_transcript_of_its_conversation() {
+    for (store, restored) in [
+        ("home/.claude", false),
+        ("configured", false),
+        ("home/.claude", true),
+        ("configured", true),
+    ] {
+        with_agent("claude", |cx, window, agent| {
+            agent.hook_in(store, "startup", A);
+            agent.accepts(cx, window, A);
+
+            let projects = agent.data.join(store).join("projects");
+            let saved = write_transcript(&projects.join("fixture"), A, None);
+            window
+                .update(cx, |app, _, _| {
+                    let instance = app.workspace.instance_mut(agent.pane).unwrap();
+                    instance.session_path = Some(saved.clone());
+                })
+                .unwrap();
+            agent.accepts(cx, window, A);
+            std::fs::remove_file(&saved).unwrap();
+            let moved = projects.join("moved");
+            write_transcript(&moved, A, None);
+            if restored {
+                write_transcript(&projects.join("fixture"), A, None);
+            }
+            agent.accepts(cx, window, A);
+
+            let before = agent.session.input_rev();
+            agent.during_next_read(cx, window, move |_, _, _| {
+                write_transcript(&moved, A, Some(SystemTime::now()));
+            });
+            let withheld = ask(cx, window, 5, agent.send(A));
+            let typed = agent.session.input_rev() - before;
+            assert_eq!(typed, 1, "Enter, {store}, restored: {restored}: {withheld}");
+            assert_eq!(withheld["pasted"], true, "{withheld}");
+            agent.refuses(cx, window, A, "conversation_unconfirmed");
+        });
+    }
 }
 
 /// The text may be in the agent's box, so the reply can't read as a plain refusal.

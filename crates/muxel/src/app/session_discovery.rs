@@ -557,6 +557,9 @@ enum DiscoveryCandidate {
         snapshot: session_binding::ClaudeBindingSnapshot,
         binding: Option<session_binding::ClaudeBinding>,
     },
+    /// No record is waiting, but the pane's transcript says Claude moved its
+    /// conversation to the background.
+    ClaudeContinued(session_binding::ClaudeContinued),
     /// A Claude hook record may exist but couldn't be read. It is retried
     /// soon, since its release need not touch the directory a watcher sees.
     UnreadableClaudeRecord,
@@ -577,6 +580,7 @@ impl DiscoveryCandidate {
             Self::Claude { binding, .. } => {
                 binding.as_ref().map(|binding| binding.session_id.as_str())
             }
+            Self::ClaudeContinued(next) => Some(&next.session_id),
             Self::Muse { metadata, .. } => Some(&metadata.session_id),
         }
     }
@@ -625,6 +629,7 @@ struct SessionBindingUpdate {
     previous_path: Option<PathBuf>,
     previous_started: bool,
     previous_auto_name: Option<String>,
+    previous_entered: Option<muxel_core::ConversationEntry>,
     switched: Option<(SystemTime, SystemTime)>,
     claude: Option<ClaudeCommit>,
     /// Hook state shown once the binding it belongs to is saved.
@@ -975,6 +980,14 @@ impl MuxelApp {
         for (request, candidate, miss, observed_hint) in batch.results {
             let iid = request.key.pane;
             let current = self.session_discovery_key(iid, cx);
+            let candidate = match candidate {
+                DiscoveryCandidate::ClaudeContinued(next)
+                    if !self.moved_since_the_pane_entered(iid, next.at, cx) =>
+                {
+                    DiscoveryCandidate::Unresolved
+                }
+                candidate => candidate,
+            };
             let cached_rejection = match &candidate {
                 DiscoveryCandidate::CachedSiblingRejection(id) => Some(id.as_str()),
                 _ => None,
@@ -1051,6 +1064,14 @@ impl MuxelApp {
                         session_binding::defer_claude_binding(record);
                         None
                     }
+                }
+                DiscoveryCandidate::ClaudeContinued(next) if unowned => {
+                    let at = next.at;
+                    let candidate = SessionCandidate {
+                        id: next.session_id,
+                        path: Some(next.path),
+                    };
+                    self.stage_claude_switch(iid, candidate, at)
                 }
                 DiscoveryCandidate::Muse { metadata, recorded } if unowned => {
                     self.stage_discovered_muse(iid, metadata, recorded, cx)
@@ -1315,14 +1336,40 @@ impl MuxelApp {
             id: binding.session_id,
             path: Some(binding.path),
         };
-        let mut update = self.stage_discovered_session(iid, candidate, true)?;
-        update.switched = Some((switched_at, switched_at));
+        let mut update = self.stage_claude_switch(iid, candidate, switched_at)?;
         update.claude = Some(ClaudeCommit {
             record,
             launch,
             handled,
         });
         Some(update)
+    }
+
+    /// The pane's running agent went to another conversation at `at`.
+    fn stage_claude_switch(
+        &mut self,
+        iid: Uuid,
+        candidate: SessionCandidate,
+        at: SystemTime,
+    ) -> Option<SessionBindingUpdate> {
+        let mut update = self.stage_discovered_session(iid, candidate, true)?;
+        update.switched = Some((at, at));
+        self.workspace.instance_mut(iid)?.enter_conversation(at);
+        Some(update)
+    }
+
+    /// Whether `at` is later than pane `iid` came to its conversation, by its
+    /// launch or in the running terminal. A pane that went back to a
+    /// conversation Claude had moved stays there.
+    fn moved_since_the_pane_entered(&self, iid: Uuid, at: SystemTime, cx: &App) -> bool {
+        let entered = self
+            .workspace
+            .instance(iid)
+            .and_then(|instance| instance.conversation_entered());
+        entered.is_none_or(|entered| at >= entered)
+            && self
+                .discovery_terminal(iid)
+                .is_some_and(|view| at >= view.read(cx).session().launched_at())
     }
 
     /// A Muse record that names another conversation than the bound one is a
@@ -1380,6 +1427,7 @@ impl MuxelApp {
             previous_path: instance.session_path.clone(),
             previous_started: instance.session_started,
             previous_auto_name: instance.auto_name.clone(),
+            previous_entered: instance.activity.conversation_entered.clone(),
             switched: None,
             claude: None,
             muse: None,
@@ -1431,6 +1479,7 @@ impl MuxelApp {
                 instance.session_path = update.previous_path;
                 instance.session_started = update.previous_started;
                 instance.auto_name = update.previous_auto_name;
+                instance.activity.conversation_entered = update.previous_entered;
                 self.bump_session_binding_generation(update.pane);
                 // Claimed Claude files are intentionally not acknowledged, and
                 // their nonce is not remembered until the save succeeds.
@@ -1560,7 +1609,10 @@ fn discover_sessions(
                 SessionProvider::Claude => match data_dir.map(|data_dir| {
                     session_binding::read_pending_claude_binding(data_dir, key.pane)
                 }) {
-                    None | Some(Ok(None)) => DiscoveryCandidate::Unresolved,
+                    None | Some(Ok(None)) => continued_claude(key, home).map_or(
+                        DiscoveryCandidate::Unresolved,
+                        DiscoveryCandidate::ClaudeContinued,
+                    ),
                     Some(Ok(Some(snapshot))) => {
                         let binding =
                             session_binding::claude_binding_from_record(&snapshot.bytes, home);
@@ -1638,6 +1690,23 @@ fn discover_sessions(
     #[cfg(not(windows))]
     let grok_read = None;
     DiscoveryBatch { results, grok_read }
+}
+
+/// Where the pane's conversation goes on, if its transcript says Claude moved it
+/// to the background.
+fn continued_claude(
+    key: &SessionDiscoveryKey,
+    home: &Path,
+) -> Option<session_binding::ClaudeContinued> {
+    let saved = key.binding_path.as_deref();
+    let transcript =
+        session_binding::claude_transcript(home, &key.cwd, saved, key.binding.as_deref()?)?;
+    // A conversation that hasn't had a message has no transcript yet. And the
+    // new one needs its own: a pane saved in a conversation Claude can't find
+    // would start an empty one at its next launch.
+    session_binding::claude_continued_in(&transcript)
+        .ok()?
+        .filter(|next| next.path.is_file())
 }
 
 /// Called only after the UI has validated the worker key and launch owner.
@@ -2620,6 +2689,7 @@ mod grok_regressions {
 
 #[cfg(all(test, windows))]
 mod claude_watch_regressions {
+    use super::super::claude_launch::tests::restart_args;
     use super::super::{MuxelApp, claude_test_home, popout_lifecycle_tests::with_app};
     use super::{DiscoveryBatch, DiscoveryCandidate};
     use crate::file_watch::FileWatch;
@@ -2627,10 +2697,10 @@ mod claude_watch_regressions {
     use crate::session_binding;
     use gpui::{AppContext as _, TestAppContext, WindowHandle};
     use muxel_core::session_discovery::SessionProvider;
-    use muxel_core::{Instance, Project};
+    use muxel_core::{AgentPreset, Instance, Project};
     use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
     use uuid::Uuid;
 
     /// A live Claude pane with the status tick stopped, so only what a test
@@ -2694,16 +2764,20 @@ mod claude_watch_regressions {
     /// Claude's `SessionStart` hook after `/clear`. Returns the new session.
     fn clear_hook(data: &Path, project: &Path, pane: Uuid) -> String {
         let next = Uuid::new_v4().to_string();
+        start_hook(data, project, pane, &next, "clear");
+        next
+    }
+
+    fn start_hook(data: &Path, project: &Path, pane: Uuid, session: &str, source: &str) {
         let event = serde_json::json!({
             "hook_event_name": "SessionStart",
-            "source": "clear",
-            "session_id": next,
+            "source": source,
+            "session_id": session,
             "cwd": project,
-            "transcript_path": project.join(format!("{next}.jsonl")),
+            "transcript_path": project.join(format!("{session}.jsonl")),
         });
         session_binding::write_claude_binding_from_reader(data, pane, event.to_string().as_bytes())
             .unwrap();
-        next
     }
 
     /// Run the app until the pane is bound to `next` or `within` passes;
@@ -2749,6 +2823,153 @@ mod claude_watch_regressions {
             let bound = bound_within(cx, window, pane, &next, Duration::from_secs(10), false);
             session.kill();
             assert_eq!(bound.as_deref(), Some(next.as_str()));
+        });
+    }
+
+    /// Write `session`'s transcript: a message, then `after`.
+    fn transcript(project: &Path, session: &str, after: &[serde_json::Value]) -> PathBuf {
+        let path = project.join(format!("{session}.jsonl"));
+        let message = serde_json::json!({"type": "user", "sessionId": session});
+        let lines: String = std::iter::once(&message)
+            .chain(after)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&path, lines).unwrap();
+        path
+    }
+
+    /// What Claude adds to `session`'s transcript as it moves the conversation
+    /// to the background, where it goes on as `next`.
+    fn continued_in(session: &str, next: &str, at: SystemTime) -> serde_json::Value {
+        serde_json::json!({
+            "type": "continued-in",
+            "timestamp": chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339(),
+            "sessionId": session,
+            "continuedInSessionId": next,
+        })
+    }
+
+    /// Give the pane's conversation a transcript. Returns its session.
+    fn with_transcript(
+        cx: &mut TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        project: &Path,
+        pane: Uuid,
+    ) -> String {
+        window
+            .update(cx, |app, _, _| {
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                let session = instance.session_id.clone().unwrap();
+                instance.session_path = Some(transcript(project, &session, &[]));
+                session
+            })
+            .unwrap()
+    }
+
+    /// As [`bound_within`], with the pane's next lookup due now rather than at
+    /// the end of its quiet wait.
+    fn bound_after_a_look(
+        cx: &mut TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        pane: Uuid,
+        next: &str,
+        within: Duration,
+    ) -> Option<String> {
+        window
+            .update(cx, |app, _, _| {
+                app.session_discoveries.wake(SessionProvider::Claude, pane);
+            })
+            .unwrap();
+        bound_within(cx, window, pane, next, within, true)
+    }
+
+    /// Claude moves a pane's conversation to a background session. The pane
+    /// follows it there and another Claude pane stays where it is. When someone
+    /// goes back to the old conversation, the pane stays in that, and opens it
+    /// again after muxel was closed.
+    #[test]
+    fn a_pane_follows_its_conversation_to_the_background() {
+        with_app(|cx, window| {
+            let data = muxel_store::data_dir().unwrap();
+            let _home = claude_test_home(Some(data.join("home")));
+            let (other, other_session, project) = claude_pane(cx, window, &data, false);
+            let (pane, session, _) = claude_pane(cx, window, &data, false);
+            let elsewhere = with_transcript(cx, window, &project, other);
+            let old = with_transcript(cx, window, &project, pane);
+            first_lookup(cx, window);
+
+            let next = Uuid::new_v4().to_string();
+            transcript(&project, &next, &[]);
+            let line = continued_in(&old, &next, SystemTime::now());
+            transcript(&project, &old, &[line]);
+            let long = Duration::from_secs(10);
+            let followed = bound_after_a_look(cx, window, pane, &next, long);
+            let stayed = bound_after_a_look(cx, window, other, &next, Duration::from_secs(1));
+
+            start_hook(&data, &project, pane, &old, "resume");
+            let back = bound_after_a_look(cx, window, pane, &old, long);
+            let still = bound_after_a_look(cx, window, pane, &next, Duration::from_secs(1));
+            session.kill();
+            other_session.kill();
+            assert_eq!(followed.as_deref(), Some(next.as_str()));
+            assert_eq!(stayed.as_deref(), Some(elsewhere.as_str()));
+            assert_eq!(back.as_deref(), Some(old.as_str()));
+            assert_eq!(still.as_deref(), Some(old.as_str()));
+
+            // They only read there, and closed muxel. It opens what was saved.
+            window
+                .update(cx, |app, _, _| {
+                    app.terminals.remove(&pane);
+                    app.terminal_launches.remove(&pane);
+                    let preset = AgentPreset::claude();
+                    let instance = app.workspace.instance_mut(pane).unwrap();
+                    let saved = serde_json::to_string(instance).unwrap();
+                    *instance = serde_json::from_str(&saved).unwrap();
+                    instance.program = preset.program.clone();
+                    instance.preset_id = Some(preset.id);
+                    app.presets.push(preset);
+                })
+                .unwrap();
+            let args = restart_args(cx, window, &data.join("home"), pane);
+            assert!(args.contains(&old) && !args.contains(&next), "{args:?}");
+        });
+    }
+
+    /// Neither a line from before this terminal entered the conversation nor one
+    /// with a message after it moves a pane. One in another conversation's
+    /// transcript doesn't either.
+    #[test]
+    fn a_pane_stays_in_a_conversation_that_didnt_go_on_elsewhere() {
+        with_app(|cx, window| {
+            let data = muxel_store::data_dir().unwrap();
+            let _home = claude_test_home(Some(data.join("home")));
+            let (pane, session, project) = claude_pane(cx, window, &data, false);
+            let old = with_transcript(cx, window, &project, pane);
+            first_lookup(cx, window);
+            let next = Uuid::new_v4().to_string();
+            transcript(&project, &next, &[]);
+            let now = SystemTime::now();
+            let message = serde_json::json!({"type": "user", "sessionId": old});
+            let bound = [
+                vec![continued_in(&old, &next, now - Duration::from_secs(3600))],
+                vec![continued_in(&old, &next, now), message],
+            ]
+            .map(|after| {
+                transcript(&project, &old, &after);
+                bound_after_a_look(cx, window, pane, &next, Duration::from_secs(1))
+            });
+            let other = Uuid::new_v4().to_string();
+            let line = continued_in(&other, &next, SystemTime::now());
+            let path = transcript(&project, &other, &[line]);
+            window
+                .update(cx, |app, _, _| {
+                    app.workspace.instance_mut(pane).unwrap().session_path = Some(path);
+                })
+                .unwrap();
+            let misled = bound_after_a_look(cx, window, pane, &next, Duration::from_secs(1));
+            session.kill();
+            assert_eq!(bound, [Some(old.clone()), Some(old.clone())]);
+            assert_eq!(misled, Some(old));
         });
     }
 
@@ -3269,7 +3490,9 @@ mod w8lm_tests {
         match discovered {
             DiscoveryCandidate::Session { candidate, .. } => Some(candidate),
             DiscoveryCandidate::Unresolved => None,
-            DiscoveryCandidate::Claude { .. } | DiscoveryCandidate::UnreadableClaudeRecord => {
+            DiscoveryCandidate::Claude { .. }
+            | DiscoveryCandidate::ClaudeContinued(_)
+            | DiscoveryCandidate::UnreadableClaudeRecord => {
                 panic!("a Codex lookup found a Claude record")
             }
             DiscoveryCandidate::Muse { .. } => panic!("a Codex lookup found a Muse record"),

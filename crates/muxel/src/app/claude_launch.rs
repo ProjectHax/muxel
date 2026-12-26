@@ -13,6 +13,7 @@ use muxel_core::{
 use muxel_terminal::{CommandSpec, TerminalLaunch};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -45,10 +46,14 @@ struct Request {
     home: Option<PathBuf>,
     data: Option<PathBuf>,
     siblings: HashSet<String>,
+    entered: Option<SystemTime>,
 }
 
 enum Probe {
     Found(ClaudeSession),
+    /// Claude moved the conversation. The session is where it goes on now, and
+    /// the ids are the conversations passed on the way there.
+    Continued(ClaudeSession, Vec<String>),
     Missing,
     Unknown,
     Refused(String),
@@ -57,6 +62,8 @@ enum Probe {
 struct Resolution {
     id: Option<String>,
     hook: bool,
+    /// When the pane went to a conversation other than the saved one.
+    entered: Option<SystemTime>,
     record: session_binding::ClaudeHookIdentity,
     probe: Probe,
 }
@@ -119,6 +126,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             let _ = sender.try_send(Resolution {
                 id: request.key.id,
                 hook: false,
+                entered: None,
                 record,
                 probe: Probe::Unknown,
             });
@@ -139,6 +147,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
                 let _ = sender.try_send(Resolution {
                     id: request.key.id,
                     hook: false,
+                    entered: None,
                     record,
                     probe: Probe::Refused(error.to_string()),
                 });
@@ -166,6 +175,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
                     let _ = sender.try_send(Resolution {
                         id: request.key.id.clone(),
                         hook: false,
+                        entered: None,
                         record,
                         probe: Probe::Refused(error.clone()),
                     });
@@ -188,9 +198,14 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             .or_else(|| request.key.id.clone());
         // A legacy announcement matching a saved conversation has already been
         // adopted. Discover its real transcript and consume the receipt rather
-        // than promising another first write. New publications remain eligible.
+        // than promising another first write. New publications remain eligible,
+        // unless Claude wrote the transcript elsewhere, as after a `/cd`.
         if let Some(binding) = hook.filter(|binding| {
             binding.pending_write
+                && !matches!(
+                    muxel_core::find_claude_session_path(home, None, &binding.id),
+                    Ok(Some(_))
+                )
                 && !(binding.legacy
                     && request.key.consumed_hook.is_none()
                     && request.key.started
@@ -199,6 +214,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             let _ = sender.try_send(Resolution {
                 id,
                 hook: true,
+                entered: binding.recorded_at,
                 record,
                 probe: Probe::Found(ClaudeSession {
                     path: binding.path.clone(),
@@ -211,6 +227,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             let _ = sender.try_send(Resolution {
                 id,
                 hook: false,
+                entered: None,
                 record,
                 probe: Probe::Unknown,
             });
@@ -222,6 +239,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             let _ = sender.try_send(Resolution {
                 id,
                 hook: hook.is_some(),
+                entered: None,
                 record,
                 probe: Probe::Unknown,
             });
@@ -234,13 +252,39 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
                 .or_else(|| request.key.path.clone()),
             cwd: Some(request.key.cwd.clone()),
         });
-        pending.push((id, hook.is_some(), record, sender));
+        let entered = hook.map_or(request.entered, |binding| binding.recorded_at);
+        pending.push((request, id, hook.is_some(), entered, record, sender));
     }
     let _phase = ui_profile::phase("background-discovery", "claude-launch-batch", None);
     muxel_core::discover_claude_sessions(home, &lookups, |index, result| {
-        let (id, hook, record, sender) = &pending[index];
+        let (request, id, hook, entered, record, sender) = &pending[index];
+        let (mut id, mut entered) = (id.clone(), *entered);
         let probe = match result {
-            Ok(Some(session)) => Probe::Found(session),
+            // Claude may have moved the conversation to the background with no
+            // muxel there to see it.
+            Ok(Some(session)) => {
+                let mut steps = session_binding::claude_continuations(
+                    &session.path,
+                    entered,
+                    &request.siblings,
+                );
+                match steps.pop() {
+                    Some(last) => {
+                        entered = Some(last.at);
+                        let announced = id.replace(last.session_id).filter(|_| *hook);
+                        let passed = steps.into_iter().map(|step| step.session_id);
+                        let cwd = muxel_core::claude_session_cwd(&last.path);
+                        Probe::Continued(
+                            ClaudeSession {
+                                cwd: cwd.ok().flatten().filter(|cwd| cwd.is_dir()),
+                                path: last.path,
+                            },
+                            announced.into_iter().chain(passed).collect(),
+                        )
+                    }
+                    None => Probe::Found(session),
+                }
+            }
             Ok(None) => Probe::Missing,
             Err(error) => {
                 log::warn!("could not check Claude transcript before resume: {error}");
@@ -248,8 +292,9 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             }
         };
         let _ = sender.try_send(Resolution {
-            id: id.clone(),
+            id,
             hook: *hook,
+            entered,
             record: record.clone(),
             probe,
         });
@@ -350,6 +395,7 @@ impl MuxelApp {
                 .filter(|instance| instance.id != pane)
                 .filter_map(|instance| instance.session_id.clone())
                 .collect(),
+            entered: self.workspace.instance(pane)?.conversation_entered(),
         };
         let meta = TerminalSpawnMeta {
             instance_id: pane,
@@ -435,12 +481,20 @@ impl MuxelApp {
             cx.notify();
             return None;
         }
-        if resolution.hook
-            && resolution.id.as_deref().is_some_and(|id| {
-                session_id_bound_elsewhere(&self.workspace.instances, key.pane, id)
-            })
+        // A hook record names another conversation than the saved one, or the
+        // transcript of either does.
+        let moved = resolution.hook || resolution.id != key.id;
+        let passed = match &resolution.probe {
+            Probe::Continued(_, passed) => passed.as_slice(),
+            _ => &[],
+        };
+        if moved
+            && passed
+                .iter()
+                .chain(&resolution.id)
+                .any(|id| session_id_bound_elsewhere(&self.workspace.instances, key.pane, id))
         {
-            // A sibling may adopt the hook after this pane's worker snapshot.
+            // A sibling may adopt it after this pane's worker snapshot.
             // Refresh ownership before resolving the pane's saved binding.
             return self.prepare_claude_launch_for(
                 key.pane,
@@ -458,15 +512,20 @@ impl MuxelApp {
             instance.claude_hook_record = Some(record.clone());
         }
         let mut cwd = None;
-        if resolution.hook {
+        if moved {
             if instance.session_id != resolution.id {
                 instance.auto_name = None;
             }
             instance.session_id = resolution.id;
             instance.session_started = true;
+            // Not the time of this launch: a move that it couldn't follow yet
+            // would then look older than the pane's entry for good.
+            if let Some(at) = resolution.entered {
+                instance.enter_conversation(at);
+            }
         }
         match resolution.probe {
-            Probe::Found(session) => {
+            Probe::Found(session) | Probe::Continued(session, _) => {
                 instance.session_path = Some(session.path);
                 cwd = session.cwd;
             }
@@ -579,7 +638,7 @@ impl MuxelApp {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(super) mod tests {
     use super::{Probe, Resolution, resolve_batch};
     use crate::app::{MuxelApp, codex_capture_tests::with_app};
     use muxel_core::{AgentPreset, ClaudeSession, Instance, Project};
@@ -832,6 +891,7 @@ mod tests {
                                 record: Ok(None),
                                 id: Some(sid.clone()),
                                 hook: false,
+                                entered: None,
                                 probe: Probe::Found(ClaudeSession {
                                     path: path.clone(),
                                     cwd: Some(moved.clone()),
@@ -901,6 +961,7 @@ mod tests {
                                     record: Ok(None),
                                     id: Some(candidate),
                                     hook: true,
+                                    entered: None,
                                     probe: Probe::Unknown,
                                 },
                                 cx
@@ -923,6 +984,7 @@ mod tests {
                                     record: Ok(None),
                                     id: old.clone(),
                                     hook: false,
+                                    entered: None,
                                     probe: Probe::Unknown,
                                 },
                                 cx
@@ -960,6 +1022,7 @@ mod tests {
                                 record: Ok(None),
                                 id: candidate,
                                 hook: true,
+                                entered: None,
                                 probe: Probe::Unknown,
                             },
                             cx
@@ -1052,6 +1115,7 @@ mod tests {
                                 record: Ok(None),
                                 id: Some(Uuid::new_v4().to_string()),
                                 hook: true,
+                                entered: None,
                                 probe: Probe::Found(ClaudeSession {
                                     path: muxel_store::data_dir()
                                         .unwrap()
@@ -1092,6 +1156,7 @@ mod tests {
                                 record: Ok(None),
                                 id: old.clone(),
                                 hook: false,
+                                entered: None,
                                 probe: Probe::Missing,
                             },
                             cx,
@@ -1137,6 +1202,7 @@ mod tests {
                                 record: Ok(None),
                                 id: None,
                                 hook: false,
+                                entered: None,
                                 probe: Probe::Missing,
                             },
                             cx,
@@ -1207,6 +1273,305 @@ mod tests {
             pending.sender.take().unwrap(),
         )]);
         pending.receiver.recv_blocking().unwrap()
+    }
+
+    /// The arguments pane `id` restarts with.
+    pub(in crate::app) fn restart_args(
+        cx: &mut gpui::TestAppContext,
+        window: gpui::WindowHandle<MuxelApp>,
+        home: &std::path::Path,
+        id: Uuid,
+    ) -> Vec<String> {
+        let reason = muxel_core::TerminalLaunchReason::Restart;
+        let mut pending = window
+            .update(cx, |app, window, cx| {
+                let token = app.reserve_terminal_spawn(id, reason, window, cx).unwrap();
+                app.prepare_reserved_terminal_spawn(id, token, reason, cx)
+                    .unwrap()
+                    .pending
+                    .unwrap()
+            })
+            .unwrap();
+        let resolution = w8lm_resolve(&mut pending, home);
+        window
+            .update(cx, |app, _, cx| {
+                let (_, command, _) = app
+                    .apply_claude_launch(pending.request, resolution, cx)
+                    .unwrap();
+                app.terminal_launching.remove(&id);
+                command.args
+            })
+            .unwrap()
+    }
+
+    fn an_hour_ago() -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3600)
+    }
+
+    /// Write the transcripts of conversations that Claude moved at `at`, each to
+    /// the next one.
+    fn moved_transcripts(home: &std::path::Path, at: std::time::SystemTime, sessions: &[&str]) {
+        let cwd = muxel_store::data_dir().unwrap().join("claude-project");
+        let at = chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339();
+        for (index, session) in sessions.iter().enumerate() {
+            let path = muxel_core::claude_session_path(home, &cwd, session);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let line = match sessions.get(index + 1) {
+                Some(next) => serde_json::json!({"type": "continued-in", "timestamp": at,
+                    "sessionId": session, "continuedInSessionId": next}),
+                None => serde_json::json!({"type": "user", "sessionId": session}),
+            };
+            std::fs::write(path, line.to_string()).unwrap();
+        }
+    }
+
+    /// The time a pane went back to its conversation says nothing about another
+    /// one it gets later, as from another machine's layout. That one is resumed
+    /// where Claude moved it.
+    #[test]
+    fn going_back_to_one_conversation_doesnt_hold_another_back() {
+        with_app(|cx, window| {
+            let home = muxel_store::data_dir().unwrap().join("w8lm-home");
+            let [old, next, other, moved] = [(); 4].map(|_| Uuid::new_v4().to_string());
+            moved_transcripts(&home, an_hour_ago(), &[&old, &next]);
+            moved_transcripts(&home, an_hour_ago(), &[&other, &moved]);
+            let id = window
+                .update(cx, |app, _, _| {
+                    let id = pane(app);
+                    let instance = app.workspace.instance_mut(id).unwrap();
+                    instance.session_id = Some(old.clone());
+                    instance.enter_conversation(std::time::SystemTime::now());
+                    instance.session_id = Some(other.clone());
+                    id
+                })
+                .unwrap();
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&moved), "{args:?}");
+        });
+    }
+
+    /// Someone resumed a conversation while muxel was closed, and then changed its
+    /// project. Claude's report still names the old place. Copies in other projects
+    /// don't say that Claude went on elsewhere with it, even written later.
+    #[test]
+    fn a_launch_finds_a_resumed_conversation_that_changed_its_project() {
+        with_app(|cx, window| {
+            let data = muxel_store::data_dir().unwrap();
+            let home = data.join("w8lm-home");
+            let [before, resumed, next] = [(); 3].map(|_| Uuid::new_v4().to_string());
+            moved_transcripts(&home, an_hour_ago(), &[&before]);
+            let id = window
+                .update(cx, |app, _, _| {
+                    let id = pane(app);
+                    app.workspace.instance_mut(id).unwrap().session_id = Some(before);
+                    id
+                })
+                .unwrap();
+            w8lm_hook(&home, id, &resumed, "resume", true);
+            moved_transcripts(&home, std::time::SystemTime::now(), &[&resumed, &next]);
+            let at = |project: &str, session: &str| {
+                muxel_core::claude_session_path(&home, &data.join(project), session)
+            };
+            std::fs::create_dir_all(at("elsewhere", &next).parent().unwrap()).unwrap();
+            for session in [&resumed, &next] {
+                std::fs::rename(at("claude-project", session), at("elsewhere", session)).unwrap();
+            }
+            for project in ["another", "other"] {
+                let copy = at(project, &resumed);
+                moved_transcripts(&home, an_hour_ago(), &[&resumed]);
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                std::fs::rename(at("claude-project", &resumed), copy).unwrap();
+            }
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&next), "{args:?}");
+        });
+    }
+
+    /// Import opens the conversation that someone clicked, also when Claude went on
+    /// elsewhere with it before. One that a pane has got since the list was made isn't
+    /// opened again.
+    #[test]
+    fn import_opens_the_chosen_conversation_and_only_once() {
+        use muxel_core::import::{ImportCandidate, ImportSource};
+        with_app(|cx, window| {
+            let home = muxel_store::data_dir().unwrap().join("w8lm-home");
+            let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
+            moved_transcripts(&home, an_hour_ago(), &[&old, &next]);
+            let (other, imported) = window
+                .update(cx, |app, window, cx| {
+                    let other = pane(app);
+                    app.use_tmux = false;
+                    let preset = app.presets.last().unwrap().id;
+                    let row = |session_id: &String| ImportCandidate {
+                        source: ImportSource::Conversation {
+                            session_id: session_id.clone(),
+                            modified: 0,
+                        },
+                        program: Some("claude".into()),
+                        preset_id: Some(preset),
+                        preset_name: "Claude".into(),
+                        cwd: String::new(),
+                        in_tree: true,
+                        summary: None,
+                    };
+                    app.import = Some(crate::app::ImportState {
+                        project: app.workspace.instance(other).unwrap().project_id,
+                        found: Some(vec![row(&old), row(&next)]),
+                        error: None,
+                    });
+                    app.import_candidate(0, window, cx);
+                    let imported = app.active_instance.unwrap();
+                    // The test launches it itself.
+                    app.terminal_launching.remove(&imported);
+                    (other, imported)
+                })
+                .unwrap();
+            assert_ne!(imported, other);
+            let args = restart_args(cx, window, &home, imported);
+            assert!(args.contains(&old) && !args.contains(&next), "{args:?}");
+
+            window
+                .update(cx, |app, window, cx| {
+                    app.workspace.instance_mut(other).unwrap().session_id = Some(next);
+                    let panes = app.workspace.instances.len();
+                    app.import_candidate(0, window, cx);
+                    let opened = app.workspace.instances.len() - panes;
+                    app.terminal_launching.clear();
+                    assert_eq!(opened, 0, "a second pane for one conversation");
+                    assert_eq!(app.active_instance, Some(other));
+                    let rows = app.import.as_ref().unwrap().found.as_ref().unwrap();
+                    assert!(rows.is_empty());
+                })
+                .unwrap();
+        });
+    }
+
+    /// The new conversation's transcript can appear after a launch has looked for
+    /// it. That launch opens the old conversation, and a later one still finds
+    /// where it went on, also if a hook had brought the pane there.
+    #[test]
+    fn a_later_launch_follows_a_move_that_an_earlier_one_couldnt() {
+        with_app(|cx, window| {
+            let data = muxel_store::data_dir().unwrap();
+            let home = data.join("w8lm-home");
+            let cwd = data.join("claude-project");
+            let at = |session: &str| muxel_core::claude_session_path(&home, &cwd, session);
+            let [old, next, last] = [(); 3].map(|_| Uuid::new_v4().to_string());
+            moved_transcripts(&home, an_hour_ago(), &[&old, &next, &last]);
+            std::fs::remove_file(at(&last)).unwrap();
+            let id = window
+                .update(cx, |app, _, _| {
+                    let id = pane(app);
+                    app.workspace.instance_mut(id).unwrap().session_id = Some(old);
+                    id
+                })
+                .unwrap();
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&next), "{args:?}");
+            std::fs::write(at(&last), "{}\n").unwrap();
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&last), "{args:?}");
+
+            let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
+            w8lm_hook(&home, id, &old, "resume", true);
+            moved_transcripts(&home, std::time::SystemTime::now(), &[&old, &next]);
+            std::fs::remove_file(at(&next)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&old), "{args:?}");
+            std::fs::write(at(&next), "{}\n").unwrap();
+            let args = restart_args(cx, window, &home, id);
+            assert!(args.contains(&next), "{args:?}");
+        });
+    }
+
+    /// Another pane gets a conversation this launch passed on its way, after the
+    /// worker looked. What follows that one belongs to the other pane.
+    #[test]
+    fn a_launch_looks_again_when_another_pane_got_a_conversation_it_passed() {
+        with_app(|cx, window| {
+            let home = muxel_store::data_dir().unwrap().join("w8lm-home");
+            let [old, next, last] = [(); 3].map(|_| Uuid::new_v4().to_string());
+            moved_transcripts(&home, an_hour_ago(), &[&old, &next, &last]);
+            let mut pending = window
+                .update(cx, |app, window, cx| {
+                    let id = pane(app);
+                    app.workspace.instance_mut(id).unwrap().session_id = Some(old.clone());
+                    let prepared = app.prepare_terminal_spawn(id, window, cx).unwrap();
+                    prepared.pending.unwrap()
+                })
+                .unwrap();
+            let resolution = w8lm_resolve(&mut pending, &home);
+            assert_eq!(resolution.id.as_deref(), Some(last.as_str()));
+            let mut refreshed = window
+                .update(cx, |app, _, cx| {
+                    let sibling = pane(app);
+                    app.current_workspace = pending.request.key.workspace;
+                    app.workspace.instance_mut(sibling).unwrap().session_id = Some(next.clone());
+                    app.advance_claude_launch(pending.request, resolution, cx)
+                        .unwrap()
+                        .pending
+                        .expect("the launch went past another pane's conversation")
+                })
+                .unwrap();
+            let resolution = w8lm_resolve(&mut refreshed, &home);
+            assert_eq!(resolution.id.as_deref(), Some(old.as_str()));
+        });
+    }
+
+    /// Claude moved the pane's conversation to a background session with no
+    /// muxel there to see it. The pane attaches to that session: `--resume` with
+    /// muxel's `--settings` exits with an error while it runs. When attaching
+    /// fails, the next launch resumes the conversation, and the other way round.
+    #[test]
+    fn a_conversation_in_a_background_session_is_attached_to() {
+        with_app(|cx, window| {
+            let home = muxel_store::data_dir().unwrap().join("w8lm-home");
+            let (id, old) = window
+                .update(cx, |app, _, _| {
+                    let id = pane(app);
+                    let old = app.workspace.instance(id).unwrap().session_id.clone();
+                    (id, old.unwrap())
+                })
+                .unwrap();
+            let next = Uuid::new_v4().to_string();
+            let cwd = muxel_store::data_dir().unwrap().join("claude-project");
+            let at = |session: &str| muxel_core::claude_session_path(&home, &cwd, session);
+            std::fs::create_dir_all(at(&old).parent().unwrap()).unwrap();
+            let moved = serde_json::json!({"type": "continued-in",
+                "timestamp": "2026-12-24T10:00:00.000Z",
+                "sessionId": old, "continuedInSessionId": next});
+            std::fs::write(at(&old), moved.to_string()).unwrap();
+            let message = serde_json::json!({"type": "user", "sessionId": next, "cwd": cwd});
+            std::fs::write(at(&next), message.to_string()).unwrap();
+            let session = home.join(".claude/jobs").join(&next[..8]);
+            std::fs::create_dir_all(&session).unwrap();
+
+            let resumes = |args: &[String]| {
+                args.windows(2)
+                    .any(|pair| pair == ["--resume", next.as_str()])
+            };
+            let fail = |cx: &mut gpui::TestAppContext| {
+                window
+                    .update(cx, |app, _, _| {
+                        let launch = app.claude_background.get_mut(&id).unwrap();
+                        assert!(launch.ended(false, Some(1), false, true));
+                    })
+                    .unwrap();
+            };
+            assert_eq!(restart_args(cx, window, &home, id), ["attach", &next[..8]]);
+            assert_eq!(restart_args(cx, window, &home, id), ["attach", &next[..8]]);
+            fail(cx);
+            let args = restart_args(cx, window, &home, id);
+            assert!(resumes(&args), "{args:?}");
+            fail(cx);
+            assert_eq!(restart_args(cx, window, &home, id), ["attach", &next[..8]]);
+
+            // Someone deleted the session. Its conversation is still there.
+            std::fs::remove_dir(&session).unwrap();
+            let args = restart_args(cx, window, &home, id);
+            assert!(resumes(&args), "{args:?}");
+        });
     }
 
     #[test]

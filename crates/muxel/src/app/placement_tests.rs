@@ -3058,6 +3058,49 @@ fn typed_in_main(cx: &mut TestAppContext, panes: &[OnTerminal; 2]) -> [bool; 2] 
     [0, 1].map(|i| after[i] != before[i])
 }
 
+/// Import leads to the pane that has got the conversation since the list was made,
+/// also when that pane has a window of its own.
+#[test]
+fn import_brings_up_the_window_of_the_pane_that_has_the_conversation() {
+    use muxel_core::import::{ImportCandidate, ImportSource};
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, holder] = side_by_side(cx, &app, main);
+        let popout = pop_out(cx, &app, main, holder.iid);
+        to_front(cx, main);
+        let session_id = Uuid::new_v4().to_string();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app.workspace.instance_mut(holder.iid).unwrap();
+                pane.session_id = Some(session_id.clone());
+                let row = ImportCandidate {
+                    source: ImportSource::Conversation {
+                        session_id,
+                        modified: 0,
+                    },
+                    program: Some("claude".into()),
+                    preset_id: None,
+                    preset_name: "Claude".into(),
+                    cwd: String::new(),
+                    in_tree: true,
+                    summary: None,
+                };
+                app.import = Some(super::ImportState {
+                    project: holder.pid,
+                    found: Some(vec![row]),
+                    error: None,
+                });
+                app.import_candidate(0, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+        assert_eq!(focused(cx, popout), Some(holder.keyboard));
+    });
+}
+
 /// Text and an Enter, to pick in the palette by typing "zebra".
 fn zebra() -> muxel_core::Snippet {
     muxel_core::Snippet {

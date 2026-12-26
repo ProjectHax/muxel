@@ -2,7 +2,7 @@ use super::{LaunchKey, Probe, Request, Resolution, request_record, resolve_batch
 use crate::session_binding;
 use muxel_core::{AgentPreset, TerminalLaunchReason};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 struct Fixture {
@@ -58,7 +58,33 @@ impl Fixture {
             home: Some(self.home.clone()),
             data: Some(self.data.clone()),
             siblings: HashSet::new(),
+            entered: None,
         }
+    }
+
+    /// The transcript directory of the fixture's project.
+    fn project(&self) -> PathBuf {
+        let path = muxel_core::claude_session_path(&self.home, &self.cwd, "any");
+        path.parent().unwrap().to_path_buf()
+    }
+
+    /// Write `session`'s transcript in `project`: a message, and where Claude
+    /// moved the conversation, if it did.
+    fn transcript(&self, project: &Path, session: &str, next: Option<&str>) -> PathBuf {
+        let message = serde_json::json!({"type": "user", "cwd": self.cwd});
+        let moved = next.map(|next| {
+            serde_json::json!({"type": "continued-in",
+                "timestamp": "2026-12-01T10:00:00.000Z",
+                "sessionId": session, "continuedInSessionId": next})
+        });
+        let lines: String = std::iter::once(message)
+            .chain(moved)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(project).unwrap();
+        std::fs::write(&path, lines).unwrap();
+        path
     }
 
     fn hook(&self, pane: Uuid, id: &str, source: &str, transcript_exists: bool) -> PathBuf {
@@ -202,4 +228,111 @@ fn pr108_worker_missing_store_does_not_refuse_an_unrelated_fresh_batch_job() {
     assert!(!fresh.hook);
     assert_eq!(fresh.id, None);
     assert!(matches!(fresh.probe, Probe::Unknown));
+}
+
+/// The transcript a resolved launch resumes, and the conversations it passed.
+fn resumed(resolution: Resolution) -> (PathBuf, Vec<String>) {
+    let (session, passed) = match resolution.probe {
+        Probe::Found(session) => (session, Vec::new()),
+        Probe::Continued(session, passed) => (session, passed),
+        _ => panic!("no conversation to resume"),
+    };
+    let file = session.path.file_stem().unwrap().to_str();
+    assert_eq!(resolution.id.as_deref(), file);
+    (session.path, passed)
+}
+
+/// Claude moved the saved conversation to the background with no muxel there to
+/// see it. The pane resumes it where it goes on, up to a conversation that
+/// another pane has.
+#[test]
+fn a_conversation_moved_to_the_background_resumes_where_it_goes_on() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let [old, next, last] = [(); 3].map(|_| Uuid::new_v4().to_string());
+    let at_old = fixture.transcript(&project, &old, Some(&next));
+    let at_next = fixture.transcript(&project, &next, Some(&last));
+    let at_last = fixture.transcript(&project, &last, None);
+    let mut request = fixture.request();
+    request.key.id = Some(old);
+    request.key.started = true;
+
+    let moved = resolve(request.clone());
+    assert!(!moved.hook);
+    assert_eq!(resumed(moved), (at_last, vec![next.clone()]));
+
+    request.siblings = HashSet::from([last]);
+    assert_eq!(resumed(resolve(request.clone())), (at_next, vec![]));
+    request.siblings = HashSet::from([next]);
+    assert_eq!(resumed(resolve(request)), (at_old, vec![]));
+}
+
+/// Someone went back to the old conversation later and only read. The pane
+/// resumes that one, by the time saved with it or by the hook's own. An older
+/// muxel's hook didn't write one down, but its file has a time too.
+#[test]
+fn a_pane_that_went_back_to_the_old_conversation_resumes_that() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let at_old = fixture.transcript(&project, &old, Some(&next));
+    fixture.transcript(&project, &next, None);
+    let mut request = fixture.request();
+    request.key.id = Some(old.clone());
+    request.key.started = true;
+    request.entered = Some(std::time::SystemTime::now());
+    let saved = resolve(request.clone());
+    assert_eq!(resumed(saved), (at_old.clone(), vec![]));
+
+    request.key.id = Some(next);
+    request.entered = None;
+    fixture.hook(request.key.pane, &old, "resume", false);
+    let announced = resolve(request.clone());
+    assert!(announced.hook);
+    assert_eq!(resumed(announced), (at_old.clone(), vec![]));
+
+    let record = session_binding::claude_binding_path(&fixture.data, request.key.pane);
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let stamp = event
+        .as_object_mut()
+        .unwrap()
+        .remove(session_binding::HOOK_STAMP_FIELD);
+    assert!(stamp.is_some());
+    std::fs::write(&record, event.to_string()).unwrap();
+    let unstamped = resolve(request);
+    assert!(unstamped.hook);
+    assert_eq!(resumed(unstamped), (at_old, vec![]));
+}
+
+/// The saved path can be another conversation's, and Claude can have put the
+/// transcript in another directory since. The pane goes by what the end of its
+/// own transcript says, wherever that is.
+#[test]
+fn a_launch_finds_its_transcript_before_it_reads_where_that_goes_on() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    let [own, other, elsewhere] = [(); 3].map(|_| Uuid::new_v4().to_string());
+    let at_own = fixture.transcript(&project, &own, None);
+    fixture.transcript(&project, &elsewhere, None);
+    let mut request = fixture.request();
+    request.key.id = Some(own.clone());
+    request.key.started = true;
+    request.key.path = Some(fixture.transcript(&project, &other, Some(&elsewhere)));
+    assert_eq!(resumed(resolve(request.clone())), (at_own.clone(), vec![]));
+
+    std::fs::remove_file(&at_own).unwrap();
+    request.key.path = Some(at_own);
+    let moved = project.with_file_name("moved");
+    let next = Uuid::new_v4().to_string();
+    fixture.transcript(&moved, &own, Some(&next));
+    let at_next = fixture.transcript(&moved, &next, None);
+    assert_eq!(resumed(resolve(request.clone())), (at_next, vec![]));
+
+    // A `/clear` that muxel hasn't read yet named the place it moved from.
+    fixture.hook(request.key.pane, &own, "clear", false);
+    let cleared = resolve(request);
+    assert!(cleared.hook);
+    let at_moved = moved.join(format!("{own}.jsonl"));
+    assert_eq!(resumed(cleared), (at_moved, vec![]));
 }

@@ -5482,6 +5482,7 @@ fn ensure_utf8_locale(_builder: &mut CommandBuilder) {}
 /// muxel's profiler settings. Removals cover both inherited and configured env.
 fn apply_spec_env(builder: &mut CommandBuilder, spec: &CommandSpec) {
     use muxel_core::control::TASK_LAUNCH_TOKEN_ENV;
+    builder.env_remove(muxel_core::child_env::CLAUDE_JOB_DIR_ENV);
     for (k, v) in &spec.env {
         if !k.eq_ignore_ascii_case(TASK_LAUNCH_TOKEN_ENV) {
             builder.env(k, v);
@@ -6303,6 +6304,17 @@ mod wheel_report_tests {
         for key in context {
             assert_eq!(builder.get_env(key), Some("configured".as_ref()));
         }
+    }
+
+    /// A muxel started from a Claude background session has its folder in the
+    /// environment. A pane's own Claude isn't in that session.
+    #[test]
+    fn pane_environment_drops_an_inherited_claude_background_session() {
+        let key = muxel_core::child_env::CLAUDE_JOB_DIR_ENV;
+        let mut builder = portable_pty::CommandBuilder::new("unused");
+        builder.env(key, "inherited");
+        apply_spec_env(&mut builder, &CommandSpec::program("unused", Vec::new()));
+        assert_eq!(builder.get_env(key), None);
     }
 
     #[test]
