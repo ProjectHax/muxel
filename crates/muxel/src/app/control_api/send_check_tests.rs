@@ -3,15 +3,18 @@
 
 use super::super::MuxelApp;
 use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::super::workflows_host::WorkflowResult;
 use super::SUBMIT_DELAY_MS;
 use super::pending_input_tests::{self, add_shell, add_terminal, answered, poll_app};
 use super::request_tests::{ask, ask_during};
+use crate::workflow_engine::{Delivery, Host as _, Ticket};
 use gpui::{TestAppContext, WindowHandle};
 use muxel_core::control::{Command, ErrorCode};
+use muxel_core::workflow::run::{DeliveryFailure, RunWorktree};
 use muxel_terminal::{AgentStatus, CommandSpec, InputBox, TerminalSession};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A pane over a program that shows and reads nothing, which muxel takes for
@@ -188,6 +191,22 @@ impl Agent {
         assert_eq!(withheld["pasted"], true, "{withheld}");
     }
 
+    /// Have a workflow type its fix into the pane, as a run does.
+    fn type_fix(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+        let ticket = Ticket {
+            workflow: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+        };
+        window
+            .update(cx, |app, window, cx| {
+                app.with_workflow_engine(window, cx, |_, host, _| {
+                    host.send_fix(ticket, self.pane, "Fix what the review found.".into());
+                })
+                .unwrap();
+            })
+            .unwrap();
+    }
+
     fn accepts(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
         assert_eq!(
             self.check(cx, window),
@@ -198,6 +217,23 @@ impl Agent {
         let reply = self.send(cx, window, false, |_| ());
         assert_eq!(reply["result"]["pasted"], true, "{}: {reply}", self.program);
     }
+}
+
+/// What the run is told of the fix.
+fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        let told = window.read_with(cx, |app, _| !app.workflow_inbox.is_empty());
+        told.unwrap()
+    });
+    window
+        .update(cx, |app, _, _| {
+            match std::mem::take(&mut app.workflow_inbox).as_slice() {
+                [WorkflowResult::Delivery { delivery, .. }] => delivery.clone(),
+                other => panic!("{} results", other.len()),
+            }
+        })
+        .unwrap()
 }
 
 /// Its Enter would submit the user's half sentence with the script's prompt.
@@ -362,6 +398,138 @@ fn a_send_does_not_pick_from_an_open_menu() {
 
         let forced = agent.send(cx, window, true, |_| ());
         assert_eq!(forced["result"]["pasted"], true, "{forced}");
+    });
+}
+
+/// A workflow types its fix into the author's pane without `ctl`. A menu holds it
+/// back, for the run to try again.
+#[test]
+fn a_workflows_fix_does_not_pick_from_an_open_menu() {
+    with_agents(|cx, window, agent| {
+        let before = agent.session.input_rev();
+        agent.open_menu();
+        agent.type_fix(cx, window);
+        let asking = Delivery::FixNotTyped { asking: true };
+        assert_eq!(fix_delivery(cx, window), asking, "{}", agent.program);
+        assert_eq!(agent.session.input_rev(), before, "it typed into the menu");
+        // The person picks a row. For a moment the key could be text that the
+        // box doesn't show yet.
+        agent.session.write_input(b"1");
+        agent.draw_box("");
+        agent.read_status(cx);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let sent = loop {
+            agent.type_fix(cx, window);
+            let sent = fix_delivery(cx, window);
+            if sent != (Delivery::FixNotTyped { asking: false }) {
+                break sent;
+            }
+            assert!(Instant::now() < deadline, "the key still reads as a draft");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(matches!(sent, Delivery::FixSent(Ok(_))), "{sent:?}");
+    });
+}
+
+/// Nor from one that opens after its paste, or a permission request.
+#[test]
+fn a_workflows_fix_gets_no_enter_once_something_is_over_it() {
+    for (program, request) in [("claude", false), ("codex", false), ("claude", true)] {
+        with_agent(program, true, |cx, window, agent| {
+            let before = agent.session.input_rev();
+            agent.draw_box("");
+            agent.type_fix(cx, window);
+            let pasted = agent.session.input_rev();
+            assert!(pasted > before, "the fix was not pasted");
+            if request {
+                agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
+            } else {
+                agent.open_menu();
+            }
+            let refused = Delivery::FixSent(Err(DeliveryFailure::Busy));
+            assert_eq!(fix_delivery(cx, window), refused, "{}", agent.program);
+            assert_eq!(agent.session.input_rev(), pasted, "Enter picked from it");
+        });
+    }
+}
+
+/// Claude has no such box in its shell mode, where the fix's Enter would run a command
+/// that the person left there.
+#[test]
+fn a_workflows_fix_is_not_added_to_text_in_a_box_muxel_cannot_read() {
+    with_agents(|cx, window, agent| {
+        let rule = "─".repeat(40);
+        let (screen, cursor) = match agent.program {
+            "claude" => (
+                format!("{rule}\n! git status\n{rule}\n  ! for shell mode"),
+                (2, 13),
+            ),
+            _ => (
+                "something of the user's own\n\n> git status".into(),
+                (3, 13),
+            ),
+        };
+        agent.draw(&screen, cursor);
+        let before = agent.session.input_rev();
+        agent.type_fix(cx, window);
+        let asking = Delivery::FixNotTyped { asking: true };
+        assert_eq!(fix_delivery(cx, window), asking, "{}", agent.program);
+        assert_eq!(agent.session.input_rev(), before, "it typed");
+    });
+}
+
+/// Without colour, a draft with the cursor at its start looks like the agent's own
+/// suggestion. Whoever sends a prompt can look, but a run types unasked.
+#[test]
+fn a_workflows_fix_is_not_added_to_what_may_be_a_draft() {
+    with_agents(|cx, window, agent| {
+        agent.session.write_user_input(b"half a message");
+        agent.draw_box("half a message");
+        agent.session.process_probe_output(b"\x1b[3G");
+        // Until then a send waits for what was typed to show.
+        std::thread::sleep(Duration::from_millis(3100));
+        assert_eq!(agent.check(cx, window), json!({"admitted": true}));
+
+        let before = agent.session.input_rev();
+        agent.type_fix(cx, window);
+        let busy = Delivery::FixNotTyped { asking: false };
+        assert_eq!(fix_delivery(cx, window), busy, "{}", agent.program);
+        assert_eq!(agent.session.input_rev(), before, "it typed");
+    });
+}
+
+/// A run closes its panes when it is done with them, or removes its worktree with the
+/// panes in it.
+#[test]
+fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
+    with_agents(|cx, window, agent| {
+        // The workspace doesn't have it, so only the pane can be in the way.
+        let worktree = RunWorktree {
+            id: Uuid::new_v4(),
+            path: "gone".into(),
+            branch: "gone".into(),
+        };
+        let look = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| {
+                    let instance = app.workspace.instance_mut(agent.pane).unwrap();
+                    instance.worktree_id = Some(worktree.id);
+                    app.with_workflow_engine(window, cx, |_, host, _| {
+                        let draft = host.holds_draft(agent.pane);
+                        (draft, host.discard_worktree(&worktree))
+                    })
+                    .unwrap()
+                })
+                .unwrap()
+        };
+        agent.draw_box("");
+        assert_eq!(look(cx), (false, true), "{}", agent.program);
+        agent.session.write_user_input(b"half a message");
+        agent.draw_box("half a message");
+        assert_eq!(look(cx), (true, false), "{}", agent.program);
+        // Where muxel can't read the box, what was typed counts.
+        agent.open_menu();
+        assert_eq!(look(cx), (true, false), "{}", agent.program);
     });
 }
 

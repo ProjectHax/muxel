@@ -2111,10 +2111,16 @@ impl MuxelApp {
         .with_reason("folder_trust"))
     }
 
-    /// Something can be over the `prompt` that an unforced `send` just pasted, and Enter
-    /// would pick an answer there. Only Claude and Codex are asked, since elsewhere the
-    /// prompt itself can read as a question.
-    fn control_enter_guard(&self, iid: Uuid, prompt: &str, force: bool, cx: &App) -> CtlResult<()> {
+    /// Something can be over the `prompt` that an unforced `send` or a workflow just
+    /// pasted, and Enter would pick an answer there. Only Claude and Codex are asked,
+    /// since elsewhere the prompt itself can read as a question.
+    pub(super) fn control_enter_guard(
+        &self,
+        iid: Uuid,
+        prompt: &str,
+        force: bool,
+        cx: &App,
+    ) -> CtlResult<()> {
         let view = self.terminal_view(iid).map(|view| view.read(cx));
         let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
             return Ok(());
@@ -2912,7 +2918,7 @@ fn departing() -> ctl::Error {
 /// Let a pane parse the output it has, for half a second at most: one without
 /// focus does that up to 250 ms late. In that time its agent can also get `ready`: it
 /// hides its cursor while it draws, say.
-async fn catch_up(
+pub(super) async fn catch_up(
     this: &WeakEntity<MuxelApp>,
     iid: Uuid,
     session: &TerminalSession,

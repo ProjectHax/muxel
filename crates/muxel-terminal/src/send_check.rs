@@ -221,8 +221,10 @@ impl SendScreen {
         };
         if drawn.trim().is_empty() {
             // Codex shows its suggestion in an empty box. Without one, and without a line
-            // under the box, the rows there can be the rest of a draft.
+            // under the box, the rows there can be the rest of a draft. A line in a draft
+            // starts further in than the prompt mark.
             let edge = self.screen.text.lines().nth(rows.end);
+            let edge = edge.filter(|row| indent(row) <= prefix);
             let sure = since.typed.is_none() || edge.is_some_and(rule);
             return Some(if sure { empty } else { InputBox::Settling });
         }
@@ -990,6 +992,7 @@ mod tests {
             "▌\n\n  Why do I have 5% context left?",
             "▌\n\n  Fix the login bug.",
             "▌\n  ────────────────────\n  Keep the line above.",
+            "▌\n\n  ────────────────────\n  98% context left",
         ] {
             for sample in [codex(input), codex_179(input)] {
                 let refusal = check(Codex, &sample, typed(SETTLE));
