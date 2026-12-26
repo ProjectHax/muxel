@@ -4840,6 +4840,19 @@ impl TerminalView {
         refusal
     }
 
+    /// Whether [`Self::send_refusal`] is only for a key or paste of a moment ago, which the
+    /// input box may not show yet. That passes by itself.
+    pub fn input_settling(&self) -> bool {
+        self.send_agent().is_some_and(|agent| {
+            let since = self.session.since_enter();
+            let through_tmux = self.session.delivers_through_tmux();
+            self.session
+                .send_screen()
+                .refusal(agent, through_tmux, since)
+                == Some(crate::SendRefusal::RecentInput)
+        })
+    }
+
     /// What the input box of the agent here holds. `None` is never an empty box: muxel
     /// can't read one, since a question is in its place, say, or the agent is starting,
     /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for

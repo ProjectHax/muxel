@@ -1212,6 +1212,9 @@ impl MuxelApp {
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     let ready = |view: &TerminalView| force || !view.prompt_hidden();
                     catch_up(&this, iid, &session, ready, cx).await;
+                    if !force {
+                        settle(&this, iid, cx).await;
+                    }
                     let read = if pinned {
                         read_hook(&this, iid, cx).await
                     } else {
@@ -2938,6 +2941,23 @@ pub(super) async fn catch_up(
         }
         cx.background_executor()
             .timer(Duration::from_millis(25))
+            .await;
+    }
+}
+
+/// Let the agent's input box show the last key or paste, for a `send` right after `keys`:
+/// four seconds at most, as somebody can go on typing there.
+async fn settle(this: &WeakEntity<MuxelApp>, iid: Uuid, cx: &gpui::AsyncApp) {
+    for _ in 0..40 {
+        let settling = this.read_with(cx, |app, cx| {
+            app.terminal_view(iid)
+                .is_some_and(|view| view.read(cx).input_settling())
+        });
+        if !settling.unwrap_or(false) {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
             .await;
     }
 }

@@ -1211,15 +1211,24 @@ impl Screen {
         self.composer_rows_inner(Some(empty))
     }
 
+    fn composer_rows_inner(&self, empty: Option<bool>) -> Option<std::ops::Range<usize>> {
+        self.composer_rows_marked(empty, &['❯'])
+    }
+
     /// The rows of Claude's input box while the cursor is in it: at its start
-    /// (`at_start`), where a placeholder leaves it, or anywhere else.
+    /// (`at_start`), where a placeholder leaves it, or anywhere else. In shell mode too,
+    /// where the prompt mark is a [`SHELL_MARK`].
     pub(crate) fn claude_input_rows(&self, at_start: bool) -> Option<std::ops::Range<usize>> {
-        self.composer_rows(at_start)
+        self.composer_rows_marked(Some(at_start), &['❯', SHELL_MARK])
     }
 
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
-    fn composer_rows_inner(&self, empty: Option<bool>) -> Option<std::ops::Range<usize>> {
+    fn composer_rows_marked(
+        &self,
+        empty: Option<bool>,
+        marks: &[char],
+    ) -> Option<std::ops::Range<usize>> {
         if !self.bracketed_paste || (empty.is_some() && !self.cursor_visible) {
             return None;
         }
@@ -1253,7 +1262,7 @@ impl Screen {
         }
         let prompt = rows[top + 1];
         let prefix = prompt.chars().take_while(|ch| ch.is_whitespace()).count();
-        let after = prompt.trim_start().strip_prefix('❯')?;
+        let after = prompt.trim_start().strip_prefix(marks)?;
         if !after.starts_with(char::is_whitespace) {
             return None;
         }
@@ -1306,6 +1315,10 @@ const CODEX_EFFORTS: &[&str] = &[
 
 /// The marker of Codex's prompt. It's the second one at its highest effort.
 pub(crate) const CODEX_MARKERS: [char; 2] = ['›', '»'];
+
+/// What Claude and Codex draw in place of their prompt mark in shell mode, where Enter runs
+/// the input as a command. A `!` as the first character typed or pasted starts it.
+pub(crate) const SHELL_MARK: char = '!';
 
 /// The hint Codex 0.167 adds to the end of its status line while the box is
 /// empty.

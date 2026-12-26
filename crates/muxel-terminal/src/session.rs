@@ -4427,7 +4427,7 @@ impl TerminalSession {
         use alacritty_terminal::vte::ansi::{Color, NamedColor};
         let (mut undimmed, mut row) = (String::new(), 0);
         let mut styled = Vec::new();
-        let screen = self.capture_screen(|cell| {
+        let mut screen = self.capture_screen(|cell| {
             let Some(cell) = cell else {
                 undimmed.push('\n');
                 row += 1;
@@ -4442,6 +4442,9 @@ impl TerminalSession {
                 styled.push(row);
             }
         });
+        // Windows' own console keeps to itself that a program turned this on, and with it
+        // every send would be refused there. The box around the cursor is proof enough.
+        screen.bracketed_paste |= cfg!(windows);
         crate::send_check::SendScreen {
             screen,
             undimmed,

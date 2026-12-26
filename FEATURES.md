@@ -1796,14 +1796,17 @@ feature is added or changed, update the matching entry here in the same change**
     menu, a permission request or a plan to approve that it knows by its shape, and
     when Codex's title says that it asks.
   - Text is in the box, and Enter would submit both (`draft_present`). The reason
-    `typed_text` means your half-written message, say, or a pasted image. The
+    `typed_text` means your half-written message, say, or a pasted image. A box in
+    shell mode (`!`) counts too, even with nothing after the `!`: a prompt sent there
+    would run as a command. A `send` that itself starts with `!` runs as one. The
     agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of
     an earlier send, whose Enter was withheld: it is or may be there still. That
     lasts until the next Enter, or until muxel has seen the box empty. While muxel
     can't read the box, the reason is `prompt_hidden` instead.
   - The box may be behind (`draft_present`, with the reason `recent_input`): a key
     or paste went in during the last three seconds or is still on its way, or what
-    the agent wrote since isn't on screen yet. A script can try again.
+    the agent wrote since isn't on screen yet. `send` waits up to four seconds for
+    that to pass, so one right after `ctl keys` goes in. A script can try again.
 
   While another `send` from this muxel hasn't pressed its Enter, the refusal is
   `claimed_elsewhere`. In tmux a leftover prompt and recent input refuse also where

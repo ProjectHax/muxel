@@ -2604,7 +2604,8 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
     Leave it to them.
   - `recent_input`: a key or paste went in less than about three seconds ago, or it
     or the agent's answer to it is still on its way, so the box may not show it
-    yet. Try again in a few seconds.
+    yet. `send` waits a few seconds for that to pass, so somebody may be typing. Try
+    again in a few seconds.
   - `leftover_paste`: a prompt muxel pasted earlier, most often for a `send`, had
     its Enter withheld. See `screen`, and send once that prompt was sent or
     cleared. A box that looks empty can still be the one from before the paste:

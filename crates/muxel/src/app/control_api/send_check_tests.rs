@@ -301,6 +301,29 @@ fn a_send_does_not_type_where_muxel_sees_no_input_box() {
     });
 }
 
+/// The box may not show the key yet. That passes by itself, so the send waits for it.
+#[test]
+fn a_send_right_after_a_key_goes_in_once_the_box_shows_it() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        agent.session.write_user_input(b"\x1b[A");
+        let before = agent.session.input_rev();
+        assert_eq!(agent.check(cx, window)["reason"], "recent_input");
+        let pressed = Instant::now();
+        let _reply = pending_input_tests::ask(cx, window, agent.command());
+        while agent.session.input_rev() == before {
+            assert!(
+                pressed.elapsed() < Duration::from_secs(10),
+                "nothing went in"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        assert!(pressed.elapsed() >= Duration::from_secs(3), "too early");
+    });
+}
+
 /// An agent can hide its cursor for a moment while it draws.
 #[test]
 fn a_send_waits_a_moment_for_the_input_box() {
@@ -453,27 +476,29 @@ fn a_workflows_fix_gets_no_enter_once_something_is_over_it() {
     }
 }
 
-/// Claude has no such box in its shell mode, where the fix's Enter would run a command
-/// that the person left there.
+/// In Claude's shell mode the fix's Enter would run a command that the person left there.
+/// That is a draft. A box muxel can't read counts as a question.
 #[test]
-fn a_workflows_fix_is_not_added_to_text_in_a_box_muxel_cannot_read() {
+fn a_workflows_fix_is_not_added_to_a_command_or_to_a_box_muxel_cannot_read() {
     with_agents(|cx, window, agent| {
         let rule = "─".repeat(40);
-        let (screen, cursor) = match agent.program {
+        let (screen, cursor, asking) = match agent.program {
             "claude" => (
                 format!("{rule}\n! git status\n{rule}\n  ! for shell mode"),
                 (2, 13),
+                false,
             ),
             _ => (
                 "something of the user's own\n\n> git status".into(),
                 (3, 13),
+                true,
             ),
         };
         agent.draw(&screen, cursor);
         let before = agent.session.input_rev();
         agent.type_fix(cx, window);
-        let asking = Delivery::FixNotTyped { asking: true };
-        assert_eq!(fix_delivery(cx, window), asking, "{}", agent.program);
+        let refused = Delivery::FixNotTyped { asking };
+        assert_eq!(fix_delivery(cx, window), refused, "{}", agent.program);
         assert_eq!(agent.session.input_rev(), before, "it typed");
     });
 }

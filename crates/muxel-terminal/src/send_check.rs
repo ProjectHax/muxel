@@ -2,7 +2,7 @@
 //! box is on the screen, and nothing is in it. Startup input and the checks after Enter
 //! have their own readers in [`crate::startup`].
 
-use crate::startup::{CODEX_MARKERS, Screen, codex_footer};
+use crate::startup::{CODEX_MARKERS, SHELL_MARK, Screen, codex_footer};
 use std::ops::Range;
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar as _;
@@ -186,7 +186,9 @@ impl SendScreen {
     }
 
     fn read(&self, BoxRows { rows, open }: BoxRows, since: SinceEnter) -> Option<InputBox> {
-        let prefix = self.screen.text.lines().nth(rows.start).map_or(0, indent);
+        let first = self.screen.text.lines().nth(rows.start);
+        let prefix = first.map_or(0, indent);
+        let shell = first.is_some_and(|row| row.trim_start().starts_with(SHELL_MARK));
         let inside = |text: &str| {
             text.lines()
                 .enumerate()
@@ -205,6 +207,11 @@ impl SendScreen {
                 .join("\n")
         };
         let drawn = inside(&self.screen.text);
+        if shell {
+            // Never empty: a prompt added here would run as a command.
+            let typed = format!("{SHELL_MARK}{}", drawn.trim_end());
+            return (!open).then_some(InputBox::Text(typed));
+        }
         let all_dim = inside(&self.undimmed).trim().is_empty();
         // A label is the user's however it is drawn.
         let label = PASTE_LABELS.iter().any(|label| drawn.contains(label));
@@ -253,7 +260,12 @@ impl SendScreen {
 /// The row with Codex's prompt mark: the last one at the screen's edge. An earlier one
 /// is a message already sent.
 fn codex_prompt_row(rows: &[&str]) -> Option<usize> {
-    let prompt = |row: &&str| row.starts_with(CODEX_MARKERS) && highlighted(row).is_some();
+    let prompt = |row: &&str| {
+        row.starts_with(CODEX_MARKERS) && highlighted(row).is_some()
+            || row
+                .strip_prefix(SHELL_MARK)
+                .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
+    };
     rows.iter().rposition(prompt)
 }
 
@@ -764,10 +776,9 @@ mod tests {
             assert_eq!(read(agent, &sample, typed(Duration::ZERO)), settling);
             assert_eq!(read(agent, &sample, pasted), settling);
         }
-        // A question, a box in Claude's shell mode, a hidden cursor.
-        let shell_mode = format!("{RULE}\n! ls▌\n{RULE}\n  ! for shell mode");
+        // A question, a hidden cursor.
         let hidden = claude("");
-        for sample in MENUS.into_iter().chain([shell_mode.as_str(), &hidden]) {
+        for sample in MENUS.into_iter().chain([hidden.as_str()]) {
             for agent in [Claude, Codex] {
                 assert_eq!(read(agent, sample, NOTHING), None, "{sample}");
             }
@@ -802,9 +813,7 @@ mod tests {
     /// So a prompt goes only into a box that is there.
     #[test]
     fn only_an_input_box_takes_a_prompt() {
-        let shell_mode = format!("{RULE}\n! ls▌\n{RULE}\n  ! for shell mode");
         let others = [
-            shell_mode.as_str(),
             // Hints with nothing to pick from, and a list with no hints.
             "  Press enter to continue · esc to go back",
             "› 1. Use current Git worktree\n  2. Create new Git worktree",
@@ -830,6 +839,65 @@ mod tests {
             assert_no_prompt(agent, &menu, true);
             let bar = "[0] 0:codex*           \"host\" 13:20 22-Dec-26";
             assert_no_prompt(agent, &format!("{menu}\n\n{bar}"), true);
+        }
+    }
+
+    /// Claude Code 2.1.358 and Codex 0.180 with a `!` typed or pasted first. The mark is no
+    /// longer the prompt's own then.
+    fn shell_boxes(input: &str) -> [(Agent, String); 3] {
+        let codex = |sample: String| sample.replace("\n› ", "\n! ");
+        [
+            (
+                Claude,
+                format!("❯ hi\n\n{RULE}\n! {input}\n{RULE}\n  ! for shell mode"),
+            ),
+            (Codex, codex(codex_179(input))),
+            (
+                Codex,
+                format!("«› »hi\n\n«• »ok\n\n! {input}\n\n  GPT-6.1-Sol low · Context 98% left"),
+            ),
+        ]
+    }
+
+    /// `ctl send AGENT '!cargo test'` runs a command, and gets its Enter.
+    #[test]
+    fn a_command_pasted_into_shell_mode_gets_its_enter() {
+        for (agent, sample) in shell_boxes("cargo test▌") {
+            assert!(
+                drawn(&sample).takes_enter(agent, false, "!cargo test"),
+                "{sample}"
+            );
+            let menu = drawn(MODEL_PICKER).takes_enter(agent, false, "!cargo test");
+            assert!(!menu, "{agent:?}");
+        }
+    }
+
+    /// Also with nothing typed after the `!`, and in tmux: the prompt would run as a command.
+    #[test]
+    fn a_box_in_shell_mode_takes_no_prompt() {
+        for (input, text) in [("▌", "!"), ("cargo test▌", "!cargo test"), ("▌ls", "!ls")] {
+            for (agent, sample) in shell_boxes(input) {
+                for through_tmux in [false, true] {
+                    for since in [NOTHING, typed(SETTLE), typed(Duration::ZERO)] {
+                        let screen = drawn(&sample);
+                        assert_eq!(
+                            screen.input_box(agent, since),
+                            Some(InputBox::Text(text.into())),
+                            "{sample}"
+                        );
+                        assert_eq!(
+                            screen.refusal(agent, through_tmux, since),
+                            Some(SendRefusal::TypedText),
+                            "{sample}"
+                        );
+                    }
+                }
+            }
+        }
+        // With no edge under it, a row that starts so can be anything.
+        for sample in open_boxes("▌") {
+            let sample = sample.replace("\n› ", "\n! ");
+            assert_no_prompt(Codex, &sample, false);
         }
     }
 
@@ -1032,7 +1100,8 @@ mod tests {
     #[test]
     fn in_tmux_a_box_that_cannot_be_read_holds_a_prompt_off_only_for_a_moment() {
         for (agent, sample) in [
-            (Claude, format!("{RULE}\n! ls▌\n{RULE}\n  ! for shell mode")),
+            // It hides its cursor while it draws.
+            (Claude, claude("ls")),
             (
                 Codex,
                 "› ▌something\n\n  a footer muxel doesn't know".into(),
@@ -1107,6 +1176,20 @@ mod tests {
             session.process_output(below.as_bytes());
             assert_eq!(read(), None, "{style:?}");
         }
+        session.kill();
+    }
+
+    /// Windows' own console doesn't pass on that an agent takes pastes. Elsewhere its box
+    /// can be what it left on the screen.
+    #[test]
+    fn a_box_counts_without_paste_mode_only_where_the_console_can_hide_that() {
+        let (session, _output) = terminal();
+        session.process_output(EMPTY_CODEX.replace("\x1b[?2004h", "").as_bytes());
+        let refusal = session.send_screen().refusal(Codex, false, NOTHING);
+        let expected = (!cfg!(windows)).then_some(SendRefusal::PromptHidden);
+        assert_eq!(refusal, expected);
+        session.process_output(EMPTY_CODEX.as_bytes());
+        assert_eq!(session.send_screen().refusal(Codex, false, NOTHING), None);
         session.kill();
     }
 
