@@ -2032,10 +2032,12 @@ pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
 }
 
 /// Stage `paths` (`git add -- <paths>`), relative to the repo root. A directory
-/// stages everything under it. Works local or remote.
+/// stages everything under it. A name is taken as it's spelled: `[id].txt` alone is a
+/// pattern to git, which `i.txt` fits too. Works local or remote.
 pub fn git_add_paths(loc: &RepoLoc, paths: &[String]) -> Result<()> {
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
     let mut args: Vec<&str> = vec!["add", "--"];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(specs.iter().map(String::as_str));
     git_run_loc(loc, &args).map(|_| ())
 }
 
@@ -9811,6 +9813,53 @@ chmod +x .git/hooks/reference-transaction";
             sibling, "two\n",
             "discarding [ab].txt also reverted sibling a.txt"
         );
+    }
+
+    /// As `discarding_a_wildcard_named_file_leaves_matching_siblings_alone`, and a folder
+    /// still stages everything below it. The files are committed first, since not every git
+    /// takes a new `i.txt` along.
+    #[test]
+    fn adding_a_wildcard_named_file_leaves_matching_siblings_alone() {
+        let (repo, folder) = repo_with_a_project_folder();
+        let below = folder.join("pages").join("[id]");
+        std::fs::create_dir_all(below.join("deep")).unwrap();
+        let write = |text: &str| {
+            for file in [
+                "[id].txt",
+                "i.txt",
+                "pages/i",
+                "pages/[id]/page.txt",
+                "pages/[id]/deep/more.txt",
+            ] {
+                std::fs::write(folder.join(file), text).unwrap();
+            }
+        };
+        write("one\n");
+        crate::test_support::git_out(&repo, &["add", "."]);
+        crate::test_support::git_out(&repo, &["commit", "-q", "-m", "wildcard names"]);
+        write("two\n");
+        std::fs::write(below.join("new.txt"), "new\n").unwrap();
+
+        let loc = RepoLoc::Local(folder.clone());
+        let staged_after = |path: &Path| {
+            git_add_paths(&loc, &[path.display().to_string()])?;
+            let files = git_status(&loc)?.into_iter();
+            let staged = files.filter(|file| !file.status.starts_with([' ', '?']));
+            anyhow::Ok(staged.map(|file| file.path).collect::<Vec<_>>())
+        };
+        let file = staged_after(Path::new("[id].txt"));
+        // With this system's separator, as the file browser has it.
+        let all = staged_after(below.strip_prefix(&folder).unwrap());
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(file.unwrap(), ["crates/app/[id].txt"]);
+        let expected = [
+            "crates/app/[id].txt",
+            "crates/app/pages/[id]/deep/more.txt",
+            "crates/app/pages/[id]/new.txt",
+            "crates/app/pages/[id]/page.txt",
+        ];
+        assert_eq!(all.unwrap(), expected);
     }
 
     // ---- Team libraries: non-interactive git runner ----
