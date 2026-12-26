@@ -9,8 +9,9 @@ use super::{
     MuxelApp, OnTerminal, add_project, focused, live_terminal, pane, pop_out, text_file, to_front,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Modifiers,
-    MouseButton, Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
+    VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
 use muxel_core::{
@@ -471,6 +472,145 @@ fn a_text_field_that_was_hidden_is_typed_in_again() {
         written
     });
     assert_eq!(written, ["half of it"; 3]);
+}
+
+/// Quit closes the workspace selector and asks over the workspace. What you type then is for
+/// nobody. After Cancel you go on in the field, unless you were in another one in between.
+#[test]
+fn a_text_field_that_was_hidden_isnt_typed_in_behind_a_question() {
+    for name_it in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.current_workspace = Some(Uuid::new_v4());
+                    app.toggle_broadcast(window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "half");
+            app.update(cx, |app, cx| app.open_workspace_selector(cx));
+            cx.run_until_parked();
+            if name_it {
+                let name = app.read_with(cx, |app, cx| {
+                    app.workspace_name_input.read(cx).focus_handle(cx)
+                });
+                cx.update_window(main, |_, window, cx| window.focus(&name, cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            app.update(cx, |app, cx| app.quit_or_ask(cx));
+            cx.run_until_parked();
+            assert!(app.read_with(cx, |app, _| app.main_draws_quit()
+                && !app.show_workspace_selector));
+            let sent = || ["one", "two"].map(|name| panes.get(name).session.input_rev());
+            let before = sent();
+            cx.simulate_keystrokes(main, "enter");
+            assert_eq!(sent(), before, "every agent got half a message");
+            app.update(cx, |app, cx| {
+                app.cancel_quit_dialog();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_input(main, " of it");
+            let written = app.read_with(cx, |app, cx| {
+                app.broadcast_input.read(cx).value().to_string()
+            });
+            assert_eq!(written, if name_it { "half" } else { "half of it" });
+        });
+    }
+}
+
+/// Enter on the button that has the keyboard. That's pressed once the key goes up.
+fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    let keystroke = Keystroke::parse("enter").unwrap();
+    visual.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// The toolbar's button that is off while `file` is the active one: Restart agent. Tab goes
+/// there while `agent` is.
+fn restart_button(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    file: Uuid,
+    agent: Uuid,
+) -> FocusHandle {
+    let app = &panes.app;
+    let pick = |cx: &mut TestAppContext, iid: Uuid| {
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click_beside_the_panes(cx, main, panes);
+    };
+    pick(cx, agent);
+    let mut stops = Vec::new();
+    loop {
+        cx.simulate_keystrokes(main, "tab");
+        let stop = focused(cx, main).unwrap();
+        if stops.contains(&stop) {
+            break;
+        }
+        stops.push(stop);
+    }
+    pick(cx, file);
+    let root = app.read_with(cx, |app, _| app.focus_handle.clone());
+    let off = cx.update_window(main, |_, window, _| {
+        stops.into_iter().find(|stop| !root.contains(stop, window))
+    });
+    pick(cx, agent);
+    off.unwrap().expect("every button works on a file")
+}
+
+/// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
+/// next, which can't be restarted, and then another agent. Your Enter doesn't restart that one.
+#[test]
+fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
+    for closed in [false, true] {
+        in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+            let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
+            open_a_file(cx, &app, two);
+            let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+            let file = active(cx).unwrap();
+            app.update(cx, |app, _| {
+                let layout = &mut app.workspace.project_mut(two.pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(two.iid));
+                assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
+            });
+            let button = restart_button(cx, main, panes, file, two.iid);
+            cx.update_window(main, |_, window, cx| window.focus(&button, cx))
+                .unwrap();
+            cx.run_until_parked();
+            if closed {
+                for next in [file, one.iid] {
+                    let close = drawn_in(cx, main, "toolbar-close".into()).center();
+                    press(cx, two, close, MouseButton::Left);
+                    assert_eq!(active(cx), Some(next));
+                }
+            }
+            press_enter(cx, main);
+            let still_runs = |on: &OnTerminal| {
+                app.read_with(cx, |app, cx| {
+                    let view = app.terminals.get(&on.iid);
+                    view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &on.session))
+                })
+            };
+            if closed {
+                assert!(still_runs(one), "the other agent was restarted");
+            } else {
+                assert!(!still_runs(two), "that wasn't Restart agent");
+            }
+        });
+    }
 }
 
 /// You had clicked the toolbar before, so you weren't typing.

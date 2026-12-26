@@ -7451,8 +7451,8 @@ pub struct MuxelApp {
     /// What had it when it was last in a pane, or in a box in one. Nothing is cut off when
     /// that goes.
     safe_focus: HashMap<WindowId, WeakFocusHandle>,
-    /// What had it outside the panes when it was last cut off. That can be hidden only: see
-    /// [`Self::go_on_in_hidden_field`].
+    /// The text field outside the panes that had it when it was last cut off. That can be
+    /// hidden only: see [`Self::go_on_in_hidden_field`].
     hidden_fields: HashMap<WindowId, WeakFocusHandle>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
@@ -25843,10 +25843,12 @@ impl MuxelApp {
     /// gives it back first, so then it's what the menu was opened over that counts.
     /// A text field that's only hidden gets it back when it's shown again: see
     /// [`Self::go_on_in_hidden_field`].
-    fn keyboard_lost(&self, window: &Window, cx: &mut Context<Self>) {
+    fn keyboard_lost(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (lost, here) = (window.focused(cx), window.window_handle());
         let drawn = self.drawn_focus.get(&here.window_id());
         let safe = drawn.is_some() && drawn == self.safe_focus.get(&here.window_id());
+        // Only known until gpui tells the field, which is next.
+        let was_a_field = in_a_text_box(window, cx);
         let this = cx.weak_entity();
         // Deferred: gpui says so while it draws, and ignores a notify until then. And once
         // more, since the list of all tabs gives the keyboard back to a file itself, as late.
@@ -25869,10 +25871,13 @@ impl MuxelApp {
                         return;
                     }
                     this.cut_off_typing(window, cx);
-                    if let Some(lost) = lost {
-                        let here = here.window_id();
-                        this.hidden_fields.insert(here, lost.downgrade());
-                    }
+                    let here = here.window_id();
+                    // A button that comes back gets no Enter: what it does can be about
+                    // another pane by then.
+                    match lost.filter(|_| was_a_field) {
+                        Some(field) => this.hidden_fields.insert(here, field.downgrade()),
+                        None => this.hidden_fields.remove(&here),
+                    };
                 });
             });
         });
@@ -26120,8 +26125,9 @@ impl MuxelApp {
     }
 
     /// The workspace selector hides everything in the main window for a while, and the
-    /// Dashboard the panels beside the panes. What had the keyboard there went, but the person
-    /// goes on in it when it's shown again, unless something else has the keyboard by then.
+    /// Dashboard the panels beside the panes. A text field that had the keyboard there went, but
+    /// the person goes on in it when it's shown again, unless something else had the keyboard in
+    /// between. While a question is over it, that comes first.
     fn go_on_in_hidden_field(&mut self, window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let here = handle.window_id();
@@ -26138,6 +26144,7 @@ impl MuxelApp {
             Self::update_in_window(&this, handle, cx, |this, window, cx| {
                 if !this.keyboard_on_nothing(window, cx)
                     || !this.window_root(window).contains(&field, window)
+                    || this.dialog_shown_in(window, cx)
                 {
                     return;
                 }
@@ -40175,6 +40182,8 @@ impl Render for MuxelApp {
             return ui_profile::finish_render(ui_profile::RenderView::Main, _render, root);
         }
         if self.show_workspace_selector {
+            // The field it hides is forgotten once something here has the keyboard.
+            self.go_on_in_hidden_field(window, cx);
             let root = div()
                 .size_full()
                 .flex()
