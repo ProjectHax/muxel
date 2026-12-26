@@ -9935,86 +9935,61 @@ impl MuxelApp {
         let dispose_commit_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("Commit message (default: worktree name)"))
         });
-        cx.subscribe_in(
-            &rename_input,
-            window,
-            |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Focus if this.rename.is_some() => {
-                    input.read(cx).focus_handle(cx).dispatch_action(
-                        &gpui_component::input::SelectAll,
-                        window,
-                        cx,
-                    );
+        Self::on_input_event(cx, &rename_input, |this, input, ev, window, cx| match ev {
+            InputEvent::Focus if this.rename.is_some() => {
+                input.read(cx).focus_handle(cx).dispatch_action(
+                    &gpui_component::input::SelectAll,
+                    window,
+                    cx,
+                );
+            }
+            InputEvent::Blur if matches!(this.rename, Some(RenameTarget::NewItem { .. })) => {
+                // Switching to another app, to copy the name say, keeps it.
+                if window.is_window_active() {
+                    this.cancel_rename(cx)
                 }
-                InputEvent::Blur if matches!(this.rename, Some(RenameTarget::NewItem { .. })) => {
-                    // Switching to another app, to copy the name say, keeps it.
-                    if window.is_window_active() {
-                        this.cancel_rename(cx)
-                    }
-                }
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
+            _ => {}
+        });
 
         let workspace_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("New workspace name")));
-        cx.subscribe_in(
-            &workspace_name_input,
-            window,
-            |this, _input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.create_workspace_from_input(window, cx);
-                }
-            },
-        )
-        .detach();
+        Self::on_input_event(cx, &workspace_name_input, |this, _input, ev, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.create_workspace_from_input(window, cx);
+            }
+        });
 
         let runner_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t("Additional details (optional)")));
-        cx.subscribe_in(
-            &runner_input,
-            window,
-            |this, _input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.execute_runner(window, cx);
-                }
-            },
-        )
-        .detach();
+        Self::on_input_event(cx, &runner_input, |this, _input, ev, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.execute_runner(window, cx);
+            }
+        });
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("Search files and terminals…")));
-        cx.subscribe_in(
-            &search_input,
-            window,
-            |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let q = input.read(cx).value().to_string();
-                    this.update_search_results(q, cx);
-                }
-                InputEvent::PressEnter { .. } => this.confirm_search(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
+        Self::on_input_event(cx, &search_input, |this, input, ev, window, cx| match ev {
+            InputEvent::Change => {
+                let q = input.read(cx).value().to_string();
+                this.update_search_results(q, cx);
+            }
+            InputEvent::PressEnter { .. } => this.confirm_search(window, cx),
+            _ => {}
+        });
 
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in project…")));
-        cx.subscribe_in(
-            &find_input,
-            window,
-            |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let q = input.read(cx).value().to_string();
-                    this.run_find(q, cx);
-                }
-                InputEvent::PressEnter { .. } => this.confirm_find(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
+        Self::on_input_event(cx, &find_input, |this, input, ev, window, cx| match ev {
+            InputEvent::Change => {
+                let q = input.read(cx).value().to_string();
+                this.run_find(q, cx);
+            }
+            InputEvent::PressEnter { .. } => this.confirm_find(window, cx),
+            _ => {}
+        });
 
         let term_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("Search terminal…")));
@@ -14143,6 +14118,30 @@ impl MuxelApp {
             })
             .ok()?
             .ok()
+    }
+
+    /// Do `on_event` for what happens in the text box `input`, in the window that has it.
+    /// `subscribe_in` runs in whichever window drew the app last, as `update_in` does, and
+    /// a project window does that with every line its agents print. Enter in the palette
+    /// then acted in that one, and the main window kept its keyboard on a box that was gone.
+    fn on_input_event(
+        cx: &mut Context<Self>,
+        input: &Entity<InputState>,
+        mut on_event: impl FnMut(
+            &mut Self,
+            &Entity<InputState>,
+            &InputEvent,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let this = cx.weak_entity();
+        App::subscribe(cx, input, move |input, event: &InputEvent, cx| {
+            cx.with_window(input.entity_id(), |window, cx| {
+                let _ = this.update(cx, |this, cx| on_event(this, &input, event, window, cx));
+            });
+        })
+        .detach();
     }
 
     /// Run one step of project `pid`'s activation in the window showing the

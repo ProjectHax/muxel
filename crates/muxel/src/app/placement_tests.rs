@@ -3292,10 +3292,17 @@ fn a_palette_command_leaves_the_pane_of_the_window_in_front_active() {
         let windows = two_terminals(cx, &app, main);
         cx.simulate_keystrokes(windows[1].window, "ctrl-shift-p");
         cx.simulate_input(main, "clear scrollback");
+        // The agent there prints something, so that window is the last one drawn.
+        cx.update_window(windows[1].window, |_, window, _| window.refresh())
+            .unwrap();
         cx.simulate_keystrokes(main, "enter");
         assert_eq!(have_history(&windows), [true, false]);
         let active = app.read_with(cx, |app, _| app.active_instance);
-        assert_eq!(active, Some(windows[0].iid));
+        let [here, _] = windows;
+        assert_eq!(
+            (active, focused(cx, main)),
+            (Some(here.iid), Some(here.keyboard))
+        );
     });
 }
 
