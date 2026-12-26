@@ -13337,12 +13337,13 @@ impl MuxelApp {
             let iid = instance.id;
             // Its worktree (if it had one) is the session's business, not ours — the
             // pane attaches to a running shell, so muxel must not create one here.
-            self.place_and_spawn(
+            self.place_and_spawn_with_focus(
                 pid,
                 instance,
                 PlacementMode::Tab,
                 anchor,
                 Some(WorktreeChoice::None),
+                true,
                 window,
                 cx,
             );
@@ -14900,12 +14901,13 @@ impl MuxelApp {
         // honours the tmux toggle like every later one. Launched bare, it would only
         // move into tmux on the next start, when the layout sync binds it a session.
         // The folder was just picked, so the first pane never makes a worktree.
-        self.place_and_spawn(
+        self.place_and_spawn_with_focus(
             pid,
             instance,
             PlacementMode::Split(SplitDirection::Horizontal),
             None,
             Some(WorktreeChoice::None),
+            true,
             window,
             cx,
         );
@@ -15316,23 +15318,36 @@ impl MuxelApp {
         );
     }
 
-    fn focus_instance_with_reason(
-        &mut self,
-        iid: Uuid,
-        attend: bool,
-        reason: ui_profile::FocusActionReason,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
-        ui_profile::focus_action(reason, Some(iid), window);
+    /// Pane `iid` was launched again. If another window shows it, it has the keyboard there
+    /// next, and whoever asked for that in `window` writes on where they were.
+    fn focus_relaunched(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
-        // Only a window that shows the pane gets the keyboard for it. In another one the
-        // next keys would go to the pane that one shows.
-        let elsewhere = pid.filter(|pid| !self.shows_project(*pid, window));
-        if elsewhere.is_none() {
-            self.active_instance = Some(iid);
+        let another = pid
+            .filter(|pid| self.window_showing(*pid).is_some() && !self.shows_project(*pid, window));
+        let Some(pid) = another else {
+            return self.focus_instance(iid, window, cx);
+        };
+        self.bring_tab_forward(iid, true, cx);
+        self.focus_where_shown(iid, pid, cx);
+        cx.notify();
+    }
+
+    /// Someone started pane `iid` in `window`, and goes on in it. If another window shows it,
+    /// as the sidebar lists those too, that one comes to the front.
+    fn go_on_in_new_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let pid = self.workspace.instance(iid).map(|i| i.project_id);
+        if pid.is_some_and(|pid| !self.shows_project(pid, window)) {
+            // The menu it was started from would give the keyboard back here, and a desktop
+            // can keep this window in front.
+            self.cut_off_typing(window, cx);
         }
+        self.select_instance(iid, window, cx);
+    }
+
+    /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
+    /// `attend` take it as seen.
+    fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
+        let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if attend {
             // Deliberately selecting a pane clears its pending notification.
             self.clear_notifications_for(iid);
@@ -15377,11 +15392,28 @@ impl MuxelApp {
             // Attendance clears notification emphasis, not lifecycle state.
             view.read(cx).session().clear_bell();
         }
-        if let Some(pid) = elsewhere {
+    }
+
+    fn focus_instance_with_reason(
+        &mut self,
+        iid: Uuid,
+        attend: bool,
+        reason: ui_profile::FocusActionReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
+        ui_profile::focus_action(reason, Some(iid), window);
+        self.bring_tab_forward(iid, attend, cx);
+        let pid = self.workspace.instance(iid).map(|i| i.project_id);
+        if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
+            // Only a window that shows the pane gets the keyboard for it. What is typed next
+            // in this one can be meant for that pane, so no other one gets it.
             self.focus_where_shown(iid, pid, cx);
-            cx.notify();
+            self.cut_off_typing(window, cx);
             return;
         }
+        self.active_instance = Some(iid);
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -19269,20 +19301,25 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (iid, shown) = (instance.id, self.shows_project(pid, window));
         self.place_and_spawn_with_focus(
             pid,
             instance,
             placement,
             target,
             explicit_worktree,
-            true,
+            shown,
             window,
             cx,
         );
+        if !shown && self.workspace.instance(iid).is_some() {
+            self.go_on_in_new_pane(iid, window, cx);
+        }
     }
 
     /// Outside control can place through the same spawn path without changing
-    /// selection or native focus. UI callers use `place_and_spawn` above.
+    /// selection or native focus. UI callers use `place_and_spawn` above. What can come
+    /// after a wait, or by itself, is here too, with `focus`: it brings no window forward.
     #[allow(clippy::too_many_arguments)]
     fn place_and_spawn_with_focus(
         &mut self,
@@ -19539,6 +19576,10 @@ impl MuxelApp {
             return;
         }
         self.select_project(pid, window, cx);
+        let mut target = self
+            .workspace
+            .project(pid)
+            .and_then(Project::preferred_instance);
         for sa in startup {
             let preset = sa
                 .preset_id
@@ -19546,15 +19587,12 @@ impl MuxelApp {
                 .unwrap_or_else(AgentPreset::shell);
             let instance = self.instance_from_preset(pid, &preset);
             // Beside the one before, which another window can show.
-            let target = self
-                .workspace
-                .project(pid)
-                .and_then(Project::preferred_instance);
+            let beside = target.replace(instance.id);
             self.place_and_spawn(
                 pid,
                 instance,
                 PlacementMode::Split(SplitDirection::Horizontal),
-                target,
+                beside,
                 sa.use_worktree.then_some(WorktreeChoice::New),
                 window,
                 cx,
@@ -26476,6 +26514,10 @@ impl MuxelApp {
             cx.defer(move |cx| {
                 let _ = main.update(cx, |_, window, cx| {
                     let _ = app.update(cx, |this, cx| {
+                        // Nobody was in that window yet.
+                        if window.focused(cx).is_none() {
+                            this.pass_keyboard_on(window, cx);
+                        }
                         this.ensure_project_terminals_deferred(sec.pid, window, cx);
                     });
                 });
@@ -28006,7 +28048,7 @@ impl MuxelApp {
                 return;
             }
             self.spawn_terminal(iid, window, cx);
-            self.focus_instance(iid, window, cx);
+            self.focus_relaunched(iid, window, cx);
             cx.notify();
             return;
         };
@@ -28127,7 +28169,7 @@ impl MuxelApp {
             );
         })
         .detach();
-        self.focus_instance(iid, window, cx);
+        self.focus_relaunched(iid, window, cx);
         cx.notify();
     }
 
@@ -28174,7 +28216,7 @@ impl MuxelApp {
         // Off this thread: after a launch that hung, this one may hang as well.
         let reason = muxel_core::TerminalLaunchReason::Restart;
         self.spawn_terminal_deferred(iid, reason, window, cx);
-        self.focus_instance(iid, window, cx);
+        self.focus_relaunched(iid, window, cx);
         cx.notify();
     }
 
@@ -28380,8 +28422,7 @@ impl MuxelApp {
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
-        // In the window that shows it: the sidebar lists the panes of the others too.
-        self.select_instance(new_iid, window, cx);
+        self.go_on_in_new_pane(new_iid, window, cx);
         self.persist();
         cx.notify();
     }
@@ -29581,7 +29622,7 @@ impl MuxelApp {
                     }
                     let was_dead = this.ensure_instance_running(iid, window, cx);
                     if !elsewhere {
-                        this.focus_instance(iid, window, cx);
+                        this.focus_relaunched(iid, window, cx);
                     }
                     cx.notify();
                     was_dead
@@ -29605,7 +29646,7 @@ impl MuxelApp {
                     if let Some(iid) = home_iid
                         .filter(|i| this.workspace.instance(*i).is_some() && !this.is_closing(*i))
                     {
-                        this.focus_instance(iid, window, cx);
+                        this.focus_relaunched(iid, window, cx);
                     }
                 }
                 this.add_event(
@@ -29701,9 +29742,9 @@ impl MuxelApp {
         }
     }
 
-    /// Select the Nth tab (1-based) of the active pane.
+    /// Select the Nth tab (1-based) of the pane `window` is on.
     fn jump_to_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active_instance else {
+        let Some(active) = self.project_pane(self.window_pid(window)) else {
             return;
         };
         let Some(pid) = self.workspace.instance(active).map(|i| i.project_id) else {
@@ -29781,9 +29822,9 @@ impl MuxelApp {
         }
     }
 
-    /// Move focus to the nearest pane in a spatial direction.
+    /// Move focus to the nearest pane in a spatial direction, from the one `window` is on.
     fn focus_direction(&mut self, dir: FocusDir, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active_instance else {
+        let Some(active) = self.project_pane(self.window_pid(window)) else {
             return;
         };
         let target = self

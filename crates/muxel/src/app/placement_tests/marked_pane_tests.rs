@@ -6,7 +6,8 @@ use super::super::{
     ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
-    MuxelApp, OnTerminal, add_project, focused, live_terminal, pane, pop_out, text_file, to_front,
+    MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
+    to_front,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
@@ -1622,18 +1623,19 @@ fn a_pane_that_was_restarted_is_still_typed_in() {
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }
 
-/// From its row in the sidebar of the main window.
+/// From the menu of its row in the sidebar of the main window. That one gets no letters any
+/// more, also where a desktop keeps it in front.
 #[test]
 fn a_copy_of_a_pane_in_another_window_is_typed_in_there() {
     in_its_own_window(|cx, own, panes| {
-        let (app, main) = (panes.app.clone(), panes.get("one").window);
+        let (app, two, four) = (panes.app.clone(), panes.get("two"), panes.get("four"));
+        let main = two.window;
         to_front(cx, main);
-        cx.update_window(main, |_, window, cx| {
-            let four = panes.get("four").iid;
-            app.update(cx, |app, cx| app.duplicate_instance(four, window, cx))
-        })
-        .unwrap();
-        cx.run_until_parked();
+        let row = drawn_in(cx, main, format!("inst-row-{}", four.iid.simple()));
+        open_a_menu(cx, two, row.center(), MouseButton::Right);
+        for keys in ["up", "up", "enter"] {
+            cx.simulate_keystrokes(main, keys);
+        }
         let front = cx.update(|cx| cx.active_window()).unwrap();
         // The copy has no name here.
         assert_eq!(
@@ -1645,6 +1647,10 @@ fn a_copy_of_a_pane_in_another_window_is_typed_in_there() {
             view.read(cx).focus_handle(cx)
         });
         assert_eq!((front, focused(cx, own)), (own, Some(copy)));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: none, typed in: none, closed: "
+        );
     });
 }
 
@@ -1707,6 +1713,147 @@ fn every_startup_agent_of_a_project_in_its_own_window_starts() {
             assert_eq!(shown.unwrap(), has + 2);
         });
     }
+}
+
+/// You dictate in the window of "three" and "four", and go back to the main one meanwhile.
+#[test]
+fn a_shortcut_for_another_pane_goes_by_the_window_you_press_it_in() {
+    type Groups = [&'static [&'static str]];
+    let beside: [&Groups; 2] = [&[&["one"], &["two"]], &[&["three"], &["four"]]];
+    let tabs: [&Groups; 2] = [&[&["one", "two"]], &[&["three", "four"]]];
+    for (keys, [here, there]) in [("ctrl-alt-left", beside), ("alt-1", tabs)] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let mut panes = Panes {
+                app: app.clone(),
+                all: Vec::new(),
+            };
+            let [shown, other] = ["main window", "second window"]
+                .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+            panes.fill(cx, main, shown, here);
+            let own = open_its_own_window(cx, &app, main, other);
+            panes.fill(cx, own, other, there);
+            dictate(cx, &app);
+            to_front(cx, main);
+            cx.simulate_keystrokes(main, keys);
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: ",
+                "{keys}"
+            );
+            let last = app.read_with(cx, |app, _| {
+                app.workspace.project(other).unwrap().last_focused_instance
+            });
+            assert_eq!(last, Some(panes.get("four").iid), "{keys}");
+        });
+    }
+}
+
+/// From its worktree in the sidebar of the main window, where a command waits for its Enter.
+#[test]
+fn a_review_started_in_another_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, two, four) = (panes.app.clone(), panes.get("two"), panes.get("four"));
+        to_front(cx, two.window);
+        cx.simulate_input(two.window, "echo two");
+        cx.update_window(two.window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (review, worktree) = (Uuid::new_v4(), Uuid::new_v4());
+                app.runners = vec![Runner {
+                    id: review,
+                    name: "Review".into(),
+                    prompt: "Review".into(),
+                    preset_id: None,
+                    auto_mode_presses: 0,
+                }];
+                let path = app.workspace.project(four.pid).unwrap().root_path.clone();
+                app.workspace.add_worktree(Worktree {
+                    id: worktree,
+                    project_id: four.pid,
+                    name: "reviewed".into(),
+                    path,
+                    branch: "muxel/reviewed-keyboard-test".into(),
+                    color: 0,
+                    detached: false,
+                    base: None,
+                });
+                app.workspace.instance_mut(four.iid).unwrap().worktree_id = Some(worktree);
+                app.run_runner_in_worktree(review, worktree, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let front = cx.update(|cx| cx.active_window()).unwrap();
+        let before = two.session.input_rev();
+        cx.simulate_keystrokes(front, "enter");
+        assert_eq!(two.session.input_rev(), before, "it got the Enter");
+        assert!(front == own);
+        let active = app.read_with(cx, |app, _| {
+            let shown = app.workspace.project(four.pid).unwrap().instances();
+            assert_eq!(shown.len(), 3);
+            app.active_instance
+        });
+        // The agent has no name here.
+        assert!(!panes.all.iter().any(|(_, on)| Some(on.iid) == active));
+    });
+}
+
+/// The main window shows the new project, and stays behind. What you type next can be for
+/// its agent, so the pane you were in doesn't get it.
+#[test]
+fn a_project_added_behind_a_projects_own_window_leaves_its_typing_to_no_pane() {
+    in_its_own_window(|cx, own, panes| {
+        let app = panes.app.clone();
+        cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let shown = app.workspace.project(panes.get("four").pid).unwrap();
+                let folder = shown.root_path.join("added");
+                std::fs::create_dir_all(&folder).unwrap();
+                app.create_project_at(folder, "added".into(), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, own),
+            "active: four, typed in: none, closed: "
+        );
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(panes.closed(cx), "closed: four");
+    });
+}
+
+/// It showed an empty project since muxel started.
+#[test]
+fn a_file_that_comes_back_to_a_main_window_nobody_was_in_is_typed_in_and_saved_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, other] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        let own = open_its_own_window(cx, &app, main, other);
+        let file = cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let file = text_file(app, other, "notes.txt");
+                let (near, focus) = (ResourceOrigin::Chrome { near: None }, OpenFocus::Focus);
+                app.open_editor_at(other, Some(file.clone()), near, focus, window, cx);
+                file
+            })
+        });
+        to_front(cx, own);
+        cx.simulate_input(own, "here ");
+        assert_eq!(focused(cx, main), None);
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        cx.simulate_input(main, "and there ");
+        cx.simulate_keystrokes(main, "ctrl-s");
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(file.unwrap()).unwrap();
+        assert!(saved.contains("here and there "), "{saved}");
+    });
 }
 
 /// As for a Claude pane, whose ended terminal goes first. Tab would take the keyboard

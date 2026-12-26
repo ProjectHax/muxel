@@ -906,7 +906,8 @@ feature is added or changed, update the matching entry here in the same change**
   **Security Review** (spawns that runner *inside* the worktree to review its
   diff), **Discard changes** (reset the worktree to its base, keeping it), or
   **Discard worktree** (close its panes + delete the worktree and branch, unless
-  git has the worktree locked).
+  git has the worktree locked). A review of a worktree that another window shows
+  starts there, and that window comes to the front.
 - **GitHub PRs** — when the `gh` CLI is installed, the worktree menu also offers
   **Push branch**, **Create PR…** (push + open the PR-create page), and **Open PR**
   (open the branch's PR in a browser); these run off the main thread and toast the
