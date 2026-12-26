@@ -961,10 +961,13 @@ feature is added or changed, update the matching entry here in the same change**
   Settings → Snippets) are typed straight into an already-running pane, unlike
   runners (which spawn a new agent). Each snippet records whether it **auto-submits**
   (presses Enter) or just drops the text into the input for you to review.
-- **Three ways to send** — the toolbar **Snippets** dropdown (sends to the active
-  pane), the command palette (*Send snippet: …*), or right-click a terminal tab →
-  **Send snippet** (sends to that specific pane). Multi-line text goes in via a
-  bracketed-paste-aware insert so it won't submit on its own newlines.
+- **Three ways to send** — the toolbar **Snippets** dropdown, the command palette
+  (*Send snippet: …*), or right-click a terminal tab → **Send snippet** (sends to that
+  specific pane). The first two send to what ran in the active pane when you opened
+  them, or was still starting there. If muxel has seen that end, restart or reconnect
+  by the time you pick, nothing is typed anywhere, and the notifications say so.
+  Multi-line text goes in via a bracketed-paste-aware insert so it won't submit on its
+  own newlines.
 - **Shared snippets** — snippets from a team library appear in their own section of
   the Snippets dropdown (see *Team libraries*).
 

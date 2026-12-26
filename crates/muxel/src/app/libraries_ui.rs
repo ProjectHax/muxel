@@ -2406,19 +2406,16 @@ impl MuxelApp {
 
 impl MuxelApp {
     /// Send library snippet `key` exactly as a private one: no preview or confirmation.
-    fn send_library_snippet_to_active(
+    fn send_picked_library_snippet(
         &mut self,
         key: &LibItemKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(iid) = self.active_instance else {
-            return;
-        };
-        let Some(steps) = library_snippet_steps(&self.library_hub, key) else {
-            return;
-        };
-        self.send_snippet_steps(iid, &steps, window, cx);
+        if let Some(steps) = library_snippet_steps(&self.library_hub, key) {
+            let target = self.snippets_menu_target.clone();
+            self.send_picked_steps(target, &steps, window, cx);
+        }
     }
 
     /// A loop without `preset` gets the toolbar's preset, as `add_loop` does (none if
@@ -2552,7 +2549,7 @@ impl MuxelApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().accent))
                             .on_click(cx.listener(move |this, _e, window, cx| {
-                                this.send_library_snippet_to_active(&key, window, cx)
+                                this.send_picked_library_snippet(&key, window, cx)
                             }));
                     }
                     div()
