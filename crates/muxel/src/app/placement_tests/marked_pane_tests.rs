@@ -1011,6 +1011,39 @@ fn cut_off_after_three(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &P
     );
 }
 
+/// Tab would take the keyboard on to a button of the title bar, and the Enter meant for the
+/// pane that went would press it.
+#[test]
+fn tab_and_enter_after_a_pane_went_by_itself_press_nothing() {
+    for keys in [["tab", "enter"], ["shift-tab", "enter"], ["tab", "space"]] {
+        in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+            cut_off_after_three(cx, main, panes);
+            let on_nothing = focused(cx, main);
+            let one = panes.get("one");
+            let before = one.session.input_rev();
+            for key in keys {
+                cx.simulate_keystrokes(main, key);
+                assert_eq!(focused(cx, main), on_nothing, "{keys:?}: {key}");
+            }
+            assert_eq!(one.session.input_rev(), before, "{keys:?}");
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: none, closed: three"
+            );
+        });
+        in_its_own_window(|cx, own, panes| {
+            let (app, four) = (panes.app.clone(), panes.get("four").iid);
+            app.update(cx, |app, cx| app.close_instance(four, cx));
+            cx.run_until_parked();
+            let on_nothing = focused(cx, own);
+            for key in keys {
+                cx.simulate_keystrokes(own, key);
+                assert_eq!(focused(cx, own), on_nothing, "own window, {keys:?}: {key}");
+            }
+        });
+    }
+}
+
 #[test]
 fn the_pane_you_pick_after_one_went_by_itself_is_typed_in() {
     for how in ["a click into it", "its row in the sidebar", "a shortcut"] {

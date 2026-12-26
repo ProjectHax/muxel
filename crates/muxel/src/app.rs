@@ -15677,13 +15677,15 @@ impl MuxelApp {
     }
 
     /// The key context of a window's root. While the active pane has no terminal
-    /// yet, the root has the keyboard for it. Tab must not take it on to a button
-    /// then, which the next Enter would press. All other keys work as ever.
+    /// yet, the root has the keyboard for it, and it has it once typing was cut off.
+    /// Tab must not take it on to a button then, which the next Enter would press. All
+    /// other keys work as ever.
     fn root_context(&self, window: &Window, cx: &App) -> &'static str {
         let launching = self
             .active_instance
             .is_some_and(|iid| self.terminal_launching.contains_key(&iid));
-        if launching && self.keyboard_on_nothing(window, cx) {
+        let kept = launching || self.typing_is_cut_off(window.window_handle().window_id());
+        if kept && self.keyboard_on_nothing(window, cx) {
             "muxel Launching"
         } else {
             "muxel"
