@@ -7451,6 +7451,9 @@ pub struct MuxelApp {
     /// What had it when it was last in a pane, or in a box in one. Nothing is cut off when
     /// that goes.
     safe_focus: HashMap<WindowId, WeakFocusHandle>,
+    /// What had it outside the panes when it was last cut off. That can be hidden only: see
+    /// [`Self::go_on_in_hidden_field`].
+    hidden_fields: HashMap<WindowId, WeakFocusHandle>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
@@ -10491,6 +10494,7 @@ impl MuxelApp {
             keyboard_panes: HashMap::new(),
             drawn_focus: HashMap::new(),
             safe_focus: HashMap::new(),
+            hidden_fields: HashMap::new(),
             keyboard_waits: HashSet::new(),
             settings,
             _status_timer: status_timer,
@@ -25837,6 +25841,8 @@ impl MuxelApp {
     /// does: a text field can go in the middle of a sentence, and a button or an open menu
     /// just before the Enter for it. Neither must end up in a shell. A menu that closes
     /// gives it back first, so then it's what the menu was opened over that counts.
+    /// A text field that's only hidden gets it back when it's shown again: see
+    /// [`Self::go_on_in_hidden_field`].
     fn keyboard_lost(&self, window: &Window, cx: &mut Context<Self>) {
         let (lost, here) = (window.focused(cx), window.window_handle());
         let drawn = self.drawn_focus.get(&here.window_id());
@@ -25854,8 +25860,18 @@ impl MuxelApp {
                     }
                     if safe {
                         this.pass_keyboard_on(window, cx);
-                    } else {
-                        this.cut_off_typing(window, cx);
+                        return;
+                    }
+                    // Even the root isn't drawn behind the workspace selector or the terms.
+                    // It was on nothing there, so nothing is cut off.
+                    let lost = lost.filter(|lost| !this.is_window_root(lost, window));
+                    if now.is_some() && lost.is_none() {
+                        return;
+                    }
+                    this.cut_off_typing(window, cx);
+                    if let Some(lost) = lost {
+                        let here = here.window_id();
+                        this.hidden_fields.insert(here, lost.downgrade());
                     }
                 });
             });
@@ -25970,6 +25986,7 @@ impl MuxelApp {
                 cut_off: false,
             };
             self.keyboard_panes.insert(window, last);
+            self.hidden_fields.remove(&window);
         }
     }
 
@@ -26083,6 +26100,7 @@ impl MuxelApp {
             self.note_typing_in(iid, window, cx);
         }
         if !self.keyboard_waits.contains(&here) {
+            self.go_on_in_hidden_field(window, cx);
             return;
         }
         let to = self.pane_to_type_in(here);
@@ -26099,6 +26117,57 @@ impl MuxelApp {
                 });
             });
         }
+    }
+
+    /// The workspace selector hides everything in the main window for a while, and the
+    /// Dashboard the panels beside the panes. What had the keyboard there went, but the person
+    /// goes on in it when it's shown again, unless something else has the keyboard by then.
+    fn go_on_in_hidden_field(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let here = handle.window_id();
+        let on_nothing =
+            self.keyboard_on_nothing(window, cx) || self.given_up_focus.is_focused(window);
+        let field = self.hidden_fields.get(&here).and_then(|f| f.upgrade());
+        let Some(field) = field.filter(|_| on_nothing) else {
+            self.hidden_fields.remove(&here);
+            return;
+        };
+        let this = cx.weak_entity();
+        // Whether this frame has it shows only once it's drawn.
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, handle, cx, |this, window, cx| {
+                if !this.keyboard_on_nothing(window, cx)
+                    || !this.window_root(window).contains(&field, window)
+                {
+                    return;
+                }
+                this.hidden_fields.remove(&here);
+                if let Some(last) = this.keyboard_panes.get_mut(&here) {
+                    last.cut_off = false;
+                }
+                window.focus(&field, cx);
+            });
+        });
+    }
+
+    /// Notice every press in the window this is drawn in, wherever it lands. What lies over
+    /// the panes, such as the shade behind the palette, keeps a press from the root.
+    fn watch_presses(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let app = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    // Before whatever is under it takes the press.
+                    if phase == DispatchPhase::Capture {
+                        let here = window.window_handle().window_id();
+                        let _ = app.update(cx, |app, _| app.end_cut_off(here));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     /// Pane `iid` has `window`'s keyboard, or a box in it does.
@@ -26345,6 +26414,7 @@ impl MuxelApp {
         self.keyboard_waits.remove(&window_id);
         self.drawn_focus.remove(&window_id);
         self.safe_focus.remove(&window_id);
+        self.hidden_fields.remove(&window_id);
         self.end_hold_if_away(cx);
         for iid in self
             .workspace
@@ -26458,10 +26528,6 @@ impl MuxelApp {
                 if this.dialog_shown_in(window, cx) {
                     cx.stop_propagation();
                 }
-            }))
-            // Before whatever is under it takes the press.
-            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, _| {
-                this.end_cut_off(window.window_handle().window_id())
             }))
             // While a tab/pane is dragged, this fires first (capture phase) each
             // move and clears the drop indicators; the element under the cursor
@@ -26724,6 +26790,7 @@ impl MuxelApp {
             // terminal yet, and after a click on the toolbar, here as well.
             .child(div().absolute().track_focus(&self.focus_handle))
             .child(div().absolute().track_focus(&self.given_up_focus))
+            .child(self.watch_presses(cx))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         let actions = ui_profile::region_scope(ui_profile::Region::Actions);
@@ -40094,6 +40161,7 @@ impl Render for MuxelApp {
                 .flex()
                 .flex_col()
                 .bg(cx.theme().background)
+                .child(self.watch_presses(cx))
                 .child(self.render_minimal_titlebar(cx))
                 .child(
                     div()
@@ -40119,6 +40187,7 @@ impl Render for MuxelApp {
                         cx.stop_propagation();
                     }
                 }))
+                .child(self.watch_presses(cx))
                 .child(self.render_minimal_titlebar(cx))
                 .child(
                     div()
@@ -40490,6 +40559,7 @@ impl Render for MuxelApp {
             // context) routes muxel shortcuts (incl. Ctrl+P) to the root handlers.
             .track_focus(&self.focus_handle)
             .child(div().absolute().track_focus(&self.given_up_focus))
+            .child(self.watch_presses(cx))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         let actions = ui_profile::region_scope(ui_profile::Region::Actions);

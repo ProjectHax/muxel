@@ -31,8 +31,8 @@ feature is added or changed, update the matching entry here in the same change**
   it (or after it, if it was first). After you close a pane, you go on typing in its next
   tab, or in another pane of that window. If a pane goes by itself, as when its program
   ends, or a text field or a button outside the panes goes while you're in it, no pane
-  gets what you type until you pick one. Shortcuts keep working. The same pane keeps the
-  keyboard when its program is started again after a lost connection.
+  gets what you type until you click somewhere or pick one. Shortcuts keep working. The
+  same pane keeps the keyboard when its program is started again after a lost connection.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.

@@ -12,6 +12,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Modifiers,
     MouseButton, Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
+use gpui_component::input::InputState;
 use muxel_core::{
     PaneNode, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
 };
@@ -408,6 +409,81 @@ fn a_box_in_a_pane_is_typed_in_again_after_the_dashboard() {
                 assert_eq!(focused(cx, main) == bar, !covered);
             }
         }
+    });
+}
+
+/// The message for a commit, in the Changes panel beside the panes.
+fn a_commit_message(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.show_git_diff = true;
+    let field = app.git_diff_commit_input.read(cx).focus_handle(cx);
+    window.focus(&field, cx);
+    cx.notify();
+}
+
+fn hide_or_show_behind_the_selector(app: &mut MuxelApp, cx: &mut Context<MuxelApp>) {
+    if app.show_workspace_selector {
+        app.leave_workspace_selector(cx);
+    } else {
+        app.open_workspace_selector(cx);
+    }
+}
+
+/// Switch workspace and the Dashboard only hide it. You come back, and write on.
+#[test]
+fn a_text_field_that_was_hidden_is_typed_in_again() {
+    type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+    type Field = fn(&MuxelApp) -> &Entity<InputState>;
+    type Toggle = fn(&mut MuxelApp, &mut Context<MuxelApp>);
+    let behind: [(Open, Field, Toggle); 3] = [
+        (
+            MuxelApp::open_term_search,
+            |app| &app.term_search_input,
+            hide_or_show_behind_the_selector,
+        ),
+        (
+            MuxelApp::toggle_broadcast,
+            |app| &app.broadcast_input,
+            hide_or_show_behind_the_selector,
+        ),
+        (
+            a_commit_message,
+            |app| &app.git_diff_commit_input,
+            MuxelApp::toggle_dashboard,
+        ),
+    ];
+    let written = behind.map(|(open, field, toggle)| {
+        let mut written = String::new();
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "half");
+            for _ in ["hide", "show"] {
+                app.update(cx, toggle);
+                cx.run_until_parked();
+            }
+            cx.simulate_input(main, " of it");
+            written = app.read_with(cx, |app, cx| field(app).read(cx).value().to_string());
+        });
+        written
+    });
+    assert_eq!(written, ["half of it"; 3]);
+}
+
+/// You had clicked the toolbar before, so you weren't typing.
+#[test]
+fn the_pane_is_typed_in_after_the_workspace_selector_and_the_palette() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        click_beside_the_panes(cx, main, panes);
+        for _ in ["hide", "show"] {
+            panes.app.update(cx, hide_or_show_behind_the_selector);
+            cx.run_until_parked();
+        }
+        open_and_close_a_box(cx, main, panes);
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
     });
 }
 
@@ -837,6 +913,30 @@ fn a_click_beside_the_panes_ends_what_a_pane_that_went_cut_off() {
             ]
         );
     });
+}
+
+/// The shade behind it covers the window, and it closes with your click there.
+#[test]
+fn a_click_beside_the_palette_ends_what_a_pane_that_went_cut_off() {
+    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, two) = (panes.app.clone(), panes.get("two").iid);
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            app.update(cx, |app, cx| app.close_instance(two, cx));
+            cx.run_until_parked();
+            let shade = point(px(5.0), px(300.0));
+            press(cx, panes.get("one"), shade, MouseButton::Left);
+            assert!(!app.read_with(cx, |app, _| app.show_search_palette || app.show_find_panel));
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: two"
+            );
+        });
+    }
 }
 
 #[test]
