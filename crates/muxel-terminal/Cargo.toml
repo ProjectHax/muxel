@@ -18,6 +18,8 @@ parking_lot = "0.12"
 async-channel = "2.3"
 base64 = "0.22"
 libc = "0.2"
+# The version alacritty_terminal uses, so that both agree on how wide a character is.
+unicode-width = "0.2"
 
 muxel-core.workspace = true
 anyhow.workspace = true

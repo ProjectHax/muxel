@@ -5299,6 +5299,7 @@ dependencies = [
  "polling",
  "portable-pty",
  "serde_json",
+ "unicode-width",
  "uuid",
  "windows 0.57.0",
 ]
