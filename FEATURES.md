@@ -140,8 +140,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Tab context menu** — right-click a tab to Rename, Duplicate, Pin/Unpin, Restart
   agent, Close tabs to the left / right, Close others, or Close. Duplicate clears
   copied conversation state so a harness can mint a new session instead of
-  deliberately resuming the source. **Restart agent** (resume-capable agents only)
-  does what the toolbar Restart does for that tab.
+  deliberately resuming the source. The sidebar has it too: the copy of a pane that
+  another window shows opens there, and that window comes to the front. **Restart
+  agent** (resume-capable agents only) does what the toolbar Restart does for that
+  tab.
 - **Restart** — the toolbar Restart (also the tab menu's *Restart agent* and the
   palette's *Restart agent*) stops the pane's process *and* its tmux session,
   local or remote, then relaunches in place in a fresh session. A resume-capable

@@ -15,7 +15,7 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
+    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1620,6 +1620,93 @@ fn reconnect_to_its_host(
 fn a_pane_that_was_restarted_is_still_typed_in() {
     let seen = typed_after(|app, iid, window, cx| app.restart_agent(iid, window, cx));
     assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// From its row in the sidebar of the main window.
+#[test]
+fn a_copy_of_a_pane_in_another_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (panes.app.clone(), panes.get("one").window);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            let four = panes.get("four").iid;
+            app.update(cx, |app, cx| app.duplicate_instance(four, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let front = cx.update(|cx| cx.active_window()).unwrap();
+        // The copy has no name here.
+        assert_eq!(
+            panes.look(cx, front),
+            "active: none, typed in: none, closed: "
+        );
+        let copy = app.read_with(cx, |app, cx| {
+            let view = &app.terminals[&app.active_instance.unwrap()];
+            view.read(cx).focus_handle(cx)
+        });
+        assert_eq!((front, focused(cx, own)), (own, Some(copy)));
+    });
+}
+
+/// The palette is in the main window, where you were writing a commit message. You write on.
+#[test]
+fn an_agent_in_another_window_restarted_from_the_palette_leaves_you_in_your_text_field() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (panes.app.clone(), panes.get("one").window);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| a_commit_message(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(main, "half");
+        to_front(cx, own);
+        let sent = || ["one", "two"].map(|name| panes.get(name).session.input_rev());
+        let before = sent();
+        cx.simulate_keystrokes(own, PALETTE);
+        cx.simulate_input(main, "restart agent");
+        cx.simulate_keystrokes(main, "enter");
+        cx.simulate_input(main, " of it");
+        assert_eq!(sent(), before, "an agent got the rest");
+        let (written, restarted) = app.read_with(cx, |app, cx| {
+            let four = panes.get("four");
+            let view = app.terminals[&four.iid].read(cx);
+            assert!(!Arc::ptr_eq(view.session(), &four.session));
+            let message = app.git_diff_commit_input.read(cx).value().to_string();
+            (message, view.focus_handle(cx))
+        });
+        assert_eq!(written, "half of it");
+        assert_eq!(focused(cx, own), Some(restarted));
+    });
+}
+
+/// From the sidebar of the main window, also when it has a pane already.
+#[test]
+fn every_startup_agent_of_a_project_in_its_own_window_starts() {
+    for has in [0, 1] {
+        in_the_main_window(&[&["one"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            let other = app.update(cx, |app, _| add_project(app, main, "second window"));
+            open_its_own_window(cx, &app, main, other);
+            to_front(cx, main);
+            let shown = cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    for _ in 0..has {
+                        pane(app, other, None);
+                    }
+                    let agent = StartupAgent {
+                        preset_id: Some(app.presets[0].id),
+                        use_worktree: false,
+                    };
+                    let project = app.workspace.project_mut(other).unwrap();
+                    project.startup = vec![agent.clone(), agent];
+                    app.launch_project_startup(other, window, cx);
+                    app.workspace.project(other).unwrap().instances().len()
+                })
+            });
+            assert_eq!(shown.unwrap(), has + 2);
+        });
+    }
 }
 
 /// As for a Claude pane, whose ended terminal goes first. Tab would take the keyboard

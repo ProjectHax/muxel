@@ -14044,6 +14044,16 @@ impl MuxelApp {
         )
     }
 
+    /// Whether `window` is the one showing project `pid` now. Until the main window is
+    /// known, it's the one that asks.
+    fn shows_project(&self, pid: Uuid, window: &Window) -> bool {
+        let here = window.window_handle().window_id();
+        self.window_showing(pid)
+            .map_or(self.main_window.is_none(), |shown_in| {
+                shown_in.window_id() == here
+            })
+    }
+
     /// The window that focuses project `pid`'s panes and opens its links. That's
     /// the one showing it, else the main window, which switches to the project
     /// to focus a pane.
@@ -15316,15 +15326,19 @@ impl MuxelApp {
     ) {
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.active_instance = Some(iid);
+        let pid = self.workspace.instance(iid).map(|i| i.project_id);
+        // Only a window that shows the pane gets the keyboard for it. In another one the
+        // next keys would go to the pane that one shows.
+        let elsewhere = pid.filter(|pid| !self.shows_project(*pid, window));
+        if elsewhere.is_none() {
+            self.active_instance = Some(iid);
+        }
         if attend {
             // Deliberately selecting a pane clears its pending notification.
             self.clear_notifications_for(iid);
         }
         // Make `iid` the active tab of its pane, so the right tab is shown.
-        if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
-            && let Some(p) = self.workspace.project_mut(pid)
-        {
+        if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
             set_active_tab(&mut p.layout, iid);
             p.last_focused_instance = Some(iid);
         }
@@ -15359,11 +15373,16 @@ impl MuxelApp {
                 self.persist();
             }
         }
+        if attend && let Some(view) = self.terminals.get(&iid) {
+            // Attendance clears notification emphasis, not lifecycle state.
+            view.read(cx).session().clear_bell();
+        }
+        if let Some(pid) = elsewhere {
+            self.focus_where_shown(iid, pid, cx);
+            cx.notify();
+            return;
+        }
         if let Some(view) = self.terminals.get(&iid) {
-            if attend {
-                // Attendance clears notification emphasis, not lifecycle state.
-                view.read(cx).session().clear_bell();
-            }
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         } else if let Some(ed) = self.editors.get(&iid) {
@@ -19526,7 +19545,11 @@ impl MuxelApp {
                 .and_then(|id| self.presets.iter().find(|p| p.id == id).cloned())
                 .unwrap_or_else(AgentPreset::shell);
             let instance = self.instance_from_preset(pid, &preset);
-            let target = self.active_instance;
+            // Beside the one before, which another window can show.
+            let target = self
+                .workspace
+                .project(pid)
+                .and_then(Project::preferred_instance);
             self.place_and_spawn(
                 pid,
                 instance,
@@ -25969,6 +25992,8 @@ impl MuxelApp {
 
     /// Forget what is noted for `window` once that shows another project, or once the
     /// pane has a window of its own. What becomes of them there isn't about this one.
+    /// The keyboard was in a pane all the same, so `safe_focus` stays: a project that
+    /// comes back from its own window is typed in here next.
     fn forget_what_left(&mut self, window: WindowId) {
         let here = self.project_in(window).map(Project::instances);
         let stays = |iid| self.has_gone(iid) || here.as_ref().is_some_and(|h| h.contains(&iid));
@@ -27030,7 +27055,7 @@ impl MuxelApp {
                 }
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
-                    self.focus_docked(iid, pid, cx);
+                    self.focus_where_shown(iid, pid, cx);
                 }
             }
             PaneView::Editor(ed) => {
@@ -27071,7 +27096,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_docked(iid, pid, cx);
+                self.focus_where_shown(iid, pid, cx);
             }
         }
         true
@@ -27088,16 +27113,17 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_docked(iid, pid, cx);
+                self.focus_where_shown(iid, pid, cx);
             }
         }
     }
 
-    /// Pane `iid` was docked: go on typing in it, in the window that shows its
-    /// project, if it's on screen there. A box that has the keyboard keeps it, and so
-    /// does every pane while the active one is dictated to or a palette acts on it.
-    /// Then it only gets a keyboard that is on nothing, and isn't the active one.
-    fn focus_docked(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+    /// Pane `iid` was docked, or another window asked for it: go on typing in it, in the
+    /// window that shows its project, if it's on screen there. That window stays where it
+    /// is. A box that has the keyboard keeps it, and so does every pane while the active
+    /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
+    /// nothing, and isn't the active one.
+    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
         let Some(target) = self.window_showing(pid) else {
             return;
         };
@@ -28354,7 +28380,8 @@ impl MuxelApp {
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
-        self.focus_instance(new_iid, window, cx);
+        // In the window that shows it: the sidebar lists the panes of the others too.
+        self.select_instance(new_iid, window, cx);
         self.persist();
         cx.notify();
     }
