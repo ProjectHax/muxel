@@ -221,6 +221,8 @@ pub(crate) enum Notice {
         /// A pane the run left open for the person to look at.
         pane: Option<Uuid>,
     },
+    /// Too many kept worktrees hold a workflow back until somebody frees a place.
+    Backlog { workflow: Uuid, name: String },
 }
 
 /// Why [`Engine::start`] did not start a run.
@@ -287,14 +289,16 @@ struct Io<'a> {
     file: &'a mut WorkflowRunFile,
 }
 
-/// Save a run file. A failure is logged and the run goes on.
-fn save(store: &WorkflowStore, file: &WorkflowRunFile) {
-    if let Err(error) = store.save_runs(file) {
+/// Save a run file, and say whether that worked. A failure is logged and the run goes on.
+fn save(store: &WorkflowStore, file: &WorkflowRunFile) -> bool {
+    let saved = store.save_runs(file);
+    if let Err(error) = &saved {
         log::warn!(
             "could not save the run file of workflow {}: {error:#}",
             file.workflow_id
         );
     }
+    saved.is_ok()
 }
 
 /// The step being watched, and what the engine has seen of it.
@@ -1534,10 +1538,7 @@ impl Engine {
             Ok(head) => {
                 if unchanged_since_last_run(self.run_file(workflow.id), head) {
                     let clock = host.now().clock;
-                    self.with_file(workflow.id, |store, file| {
-                        file.note_skip(clock, SkipReason::Unchanged, None);
-                        save(store, file);
-                    });
+                    self.skip(host, workflow, clock, SkipReason::Unchanged, None);
                     return;
                 }
             }
@@ -1565,9 +1566,38 @@ impl Engine {
         log::info!("workflow {} did not start: {refusal:?}", workflow.id);
         if let StartRefusal::Skip(reason) = refusal {
             let clock = host.now().clock;
-            self.with_file(workflow.id, |store, file| {
-                file.note_skip(clock, reason, None);
-                save(store, file);
+            self.skip(host, workflow, clock, reason, None);
+        }
+    }
+
+    /// Record that a due run did not start, by the `clock` that says it was due: a later
+    /// one can be past midnight, and use up the slot there. Too many kept worktrees are told
+    /// about, once until a run starts: they skip every run until somebody does something. If
+    /// that can't be saved, it's as if it hadn't happened, also for what saves the file next:
+    /// the next tick comes to the same slot and tells it.
+    fn skip(
+        &mut self,
+        host: &mut dyn Host,
+        workflow: &Workflow,
+        clock: LocalClock,
+        reason: SkipReason,
+        chain_run: Option<Uuid>,
+    ) {
+        let tell = self.with_file(workflow.id, |store, file| {
+            let before = file.clone();
+            let tell = reason == SkipReason::Backlog && !file.backlog_told;
+            file.note_skip(clock, reason, chain_run);
+            file.backlog_told |= tell;
+            let saved = save(store, file);
+            if tell && !saved {
+                *file = before;
+            }
+            tell && saved
+        });
+        if tell {
+            host.notify(Notice::Backlog {
+                workflow: workflow.id,
+                name: workflow.name.clone(),
             });
         }
     }
@@ -1715,10 +1745,7 @@ impl Engine {
         match scheduled_decision(workflow, &file, upstream.as_ref(), clock, gates) {
             FireDecision::Idle => {}
             FireDecision::Skip { reason, chain_run } => {
-                self.with_file(id, |store, file| {
-                    file.note_skip(clock, reason, chain_run);
-                    save(store, file);
-                });
+                self.skip(host, workflow, clock, reason, chain_run);
             }
             FireDecision::Fire { trigger, chain_run } => {
                 // The slot is used whatever happens next.
@@ -1805,7 +1832,7 @@ pub(crate) use tests::workflow_waiting_for_fix_verdict;
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
 
@@ -1955,6 +1982,9 @@ mod tests {
         /// The panes sampled, in order. Looking at a pane changes nothing, so
         /// these are not in `calls`.
         sampled: RefCell<Vec<Uuid>>,
+        /// How long passes from one look at the clock to the next, and the looks so far.
+        per_look_ms: i64,
+        looks: Cell<i64>,
     }
 
     impl FakeHost {
@@ -1972,6 +2002,8 @@ mod tests {
                 calls: Vec::new(),
                 cancels: Vec::new(),
                 sampled: RefCell::new(Vec::new()),
+                per_look_ms: 0,
+                looks: Cell::new(0),
             }
         }
 
@@ -2033,7 +2065,8 @@ mod tests {
 
     impl Host for FakeHost {
         fn now(&self) -> Now {
-            now_at(self.now_ms)
+            let looks = self.looks.replace(self.looks.get() + 1);
+            now_at(self.now_ms + looks * self.per_look_ms)
         }
 
         fn project(&self, id: Uuid) -> Option<ProjectFacts> {
@@ -2310,6 +2343,18 @@ mod tests {
             let mut file = store.load_runs(id);
             edit(&mut file);
             store.save_runs(&file).expect("saved");
+        }
+
+        /// Leave as many worktrees of earlier runs as hold the workflow back.
+        fn fill_backlog(&mut self) {
+            self.host.worktrees.insert(worktree().id);
+            self.edit_file(self.id(), |file| {
+                for n in 0..MAX_KEPT_WORKTREES {
+                    let mut record = blank_record(Uuid::from_u128(n as u128 + 1));
+                    record.worktree = Some(worktree());
+                    file.push_record(record);
+                }
+            });
         }
 
         /// The unix second on the fake clock.
@@ -4900,7 +4945,7 @@ mod tests {
             .into_iter()
             .filter_map(|notice| match notice {
                 Notice::Finished { workflow, .. } => Some(workflow),
-                Notice::Blocked { .. } => None,
+                Notice::Blocked { .. } | Notice::Backlog { .. } => None,
             })
             .collect();
         assert_eq!(finished, vec![b, a]);
@@ -5173,7 +5218,99 @@ mod tests {
             })
         );
         assert_eq!(file.last_fired, Some(now));
-        assert!(rig.host.calls.is_empty());
+        let told = Notice::Backlog {
+            workflow: id,
+            name: rig.workflow.name.clone(),
+        };
+        assert_eq!(rig.host.calls, vec![Call::Notify(told)]);
+    }
+
+    #[test]
+    fn a_full_backlog_is_told_once_until_a_run_starts() {
+        let mut rig = due_rig();
+        // The reason the slot at that minute was skipped for, and how often it was told.
+        let slot = |rig: &mut Rig, minute| {
+            rig.host.set_time(0, 9, minute);
+            rig.tick();
+            let told = |notice: &Notice| matches!(notice, Notice::Backlog { .. });
+            let told = rig.host.notices().into_iter().filter(told).count();
+            (rig.stored().last_skip.map(|skip| skip.reason), told)
+        };
+        let backlog = Some(SkipReason::Backlog);
+        rig.fill_backlog();
+        assert_eq!(slot(&mut rig, 0), (backlog, 1));
+        assert_eq!(slot(&mut rig, 10), (backlog, 1));
+        // Another reason in between isn't a run.
+        rig.engine.set_paused(true);
+        assert_eq!(slot(&mut rig, 20), (Some(SkipReason::Paused), 1));
+        rig.engine.set_paused(false);
+        assert_eq!(slot(&mut rig, 30), (backlog, 1));
+
+        rig.host.worktrees.clear();
+        assert_eq!(slot(&mut rig, 40), (None, 1));
+        assert!(rig.stop(), "a run had started");
+        rig.fill_backlog();
+        assert_eq!(slot(&mut rig, 50), (backlog, 2));
+    }
+
+    /// Another program can hold the run file, or the disk can be full. Then each tick finds
+    /// the old file and skips the same slot again.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_backlog_is_told_once_it_is_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+
+        let mut rig = due_rig();
+        rig.fill_backlog();
+        let file = rig.engine.store().run_file_path(rig.id());
+        let mut held = std::fs::OpenOptions::new();
+        let held = held
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(file)
+            .unwrap();
+        for _ in 0..2 {
+            rig.tick();
+            assert_eq!(rig.stored().last_skip, None, "the file isn't held");
+            assert!(
+                rig.host.notices().is_empty(),
+                "it would come with every tick"
+            );
+        }
+        drop(held);
+        // What somebody does in between saves the file as the engine has it.
+        rig.engine.dismiss(rig.id());
+        assert!(rig.stored().dismissed.is_some());
+        for _ in 0..2 {
+            rig.tick();
+            assert_eq!(rig.host.notices().len(), 1);
+        }
+    }
+
+    /// The tick looks at the clock just before midnight. Any later look is after it.
+    #[test]
+    fn a_slot_skipped_just_before_midnight_leaves_the_one_at_midnight() {
+        let mut rig = due_rig();
+        let id = rig.id();
+        rig.workflow.max_runs_per_day = 1;
+        let at = |hour| TimeOfDay { hour, minute: 0 };
+        rig.workflow.schedule.trigger = Trigger::At {
+            times: vec![at(0), at(23)],
+        };
+        let clock = rig.host.now().clock;
+        rig.edit_file(id, |file| file.note_run(clock, None));
+        rig.host.set_time(0, 23, 59);
+        rig.host.looks.set(0);
+        rig.host.per_look_ms = 60_000;
+        rig.tick();
+        let skipped = rig.stored().last_skip.map(|skip| skip.reason);
+        assert_eq!(skipped, Some(SkipReason::DailyLimit));
+
+        rig.host.per_look_ms = 0;
+        rig.host.set_time(1, 0, 1);
+        rig.tick();
+        assert!(rig.engine.is_running(id), "it used up the slot at midnight");
     }
 
     #[test]
