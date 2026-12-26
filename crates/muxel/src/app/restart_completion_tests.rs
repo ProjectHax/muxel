@@ -2,8 +2,8 @@ use super::codex_capture_tests::{TempRoot, stop_pane_processes};
 use super::control_api::ControlTurn;
 use super::remote_reconnect_tests::run_to_its_end;
 use super::{
-    Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRef, RemoteRestartCompletion,
-    SecondaryWindow, WorkspaceWindow,
+    Instance, LoopLaunch, LoopRun, MuxelApp, PaneNode, PostRunAction, Project, RemoteHost,
+    RemoteRef, RemoteRestartCompletion, SecondaryWindow, WorkspaceWindow,
 };
 use crate::theme;
 use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
@@ -274,6 +274,57 @@ fn a_pane_restarted_without_tmux_stays_ended_when_its_program_fails() {
         })
         .unwrap();
     });
+}
+
+/// Only then is there nothing to connect to. If the host didn't end it, the agent may go on,
+/// and its loop's run with it, also when nothing had noticed yet that the connection was lost.
+#[test]
+fn a_restarted_pane_isnt_reconnecting_once_its_session_has_ended() {
+    for (ended, lost) in [(true, true), (true, false), (false, true), (false, false)] {
+        with_app(|cx, main| {
+            let (mut completion, _secondary) = pending_secondary_restart(cx, main);
+            let iid = completion.instance;
+            if !ended {
+                completion.killed = Err(anyhow::anyhow!("no answer"));
+            }
+            main.update(cx, |app, window, cx| {
+                app.remote_branch_poll_inflight = true;
+                let mut host = RemoteHost::new("remote", "unused.invalid");
+                // Nothing starts there before somebody has entered it.
+                host.auth = SshAuth::Password;
+                let project = app.workspace.project_mut(completion.project).unwrap();
+                project.remote = Some(RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/fixture".into(),
+                });
+                app.remotes.push(host);
+                if lost {
+                    app.reconnecting.insert(iid, 1);
+                }
+                // Of the client that Restart has taken away.
+                let launch = LoopLaunch::Installed(Uuid::new_v4());
+                let mut run = LoopRun::new(Uuid::new_v4(), launch, PostRunAction::Leave);
+                run.in_tmux = true;
+                app.running_loops.insert(iid, run);
+                app.tick(window, cx);
+                app.process_running_loops(cx);
+                assert!(app.running_loops.contains_key(&iid), "it's being asked");
+                assert_eq!(app.reconnecting.contains_key(&iid), lost);
+            })
+            .unwrap();
+            let app = main.entity(cx).unwrap();
+            MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
+            cx.run_until_parked();
+            main.update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                app.process_running_loops(cx);
+                assert!(app.terminals.is_empty());
+                assert_eq!(app.running_loops.contains_key(&iid), !ended);
+                assert_eq!(app.reconnecting.contains_key(&iid), lost && !ended);
+            })
+            .unwrap();
+        });
+    }
 }
 
 #[test]

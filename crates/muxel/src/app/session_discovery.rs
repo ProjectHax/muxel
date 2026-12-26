@@ -2460,6 +2460,7 @@ mod grok_regressions {
                         started: Instant::now(),
                         post_run: PostRunAction::Exit,
                         given_up: false,
+                        in_tmux: false,
                     };
                     let doc =
                         muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
