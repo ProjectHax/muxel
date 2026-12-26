@@ -2652,8 +2652,7 @@ pub struct TerminalView {
 struct FocusWindow {
     id: WindowId,
     observer: Option<TerminalFocusObserver>,
-    _in: Subscription,
-    _out: Subscription,
+    _listeners: [Subscription; 4],
 }
 
 impl FocusWindow {
@@ -2663,15 +2662,32 @@ impl FocusWindow {
         window: &mut Window,
         cx: &mut Context<TerminalView>,
     ) -> Self {
-        Self {
-            id: window.window_handle().window_id(),
-            observer,
-            _in: cx.on_focus_in(focus, window, |view, window, cx| {
-                view.keyboard_moved(true, window, cx);
-            }),
-            _out: cx.on_focus_out(focus, window, |view, _, window, cx| {
+        let id = window.window_handle().window_id();
+        let focus_in = cx.on_focus_in(focus, window, |view, window, cx| {
+            view.keyboard_moved(true, window, cx);
+        });
+        let focus_out = cx.on_focus_out(focus, window, |view, _, window, cx| {
+            view.keyboard_moved(false, window, cx);
+        });
+        // Those two come with a frame, and a minimized window draws none.
+        let left = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
                 view.keyboard_moved(false, window, cx);
-            }),
+            }
+        });
+        // Neither does one that closed.
+        let view = cx.weak_entity();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            let _ = view.update(cx, |view, _| {
+                if closed == id && view.has_keyboard() {
+                    view.report_focus(false);
+                }
+            });
+        });
+        Self {
+            id,
+            observer,
+            _listeners: [focus_in, focus_out, left, closed],
         }
     }
 }
@@ -4555,8 +4571,17 @@ impl TerminalView {
         &self.session
     }
 
-    /// The terminal got its window's keyboard, or lost it.
+    /// Whether the terminal's pane has the keyboard, also before the terminal is drawn.
+    fn has_keyboard(&self) -> bool {
+        self.undrawn_focus.unwrap_or(self.session.is_focused())
+    }
+
+    /// The terminal got its window's keyboard, or lost it. More than one thing says so,
+    /// and the program is told once.
     fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if here == self.has_keyboard() {
+            return;
+        }
         profile::focus_changed(self.instance_id, here);
         if let Some(observer) = self.focus_window.observer {
             observer(self.instance_id, here, window, cx);
@@ -4564,10 +4589,11 @@ impl TerminalView {
         self.report_focus(here);
     }
 
-    /// Watch the keyboard of `window`, which shows the terminal now. It may have
-    /// had it here since before this first draw, and the window it left is no longer
-    /// watched, so the program hears what changed once the draw is done.
-    fn follow_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Watch the keyboard of `window`, which shows the terminal now, or its pane if
+    /// that is still starting. It may have had it here since before this first draw,
+    /// and the window it left is no longer watched, so the program hears what changed
+    /// once the draw is done.
+    pub fn follow_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_window.id == window.window_handle().window_id() {
             return;
         }
@@ -4575,20 +4601,22 @@ impl TerminalView {
         self.focus_window = FocusWindow::watch(&self.focus_handle, observer, window, cx);
         cx.defer_in(window, |view, window, cx| {
             let here = window.is_window_active() && view.focus_handle.contains_focused(window, cx);
-            if here != view.session.is_focused() {
-                view.keyboard_moved(here, window, cx);
-            }
+            view.keyboard_moved(here, window, cx);
         });
     }
 
     /// Tell the program, if it asked, whether its pane has the keyboard. A pane
     /// that gets it before its terminal is drawn says so with the first draw:
-    /// what the program prints by then is what asks.
+    /// what the program prints by then is what asks. Losing it again doesn't wait
+    /// for that: the window can be minimized or closed by then.
     fn report_focus(&mut self, focused: bool) {
-        match &mut self.undrawn_focus {
-            Some(waiting) => *waiting = focused,
-            None => self.session.report_focus(focused),
+        if let Some(waiting) = &mut self.undrawn_focus {
+            *waiting = focused;
+            if focused {
+                return;
+            }
         }
+        self.session.report_focus(focused);
     }
 
     /// Snapshot evidence before the caller pastes. This never marks a turn as
@@ -5359,6 +5387,11 @@ impl Render for TerminalView {
         self.follow_focus_window(window, cx);
         if self.undrawn_focus.take() == Some(true) {
             self.session.report_focus(true);
+        }
+        // A minimized window may be back without having drawn a frame as it left. gpui
+        // compares frames, so then it doesn't say that the keyboard is here again.
+        if window.is_window_active() && self.focus_handle.is_focused(window) {
+            self.keyboard_moved(true, window, cx);
         }
         div()
             .track_focus(&self.focus_handle)
