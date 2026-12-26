@@ -9,7 +9,8 @@ use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
     AgentPreset, ConfirmAction, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView,
-    PendingConfirm, Project, ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
+    PendingConfirm, PlacementMode, Project, ResourceOrigin, SecondaryWindow, SttState,
+    WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -2698,6 +2699,109 @@ fn a_window_that_picked_an_agent_elsewhere_gets_its_address_bar_back() {
         assert_ne!(focused(cx, main), address);
         to_front(cx, main);
         assert_eq!(focused(cx, main), address);
+    });
+}
+
+/// Also with half an address in it, which the tick then replaces with the page's
+/// own. The pane in use is the terminal beside it, which gets nothing.
+#[test]
+fn a_window_gets_back_the_address_bar_a_tick_put_right_meanwhile() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        let address = "https://example.test/first";
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(here.iid);
+                    let focus = OpenFocus::Background;
+                    let page = app
+                        .open_browser_in_project(
+                            here.pid,
+                            address.into(),
+                            near,
+                            Some(PlacementMode::Split(SplitDirection::Horizontal)),
+                            focus,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.commit_for_test(address);
+                page.type_address_for_test("example.test/th", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let bar = focused(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.show_agent(there.iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.tick(window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let shown =
+            |cx: &mut TestAppContext| page.read_with(cx, |page, cx| page.address_for_test(cx));
+        assert_eq!(shown(cx), address);
+
+        to_front(cx, main);
+        assert_eq!(focused(cx, main), bar);
+        let before = here.session.input_rev();
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted.test".into())));
+        cx.simulate_keystrokes(main, "ctrl-v");
+        assert_eq!(
+            here.session.input_rev(),
+            before,
+            "the terminal got the paste"
+        );
+        assert_eq!(shown(cx), "pasted.test");
+    });
+}
+
+/// A page has a bar in each window it was in. A closed window's would blink on with
+/// nobody to stop it.
+#[test]
+fn a_closed_window_leaves_no_address_bar_behind() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        let page = cx
+            .update_window(there.window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(there.iid);
+                    let url = "https://example.test".into();
+                    let place = Some(PlacementMode::Split(SplitDirection::Horizontal));
+                    let focus = OpenFocus::Background;
+                    let page = app
+                        .open_browser_in_project(there.pid, url, near, place, focus, window, cx)
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let bars =
+            |cx: &mut TestAppContext| page.read_with(cx, |page, _| page.address_windows_for_test());
+        assert_eq!(bars(cx), [there.window.window_id()]);
+
+        app.update(cx, |app, cx| app.bring_project_to_main(there.pid, cx));
+        cx.run_until_parked();
+        assert_eq!(bars(cx), [main.window_id()]);
     });
 }
 

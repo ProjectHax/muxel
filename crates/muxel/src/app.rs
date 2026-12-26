@@ -91,6 +91,8 @@ mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
+#[cfg(all(test, windows))]
+mod idle_cursor_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod idle_redraw_tests;
 #[cfg(test)]

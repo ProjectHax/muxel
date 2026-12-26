@@ -269,9 +269,7 @@ mod tests {
 mod imp {
     use super::*;
     use gpui_component::button::{Button, ButtonVariants as _};
-    use gpui_component::input::{
-        Input, InputEvent, InputState, MoveToEnd, MoveToStart, SelectToStart,
-    };
+    use gpui_component::input::{Input, InputEvent, InputState, MoveToEnd, SelectToStart};
     use gpui_component::{Icon, IconName, Sizable as _, h_flex};
     #[cfg(target_os = "windows")]
     use webview2_com::FocusChangedEventHandler;
@@ -368,6 +366,20 @@ mod imp {
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
         address: Entity<InputState>,
+        /// The window `address` was made for. gpui-component stops a box's blink
+        /// when that window takes focus from it, and in no other.
+        address_window: gpui::WindowId,
+        /// The bars this page had in other windows that are still open. Something there
+        /// can give the keyboard back to one, so it's used again if the page returns.
+        other_addresses: Vec<(gpui::WindowId, Entity<InputState>)>,
+        /// The page moved, nobody was typing in the bar, and no draw has shown it yet.
+        address_stale: bool,
+        /// The bar's text is from [`Self::show_address`]. Its caret and what Undo
+        /// brings back still belong to the text before.
+        address_text_only: bool,
+        /// The window went to the back while the user was in the bar, which stays as
+        /// it was for when the window returns, unless by a click into the bar.
+        address_kept: bool,
         url: String,
         /// Previous URL while a requested navigation has not committed yet.
         /// WebView2 reports the old page during that gap; do not sync it back.
@@ -413,27 +425,42 @@ mod imp {
     }
 
     impl BrowserView {
-        pub fn new(
-            instance_id: uuid::Uuid,
-            project_id: uuid::Uuid,
+        /// An address bar for `window`, showing the start of `url`.
+        fn address_bar(
             url: String,
             window: &mut Window,
             cx: &mut Context<Self>,
-        ) -> Self {
-            #[cfg(not(target_os = "windows"))]
-            let _ = project_id;
-            crate::ui_profile::register_focus_pane(instance_id, window);
-            let address = cx.new(|cx| InputState::new(window, cx).default_value(url.clone()));
+        ) -> Entity<InputState> {
+            let address = cx.new(|cx| InputState::new(window, cx).default_value(url));
             cx.subscribe_in(
                 &address,
                 window,
                 |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Focus => {
+                        // Now the text can be set in full: the bar has the keyboard,
+                        // so losing it stops the blink this starts. After a move, the
+                        // click can come before the draw that shows the new address.
+                        let stale = std::mem::take(&mut this.address_stale);
+                        let outdated = std::mem::take(&mut this.address_text_only) || stale;
+                        // The window is back in front, and the user was in the bar.
+                        if std::mem::take(&mut this.address_kept) && !outdated {
+                            return;
+                        }
+                        if outdated {
+                            let text = if stale {
+                                this.url.clone().into()
+                            } else {
+                                input.read(cx).value()
+                            };
+                            input.update(cx, |s, cx| s.set_value(text, window, cx));
+                        }
                         let handle = input.read(cx).focus_handle(cx);
                         // Select end-to-start so the whole URL is selected while
                         // the scheme and host remain at the visible edge.
                         handle.dispatch_action(&MoveToEnd, window, cx);
                         handle.dispatch_action(&SelectToStart, window, cx);
+                        // The next paint would still scroll to the end.
+                        Self::scroll_to_start(input, cx);
                     }
                     InputEvent::PressEnter { .. } => {
                         let typed = input.read(cx).value().trim().to_string();
@@ -448,15 +475,90 @@ mod imp {
                     InputEvent::Blur => {
                         // An unfocused address bar should show its scheme/host,
                         // not remain scrolled to the tail where editing ended.
-                        input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .dispatch_action(&MoveToStart, window, cx);
+                        // Scroll it and leave the caret alone: gpui-component
+                        // starts a blink on any caret move, and in a bar that has
+                        // lost focus nothing stops it.
+                        let handle = input.read(cx).focus_handle(cx);
+                        this.address_kept = !window.is_window_active() && handle.is_focused(window);
+                        if !this.address_kept {
+                            Self::scroll_to_start(input, cx);
+                        }
                     }
                     _ => {}
                 },
             )
             .detach();
+            address
+        }
+
+        fn scroll_to_start(bar: &Entity<InputState>, cx: &mut App) {
+            bar.update(cx, |s, cx| {
+                s.set_scroll_offset(point(px(0.), px(0.)), cx);
+            });
+        }
+
+        /// Bring the bar up to date for `window`, which is drawing the page. A project
+        /// can change windows, and its pages load on while no window shows it.
+        fn update_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            // Something else took the keyboard while the window was in the back, which
+            // gpui reports to nobody. The next click into the bar is a new one.
+            if self.address_kept && !self.address_focused(window, cx) {
+                self.address_kept = false;
+                Self::scroll_to_start(&self.address, cx);
+            }
+            let here = Window::window_handle(window).window_id();
+            let elsewhere = self.address_window != here;
+            if !elsewhere && (!self.address_stale || self.address_focused(window, cx)) {
+                return;
+            }
+            let text = if std::mem::take(&mut self.address_stale) {
+                self.url.clone()
+            } else {
+                self.address.read(cx).value().to_string()
+            };
+            if elsewhere {
+                let known = self
+                    .other_addresses
+                    .iter()
+                    .position(|(window, _)| *window == here);
+                let address = match known {
+                    Some(ix) => self.other_addresses.swap_remove(ix).1,
+                    None => Self::address_bar(text.clone(), window, cx),
+                };
+                let left = std::mem::replace(&mut self.address, address);
+                let there = std::mem::replace(&mut self.address_window, here);
+                self.other_addresses.push((there, left));
+                let open = cx.windows();
+                self.other_addresses
+                    .retain(|(id, _)| open.iter().any(|window| window.window_id() == *id));
+            }
+            self.show_address(text, window, cx);
+        }
+
+        /// Show `text` in a bar nobody is typing in. gpui-component's `set_value`
+        /// blinks the caret of a box that was ever clicked, focused or not, and gives
+        /// no way to stop it. `default_value` changes the text alone, and the next
+        /// focus sets the rest. This can go once gpui-component is at 0.11.0.
+        fn show_address(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+            self.address.update(cx, |s, cx| {
+                let unused = InputState::new(window, cx);
+                *s = std::mem::replace(s, unused).default_value(text);
+            });
+            Self::scroll_to_start(&self.address, cx);
+            self.address_text_only = true;
+        }
+
+        pub fn new(
+            instance_id: uuid::Uuid,
+            project_id: uuid::Uuid,
+            url: String,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            #[cfg(not(target_os = "windows"))]
+            let _ = project_id;
+            crate::ui_profile::register_focus_pane(instance_id, window);
+            let address = Self::address_bar(url.clone(), window, cx);
 
             // Build the native webview from a spawned task, never inline here.
             //
@@ -638,6 +740,11 @@ mod imp {
                 webview: None,
                 webview_failed: false,
                 address,
+                address_window: Window::window_handle(window).window_id(),
+                other_addresses: Vec::new(),
+                address_stale: false,
+                address_text_only: false,
+                address_kept: false,
                 url,
                 pending_navigation_from: None,
                 #[cfg(test)]
@@ -748,6 +855,18 @@ mod imp {
         #[cfg(all(test, windows))]
         pub(crate) fn address_for_test(&self, cx: &App) -> String {
             self.address.read(cx).value().to_string()
+        }
+
+        #[cfg(all(test, windows))]
+        pub(crate) fn address_input_for_test(&self) -> Entity<InputState> {
+            self.address.clone()
+        }
+
+        /// The windows this page has a bar for, the one it's in first.
+        #[cfg(all(test, windows))]
+        pub(crate) fn address_windows_for_test(&self) -> Vec<gpui::WindowId> {
+            let others = self.other_addresses.iter().map(|(window, _)| *window);
+            std::iter::once(self.address_window).chain(others).collect()
         }
 
         /// Reload the page the webview is *currently* on.
@@ -906,22 +1025,14 @@ mod imp {
             if changed {
                 self.url = current.clone();
             }
-            // Don't stomp the address bar while the user is editing it.
-            let address = self.address.read(cx);
-            let address_stale = address.value() != current;
-            let address_focused = address.focus_handle(cx).is_focused(window);
-            if address_stale && !address_focused {
-                let url = current.clone();
-                self.address.update(cx, |s, cx| {
-                    s.set_value(url, window, cx);
-                    s.set_scroll_offset(point(px(0.), px(0.)), cx);
-                });
-                self.address
-                    .read(cx)
-                    .focus_handle(cx)
-                    .dispatch_action(&MoveToStart, window, cx);
+            // Don't stomp the address bar while the user is editing it. The new
+            // address waits for a draw: `window` is the main one when no window shows
+            // the page.
+            let was_stale = self.address_stale;
+            if !self.address_focused(window, cx) {
+                self.address_stale = self.address.read(cx).value() != current;
             }
-            if changed || address_stale {
+            if changed || (self.address_stale && !was_stale) {
                 cx.notify();
             }
             should_publish_url(changed, navigation_committed).then_some(current)
@@ -1011,7 +1122,8 @@ mod imp {
     }
 
     impl Render for BrowserView {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.update_address(window, cx);
             let toolbar = h_flex()
                 .gap_1()
                 .px_2()
@@ -1065,6 +1177,12 @@ mod imp {
                     // window-level webview handler cannot steal focus back.
                     div()
                         .flex_1()
+                        .debug_selector(|| "address-bar".into())
+                        // A press into the bar is a click, also when it brings the window
+                        // back to the front. Windows reports the press first.
+                        .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                            this.address_kept = false;
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(Input::new(&self.address)),
                 );
