@@ -441,7 +441,8 @@ pub enum ErrorCode {
     TmuxPaneUnresolved,
     /// A tmux pane mode is open. Leave it before retrying; nothing was typed.
     TmuxPaneInMode,
-    /// tmux refused the input, or couldn't be run. Nothing was typed.
+    /// tmux refused the input, couldn't be run, or (`reason` is `tmux_unanswered`)
+    /// didn't say in time whether another muxel is using the agent. Nothing was typed.
     TmuxRefused,
     /// Some of a `keys` request's keys were pressed, then the rest failed.
     KeysPartlyPressed,
@@ -2341,7 +2342,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   blocked, the `question` it's asking with its numbered `options` (each a `key`,
   a `label`, and the `description` some prompts print beside it). `controller`
   says which computer's muxel last typed into the agent through `muxel ctl`
-  (`this_muxel` is true when it was this one) and whether that turn is still open.
+  (`this_muxel` is true when it was this one) and whether that turn is still open;
+  it holds only `unknown`, with the reason, when tmux didn't answer in time.
   The `session_id` in its `agent` is the conversation the prompt and reply are
   from, and the one to pin a `send` to that answers them. Without one, don't pin a
   `send` to this text: it can be from a conversation the agent has left.
@@ -2640,7 +2642,8 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 - `tmux_pane_in_mode` - the pane is in copy mode; nothing was typed. Leave
   copy mode before retrying. A failure after a paste instead has `pasted: true`.
 - `tmux_refused` - tmux refused the input or couldn't be run; nothing was
-  typed. Check `screen` before retrying.
+  typed. Check `screen` before retrying. With `reason: tmux_unanswered` tmux didn't
+  answer in time, so muxel can't tell whether another muxel is using the agent.
 - `self_target` - this command would type into its caller's own pane; select a
   different target or pass `--force` deliberately.
 - `host_unavailable` - muxel was unreachable, the request expired before it

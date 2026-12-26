@@ -168,6 +168,15 @@ impl PendingInput {
         self.0.interrupted.load(Ordering::Acquire)
     }
 
+    /// Whether the caller has stopped waiting: its connection has been answered, as
+    /// when the reply took too long.
+    pub(super) fn caller_gone(&self) -> bool {
+        let registry = self.0.inputs.registry();
+        let op = registry.live.get(&self.0.id);
+        op.and_then(|op| op.caller.as_ref()?.written.as_ref())
+            .is_some_and(|written| written.is_closed())
+    }
+
     pub(super) fn attach_caller(
         &self,
         reply: mpsc::Sender<Response>,

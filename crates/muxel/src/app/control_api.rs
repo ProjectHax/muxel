@@ -1864,11 +1864,11 @@ impl MuxelApp {
             on_screen && prompt.and_then(SentPrompt::launch) == session.map(|session| session.id);
         Answer::Sessions(Box::new(move || {
             let mut value = show_value(&agents[0], source, &visible, sent, scope);
-            value["controller"] = site
-                .as_ref()
-                .and_then(read_claim)
-                .map(|claim| controller_value(&claim, &value, &activity))
-                .unwrap_or(Value::Null);
+            value["controller"] = match site.as_ref().map(read_claim) {
+                Some(Ok(Some(claim))) => controller_value(&claim, &value, &activity),
+                Some(Err(unanswered)) => json!({ "unknown": unanswered.to_string() }),
+                Some(Ok(None)) | None => Value::Null,
+            };
             let its_own = said_in_its_conversation(&value, on_screen, sent_here);
             // After the transcript, which can take a while.
             Sessions::read(agents, conversations, move |mut agents| {
@@ -2331,6 +2331,10 @@ impl MuxelApp {
         // The pane may have closed while another muxel's claim was checked.
         if typing.pending.interrupted() {
             return Task::ready(Err(departing()));
+        }
+        // That can take so long that whoever asked was told it timed out.
+        if typing.pending.caller_gone() {
+            return Task::ready(Err("nobody is waiting for this any more".into()));
         }
         let session = match self.control_writable(typing.iid, cx) {
             Ok(session) => session,
@@ -3274,9 +3278,24 @@ fn restore_claim_with(
     }
 }
 
-fn read_claim(site: &ClaimSite) -> Option<ctl::Claim> {
-    integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION)
-        .and_then(|value| ctl::Claim::decode(&value))
+/// Without an answer nobody knows whether another muxel is using the agent, so nothing is
+/// typed. A tmux that can't be reached at all has no say: typing then fails by itself.
+impl From<integrations::TmuxUnanswered> for ctl::Error {
+    fn from(unanswered: integrations::TmuxUnanswered) -> Self {
+        ctl::Error::new(
+            ErrorCode::TmuxRefused,
+            format!(
+                "{unanswered}, so muxel can't tell whether another muxel is using this agent. \
+                 Nothing was typed: try again"
+            ),
+        )
+        .with_reason("tmux_unanswered")
+    }
+}
+
+fn read_claim(site: &ClaimSite) -> Result<Option<ctl::Claim>, integrations::TmuxUnanswered> {
+    let value = integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION)?;
+    Ok(value.and_then(|value| ctl::Claim::decode(&value)))
 }
 
 /// The claim tmux holds before typing. Where the write is conditional, an
@@ -3286,13 +3305,16 @@ fn read_claim(site: &ClaimSite) -> Option<ctl::Claim> {
 fn read_claim_before_typing(site: &ClaimSite, writes: ClaimWrite) -> CtlResult<Option<ctl::Claim>> {
     match writes {
         ClaimWrite::Conditional => read_claim_for_admission(site),
-        ClaimWrite::Unconditional => Ok(read_claim(site)),
+        ClaimWrite::Unconditional => Ok(read_claim(site)?),
     }
 }
 
 fn read_claim_for_admission(site: &ClaimSite) -> CtlResult<Option<ctl::Claim>> {
     read_claim_for_admission_with(
-        || integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION),
+        || {
+            integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION)
+                .map_err(ctl::Error::from)
+        },
         |raw, normalized| {
             integrations::normalize_tmux_option_if_raw(
                 &site.loc,
@@ -3302,20 +3324,23 @@ fn read_claim_for_admission(site: &ClaimSite) -> CtlResult<Option<ctl::Claim>> {
                 normalized,
             )
             .map_err(|error| {
-                ctl::Error::new(
-                    ErrorCode::ClaimedElsewhere,
-                    format!("couldn't repair a tmux claim before typing ({error:#})"),
-                )
+                match error.downcast_ref::<integrations::TmuxUnanswered>() {
+                    Some(unanswered) => ctl::Error::from(*unanswered),
+                    None => ctl::Error::new(
+                        ErrorCode::ClaimedElsewhere,
+                        format!("couldn't repair a tmux claim before typing ({error:#})"),
+                    ),
+                }
             })
         },
     )
 }
 
 fn read_claim_for_admission_with(
-    read: impl Fn() -> Option<String>,
+    read: impl Fn() -> CtlResult<Option<String>>,
     normalize: impl Fn(&str, &str) -> CtlResult<()>,
 ) -> CtlResult<Option<ctl::Claim>> {
-    let Some(raw) = read() else {
+    let Some(raw) = read()? else {
         return Ok(None);
     };
     let decoded = ctl::Claim::decode(&raw);
@@ -3336,7 +3361,7 @@ fn read_claim_for_admission_with(
         nonce: Some(Uuid::new_v4()),
     });
     normalize(&raw, &replacement.encode_tmux_command())?;
-    let current = read().ok_or_else(|| {
+    let current = read()?.ok_or_else(|| {
         ctl::Error::new(
             ErrorCode::ClaimedElsewhere,
             "the tmux claim could not be read after repair; no input was sent",
@@ -3366,11 +3391,11 @@ fn read_claim_for_admission_with(
 /// A forced send's claim, to publish after its paste: over the value it read
 /// now, where tmux can compare, or over whatever is there on older tmux.
 fn defer_forced_claim(site: &ClaimSite, grace_ms: i64, lead_ms: i64) -> CtlResult<DeferredClaim> {
-    let writes = integrations::tmux_claim_write(&site.loc, &site.session);
+    let writes = integrations::tmux_claim_write(&site.loc, &site.session)?;
     let observed = match writes {
         ClaimWrite::Conditional => {
             read_claim_for_admission(site)?;
-            integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION)
+            integrations::tmux_option(&site.loc, &site.session, ctl::CLAIM_OPTION)?
         }
         ClaimWrite::Unconditional => None,
     };
@@ -3462,10 +3487,12 @@ fn publish_deferred_claim_with(
 /// prompt's local turn uses its actual Enter admission time.
 ///
 /// If tmux cannot accept the write, typing proceeds without a shared claim.
-/// If the write succeeds but readback cannot confirm it, typing is refused
-/// before paste. A forced prompt publishes its claim after paste instead.
-/// tmux before 2.6 can't write conditionally ([`ClaimWrite::Unconditional`]);
-/// there the write replaces the claim and only the readback picks one winner.
+/// If the write succeeds but readback cannot confirm it, or tmux leaves any of
+/// this unanswered, typing is refused before paste. A claim whose write went
+/// unanswered can be up all the same, and lapses by itself. A forced prompt
+/// publishes its claim after paste instead. tmux before 2.6 can't write
+/// conditionally ([`ClaimWrite::Unconditional`]); there the write replaces the
+/// claim and only the readback picks one winner.
 fn claim_agent(
     site: &ClaimSite,
     grace_ms: i64,
@@ -3474,7 +3501,7 @@ fn claim_agent(
     state: Option<AgentState>,
     activity: &AgentActivity,
 ) -> CtlResult<ClaimStart> {
-    let writes = integrations::tmux_claim_write(&site.loc, &site.session);
+    let writes = integrations::tmux_claim_write(&site.loc, &site.session)?;
     claim_agent_with(
         ClaimAttempt {
             grace_ms,
@@ -3486,18 +3513,22 @@ fn claim_agent(
         },
         || read_claim_before_typing(site, writes),
         |expected, claim| {
-            integrations::set_tmux_claim(
+            let claimed = integrations::set_tmux_claim(
                 &site.loc,
                 &site.session,
                 ctl::CLAIM_OPTION,
                 writes,
                 expected,
                 &claim.encode_tmux_command(),
-            )
-            .map_err(|error| {
-                log::warn!("muxel ctl: couldn't claim {}: {error:#}", site.session);
-            })
-            .is_ok()
+            );
+            let Err(error) = claimed else {
+                return Ok(true);
+            };
+            log::warn!("muxel ctl: couldn't claim {}: {error:#}", site.session);
+            match error.downcast_ref::<integrations::TmuxUnanswered>() {
+                Some(unanswered) => Err(ctl::Error::from(*unanswered)),
+                None => Ok(false),
+            }
         },
         std::thread::sleep,
     )
@@ -3517,7 +3548,7 @@ struct ClaimAttempt<'a> {
 fn claim_agent_with(
     attempt: ClaimAttempt<'_>,
     read: impl Fn() -> CtlResult<Option<ctl::Claim>>,
-    write: impl Fn(Option<&str>, &ctl::Claim) -> bool,
+    write: impl Fn(Option<&str>, &ctl::Claim) -> CtlResult<bool>,
     settle_wait: impl Fn(Duration),
 ) -> CtlResult<ClaimStart> {
     let ClaimAttempt {
@@ -3575,7 +3606,7 @@ fn claim_agent_with(
             })
         })
         .transpose()?;
-    if !write(expected_pattern.as_deref(), &mine) {
+    if !write(expected_pattern.as_deref(), &mine)? {
         return Ok(ClaimStart {
             claim: ctl::Claim {
                 at: now_ms() + lead_ms,
@@ -3681,7 +3712,7 @@ mod prompt_submission_tests {
     };
     use muxel_core::{
         AgentActivity,
-        control::{Claim, ErrorCode},
+        control::{Claim, Error, ErrorCode},
         tmux::ClaimWrite,
     };
     use muxel_terminal::{CommandSpec, PromptSubmissionState, TerminalSession};
@@ -4778,7 +4809,7 @@ mod prompt_submission_tests {
                 assert_eq!(expected, old.compare_pattern().as_deref());
                 writes.set(writes.get() + 1);
                 assert!(stored.set_if(expected, &claim.encode_tmux_command()));
-                true
+                Ok(true)
             },
             |_| {},
         )
@@ -4813,7 +4844,7 @@ mod prompt_submission_tests {
                 || Ok(stored.borrow().clone()),
                 |_, claim| {
                     *stored.borrow_mut() = Some(claim.clone());
-                    true
+                    Ok(true)
                 },
                 |_| {},
             );
@@ -4843,7 +4874,7 @@ mod prompt_submission_tests {
             let stored = RefCell::new(Some(raw.clone()));
             let repairs = Cell::new(0);
             let result = read_claim_for_admission_with(
-                || stored.borrow().clone(),
+                || Ok(stored.borrow().clone()),
                 |expected, normalized| {
                     assert_eq!(expected, raw);
                     repairs.set(repairs.get() + 1);
@@ -4931,7 +4962,7 @@ mod prompt_submission_tests {
         let write = |expected: Option<&str>, claim: &Claim| {
             writes.set(writes.get() + 1);
             stored.set_if(expected, &claim.encode_tmux_command());
-            true
+            Ok(true)
         };
         let error = claim_agent_with(
             attempt(&activity, ClaimWrite::Conditional),
@@ -5021,11 +5052,57 @@ mod prompt_submission_tests {
             || Ok(stored.claim()),
             |expected, claim| {
                 stored.set_if(expected, &claim.encode_tmux_command());
-                true
+                Ok(true)
             },
             |_| {},
         );
         assert!(answer.is_ok(), "own claim blocked answer: {answer:?}");
+    }
+
+    /// Not knowing whether the agent is in use is not the same as nobody using it.
+    #[test]
+    fn a_claim_that_tmux_leaves_unanswered_refuses_the_send() {
+        let unanswered = || Error::from(crate::integrations::TmuxUnanswered);
+        let check = |refused: Error| {
+            assert_eq!(refused.code, Some(ErrorCode::TmuxRefused), "{refused:?}");
+            assert_eq!(refused.reason.as_deref(), Some("tmux_unanswered"));
+            assert_eq!(refused.pasted, None, "{refused:?}");
+            assert!(refused.message.contains("can't tell"), "{refused:?}");
+        };
+        let activity = AgentActivity::default();
+        // The read before the write, the write itself, and the read after it.
+        for stuck in 0..3 {
+            let stored = TmuxOption::default();
+            let step = Cell::new(0);
+            let answers = || step.replace(step.get() + 1) != stuck;
+            let refused = claim_agent_with(
+                attempt(&activity, ClaimWrite::Conditional),
+                || {
+                    let answered = answers();
+                    answered.then(|| stored.claim()).ok_or_else(unanswered)
+                },
+                |_, claim| {
+                    // It can have gone through all the same.
+                    stored.put(claim);
+                    answers().then_some(true).ok_or_else(unanswered)
+                },
+                |_| {},
+            );
+            assert_eq!(step.get(), stuck + 1, "it went on");
+            check(refused.unwrap_err());
+        }
+        // The read after a repair.
+        let reads = Cell::new(0);
+        let refused = read_claim_for_admission_with(
+            || {
+                let first = reads.replace(reads.get() + 1) == 0;
+                first
+                    .then(|| Some("unreadable".into()))
+                    .ok_or_else(unanswered)
+            },
+            |_, _| Ok(()),
+        );
+        check(refused.unwrap_err());
     }
 
     #[test]
@@ -5048,7 +5125,7 @@ mod prompt_submission_tests {
                 // The conditional tmux set sees the peer's intervening claim
                 // and takes its false branch.
                 assert!(!stored.set_if(expected, &claim.encode_tmux_command()));
-                true
+                Ok(true)
             },
             |_| {},
         );
@@ -5083,7 +5160,7 @@ mod prompt_submission_tests {
                 // matches the stale claim.
                 assert!(stored.set_if(expected, &winner.encode_tmux_command()));
                 assert!(!stored.set_if(expected, &claim.encode_tmux_command()));
-                true
+                Ok(true)
             },
             |_| {},
         )
@@ -5196,7 +5273,7 @@ mod prompt_submission_tests {
             |expected, claim| {
                 assert!(tmux_matches(expected.unwrap(), &raw), "{expected:?}");
                 took.set(stored.set_if(expected, &claim.encode_tmux_command()));
-                true
+                Ok(true)
             },
             |_| {},
         )
@@ -5259,7 +5336,7 @@ mod prompt_submission_tests {
             || Ok(old.0.claim()),
             |expected, claim| {
                 assert!(!old.set_if(expected, &claim.encode_tmux_command()));
-                true
+                Ok(true)
             },
             |_| {},
         )
@@ -5282,7 +5359,7 @@ mod prompt_submission_tests {
             |expected, claim| {
                 assert_eq!(expected, None, "old tmux has nothing to compare with");
                 old.set(&claim.encode_tmux_command());
-                true
+                Ok(true)
             },
             |_| {},
         )
@@ -5303,7 +5380,7 @@ mod prompt_submission_tests {
             |_, claim| {
                 old.set(&claim.encode_tmux_command());
                 old.set(&winner.encode_tmux_command());
-                true
+                Ok(true)
             },
             |_| {},
         )

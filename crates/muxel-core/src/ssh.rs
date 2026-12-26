@@ -13,6 +13,7 @@
 use crate::tmux::Socket;
 use crate::winshell::{self, WindowsShell};
 use crate::{RemoteHost, RemoteOs, SshAuth};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// POSIX single-quote `s` for safe embedding in a remote shell command. Tokens
@@ -55,6 +56,22 @@ pub fn target(host: &RemoteHost) -> String {
 /// fails promptly (the OS default can hang for a minute or more) instead of
 /// wedging a pane or the connection test. Overridable via `extra_options`.
 const CONNECT_TIMEOUT_SECS: u32 = 15;
+
+/// How long ssh lets a connection to `host` take to come up. `None` for no limit, or for
+/// one that isn't a plain number of seconds.
+pub fn connect_timeout(host: &RemoteHost) -> Option<Duration> {
+    // ssh goes by the first.
+    let set = host.extra_options.iter().find_map(|option| {
+        let (key, value) = option.split_once('=')?;
+        let is_it = key.trim().eq_ignore_ascii_case("ConnectTimeout");
+        is_it.then_some(value.trim())
+    });
+    let seconds = match set {
+        Some(value) => value.parse().ok()?,
+        None => u64::from(CONNECT_TIMEOUT_SECS),
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
 
 /// Default `ServerAliveInterval` (seconds) when a host doesn't set its own — the
 /// gap between keepalive probes on an otherwise-silent connection.
