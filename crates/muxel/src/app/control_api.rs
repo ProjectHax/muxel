@@ -16,7 +16,9 @@ use muxel_core::ReadAloudScope;
 use muxel_core::control::{self as ctl, AgentEntry, AgentInfo, AgentState, Command, ErrorCode};
 use muxel_core::readaloud;
 use muxel_core::tmux::ClaimWrite;
-use muxel_terminal::{ControlInput, ControlWrite, ControlWriteError, TerminalStatusCoverage};
+use muxel_terminal::{
+    ControlInput, ControlWrite, ControlWriteError, SendRefusal, TerminalStatusCoverage,
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,6 +39,8 @@ mod new_tests;
 mod pending_input_tests;
 #[cfg(all(test, windows))]
 mod request_tests;
+#[cfg(all(test, windows))]
+mod send_check_tests;
 #[cfg(all(test, windows))]
 mod startup_reservation_tests;
 
@@ -353,26 +357,37 @@ pub(super) enum Answer {
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
-    /// A send that must first know which conversation its agent is in.
-    Pinned(PinnedSend),
+    /// A send that must first see what its agent shows, or know which conversation
+    /// it is in.
+    Held(HeldSend),
     Open {
         project: String,
         options: ctl::NewOptions,
     },
 }
 
-/// A pinned send held while its pane catches up with its output, and then while a
-/// Claude's hook files are read. It's registered like any other input that waits,
-/// so muxel quitting ends it.
-pub(super) struct PinnedSend {
+/// A send held while its pane catches up with its output, and then, if it's pinned,
+/// while a Claude's hook files are read. It's registered like any other input that
+/// waits, so muxel quitting ends it.
+pub(super) struct HeldSend {
     iid: Uuid,
+    in_flight: SendInFlight,
     pending: PendingInput,
     session: Arc<TerminalSession>,
     input_epoch: u64,
-    then: Box<OnHookRead>,
+    force: bool,
+    pinned: bool,
+    then: Box<OnCaughtUp>,
 }
 
-type OnHookRead = dyn FnOnce(&mut MuxelApp, Option<HookRead>, &mut Context<MuxelApp>) -> Answer;
+type OnCaughtUp =
+    dyn FnOnce(&mut MuxelApp, SendInFlight, Option<HookRead>, &mut Context<MuxelApp>) -> Answer;
+
+/// What a send that was held brings with it.
+struct Hold {
+    in_flight: SendInFlight,
+    pin: Option<Pin>,
+}
 
 /// What `send`, `answer` and `keys` type.
 enum Input {
@@ -439,13 +454,14 @@ pub(super) struct Typing {
     launch_id: Option<Uuid>,
     /// `send --session-id`: checked before the paste, and again before Enter.
     pin: Option<Pin>,
-    /// A prompt holds its pane from admission until its Enter is in: admitted,
-    /// or through tmux, taken by tmux.
+    /// A prompt holds its pane until its Enter is in: admitted, or through tmux,
+    /// taken by tmux.
     in_flight: Option<SendInFlight>,
     reply: Value,
 }
 
-/// A `send` from this process between its admission and its Enter. While one
+/// A `send` from this process until its Enter: from its admission, or if it has to
+/// wait for its pane to catch up before that, from the start of the wait. While one
 /// is held, an ordinary send to the same pane is refused: its paste could land
 /// between the first send's paste and Enter, and that Enter would submit both
 /// texts. The tmux claim can't see this when the first send outlasts
@@ -466,15 +482,27 @@ impl SendInFlight {
 
     fn begin(pane: Uuid, force: bool) -> CtlResult<Self> {
         let mut panes = Self::panes().lock().unwrap_or_else(|e| e.into_inner());
-        let sends = panes.entry(pane).or_default();
-        if *sends > 0 && !force {
+        if !force {
+            Self::none_in(&panes, pane)?;
+        }
+        *panes.entry(pane).or_default() += 1;
+        Ok(Self(pane))
+    }
+
+    /// Whether [`Self::begin`] would pass without `--force`.
+    fn check(pane: Uuid) -> CtlResult<()> {
+        let panes = Self::panes().lock().unwrap_or_else(|e| e.into_inner());
+        Self::none_in(&panes, pane)
+    }
+
+    fn none_in(panes: &HashMap<Uuid, usize>, pane: Uuid) -> CtlResult<()> {
+        if panes.contains_key(&pane) {
             return Err(ctl::Error::new(
                 ErrorCode::ClaimedElsewhere,
                 "another `send` to this agent hasn't pressed Enter yet: `wait` on the agent and try again (or pass --force to send anyway)",
             ));
         }
-        *sends += 1;
-        Ok(Self(pane))
+        Ok(())
     }
 }
 
@@ -494,6 +522,8 @@ impl Drop for SendInFlight {
 struct SendAdmission {
     state: Option<AgentState>,
     just_submitted: bool,
+    /// What the prompt would run into on the agent's screen.
+    refusal: Option<SendRefusal>,
     force: bool,
 }
 
@@ -634,6 +664,43 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                 ));
             }
             _ => {}
+        }
+        match admission.refusal {
+            Some(SendRefusal::PromptHidden) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::Blocked,
+                    "the agent isn't ready or is asking something: its input box isn't on the \
+                     screen, as far as muxel can see. See `screen`, and try again shortly (or \
+                     pass --force to type anyway)",
+                )
+                .with_reason(ctl::PROMPT_HIDDEN));
+            }
+            Some(SendRefusal::LeftoverPaste) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::DraftPresent,
+                    "a prompt muxel pasted earlier never got its Enter, and this one could be \
+                     added to it: see `screen`, and send once that prompt was sent or cleared (or \
+                     pass --force)",
+                )
+                .with_reason(ctl::LEFTOVER_PASTE));
+            }
+            Some(SendRefusal::TypedText) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::DraftPresent,
+                    "the agent's input box already holds text, and this prompt would be added to \
+                     it: see `screen`, and send once the box is empty (or pass --force)",
+                )
+                .with_reason(ctl::TYPED_TEXT));
+            }
+            Some(SendRefusal::RecentInput) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::DraftPresent,
+                    "a key or paste went into the agent moments ago or is still on its way, and its \
+                     input box may not show it yet: try again in a few seconds (or pass --force)",
+                )
+                .with_reason(ctl::RECENT_INPUT));
+            }
+            None => {}
         }
     }
     Ok(())
@@ -1131,17 +1198,25 @@ impl MuxelApp {
             Err(error) => ctl::Response::err(error),
         };
         match answer {
-            Answer::Pinned(PinnedSend {
+            Answer::Held(HeldSend {
                 iid,
+                in_flight,
                 pending,
                 session,
                 input_epoch,
+                force,
+                pinned,
                 then,
             }) => {
                 pending.attach_caller(reply, written, ctl::Response::err(departing()));
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    catch_up(&session, cx).await;
-                    let read = read_hook(&this, iid, cx).await;
+                    let ready = |view: &TerminalView| force || !view.prompt_hidden();
+                    catch_up(&this, iid, &session, ready, cx).await;
+                    let read = if pinned {
+                        read_hook(&this, iid, cx).await
+                    } else {
+                        None
+                    };
                     let _ = this.update(cx, |app, cx| {
                         let Some((reply, written)) = pending.take_caller() else {
                             return;
@@ -1150,7 +1225,7 @@ impl MuxelApp {
                             .control_writable(iid, cx)
                             .and_then(|now| check_admitted(&now, session.id, input_epoch));
                         let answer = match admitted {
-                            Ok(()) => then(app, read, cx),
+                            Ok(()) => then(app, in_flight, read, cx),
                             Err(error) => Answer::Now(Err(error)),
                         };
                         app.give_answer(answer, reply, written, cx);
@@ -1305,14 +1380,15 @@ impl MuxelApp {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
                     .into_iter()
-                    .map(|inst| self.control_info(inst, now, cx))
+                    .map(|inst| self.control_status(inst, caller_instance_id, now, cx))
                     .collect();
                 self.answer_with_sessions(agents, cx, |agents| json!({ "agents": agents }))
             }
             Command::Status { agent: Some(agent) } => {
                 let info = self
                     .control_resolve(&agent)
-                    .and_then(|iid| self.control_info_of(iid, now, cx));
+                    .and_then(|iid| self.workspace.instance(iid).ok_or_else(just_closed))
+                    .map(|inst| self.control_status(inst, caller_instance_id, now, cx));
                 match info {
                     Ok(info) => {
                         self.answer_with_sessions(vec![info], cx, |agents| json!(agents[0]))
@@ -1336,15 +1412,21 @@ impl MuxelApp {
                 session_id,
             } => match self.control_resolve_for_typing(&agent, caller_instance_id, force) {
                 Ok(iid) => {
-                    let Some(session_id) = session_id else {
+                    let pinned = session_id.is_some();
+                    let looks = !force
+                        && self
+                            .terminal_view(iid)
+                            .is_some_and(|view| view.read(cx).checks_sends());
+                    if !pinned && !looks {
                         return typed(self.control_send(iid, text, force, launch_id, None, cx));
+                    }
+                    let send = move |app: &mut Self, in_flight, read, cx: &mut Context<Self>| {
+                        let pin = session_id.map(|session_id| Pin { session_id, read });
+                        let hold = Hold { in_flight, pin };
+                        typed(app.control_send(iid, text, force, launch_id, Some(hold), cx))
                     };
-                    let send = move |app: &mut Self, read, cx: &mut Context<Self>| {
-                        let pin = Pin { session_id, read };
-                        typed(app.control_send(iid, text, force, launch_id, Some(pin), cx))
-                    };
-                    match self.pinned_send(iid, Box::new(send), cx) {
-                        Ok(held) => Answer::Pinned(held),
+                    match self.hold_send(iid, force, pinned, Box::new(send), cx) {
+                        Ok(held) => Answer::Held(held),
                         Err(error) => Answer::Now(Err(error)),
                     }
                 }
@@ -1520,6 +1602,27 @@ impl MuxelApp {
         Ok(self.control_info(inst, now, cx))
     }
 
+    /// `status`'s entry for `inst`: its fields, and what a send without options
+    /// would get from the pane `caller`, or from outside muxel.
+    fn control_status(
+        &self,
+        inst: &Instance,
+        caller: Option<Uuid>,
+        now: i64,
+        cx: &App,
+    ) -> AgentInfo {
+        let mut info = self.control_info(inst, now, cx);
+        info.send = (inst.kind == InstanceKind::Terminal).then(|| {
+            ctl::check_self_target(caller, inst.id, false)
+                .and_then(|()| self.control_writable(inst.id, cx))
+                .and_then(|_| self.control_trust_guard(inst.id, false, cx))
+                .and_then(|()| SendInFlight::check(inst.id))
+                .and_then(|()| check_send_state(self.control_send_admission(inst.id, false, cx)))
+                .into()
+        });
+        info
+    }
+
     fn control_info(&self, inst: &Instance, now: i64, cx: &App) -> AgentInfo {
         let pane = self
             .control_pane_numbers(inst.project_id)
@@ -1578,6 +1681,7 @@ impl MuxelApp {
             ),
             // Can take a file read: see `answer_with_sessions`.
             session_id: None,
+            send: None,
             awaiting_reply: self
                 .control_turns
                 .get(&inst.id)
@@ -1874,19 +1978,32 @@ impl MuxelApp {
         })
     }
 
-    /// Hold a send to `iid` until muxel has read which conversation the agent says
-    /// it's in, then do `then`.
-    fn pinned_send(&self, iid: Uuid, then: Box<OnHookRead>, cx: &App) -> CtlResult<PinnedSend> {
+    /// Hold a send to `iid` until its pane shows what the agent wrote and, if it's
+    /// `pinned`, muxel has read which conversation the agent says it's in. Then do
+    /// `then`. The pane is the send's from here on: of two that wait, both would find
+    /// its input box empty.
+    fn hold_send(
+        &self,
+        iid: Uuid,
+        force: bool,
+        pinned: bool,
+        then: Box<OnCaughtUp>,
+        cx: &App,
+    ) -> CtlResult<HeldSend> {
         let session = self.control_writable(iid, cx)?;
+        let in_flight = SendInFlight::begin(iid, force)?;
         let pending = self
             .pending_inputs
             .begin(PendingKind::CtlSend, Some(iid))
             .map_err(|_| departing())?;
-        Ok(PinnedSend {
+        Ok(HeldSend {
             iid,
+            in_flight,
             pending,
             input_epoch: session.input_epoch(),
             session,
+            force,
+            pinned,
             then,
         })
     }
@@ -1960,9 +2077,8 @@ impl MuxelApp {
     fn control_send_admission(&self, iid: Uuid, force: bool, cx: &App) -> SendAdmission {
         let inst = self.workspace.instance(iid);
         let state = inst.and_then(|inst| self.control_admission_state(inst, cx));
-        let coverage = self
-            .terminal_view(iid)
-            .map(|view| view.read(cx).runtime_snapshot().coverage);
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        let coverage = view.map(|view| view.runtime_snapshot().coverage);
         let just_submitted = inst.is_some_and(|inst| {
             self.control_turns.get(&iid).is_some_and(|turn| {
                 just_submitted_turn(turn, coverage, state, &inst.activity, now_ms())
@@ -1971,6 +2087,8 @@ impl MuxelApp {
         SendAdmission {
             state,
             just_submitted,
+            // Always None for an agent whose input box muxel has no reader for.
+            refusal: view.filter(|_| !force).and_then(TerminalView::send_refusal),
             force,
         }
     }
@@ -1993,15 +2111,56 @@ impl MuxelApp {
         .with_reason("folder_trust"))
     }
 
+    /// Something can be over the `prompt` that an unforced `send` or a workflow just
+    /// pasted, and Enter would pick an answer there. Only Claude and Codex are asked,
+    /// since elsewhere the prompt itself can read as a question.
+    pub(super) fn control_enter_guard(
+        &self,
+        iid: Uuid,
+        prompt: &str,
+        force: bool,
+        cx: &App,
+    ) -> CtlResult<()> {
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
+            return Ok(());
+        };
+        if !view.takes_enter(prompt) {
+            let agent = ctl::short_id(iid);
+            return Err(ctl::Error::new(
+                ErrorCode::Blocked,
+                format!(
+                    "the prompt was pasted into the agent but not sent: muxel can't see it in \
+                     the input box, and something may have opened over it. Don't send it again. \
+                     See `screen`, and once the prompt is there with nothing over it, press \
+                     `keys {agent} enter`"
+                ),
+            )
+            .with_reason(ctl::PROMPT_HIDDEN)
+            .after_paste());
+        }
+        let instance = self.workspace.instance(iid);
+        match instance.and_then(|instance| self.control_state(instance, cx)) {
+            Some(AgentState::Blocked) => Err(ctl::Error::new(
+                ErrorCode::Blocked,
+                "the agent asked something after the paste, so Enter was withheld: see \
+                 `show`, then `answer` it or press `keys`",
+            )
+            .after_paste()),
+            _ => Ok(()),
+        }
+    }
+
     fn control_send(
         &mut self,
         iid: Uuid,
         text: String,
         force: bool,
         launch_id: Option<Uuid>,
-        pin: Option<Pin>,
+        hold: Option<Hold>,
         cx: &mut Context<Self>,
     ) -> CtlResult<Typing> {
+        let (in_flight, pin) = hold.map_or((None, None), |hold| (Some(hold.in_flight), hold.pin));
         let session = self.control_writable(iid, cx)?;
         ctl::check_launch_id(launch_id, Some(session.id))?;
         if let Some(pin) = &pin {
@@ -2012,8 +2171,10 @@ impl MuxelApp {
             return Err("nothing to send".into());
         }
         self.control_trust_guard(iid, force, cx)?;
+        // Before anything else about the pane: until the other send's Enter is in,
+        // its prompt in the input box is no leftover.
+        let in_flight = in_flight.map_or_else(|| SendInFlight::begin(iid, force), Ok)?;
         check_send_state(self.control_send_admission(iid, force, cx))?;
-        let in_flight = SendInFlight::begin(iid, force)?;
         let turn = Turn {
             prompt: Some(SentPrompt::to(session.id, text.clone())),
             grace_ms: ctl::REPLY_GRACE_MS,
@@ -2235,12 +2396,15 @@ impl MuxelApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
-                    // A trust question or a change of conversation may be in output
-                    // the pane hasn't parsed. An agent that never stops drawing
-                    // isn't asking one. `--force` goes into a question, but never
-                    // into another conversation.
+                    // A question or a change of conversation may be in output the pane
+                    // hasn't parsed. An agent that never stops drawing isn't asking
+                    // anything. `--force` goes into a question, but never into another
+                    // conversation.
                     if pin.is_some() || (!force && attempt.is_some()) {
-                        catch_up(&session, cx).await;
+                        let ready = |view: &TerminalView| {
+                            force || !view.checks_sends() || view.takes_enter(&text)
+                        };
+                        catch_up(&this, iid, &session, ready, cx).await;
                     }
                     // As late as it can be: the next update presses Enter.
                     let read = match &pin {
@@ -2257,6 +2421,8 @@ impl MuxelApp {
                             app.control_trust_guard(iid, force, cx).map(|()| live)
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
+                        // So can any other question.
+                        app.control_enter_guard(iid, &text, force, cx)?;
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {
@@ -2750,10 +2916,24 @@ fn departing() -> ctl::Error {
 }
 
 /// Let a pane parse the output it has, for half a second at most: one without
-/// focus does that up to 250 ms late.
-async fn catch_up(session: &TerminalSession, cx: &gpui::AsyncApp) {
+/// focus does that up to 250 ms late. In that time its agent can also get `ready`: it
+/// hides its cursor while it draws, say.
+pub(super) async fn catch_up(
+    this: &WeakEntity<MuxelApp>,
+    iid: Uuid,
+    session: &TerminalSession,
+    ready: impl Fn(&TerminalView) -> bool,
+    cx: &gpui::AsyncApp,
+) {
     for _ in 0..20 {
-        if !session.output_unparsed() {
+        if !session.output_unparsed()
+            && this
+                .read_with(cx, |app, cx| {
+                    app.terminal_view(iid)
+                        .is_none_or(|view| ready(view.read(cx)))
+                })
+                .unwrap_or(true)
+        {
             break;
         }
         cx.background_executor()
@@ -3596,6 +3776,7 @@ mod prompt_submission_tests {
         let admission = SendAdmission {
             state: Some(super::AgentState::Idle),
             just_submitted: false,
+            refusal: None,
             force: false,
         };
         let refusal =
@@ -3961,6 +4142,7 @@ mod prompt_submission_tests {
             SendAdmission {
                 state: Some(super::AgentState::Working),
                 just_submitted: false,
+                refusal: None,
                 force: false,
             },
         )
@@ -5297,7 +5479,7 @@ mod prompt_submission_tests {
 #[cfg(test)]
 mod runtime_control_tests {
     use super::{
-        AgentState, AgentStatus, SendAdmission, SendInFlight, check_send_state, ctl,
+        AgentState, AgentStatus, SendAdmission, SendInFlight, SendRefusal, check_send_state, ctl,
         runtime_control_state, turn_has_reply_evidence,
     };
     use muxel_core::AgentActivity;
@@ -5342,6 +5524,7 @@ mod runtime_control_tests {
             let result = check_send_state(SendAdmission {
                 state,
                 just_submitted: false,
+                refusal: None,
                 force: false,
             });
             assert_eq!(result.is_ok(), binding == 1 && attributable);
@@ -5384,6 +5567,7 @@ mod runtime_control_tests {
                 let result = check_send_state(SendAdmission {
                     state,
                     just_submitted: false,
+                    refusal: None,
                     force: false,
                 });
                 // A listing can't vouch for a prompt a switch may have left.
@@ -5432,22 +5616,38 @@ mod runtime_control_tests {
     #[test]
     fn send_help_names_every_refusal_force_passes() {
         let pane = uuid::Uuid::new_v4();
+        let admission = |force| SendAdmission {
+            state: Some(AgentState::Idle),
+            just_submitted: false,
+            refusal: None,
+            force,
+        };
         let state = |state, just_submitted, force| {
             check_send_state(SendAdmission {
                 state,
                 just_submitted,
-                force,
+                ..admission(force)
+            })
+        };
+        let screen = |refusal, force| {
+            check_send_state(SendAdmission {
+                refusal: Some(refusal),
+                ..admission(force)
             })
         };
         // Another send to the pane that hasn't pressed Enter yet.
         let _in_flight = SendInFlight::begin(pane, false).unwrap();
-        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 6] = [
+        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 10] = [
             &|force| state(Some(AgentState::Working), false, force),
             &|force| state(Some(AgentState::Blocked), false, force),
             &|force| state(Some(AgentState::Starting), false, force),
             &|force| state(None, true, force),
             &|force| ctl::check_self_target(Some(pane), pane, force),
             &|force| SendInFlight::begin(pane, force).map(drop),
+            &|force| screen(SendRefusal::PromptHidden, force),
+            &|force| screen(SendRefusal::LeftoverPaste, force),
+            &|force| screen(SendRefusal::TypedText, force),
+            &|force| screen(SendRefusal::RecentInput, force),
         ];
         let help = ctl::command_help("send").unwrap();
         for refusal in refusals {
@@ -5465,6 +5665,7 @@ mod runtime_control_tests {
             check_send_state(SendAdmission {
                 state: Some(state),
                 just_submitted: false,
+                refusal: None,
                 force,
             })
         };
@@ -5567,6 +5768,7 @@ mod runtime_control_tests {
         let error = check_send_state(SendAdmission {
             state: Some(AgentState::Idle),
             just_submitted: true,
+            refusal: None,
             force: false,
         })
         .unwrap_err();
@@ -5578,6 +5780,7 @@ mod runtime_control_tests {
         let working = SendAdmission {
             state: Some(AgentState::Working),
             just_submitted: true,
+            refusal: None,
             force: false,
         };
         assert_eq!(

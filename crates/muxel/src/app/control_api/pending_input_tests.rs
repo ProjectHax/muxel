@@ -66,17 +66,35 @@ pub(super) fn add_terminal(
         .unwrap()
 }
 
+/// Draw the window, in a test that draws, until the pane keeps its size. A new one has
+/// to hold for 60 ms before the pane gets it.
+fn settle_size(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, session: &TerminalSession) {
+    let mut size = session.size();
+    let mut kept = 0;
+    while kept < 3 {
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(70));
+        kept = if session.size() == size { kept + 1 } else { 0 };
+        size = session.size();
+    }
+}
+
+/// A Claude at its empty input box, which reads nothing. It draws the box only once, so
+/// the pane has its final size first: Windows' console draws the rows again for a new
+/// one, and an older version then leaves the cursor somewhere else.
 fn add_idle_workflow_author(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
 ) -> (Uuid, Arc<TerminalSession>) {
-    let spec = CommandSpec::program(
-        "cmd.exe",
-        ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
-    )
-    .with_status_program(Some("claude".into()));
+    let rule = "─".repeat(40);
+    let input_box = format!("{rule}\r\n❯ \r\n{rule}\r\n  ? for shortcuts\x1b[2;3H");
+    let (spec, folder) = agent_that_writes("claude", "", &input_box);
     let (pane, session) = add_terminal(cx, window, spec);
-    session.process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[HReady\r\n");
+    session.process_probe_output(b"\x1b]7501;state=idle\x07");
+    settle_size(cx, window, &session);
+    std::fs::write(folder.join("ask"), "").unwrap();
+    poll_prompt(cx, window, pane, &session);
     session.clear_bell();
     cx.run_until_parked();
     // Keep the real PTY but supply the agent metadata the workflow host checks.
@@ -122,6 +140,8 @@ fn send_request(client: &mut TcpStream, token: String, command: Command) {
     client.write_all(b"\n").unwrap();
 }
 
+/// Runs the app until `done`. A wait that runs out is reported at its caller's line.
+#[track_caller]
 pub(super) fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -131,7 +151,7 @@ pub(super) fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppCon
         }
         assert!(
             Instant::now() < deadline,
-            "the control operation did not advance"
+            "this wait ran out after 15 seconds"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -145,7 +165,7 @@ fn reply(client: TcpStream) -> Response {
     serde_json::from_str(&line).expect("muxel returned no control reply")
 }
 
-fn ask(
+pub(super) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     command: Command,
@@ -167,6 +187,18 @@ fn ask(
         })
         .unwrap();
     response
+}
+
+/// The reply, once the pane has caught up with its output and the app has answered.
+#[track_caller]
+pub(super) fn answered(cx: &mut TestAppContext, reply: mpsc::Receiver<Response>) -> Response {
+    let mut answer = None;
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    answer.unwrap()
 }
 
 #[test]
@@ -800,25 +832,32 @@ const CODEX_TRUST: &str = "  Folder access\r\n  C:\\work\\demo\r\n\r\n  \
     Trust this folder? Codex can read, edit, and run files here.\r\n\r\n› 1. Trust and \
     continue\r\n  2. Quit\r\n\r\n  enter continue · esc quit";
 
-/// A Codex that asks to trust its folder once the returned folder has `ask`, and
-/// writes `asked` there after that.
+/// A Codex at its prompt that asks to trust its folder once the returned one has `ask`,
+/// and writes `asked` there after that.
 fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
-    codex_that_writes(CODEX_TRUST)
+    let prompt = "ready\r\n\r\n› \r\n\r\n  gpt-5.4 high · demo\x1b[3;3H";
+    agent_that_writes("codex", prompt, &format!("\x1b[2J\x1b[H{CODEX_TRUST}"))
 }
 
-/// A Codex that writes `later` once the returned folder has `ask`.
-pub(super) fn codex_that_writes(later: &str) -> (CommandSpec, std::path::PathBuf) {
+/// A stand-in for `agent` that writes `first`, and `later` once the returned folder has
+/// `ask`. It writes `asked` there after that.
+pub(super) fn agent_that_writes(
+    agent: &str,
+    first: &str,
+    later: &str,
+) -> (CommandSpec, std::path::PathBuf) {
     let folder = muxel_store::data_dir()
         .unwrap()
         .join(Uuid::new_v4().to_string());
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("card.txt"), later).unwrap();
-    let script = folder.join("codex.cmd");
+    std::fs::write(folder.join("first.txt"), first).unwrap();
+    std::fs::write(folder.join("later.txt"), later).unwrap();
+    let script = folder.join("agent.cmd");
     std::fs::write(
         &script,
-        "@echo off\r\nchcp 65001 >nul\r\necho ready\r\n\
+        "@echo off\r\nchcp 65001 >nul\r\ntype \"%~dp0first.txt\"\r\n\
          :ask\r\nif not exist \"%~dp0ask\" (ping -n 1 127.0.0.1 >nul & goto ask)\r\n\
-         type \"%~dp0card.txt\"\r\necho asked>\"%~dp0asked\"\r\n\
+         type \"%~dp0later.txt\"\r\necho asked>\"%~dp0asked\"\r\n\
          ping -n 60 127.0.0.1 >nul\r\n",
     )
     .unwrap();
@@ -828,13 +867,37 @@ pub(super) fn codex_that_writes(later: &str) -> (CommandSpec, std::path::PathBuf
         "cmd.exe",
         ["/D", "/Q", "/C", &script].map(String::from).to_vec(),
     )
-    .with_status_program(Some("codex".into()));
+    .with_status_program(Some(agent.into()));
     (spec, folder)
 }
 
-/// Run the app until `pane` has drawn `text`. The clock moves only while output
-/// waits to be parsed, so a slow child can't run other timers out.
+#[track_caller]
 fn poll_drawn(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid, text: &str) {
+    poll_pane(cx, window, pane, |view| view.visible_text().contains(text));
+}
+
+/// Run the app until the agent in `pane` is at its prompt.
+#[track_caller]
+fn poll_prompt(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    session: &TerminalSession,
+) {
+    // Not through the console, which can keep it to itself.
+    session.process_probe_output(b"\x1b[?2004h");
+    poll_pane(cx, window, pane, |view| !view.prompt_hidden());
+}
+
+/// Run the app until `pane` is as `done` wants it. The clock moves only while output
+/// waits to be parsed, so a slow child can't run other timers out.
+#[track_caller]
+fn poll_pane(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    done: impl Fn(&TerminalView) -> bool,
+) {
     let view = window
         .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
         .unwrap();
@@ -842,7 +905,7 @@ fn poll_drawn(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uui
         if view.read_with(cx, |view, _| view.session().output_unparsed()) {
             cx.executor().advance_clock(Duration::from_millis(250));
         }
-        view.read_with(cx, |view, _| view.visible_text().contains(text))
+        view.read_with(cx, |view, _| done(view))
     });
 }
 
@@ -863,7 +926,13 @@ fn send_almost_due(
     };
     let before = session.input_rev();
     let reply = ask(cx, window, command);
-    poll_app(cx, |_| session.input_rev() != before);
+    poll_app(cx, |cx| {
+        let pasted = session.input_rev() != before;
+        if !pasted {
+            cx.executor().advance_clock(Duration::from_millis(25));
+        }
+        pasted
+    });
     let pasted = session.input_rev();
     cx.executor()
         .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS - 50));
@@ -886,28 +955,21 @@ fn assert_enter_withheld(
     reply: mpsc::Receiver<Response>,
     pasted: u64,
 ) {
-    let mut late = None;
-    poll_app(cx, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(25));
-        late = reply.try_recv().ok();
-        late.is_some()
-    });
+    let late = answered(cx, reply);
     assert_eq!(session.input_rev(), pasted, "Enter answered the question");
-    let late = late.unwrap();
     assert_eq!(late.pasted, Some(true), "{late:?}");
     assert_eq!(late.reason.as_deref(), Some("folder_trust"), "{late:?}");
 }
 
 #[test]
 fn enter_waits_for_a_trust_question_in_an_unfinished_synchronized_update() {
-    with_app_drawing(true, |cx, window| {
+    with_app_drawing(false, |cx, window| {
         let (spec, folder) = trust_question_child();
         let (pane, session) = add_terminal(cx, window, spec);
-        poll_drawn(cx, window, pane, "ready");
+        poll_prompt(cx, window, pane, &session);
         let (reply, pasted) = send_almost_due(cx, window, pane, &session);
-        // The child prints the question, so the console still has it when it
-        // repaints. The console may drop the marks of an update, so those go
-        // straight to the parser.
+        // The console may drop the marks of an update, so those go straight to the
+        // parser.
         question_arrives(cx, &session, &folder);
         session.process_probe_output(b"\x1b[?2026h");
         // Past the Enter's time, until the question is in the update.
@@ -923,7 +985,7 @@ fn enter_waits_for_a_trust_question_in_an_unfinished_synchronized_update() {
 
 #[test]
 fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
-    with_app_drawing(true, |cx, window| {
+    with_app_drawing(false, |cx, window| {
         let (spec, folder) = trust_question_child();
         let (pane, session) = add_terminal(cx, window, spec);
         let send = |force| Command::Send {
@@ -938,7 +1000,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
             option: "1".into(),
             force,
         };
-        poll_drawn(cx, window, pane, "ready");
+        poll_prompt(cx, window, pane, &session);
 
         // The question arrives just before the Enter, and the unfocused pane
         // hasn't parsed it when the Enter is due.
@@ -954,12 +1016,23 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
         session.clear_bell();
         cx.run_until_parked();
         let info = window
-            .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
+            .read_with(cx, |app, cx| {
+                app.control_status(app.workspace.instance(pane).unwrap(), None, 0, cx)
+            })
             .unwrap();
         assert_eq!(info.status, Some(ctl::AgentState::Blocked));
         assert_eq!(info.blocked_by, Some(ctl::StartupBlockerKind::FolderTrust));
+        assert_eq!(
+            info.send,
+            Some(ctl::SendCheck {
+                admitted: false,
+                code: Some(ErrorCode::Blocked),
+                reason: Some("folder_trust".into()),
+            })
+        );
         for command in [send(false), answer(false)] {
-            let refused = ask(cx, window, command).try_recv().unwrap();
+            let reply = ask(cx, window, command);
+            let refused = answered(cx, reply);
             assert_eq!(refused.code, Some(ErrorCode::Blocked), "{refused:?}");
             assert_eq!(refused.reason.as_deref(), Some("folder_trust"));
             assert_eq!(refused.pasted, None, "{refused:?}");
@@ -979,7 +1052,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
 fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
     for popped_out in [false, true] {
         with_app_drawing(true, |cx, window| {
-            let (spec, folder) = trust_question_child();
+            let (spec, folder) = agent_that_writes("codex", "ready\r\n", CODEX_TRUST);
             std::fs::write(folder.join("ask"), "").unwrap();
             let spec = spec.with_startup_input("echo submitted").with_submit(true);
             let (pane, session) = add_terminal(cx, window, spec);

@@ -187,6 +187,12 @@ pub(crate) enum Delivery {
     },
     /// `Ok` is the unix millisecond the fix instruction was submitted.
     FixSent(Result<i64, DeliveryFailure>),
+    /// The fix instruction was not typed. With `asking`, the author's pane waits
+    /// for the person's answer, or doesn't show its input box. Without, it is
+    /// working or its composer may hold a draft.
+    FixNotTyped {
+        asking: bool,
+    },
     /// `Ok(Some(url))` from the pull-request stage, `Ok(None)` from the others.
     Published(Result<Option<String>, String>),
     /// Command step `command` of the workflow is over: how, and what it wrote,
@@ -269,11 +275,16 @@ pub(crate) trait Host {
     /// Start a step's pane. `Ok` is the new pane's id.
     fn spawn_step(&mut self, spawn: StepSpawn) -> Result<Uuid, String>;
     fn sample(&self, pane: Uuid) -> PaneSample;
+    /// Goes up with every key or paste into the pane. `None` without a terminal.
+    fn input_rev(&self, pane: Uuid) -> Option<u64>;
+    /// Whether something typed or pasted into the pane wasn't sent, or may not have been.
+    fn holds_draft(&self, pane: Uuid) -> bool;
     fn close_pane(&mut self, pane: Uuid);
     /// The run is done with the worktree; keep it for the person.
     fn release_worktree(&mut self, worktree: &RunWorktree);
     /// The run saw nothing in the worktree; remove it and its panes. `false` when it
-    /// holds work after all, or that can't be told: nothing was removed.
+    /// holds work after all, or that can't be told, or one of its panes
+    /// [holds a draft](Self::holds_draft): nothing was removed.
     fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool;
     fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid>;
     fn notify(&mut self, notice: Notice);
@@ -336,6 +347,13 @@ impl Watching {
     }
 }
 
+/// A fix instruction the author hasn't got yet.
+struct PendingFix {
+    text: String,
+    /// The host held it back, and wasn't asked again since.
+    held: bool,
+}
+
 /// What a command step printed and how it ended, kept for the item it feeds.
 struct CommandOutcome {
     end: CommandEnd,
@@ -366,6 +384,9 @@ pub(crate) struct ActiveRun {
     workspace: Option<RunWorkspace>,
     steps: Vec<StepRecord>,
     watching: Option<Watching>,
+    fix: Option<PendingFix>,
+    /// The latest reviewer's pane, and its [`Host::input_rev`] at its verdict.
+    reviewed: Option<(Uuid, Option<u64>)>,
     /// The cancel flag of the command step that is running, if one is.
     running_command: Option<Arc<AtomicBool>>,
     /// What each command step last printed, by its index in the workflow's
@@ -407,6 +428,8 @@ impl ActiveRun {
             workspace: None,
             steps: Vec::new(),
             watching: None,
+            fix: None,
+            reviewed: None,
             running_command: None,
             command_results: HashMap::new(),
             blocked: false,
@@ -599,6 +622,10 @@ impl ActiveRun {
                 );
                 let started_at = io.host.now().clock.now;
                 self.steps.push(self.fix_record(round, started_at));
+                self.fix = Some(PendingFix {
+                    text: text.clone(),
+                    held: false,
+                });
                 io.host.send_fix(self.ticket(), pane, text);
                 None
             }
@@ -661,22 +688,33 @@ impl ActiveRun {
                         // discard it stands in for, without the author's pane.
                         io.host.release_worktree(&worktree);
                         if let Some(pane) = self.state.author_pane {
-                            io.host.close_pane(pane);
-                            self.closed.push(pane);
+                            self.close_pane(io, pane);
                         }
                     }
                 }
                 None
             }
             RunAction::ClosePane(pane) => {
-                io.host.close_pane(pane);
-                self.closed.push(pane);
+                self.close_pane(io, pane);
                 None
             }
             RunAction::Finish(outcome) => {
                 self.finish(io, outcome);
                 None
             }
+        }
+    }
+
+    /// Close a pane the run is done with, unless somebody uses it: something is typed in it
+    /// and not sent, or they went on with the reviewer after its verdict, while a fix
+    /// waited, say.
+    fn close_pane(&mut self, io: &mut Io<'_>, pane: Uuid) {
+        let went_on = self.reviewed.is_some_and(|(reviewer, input_rev)| {
+            reviewer == pane && io.host.input_rev(pane) != input_rev
+        });
+        if !went_on && !io.host.holds_draft(pane) {
+            io.host.close_pane(pane);
+            self.closed.push(pane);
         }
     }
 
@@ -1043,6 +1081,17 @@ impl ActiveRun {
             (Phase::Fixing { round, .. }, Delivery::FixSent(result)) if !self.state.fix_sent => {
                 self.fix_sent(io, round, result)
             }
+            (Phase::Fixing { round, .. }, Delivery::FixNotTyped { asking })
+                if !self.state.fix_sent =>
+            {
+                // An answer sets the agent to work, and its keys can read as a
+                // draft: neither ends a run that waited for it.
+                if asking || self.watching.is_some() {
+                    self.hold_fix(io, round, asking);
+                    return;
+                }
+                self.fix_sent(io, round, Err(DeliveryFailure::Busy))
+            }
             (Phase::Publishing(_), Delivery::Published(Ok(url))) => {
                 if let Some(url) = url {
                     self.pr_url = Some(url);
@@ -1082,6 +1131,8 @@ impl ActiveRun {
                 self.run
             );
         }
+        let reviewer = self.state.review_pane;
+        self.reviewed = reviewer.map(|pane| (pane, io.host.input_rev(pane)));
         let kind = StepKind::Review { step, attempt };
         if let Some(record) = self
             .steps
@@ -1098,24 +1149,32 @@ impl ActiveRun {
 
     /// The fix instruction reached the author, or did not. When it did, the
     /// author's second turn is watched, and only evidence of work after the
-    /// instruction counts.
+    /// instruction counts. The time it waited for a person is part of the step's.
     fn fix_sent(
         &mut self,
         io: &mut Io<'_>,
         round: u8,
         result: Result<i64, DeliveryFailure>,
     ) -> RunEvent {
+        self.fix = None;
+        let waited = self.watching.take();
+        self.blocked = false;
         match result {
             Ok(at_ms) => {
                 let Some(pane) = self.state.author_pane else {
                     return self.lacks("author pane", RunEvent::FixSent(false));
                 };
-                self.watching = Some(Watching::new(
+                let mut watching = Watching::new(
                     pane,
                     StepKind::Fix { round },
                     self.timeout_secs(),
                     Some(DeliveryFact::Submitted { at_ms }),
-                ));
+                );
+                if let Some(waited) = waited {
+                    watching.elapsed_ms = waited.elapsed_ms;
+                    watching.last_observed_ms = waited.last_observed_ms;
+                }
+                self.watching = Some(watching);
                 RunEvent::FixSent(true)
             }
             Err(failure) => {
@@ -1129,8 +1188,37 @@ impl ActiveRun {
         }
     }
 
+    /// Keep a fix instruction until the person has dealt with what is up in the
+    /// author's pane. [`Self::observe`] tries it again. They're told once, and not at
+    /// the first try: an agent can hide its input box for a moment while it draws.
+    fn hold_fix(&mut self, io: &mut Io<'_>, round: u8, asking: bool) {
+        let timeout_secs = self.timeout_secs();
+        let (Some(pane), Some(fix)) = (self.state.author_pane, self.fix.as_mut()) else {
+            return;
+        };
+        fix.held = true;
+        self.blocked = asking;
+        let kind = StepKind::Fix { round };
+        let tried_before = self.watching.is_some();
+        let watching = self.watching.get_or_insert_with(|| {
+            Watching::new(pane, kind, timeout_secs, Some(DeliveryFact::Pending))
+        });
+        if asking && tried_before && !std::mem::replace(&mut watching.notified, true) {
+            io.host.notify(Notice::Blocked {
+                workflow: self.workflow.id,
+                name: self.workflow.name.clone(),
+                kind,
+                pane,
+            });
+        }
+    }
+
     /// Look at the watched step's pane once.
     fn observe(&mut self, io: &mut Io<'_>) {
+        // It may be on its way in.
+        if self.fix.as_ref().is_some_and(|fix| !fix.held) {
+            return;
+        }
         let Some(watching) = self.watching.as_mut() else {
             return;
         };
@@ -1148,7 +1236,23 @@ impl ActiveRun {
             blocked_at: fact.blocked_at,
         };
         let (pane, kind) = (watching.pane, watching.kind);
-        match step_progress(&mut watching.watch, &sample) {
+        let progress = step_progress(&mut watching.watch, &sample);
+        if let (Some(fix), StepKind::Fix { round }) = (self.fix.as_mut(), kind) {
+            if let StepProgress::Ended(end) = progress {
+                let failure = match end {
+                    TurnEnd::TimedOut => DeliveryFailure::Busy,
+                    _ => DeliveryFailure::WriteFailed,
+                };
+                let event = self.fix_sent(io, round, Err(failure));
+                self.apply(io, event);
+            } else {
+                fix.held = false;
+                let text = fix.text.clone();
+                io.host.send_fix(self.ticket(), pane, text);
+            }
+            return;
+        }
+        match progress {
             StepProgress::Waiting => self.blocked = false,
             StepProgress::Blocked => {
                 self.blocked = true;
@@ -1944,6 +2048,10 @@ mod tests {
         spawns: VecDeque<Result<Uuid, String>>,
         spawned: u128,
         samples: HashMap<Uuid, PaneSample>,
+        /// How often somebody typed into a pane.
+        typed: HashMap<Uuid, u64>,
+        /// The panes with something typed and not sent.
+        drafts: HashSet<Uuid>,
         task: Option<Uuid>,
         /// The worktrees the workspace still has.
         worktrees: HashSet<Uuid>,
@@ -1966,6 +2074,8 @@ mod tests {
                 spawns: VecDeque::new(),
                 spawned: 0,
                 samples: HashMap::new(),
+                typed: HashMap::new(),
+                drafts: HashSet::new(),
                 task: Some(TASK),
                 worktrees: HashSet::new(),
                 holds_work: false,
@@ -2104,6 +2214,14 @@ mod tests {
                 completed_at: None,
                 blocked_at: None,
             })
+        }
+
+        fn input_rev(&self, pane: Uuid) -> Option<u64> {
+            Some(self.typed.get(&pane).copied().unwrap_or(0))
+        }
+
+        fn holds_draft(&self, pane: Uuid) -> bool {
+            self.drafts.contains(&pane)
         }
 
         fn close_pane(&mut self, pane: Uuid) {
@@ -3232,12 +3350,21 @@ mod tests {
 
     #[test]
     fn a_fix_that_cannot_be_sent_needs_attention() {
+        for refusal in [
+            Delivery::FixSent(Err(DeliveryFailure::Busy)),
+            Delivery::FixNotTyped { asking: false },
+        ] {
+            refused_fix_needs_attention(refusal);
+        }
+    }
+
+    fn refused_fix_needs_attention(refusal: Delivery) {
         let mut rig = Rig::new(1);
         rig.workflow.max_fix_rounds = 1;
         rig.reach_review();
         rig.settle(pane(2));
         rig.verdict(Verdict::Changes, CHANGES);
-        rig.deliver(Delivery::FixSent(Err(DeliveryFailure::Busy)));
+        rig.deliver(refusal);
 
         assert!(!rig.host.closed());
         assert_eq!(
@@ -3263,6 +3390,182 @@ mod tests {
         assert_eq!(fix.end, Some(TurnEnd::NotDelivered(DeliveryFailure::Busy)));
         assert!(fix.finished_at.is_some());
         assert_eq!(record.fix_rounds, 1);
+    }
+
+    /// A menu is up in the author's pane, where Enter would pick from it.
+    #[test]
+    fn a_fix_waits_for_the_person_and_goes_in_once_they_have_answered() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        let author = pane(1);
+        let kind = StepKind::Fix { round: 1 };
+        let tries = |rig: &Rig| {
+            let sent = |call: &&Call| matches!(call, Call::SendFix(_, to, _) if *to == author);
+            let calls = rig.host.calls.iter();
+            calls.filter(sent).cloned().collect::<Vec<_>>()
+        };
+        // Asked twice, then working on the answer.
+        for (tried, asking) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(tries(&rig).len(), tried);
+            rig.deliver(Delivery::FixNotTyped { asking });
+            assert_eq!(rig.host.notices().len(), usize::from(tried > 1));
+            assert_eq!(rig.run().blocked(), asking);
+            assert_eq!(rig.run().watched_pane(), Some(author));
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        // The last try is on its way in, and isn't made twice.
+        rig.host.advance(1_000);
+        rig.observe();
+        let tried = tries(&rig);
+        assert_eq!(tried.len(), 4);
+        assert!(tried.iter().all(|call| *call == tried[0]));
+        let told = Notice::Blocked {
+            workflow: rig.id(),
+            name: "Nightly".to_string(),
+            kind,
+            pane: author,
+        };
+        assert_eq!(rig.host.notices(), vec![told]);
+
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        assert!(!rig.run().blocked());
+        rig.settle(author);
+        assert_eq!(
+            rig.run().phase(),
+            Phase::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        assert_eq!(tries(&rig).len(), 4);
+    }
+
+    /// Nobody answers, or the author's pane is closed.
+    #[test]
+    fn a_fix_that_waits_too_long_or_loses_its_pane_needs_attention() {
+        for closed in [false, true] {
+            let mut rig = Rig::new(1);
+            rig.workflow.max_fix_rounds = 1;
+            rig.workflow.step_timeout_minutes = 1;
+            rig.reach_review();
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Changes, CHANGES);
+            if closed {
+                rig.host.samples.remove(&pane(1));
+            }
+            let mut waited = 0;
+            while rig.engine.active(rig.id()).is_some() {
+                assert!(waited <= 61, "still waiting");
+                rig.deliver(Delivery::FixNotTyped { asking: true });
+                rig.host.advance(1_000);
+                rig.observe();
+                waited += 1;
+            }
+            let record = rig.record();
+            assert_eq!(
+                record.outcome,
+                RunOutcome::NeedsAttention(Attention::FixNotSent)
+            );
+            let failure = if closed {
+                DeliveryFailure::WriteFailed
+            } else {
+                assert!(waited >= 60, "gave up after {waited} s");
+                DeliveryFailure::Busy
+            };
+            assert_eq!(record.steps[2].end, Some(TurnEnd::NotDelivered(failure)));
+        }
+    }
+
+    /// Somebody goes on in the reviewer's pane while the fix waits for an answer in the
+    /// author's. It isn't closed with what they typed in it.
+    #[test]
+    fn a_reviewer_somebody_typed_into_stays_open() {
+        for typed in [None, Some("before the verdict"), Some("after the verdict")] {
+            let mut rig = Rig::new(1);
+            rig.workflow.max_fix_rounds = 1;
+            rig.reach_review();
+            if typed == Some("before the verdict") {
+                rig.host.typed.insert(pane(2), 1);
+            }
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Changes, CHANGES);
+            rig.deliver(Delivery::FixNotTyped { asking: true });
+            if typed == Some("after the verdict") {
+                rig.host.typed.insert(pane(2), 1);
+            }
+            rig.host.advance(1_000);
+            rig.observe();
+            let fix_at = rig.host.now_ms;
+            rig.deliver(Delivery::FixSent(Ok(fix_at)));
+            assert_eq!(rig.run().watched_pane(), Some(pane(1)));
+            let closed = rig.host.calls.contains(&Call::ClosePane(pane(2)));
+            assert_eq!(closed, typed != Some("after the verdict"), "{typed:?}");
+        }
+    }
+
+    /// Somebody typed into the author's pane, or the reviewer's before its verdict, and
+    /// hasn't sent it.
+    #[test]
+    fn a_pane_with_a_draft_in_it_stays_open() {
+        for draft in [pane(1), pane(2)] {
+            let mut rig = Rig::new(1);
+            rig.reach_review();
+            rig.host.drafts.insert(draft);
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Pass, "VERDICT: PASS\nGood.\n");
+            assert_eq!(rig.record().outcome, RunOutcome::Passed);
+            for step in [pane(1), pane(2)] {
+                let closed = rig.host.calls.contains(&Call::ClosePane(step));
+                assert_eq!(closed, step != draft, "{step}, draft in {draft}");
+            }
+        }
+        // A run that changed nothing, and whose worktree stays.
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        rig.settle(pane(1));
+        rig.host.drafts.insert(pane(1));
+        rig.host.holds_work = true;
+        rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+            commits: 0,
+            dirty: 0,
+            files: 0,
+        })));
+        assert_eq!(rig.record().outcome, RunOutcome::NoChanges);
+        assert!(!rig.host.closed());
+    }
+
+    #[test]
+    fn a_fix_has_one_time_limit_for_waiting_and_working() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.workflow.step_timeout_minutes = 1;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        for _ in 0..50 {
+            rig.deliver(Delivery::FixNotTyped { asking: true });
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        let mut worked = 0;
+        while rig.engine.active(rig.id()).is_some() {
+            assert!(worked <= 11, "a second minute");
+            rig.host.advance(1_000);
+            let now = rig.host.now_ms;
+            rig.host.samples.insert(pane(1), working(pane(1), now));
+            rig.observe();
+            worked += 1;
+        }
+        assert!(worked >= 9, "gave up after {worked} s");
+        assert_eq!(rig.record().steps[2].end, Some(TurnEnd::TimedOut));
     }
 
     #[test]
