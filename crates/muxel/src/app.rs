@@ -4153,6 +4153,15 @@ fn open_link_from_menu(
     });
 }
 
+/// Whether the keyboard is in a text box of `window`, also one in a pane. The key
+/// contexts would tell too, but gpui panics on those in a window that was never drawn.
+fn in_a_text_box(window: &mut Window, cx: &mut App) -> bool {
+    // Its root keeps the box, and some windows in tests have another root.
+    let kept = window.root::<gpui_component::Root>().flatten().is_some();
+    let field = kept.then(|| window.focused_input(cx)).flatten();
+    field.is_some_and(|field| field.focus_handle(cx).is_focused(window))
+}
+
 /// Every window's focused handle, this window's first. The handle is the
 /// focused element itself, so an editor's text input or a browser's address
 /// bar counts, not only a pane's own handle.
@@ -7434,8 +7443,7 @@ pub struct MuxelApp {
     /// What had it there, for each window that gave it up.
     gave_up: HashMap<WindowId, WeakFocusHandle>,
     /// The pane last typed in, or picked for that, in each window. If the person
-    /// closes it, it's the next one. Only this one gets the window's keyboard: see
-    /// [`Self::picked_pane`]. What is noted goes along when a project changes windows.
+    /// closes it, it's the next one. See [`Self::pane_to_type_in`].
     keyboard_panes: HashMap<WindowId, KeyboardPane>,
     /// What had each window's keyboard as it was last drawn: see
     /// [`Self::keyboard_lost`].
@@ -8204,12 +8212,14 @@ impl PopoutView {
 
 /// See [`MuxelApp::keyboard_panes`].
 struct KeyboardPane {
-    iid: Uuid,
+    /// The project it's in. For another one in the same window nothing is noted.
+    pid: Uuid,
+    /// None if no pane there was typed in yet.
+    iid: Option<Uuid>,
     /// What in it had the keyboard: the pane's own, or a box in it, such as a
     /// page's address bar. None if the pane was only picked so far.
     focus: Option<WeakFocusHandle>,
-    /// Something outside the panes had the keyboard after it, and went.
-    /// It doesn't get it back until the person picks it: see
+    /// Something outside the panes had the keyboard after it, and went: see
     /// [`MuxelApp::cut_off_typing`].
     cut_off: bool,
 }
@@ -15377,12 +15387,7 @@ impl MuxelApp {
         }
         let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
-        let picked = KeyboardPane {
-            iid,
-            focus: None,
-            cut_off: false,
-        };
-        self.keyboard_panes.insert(here, picked);
+        self.note_pane(iid, None, here);
         if let Some(focus) = window.focused(cx) {
             self.safe_focus.insert(here, focus.downgrade());
         }
@@ -15390,9 +15395,9 @@ impl MuxelApp {
     }
 
     /// Pane `iid` launched in `window`: give it the keyboard there if it is the
-    /// one picked last in that window. Another window may have come to the front
-    /// while it launched, and then that window's pane stays the active one, and
-    /// this one isn't marked as seen.
+    /// one picked last in that window, unless typing was cut off there. Another
+    /// window may have come to the front while it launched, and then that
+    /// window's pane stays the active one, and this one isn't marked as seen.
     fn focus_launched(
         &mut self,
         iid: Uuid,
@@ -15400,7 +15405,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.picked_pane(window.window_handle().window_id()) != Some(iid) {
+        if self.typing_is_cut_off(window.window_handle().window_id()) {
             return;
         }
         let active = self.active_instance;
@@ -17283,7 +17288,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let address_focused = view.read(cx).address_focused(window, cx);
-        let picked = self.is_picked(iid, window);
+        // Not if it's only the active one because the pane you were in went by itself.
+        let picked = self.active_instance == Some(iid)
+            && !self.typing_is_cut_off(window.window_handle().window_id());
         if picked && !address_focused {
             return;
         }
@@ -17659,15 +17666,7 @@ impl MuxelApp {
             // it cannot reappear as unseen after restart.
             let pane_active = Some(iid) == focused;
             let owning_window_active = self.instance_window_active(iid);
-            // It isn't being watched if it's only the active one because the pane
-            // you were in went by itself.
-            let shown_in = self.workspace.instance(iid).map(|i| i.project_id);
-            let shown_in = shown_in.and_then(|pid| self.window_showing(pid));
-            let unpicked = shown_in.is_some_and(|w| {
-                let here = w.window_id();
-                self.keyboard_panes.contains_key(&here) && self.noted_pane(here).is_none()
-            });
-            let attended = owning_window_active && pane_active && !unpicked;
+            let attended = owning_window_active && pane_active;
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -18074,6 +18073,14 @@ impl MuxelApp {
         {
             self.auto_message_popup = None;
             dirty = true;
+            // With the palette over it, its field is what that would go back to.
+            let field = self.auto_message_input.read(cx).focus_handle(cx);
+            let field = field.downgrade();
+            let behind = self.gave_up.iter().filter(|(_, focus)| **focus == field);
+            let behind: Vec<_> = behind.map(|(window, _)| *window).collect();
+            for window in behind {
+                self.note_cut_off(window);
+            }
         }
         self.auto.retain(|iid, _| live.contains(iid));
         self.readings.retain(&live);
@@ -19369,7 +19376,6 @@ impl MuxelApp {
             }
         }
         if focus {
-            self.move_maximize_to(iid);
             self.focus_instance(iid, window, cx);
         }
         self.persist();
@@ -20219,6 +20225,8 @@ impl MuxelApp {
     /// or to [`Self::overlay_holds_keyboard`].
     fn any_overlay_open(&self, cx: &App) -> bool {
         self.overlay_holds_keyboard()
+            || self.auto_message_popup.is_some()
+            || self.confirm.is_some()
             || self.broadcasting
             || self.stt_state != SttState::Idle
             || !self.open_tab_menus.is_empty()
@@ -20227,7 +20235,8 @@ impl MuxelApp {
     }
 
     /// Any of them that a pane of the main window must not be typed in behind:
-    /// all but a bar or a menu, beside which you go on in the panes.
+    /// all but a bar or a menu, beside which you go on in the panes. A question and the
+    /// automatic message can be in another window: see [`Self::can_have_keyboard`].
     fn overlay_holds_keyboard(&self) -> bool {
         // Floating in its own window, Settings covers nothing here.
         (self.show_settings && !self.settings.settings_floating)
@@ -20245,9 +20254,7 @@ impl MuxelApp {
             || (self.show_run_dialog && self.run_dialog_content().is_some())
             || self.git_modal.is_some()
             || self.password_prompt.is_some()
-            || self.auto_message_popup.is_some()
             || self.reminders.popup
-            || self.confirm.is_some()
             || self.show_close_list
             || self.place_menu.is_some()
             || self.project_color_picker.is_some()
@@ -21048,34 +21055,32 @@ impl MuxelApp {
     }
 
     /// Give the keyboard back to what had it before the palette's `field`, if that
-    /// field still has it: a pane, or a box such as a page's address bar. If that is no
-    /// longer shown, [`Self::pass_keyboard_on`] decides after a pane, and nobody gets it
-    /// after anything else: see [`Self::keyboard_lost`]. The active pane stays as it is,
-    /// since what was picked can be for one in another window.
+    /// field still has it: a pane, or a box such as a page's address bar. If that is
+    /// no longer shown, or it was on nothing, [`Self::pass_keyboard_on`] decides. The
+    /// active pane stays as it is, since what was picked can be for one in another window.
     fn leave_palette(&mut self, field: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         if !field.is_focused(window) {
             return;
         }
         let active = self.active_instance;
-        let here = window.window_handle().window_id();
-        let before = self.gave_up.remove(&here);
-        let safe = before.is_none() || before.as_ref() == self.safe_focus.get(&here);
-        let before = before.and_then(|focus| focus.upgrade());
-        let on_nothing = before
-            .as_ref()
-            .is_some_and(|focus| self.is_window_root(focus, window));
+        let before = self
+            .gave_up
+            .remove(&window.window_handle().window_id())
+            .and_then(|focus| focus.upgrade())
+            .filter(|focus| {
+                !self.is_window_root(focus, window)
+                    && self.window_root(window).contains(focus, window)
+            });
         match before {
-            Some(focus) if !on_nothing && self.window_root(window).contains(&focus, window) => {
-                window.focus(&focus, cx)
-            }
-            _ if safe || on_nothing => {
+            Some(focus) => window.focus(&focus, cx),
+            None => {
                 // The pane itself: you were in none of its boxes.
+                let here = window.window_handle().window_id();
                 if let Some(last) = self.keyboard_panes.get_mut(&here) {
                     last.focus = None;
                 }
                 self.pass_keyboard_on(window, cx);
             }
-            _ => self.cut_off_typing(window, cx),
         }
         self.active_instance = active;
     }
@@ -25647,14 +25652,10 @@ impl MuxelApp {
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group
-    /// included (transient; not persisted). It covers the others, so it becomes
-    /// the active one.
-    fn toggle_maximize(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// included (transient; not persisted).
+    fn toggle_maximize(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
-        if !unmaximize && (self.keyboard_on_nothing(window, cx) || !self.is_picked(iid, window)) {
-            self.focus_instance(iid, window, cx);
-        }
         cx.notify();
     }
 
@@ -25749,17 +25750,6 @@ impl MuxelApp {
             });
         });
         true
-    }
-
-    /// The menu `list` of all tabs goes, as something else took `window`'s keyboard. If
-    /// that was the palette, it gives it back to what had it `before` the list.
-    fn leave_tab_list(&mut self, list: &FocusHandle, before: WeakFocusHandle, window: &Window) {
-        let here = window.window_handle().window_id();
-        if let Some(gave_up) = self.gave_up.get_mut(&here)
-            && *gave_up == *list
-        {
-            *gave_up = before;
-        }
     }
 
     /// Take the keyboard from the pane that has it in `window`, before another
@@ -25873,23 +25863,34 @@ impl MuxelApp {
     }
 
     /// Nothing in `window` has its keyboard. The root gets it: shortcuts work there, and
-    /// letters go nowhere, until the person picks a pane. The one noted stays noted.
+    /// letters go nowhere, until the person picks a pane.
     fn cut_off_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
-        if let Some(last) = self.keyboard_panes.get_mut(&here) {
-            last.cut_off = true;
-        }
+        self.note_cut_off(here);
         let root = self.window_root(window).clone();
         window.focus(&root, cx);
         cx.notify();
+    }
+
+    fn note_cut_off(&mut self, window: WindowId) {
+        self.forget_what_left(window);
+        if let Some(pid) = self.project_in(window).map(|project| project.id) {
+            let last = self.keyboard_panes.entry(window).or_insert(KeyboardPane {
+                pid,
+                iid: None,
+                focus: None,
+                cut_off: true,
+            });
+            last.cut_off = true;
+        }
     }
 
     /// Nothing in `window` has its keyboard. The pane it's for gets it. Until that
     /// can have it, and if there is none, the root does: shortcuts work there, and
     /// letters go nowhere.
     fn pass_keyboard_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.picked_pane(window.window_handle().window_id());
+        let to = self.pane_to_type_in(window.window_handle().window_id());
         if let Some(iid) = to
             && self.can_have_keyboard(iid, window)
         {
@@ -25906,21 +25907,70 @@ impl MuxelApp {
     }
 
     /// The pane that `window`'s keyboard is for, whatever had it in between: the one
-    /// last typed in or picked there, also when its program was launched again. It's
-    /// none if that pane went by itself, maybe in the middle of a sentence, or left
-    /// for a window of its own, or if something outside the panes went with the keyboard.
-    /// None may get the rest until the person picks it, so it's never worked out from what
-    /// is there now.
-    fn picked_pane(&self, window: WindowId) -> Option<Uuid> {
-        let last = self.noted_pane(window)?;
-        (!last.cut_off).then_some(last.iid)
+    /// last typed in or picked there, also when its program was launched again, else the
+    /// one the window is on. It's none while typing is cut off.
+    fn pane_to_type_in(&self, window: WindowId) -> Option<Uuid> {
+        if self.typing_is_cut_off(window) {
+            return None;
+        }
+        let project = self.project_in(window)?;
+        let last = self.noted(window).and_then(|last| last.iid);
+        last.filter(|iid| project.instances().contains(iid))
+            .or_else(|| self.window_active_instance(project))
     }
 
-    /// What is noted for `window`, if that pane is still there.
-    fn noted_pane(&self, window: WindowId) -> Option<&KeyboardPane> {
-        let last = self.keyboard_panes.get(&window)?;
-        let layout = self.project_in(window)?.layout.as_ref()?;
-        layout.leaf_containing(last.iid).map(|_| last)
+    /// Whether nobody may get what is typed next in `window`, until the person clicks or
+    /// picks a pane: the one they typed in went by itself, or a text field or a button
+    /// outside the panes went. They can be in the middle of a sentence.
+    fn typing_is_cut_off(&self, window: WindowId) -> bool {
+        self.noted(window)
+            .is_some_and(|last| last.cut_off || last.iid.is_some_and(|iid| self.has_gone(iid)))
+    }
+
+    /// The person clicked in `window`, so they aren't in the middle of a sentence there any
+    /// more. That gives no pane the keyboard yet.
+    fn end_cut_off(&mut self, window: WindowId) {
+        if self.typing_is_cut_off(window) {
+            self.keyboard_panes.remove(&window);
+        }
+    }
+
+    fn has_gone(&self, iid: Uuid) -> bool {
+        self.is_closing(iid) || self.workspace.instance(iid).is_none()
+    }
+
+    /// What is noted for `window`, while that shows the project it's about.
+    fn noted(&self, window: WindowId) -> Option<&KeyboardPane> {
+        let pid = self.project_in(window)?.id;
+        self.keyboard_panes
+            .get(&window)
+            .filter(|last| last.pid == pid)
+    }
+
+    /// Forget what is noted for `window` once that shows another project, or once the
+    /// pane has a window of its own. What becomes of them there isn't about this one.
+    fn forget_what_left(&mut self, window: WindowId) {
+        let here = self.project_in(window).map(Project::instances);
+        let stays = |iid| self.has_gone(iid) || here.as_ref().is_some_and(|h| h.contains(&iid));
+        let stays = self
+            .noted(window)
+            .is_some_and(|last| last.cut_off || last.iid.is_none_or(stays));
+        if !stays {
+            self.keyboard_panes.remove(&window);
+        }
+    }
+
+    /// Pane `iid` is the one typed in in `window` from here on.
+    fn note_pane(&mut self, iid: Uuid, focus: Option<WeakFocusHandle>, window: WindowId) {
+        if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
+            let last = KeyboardPane {
+                pid,
+                iid: Some(iid),
+                focus,
+                cut_off: false,
+            };
+            self.keyboard_panes.insert(window, last);
+        }
     }
 
     /// The project `window` shows, the main one or a project's own.
@@ -25933,19 +25983,12 @@ impl MuxelApp {
         self.workspace.project(pid)
     }
 
-    /// Whether pane `iid` is the active one because it was picked, and not only
-    /// because the one typed in in `window` went by itself.
-    fn is_picked(&self, iid: Uuid, window: &Window) -> bool {
-        self.active_instance == Some(iid)
-            && self.picked_pane(window.window_handle().window_id()) == Some(iid)
-    }
-
     /// Nothing was picked, so nothing is marked as seen.
     fn give_keyboard(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_instance;
         let here = window.window_handle();
         let last = self.keyboard_panes.get(&here.window_id());
-        let last = last.filter(|last| last.iid == iid);
+        let last = last.filter(|last| last.iid == Some(iid));
         let within = last.and_then(|last| last.focus.as_ref()?.upgrade());
         self.focus_instance_with_attendance(iid, false, window, cx);
         // A box in it gets it back while that is there.
@@ -25965,29 +26008,23 @@ impl MuxelApp {
         let windows = self.keyboard_panes.keys().copied();
         windows
             .filter(|w| {
-                let last = self.noted_pane(*w);
-                last.is_some_and(|last| panes.contains(&last.iid))
+                let last = self.noted(*w).and_then(|last| last.iid);
+                last.is_some_and(|iid| panes.contains(&iid) && !self.has_gone(iid))
             })
             .collect()
     }
 
     /// The person closed the pane that was typed in in `windows`, and goes on in the
-    /// next one there. If typing was cut off, it still is. If there's none, one that
-    /// comes later wasn't picked.
+    /// next one there. If typing was cut off, it still is.
     fn go_on_in_the_next_pane(&mut self, windows: Vec<WindowId>) {
         for window in windows {
-            if self.noted_pane(window).is_some() {
+            let last = self.noted(window).and_then(|last| last.iid);
+            if !last.is_some_and(|iid| self.has_gone(iid)) {
                 continue;
             }
-            match self.next_pane(window) {
-                Some(iid) => {
-                    if let Some(last) = self.keyboard_panes.get_mut(&window) {
-                        (last.iid, last.focus) = (iid, None);
-                    }
-                }
-                None => {
-                    self.keyboard_panes.remove(&window);
-                }
+            let next = self.next_pane(window);
+            if let Some(last) = self.keyboard_panes.get_mut(&window) {
+                (last.iid, last.focus) = (next, None);
             }
         }
     }
@@ -26012,20 +26049,23 @@ impl MuxelApp {
             .unwrap_or_default()
     }
 
-    /// Whether `window` shows pane `iid`, and nothing else has to be done first.
+    /// Whether `window` shows pane `iid`, and nothing else has to be done there first.
     fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
-        let covered = if self.is_main_window(window) {
-            self.main_panes_covered() || self.overlay_holds_keyboard()
-        } else {
-            let message = self.auto_message_window_pid();
-            self.confirm_in(window)
-                || (message.is_some() && message == self.secondary_pid_for(window))
-        };
+        let message_here = self.auto_message_popup.is_some()
+            && self.auto_message_window_pid() == self.secondary_pid_for(window);
+        let covered = self.confirm_in(window)
+            || message_here
+            || (self.is_main_window(window)
+                && (self.main_panes_covered() || self.overlay_holds_keyboard()));
         // Open in any window, these still have to act on the active pane.
         let in_use = self.stt_state == SttState::Recording
             || self.show_search_palette
             || self.show_find_panel;
+        let is_there = self.terminals.contains_key(&iid)
+            || self.editors.contains_key(&iid)
+            || self.browsers.contains_key(&iid);
         !covered
+            && is_there
             && (!in_use || self.active_instance == Some(iid))
             && self.panes_shown_in(window).contains(&iid)
     }
@@ -26035,6 +26075,7 @@ impl MuxelApp {
     fn note_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let here = handle.window_id();
+        self.forget_what_left(here);
         if let Some(focus) = window.focused(cx) {
             self.drawn_focus.insert(here, focus.downgrade());
         }
@@ -26044,7 +26085,7 @@ impl MuxelApp {
         if !self.keyboard_waits.contains(&here) {
             return;
         }
-        let to = self.picked_pane(here);
+        let to = self.pane_to_type_in(here);
         if to.is_none() || !self.window_root(window).is_focused(window) {
             self.keyboard_waits.remove(&here);
         } else if to.is_some_and(|iid| self.can_have_keyboard(iid, window)) {
@@ -26067,12 +26108,7 @@ impl MuxelApp {
         if let Some(focus) = focus.clone() {
             self.safe_focus.insert(here, focus);
         }
-        let last = KeyboardPane {
-            iid,
-            focus,
-            cut_off: false,
-        };
-        self.keyboard_panes.insert(here, last);
+        self.note_pane(iid, focus, here);
     }
 
     /// The pane that has the keyboard in `window`. Only the tabs on screen are
@@ -26145,11 +26181,6 @@ impl MuxelApp {
                     .map(|ed| (iid, EditorSnapshot::capture(&ed, cx)))
             })
             .collect();
-        // What was typed in goes along with it.
-        let main = self.main_window.map(|main| main.window_id());
-        let typed_in = main
-            .filter(|_| self.workspace.active_project == Some(pid))
-            .and_then(|main| self.keyboard_panes.remove(&main));
         // Until its window opens, a fallback for the main window passes it over.
         self.opening_project_windows.insert(pid);
         self.main_falls_back(pid, cx);
@@ -26243,9 +26274,6 @@ impl MuxelApp {
                                 .update(cx, |_, window, _| window.is_window_active())
                                 .unwrap_or(false),
                         });
-                        if let Some(typed_in) = typed_in {
-                            this.keyboard_panes.insert(any.window_id(), typed_in);
-                        }
                     }
                     let prev_geom = this
                         .workspace
@@ -26313,7 +26341,8 @@ impl MuxelApp {
             return;
         };
         let sec = self.secondary_windows.remove(ix);
-        let typed_in = self.keyboard_panes.remove(&window_id);
+        self.keyboard_panes.remove(&window_id);
+        self.keyboard_waits.remove(&window_id);
         self.drawn_focus.remove(&window_id);
         self.safe_focus.remove(&window_id);
         self.end_hold_if_away(cx);
@@ -26340,16 +26369,8 @@ impl MuxelApp {
         self.active_instance = self.workspace.active().and_then(|p| p.preferred_instance());
         self.persist();
         if let Some(main) = self.main_window {
-            // The person goes on in what was typed in there, whatever became of the
-            // pane typed in here before. If that one went by itself, it's still none.
-            let here = main.window_id();
-            self.keyboard_panes.remove(&here);
-            if let Some(typed_in) = typed_in {
-                self.keyboard_panes.insert(here, typed_in);
-            }
-            if self.picked_pane(here).is_some() {
-                self.keyboard_waits.insert(here);
-            }
+            // The person goes on in it there.
+            self.keyboard_waits.insert(main.window_id());
             let app = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = main.update(cx, |_, window, cx| {
@@ -26437,6 +26458,10 @@ impl MuxelApp {
                 if this.dialog_shown_in(window, cx) {
                     cx.stop_propagation();
                 }
+            }))
+            // Before whatever is under it takes the press.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, _| {
+                this.end_cut_off(window.window_handle().window_id())
             }))
             // While a tab/pane is dragged, this fires first (capture phase) each
             // move and clears the drop indicators; the element under the cursor
@@ -28412,15 +28437,15 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Close the search bar and clear the highlight. If you were typing in it, the
-    /// pane gets the keyboard back: see [`Self::pass_keyboard_on`].
+    /// Close the search bar and clear the highlight. The pane gets the keyboard back: see
+    /// [`Self::pass_keyboard_on`]. Not if you're typing in another text box by now.
     fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.active_session(cx) {
             session.set_search("");
         }
         self.term_search = None;
         let field = self.term_search_input.read(cx).focus_handle(cx);
-        if field.is_focused(window) {
+        if field.is_focused(window) || !in_a_text_box(window, cx) {
             self.pass_keyboard_on(window, cx);
         }
         self.notify_active_terminal(cx);
@@ -28438,17 +28463,6 @@ impl MuxelApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             let handle = self.broadcast_input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
-        } else {
-            // With the palette over it, Escape there goes back to the pane.
-            let field = self.broadcast_input.read(cx).focus_handle(cx);
-            let here = window.window_handle().window_id();
-            if self
-                .gave_up
-                .get(&here)
-                .is_some_and(|before| *before == field)
-            {
-                self.gave_up.remove(&here);
-            }
         }
         cx.notify();
     }
@@ -29680,7 +29694,6 @@ impl MuxelApp {
             .and_then(|p| p.layout.as_ref())
             .and_then(|root| focus_in_direction(root, active, dir));
         if let Some(iid) = target {
-            self.move_maximize_to(iid);
             self.focus_instance(iid, window, cx);
         }
     }
@@ -32008,9 +32021,7 @@ impl MuxelApp {
                             t("Maximize"),
                         )
                         .on_click(
-                            cx.listener(move |this, _e, window, cx| {
-                                this.toggle_maximize(iid, window, cx)
-                            }),
+                            cx.listener(move |this, _e, _w, cx| this.toggle_maximize(iid, cx)),
                         ),
                     )
                     .child(
@@ -32515,13 +32526,6 @@ impl MuxelApp {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .cursor_pointer()
-                    // A press here picks no pane, so it leaves the keyboard where it
-                    // is. A name being edited is done with it.
-                    .on_any_mouse_down(cx.listener(|this, _, window, _| {
-                        if this.rename.is_none() {
-                            window.prevent_default();
-                        }
-                    }))
                     // Drag the title bar to move the whole pane (→ swap on drop).
                     .on_drag(DragPane { anchor }, move |_, offset, _, cx| {
                         let label = strip_ghost.clone();
@@ -35147,7 +35151,6 @@ impl MuxelApp {
             DropdownButton::new("preset-run")
                 .button(
                     Button::new("preset-run-btn")
-                        .debug_selector(|| "preset-run".into())
                         .ghost()
                         .small()
                         .icon(current_icon)
@@ -37692,7 +37695,6 @@ impl MuxelApp {
                 Some(instances[idx])
             });
         if let Some(next) = next {
-            self.move_maximize_to(next);
             self.focus_instance(next, window, cx);
         }
     }

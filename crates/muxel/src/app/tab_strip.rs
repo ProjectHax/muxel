@@ -444,9 +444,7 @@ impl RenderOnce for TabStrip {
                 cx,
             )
         });
-        let menu_owner = menu
-            .as_ref()
-            .map(|menu| (menu.owner.clone(), self.app.clone()));
+        let menu_owner = menu.as_ref().map(|menu| menu.owner.clone());
         // With the last tab out of view, the end of the row is past the count
         // that stands for it. Mark it there, so the row can stay still.
         let end_hidden = state.read(cx).visibility.last() == Some(&false);
@@ -530,8 +528,8 @@ impl RenderOnce for TabStrip {
                     show_menu
                 });
                 // The current draw still includes the popover's focus path.
-                if let Some((owner, app)) = &menu_owner {
-                    MenuState::check_dismissal(owner, app, !show_menu, window, cx);
+                if let Some(owner) = &menu_owner {
+                    MenuState::check_dismissal(owner, !show_menu, window, cx);
                 }
             })
             .id(SharedString::from(format!("tab-header-{pane}")))
@@ -685,8 +683,6 @@ struct MenuState {
     menu: Option<Entity<PopupMenu>>,
     popover: Option<WeakEntity<PopoverState>>,
     prior_input: Option<(Uuid, gpui::WeakFocusHandle)>,
-    /// What had the keyboard before the list, whatever that was.
-    opened_over: Option<gpui::WeakFocusHandle>,
 }
 
 impl MenuState {
@@ -707,19 +703,12 @@ impl MenuState {
         (*iid == selected && prior == &input).then_some(input)
     }
 
-    fn check_dismissal(
-        owner: &Entity<Self>,
-        app: &WeakEntity<MuxelApp>,
-        removing: bool,
-        window: &Window,
-        cx: &mut App,
-    ) {
+    fn check_dismissal(owner: &Entity<Self>, removing: bool, window: &Window, cx: &mut App) {
         let Some(menu) = &owner.read(cx).menu else {
             return;
         };
         let opening = menu.entity_id();
-        let list = menu.focus_handle(cx);
-        let (owner, app) = (owner.downgrade(), app.clone());
+        let owner = owner.downgrade();
         window.defer(cx, move |window, cx| {
             let Some(owner) = owner.upgrade() else {
                 return;
@@ -735,7 +724,6 @@ impl MenuState {
             let Some(popover) = state.popover.as_ref().and_then(WeakEntity::upgrade) else {
                 return;
             };
-            let opened_over = state.opened_over.clone();
             // Only a new target in this window counts as moving away. The
             // component restores focus only if it still owns the focus path.
             let focus = popover.read(cx).focus_handle(cx);
@@ -744,9 +732,6 @@ impl MenuState {
                     .focused(cx)
                     .is_some_and(|target| !focus.contains(&target, window))
             {
-                if let Some(before) = opened_over {
-                    let _ = app.update(cx, |app, _| app.leave_tab_list(&list, before, window));
-                }
                 popover.update(cx, |state, cx| state.dismiss(window, cx));
             }
         });
@@ -863,19 +848,15 @@ fn overflow_menu(
                         .and_then(|app| app.read(cx).tab_menu_input(window, cx))
                         .filter(|(_, input)| input.is_focused(window))
                         .map(|(iid, input)| (iid, input.downgrade()));
-                    let before = window.focused(cx).map(|focus| focus.downgrade());
-                    let _ = pointer.update(cx, |owner, _| {
-                        (owner.prior_input, owner.opened_over) = (prior, before);
-                    });
+                    let _ = pointer.update(cx, |owner, _| owner.prior_input = prior);
                 })
                 .on_click(move |event, window, cx| {
                     // Popover handles pointer presses on its trigger. A tab-stop
                     // activation sends a click without a preceding mouse down.
-                    let before = window.focused(cx).map(|focus| focus.downgrade());
                     if matches!(event, gpui::ClickEvent::Keyboard(_))
                         && let Some(owner) = keyboard.upgrade()
                         && let Some(popover) = owner.update(cx, |owner, _| {
-                            (owner.prior_input, owner.opened_over) = (None, before);
+                            owner.prior_input = None;
                             owner.popover.as_ref().and_then(WeakEntity::upgrade)
                         })
                     {
@@ -887,7 +868,7 @@ fn overflow_menu(
             if !open {
                 let _ = weak_owner.update(cx, |owner, _| {
                     owner.menu = None;
-                    (owner.prior_input, owner.opened_over) = (None, None);
+                    owner.prior_input = None;
                 });
             }
             let _ = on_change.update(cx, |app, cx| app.tab_menu_open(owner_id, *open, cx));

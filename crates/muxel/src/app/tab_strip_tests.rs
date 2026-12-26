@@ -292,12 +292,12 @@ fn switching_projects_keeps_the_scrolled_place() {
 fn maximizing_and_restoring_keeps_the_scrolled_place() {
     keeps_its_place(|cx, app, tab, _| {
         let narrow = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
-        cx.update(|window, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, window, cx)));
+        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
         frames(cx);
         // The wide row can't scroll as far, so its end is in view.
         let wide = bounds(cx, format!("tab-{}", tab.simple())).unwrap();
         assert!(wide.left() != narrow.left());
-        cx.update(|window, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, window, cx)));
+        cx.update(|_, cx| app.update(cx, |app, cx| app.toggle_maximize(tab, cx)));
     });
 }
 
@@ -993,7 +993,6 @@ enum TabChange {
     Narrow,
     Escape,
     Next,
-    Palette,
 }
 
 fn check_editor_input(change: TabChange) {
@@ -1039,18 +1038,10 @@ fn check_editor_input(change: TabChange) {
             TabChange::Narrow => cx.simulate_resize(size(px(260.0), px(1400.0))),
             TabChange::Escape => cx.simulate_keystrokes("escape"),
             TabChange::Next => cx.simulate_keystrokes("ctrl-tab"),
-            TabChange::Palette => {
-                cx.simulate_keystrokes("ctrl-shift-p");
-                cx.update(|_, cx| assert!(app.read(cx).show_search_palette));
-                cx.simulate_keystrokes("escape");
-            }
         }
         // Probe the first frame without the trigger (resize) or list (key).
         // A later pointer event could repair lost focus and mask the failure.
-        let keep_trigger = matches!(
-            change,
-            TabChange::Escape | TabChange::Next | TabChange::Palette
-        );
+        let keep_trigger = matches!(change, TabChange::Escape | TabChange::Next);
         for _ in 0..8 {
             draw_frames(cx, 1);
             let disappearing = if keep_trigger { row(first) } else { trigger() };
@@ -1117,11 +1108,6 @@ fn resizing_without_the_tab_list_keeps_editor_input() {
 #[test]
 fn escape_from_the_tab_list_restores_editor_input() {
     check_editor_input(TabChange::Escape);
-}
-
-#[test]
-fn escape_from_the_palette_over_the_tab_list_restores_editor_input() {
-    check_editor_input(TabChange::Palette);
 }
 
 enum SplitClose {

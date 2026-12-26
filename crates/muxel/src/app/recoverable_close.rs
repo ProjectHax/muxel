@@ -951,7 +951,6 @@ impl MuxelApp {
         let (focus, restored) = self.release_close_group(index, cx);
         self.show_close_list = false;
         if let Some(iid) = focus {
-            self.move_maximize_to(iid);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
                 && !self.in_own_window(pid)
             {
