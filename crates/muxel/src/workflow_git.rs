@@ -636,8 +636,27 @@ fn remove_branch_lock(repo: &Path, branch: &str, deadline: Instant) {
 
 /// Commit everything in `dir`'s work tree except the review reports, wherever in
 /// the work tree they are. `Ok(false)` when there was nothing to commit. Hooks and
-/// signing stay on, so a failing hook is an error carrying its output.
+/// signing stay on, so a failing hook is an error carrying its output. So is a file that
+/// still has git's conflict markers in it.
 pub(crate) fn commit_all(dir: &Path, message: &str, deadline: Instant) -> Result<bool> {
+    let list = ["ls-files", "-u", "-z", "--full-name", ":/"];
+    let unmerged = git_read_checked(dir, &list, deadline)?.stdout;
+    if !unmerged.is_empty() {
+        let mut cmd = git_read(dir);
+        cmd.args(["-c", "diff.relative=false", "diff", "--check"]);
+        let check = run(cmd, None, deadline)?;
+        // It exits with 2 for a marker, and for spaces at the end of a line.
+        if !matches!(check.status.code(), Some(0 | 2)) {
+            return Err(failure("git diff --check", &check));
+        }
+        let mut files = integrations::files_with_markers(&unmerged, &check.stdout);
+        files.retain(|file| !is_report(file));
+        if !files.is_empty() {
+            let files = files.join(", ");
+            bail!("The run committed nothing, since there are still conflict markers in: {files}");
+        }
+    }
+
     let pathspec = report_pathspec();
     git_checked(dir, &["add", "-A", "--", ":/", &pathspec], deadline)?;
     // Something may have staged a report before; unstage it. The file stays where
@@ -1581,6 +1600,50 @@ mod tests {
         assert!(commit_all(&repo, "an edit", deadline()).unwrap());
         assert!(!git(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]).contains(".muxel"));
         assert_eq!(git(&repo, &["status", "--porcelain"]), "?? .muxel/");
+    }
+
+    /// Until a file is staged, git counts it as in conflict, also once it's resolved.
+    #[test]
+    fn commit_all_leaves_conflict_markers_alone() {
+        let tmp = TempDir::new("commit-markers");
+        let repo = init_repo(tmp.path());
+        let report = format!("{REPORT_DIR}/review.md");
+        fs::create_dir_all(repo.join(REPORT_DIR)).unwrap();
+        let write = |text: &str| {
+            fs::write(repo.join("a.txt"), text).unwrap();
+            fs::write(repo.join(&report), text).unwrap();
+        };
+        let commit = |text: &str| {
+            write(text);
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-m", text]);
+        };
+        commit("both had this\n");
+        git(&repo, &["switch", "-c", "other"]);
+        commit("theirs\n");
+        git(&repo, &["switch", "-"]);
+        commit("ours\n");
+        let ours = git(&repo, &["rev-parse", "HEAD"]);
+        // Exits 1 on the conflict, which `git` would panic on.
+        let merge = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["merge", "other"])
+            .output();
+        assert_eq!(merge.unwrap().status.code(), Some(1));
+        let conflict = git(&repo, &["status", "--porcelain"]);
+        assert_eq!(conflict, format!("UU {report}\nUU a.txt"));
+
+        // A report is never committed, so its markers don't count.
+        let err = commit_all(&repo, "a run", deadline()).unwrap_err();
+        assert!(err.to_string().ends_with("in: a.txt"), "{err:#}");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), ours);
+        assert_eq!(git(&repo, &["status", "--porcelain"]), conflict);
+
+        // The spaces are something else that git complains of where it looks for markers.
+        fs::write(repo.join("a.txt"), "resolved  \n").unwrap();
+        assert!(commit_all(&repo, "a run", deadline()).unwrap());
+        assert_eq!(git(&repo, &["show", "HEAD:a.txt"]), "resolved");
+        assert_eq!(git(&repo, &["show", &format!("HEAD:{report}")]), "ours");
     }
 
     #[test]

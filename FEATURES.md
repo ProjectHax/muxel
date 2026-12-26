@@ -1129,7 +1129,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Worktree or in place** — each run gets a new git worktree, or works in the
   project folder itself.
 - **Draft pull request on pass** — when every review passes, open a draft pull
-  request for the run's changes (a worktree run with at least one review).
+  request for the run's changes (a worktree run with at least one review). If a file
+  is still in conflict and git finds conflict markers in it, nothing is committed or
+  pushed. The run's details in the Workflows view say why a pull request couldn't be
+  opened.
 - **Task on changes** — when a review still wants changes at the end of a run,
   file a task for it (a muxel Cloud feature).
 - **Keep the run's panes open** — leave a run's panes where they are once it ends.
@@ -2340,10 +2343,11 @@ feature is added or changed, update the matching entry here in the same change**
     selectable + copyable (read-only); **Split** is a side-by-side view (old left /
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
-    View diff, Stage, Unstage, Discard (with confirmation), Open file. A footer
-    commits **all** changes with a message. A project opened in a folder below
-    its repository's root lists the whole repository's changes, as git does, and
-    every action works on the file listed, inside the folder or not.
+    View diff, Stage, Unstage (not for a file in conflict), Discard (with
+    confirmation), Open file. A footer commits **all** changes with a message. A
+    project opened in a folder below its repository's root lists the whole
+    repository's changes, as git does, and every action works on the file listed,
+    inside the folder or not.
   - **Worktrees** — every worktree of the active project, expandable to its changed
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
@@ -2423,7 +2427,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Reviewed commit** — the commit dialog lists every changed/untracked file with
   a checkbox (all checked by default); only the checked files are committed, so
   stray files are never swept in. The button shows the count (e.g. *Commit (3)*),
-  and a clean tree just toasts “Nothing to commit”.
+  and a clean tree just toasts “Nothing to commit”. Neither this nor **Commit all** in
+  the Changes panel commits a file that git lists as in conflict while git still finds
+  conflict markers in it. When **Commit all** fails, you get your message back if the
+  same project is open and the message box is empty.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
   discoverable alternative; the order persists. Swap/move instances between panes

@@ -395,6 +395,16 @@ fn running_text(workflow: &Workflow, phase: Phase) -> String {
     phase_label(phase)
 }
 
+/// What the details of a finished run say below its steps: what stopped it, or why its pull
+/// request couldn't be opened.
+fn run_note(record: &RunRecord) -> Option<&str> {
+    [&record.detail, &record.publish_error]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|text| !text.trim().is_empty())
+}
+
 /// The name of the command that ended `record`, when it was a command that did.
 /// The run's own record of it is read first, so that editing the workflow since
 /// does not name another command.
@@ -2139,11 +2149,7 @@ impl MuxelApp {
             }
             detail = detail.child(div().w(inner).child(line));
         }
-        if let Some(text) = record
-            .detail
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-        {
+        if let Some(text) = run_note(record) {
             detail = detail.child(div().w(inner).text_color(pal.text).child(text.to_string()));
         }
         let mut links = h_flex().w(inner).flex_wrap().gap_1();
@@ -2231,8 +2237,8 @@ mod tests {
     use super::{
         OrderKey, OutlineState, RunView, Upcoming, agent_text, card_order, chip_state, chip_text,
         command_step_line, editor_width, failed_command_name, fixed_card_width, is_web_url,
-        last_run_needs_attention, outline_color, outline_state, pending_skip, running_item,
-        running_step, running_text, snapshot_is_stale, upcoming,
+        last_run_needs_attention, outline_color, outline_state, pending_skip, run_note,
+        running_item, running_step, running_text, snapshot_is_stale, upcoming,
     };
     use crate::app::settings_kit::Pal;
     use gpui::hsla;
@@ -2991,6 +2997,15 @@ mod tests {
             crate::app::workflows_labels::phase_label(Phase::Command(9))
         );
         assert_eq!(running_text(&workflow, Phase::Author), "Author working");
+    }
+
+    /// The notification only says that there is no pull request, and where the changes are.
+    #[test]
+    fn a_run_whose_pull_request_could_not_be_opened_says_why() {
+        let mut run = record(1, 10, RunOutcome::Passed);
+        assert_eq!(run_note(&run), None);
+        run.publish_error = Some("the remote refused it".into());
+        assert_eq!(run_note(&run), Some("the remote refused it"));
     }
 
     #[test]

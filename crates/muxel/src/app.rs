@@ -15991,18 +15991,34 @@ impl MuxelApp {
         if msg.is_empty() {
             return;
         }
-        let Some(pid) = self.workspace.active_project else {
+        let project = self.workspace.active_project;
+        let Some(loc) = project.and_then(|pid| self.repo_loc(pid)) else {
             return;
         };
         let commit_msg = msg.clone();
-        self.run_project_git(
-            pid,
-            t("Committed all changes").into(),
-            t("Commit failed").into(),
-            move |loc| integrations::git_commit(loc, &commit_msg),
+        self.run_git_task_or(
             window,
             cx,
+            t("Committed all changes").into(),
+            t("Commit failed").into(),
+            move || {
+                integrations::refuse_conflict_markers(&loc, None)?;
+                integrations::git_commit(&loc, &commit_msg)
+            },
+            // Unless the next message has been begun, or another project is open: the next
+            // click would commit that one's files under this message.
+            move |this, window, cx| {
+                if this.workspace.active_project != project {
+                    return;
+                }
+                this.git_diff_commit_input.update(cx, |s, cx| {
+                    if s.value().is_empty() {
+                        s.set_value(msg, window, cx);
+                    }
+                })
+            },
         );
+        // Gone while git runs, so that a second click doesn't commit twice.
         self.git_diff_commit_input
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
@@ -23760,8 +23776,26 @@ impl MuxelApp {
     ) where
         F: FnOnce() -> anyhow::Result<String> + Send + 'static,
     {
+        self.run_git_task_or(window, cx, ok, err_title, op, |_, _, _| {});
+    }
+
+    /// [`Self::run_git_task`], and `failed` if the operation fails.
+    fn run_git_task_or<F>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ok: String,
+        err_title: String,
+        op: F,
+        failed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) where
+        F: FnOnce() -> anyhow::Result<String> + Send + 'static,
+    {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = cx.background_executor().spawn(async move { op() }).await;
+            if result.is_err() {
+                let _ = this.update_in(cx, failed);
+            }
             let _ = this.update(cx, |this, cx| {
                 // Commit, stash, pull… may have changed a worktree's change count,
                 // and what the Changes panel lists.
@@ -33766,6 +33800,7 @@ impl MuxelApp {
         let entity = cx.entity();
         let path = f.path.clone();
         let (glyph, kind) = git_status_glyph_label(&f.status);
+        let conflict = matches!(kind, GlyphKind::Conflict);
         let color = kind.to_color(cx);
         let hover_bg = cx.theme().sidebar_accent;
         let display = match &f.orig {
@@ -33779,6 +33814,7 @@ impl MuxelApp {
         // items it was built with, so it closes once the list is current.
         div()
             .id(SharedString::from(format!("gdiff-{src:?}-{old}-{path}")))
+            .debug_selector(|| format!("changed file {path}"))
             .flex()
             .items_center()
             .gap_2()
@@ -33848,7 +33884,9 @@ impl MuxelApp {
                     .item(
                         PopupMenuItem::new(t("Unstage"))
                             .icon(IconName::Undo)
-                            .disabled(old)
+                            // `git_unstage_path` refuses it as well: with the pointer over
+                            // a greyed-out item, Enter still chooses it.
+                            .disabled(old || conflict)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                                 let p = unstage_p.clone();
                                 this.run_git_source(

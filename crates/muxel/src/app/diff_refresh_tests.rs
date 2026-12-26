@@ -993,6 +993,158 @@ fn commit_all_waits_for_a_list_read_since_the_panel_was_shown() {
     });
 }
 
+/// Merges two versions of notes.txt in A's project, with the Changes panel docked, and
+/// returns the commit that is checked out.
+fn conflict_in_a(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> String {
+    dock_changes(cx, main);
+    fx.a.git(&["switch", "-q", "-c", "topic"]);
+    fx.a.commit(&[("notes.txt", "topic\n")], "topic work");
+    fx.a.git(&["switch", "-q", "main"]);
+    let work = fx.a.commit(&[("notes.txt", "main\n")], "main work");
+    // Exits 1 on the conflict, which `git_out` would panic on.
+    let merge = std::process::Command::new("git")
+        .arg("-C")
+        .arg(fx.a.path())
+        .args(["merge", "-q", "topic"])
+        .output();
+    assert_eq!(merge.unwrap().status.code(), Some(1));
+    seconds_pass(cx, main, 2);
+    work
+}
+
+/// Clicks Commit all with `message` in the box. Returns what the box holds right then, and
+/// what it holds once git is done.
+fn commit_all(cx: &mut TestAppContext, main: &Main, message: &'static str) -> [String; 2] {
+    let held = |app: &MuxelApp, cx: &Context<MuxelApp>| {
+        app.git_diff_commit_input.read(cx).value().to_string()
+    };
+    let clicked = main.update(cx, |app, window, cx| {
+        app.git_diff_commit_input
+            .update(cx, |input, cx| input.set_value(message, window, cx));
+        app.git_diff_panel_commit_all(window, cx);
+        held(app, cx)
+    });
+    seconds_pass(cx, main, 2);
+    [clicked, main.update(cx, |app, _, cx| held(app, cx))]
+}
+
+/// Right-clicks `row` in the Changes panel and chooses the third item that can be chosen,
+/// which is Unstage after View diff and Stage. One that is greyed out is passed over.
+fn choose_third_in_menu(cx: &mut TestAppContext, main: &Main, row: &'static str) {
+    let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(&mut visual);
+    let at = visual.debug_bounds(row).expect("the row is drawn").center();
+    visual.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    draw(&mut visual);
+    visual.simulate_keystrokes("down down down enter");
+    seconds_pass(cx, main, 2);
+}
+
+/// Git would forget the conflict and leave its markers in the file, where the next commit
+/// takes them.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn unstage_is_not_offered_for_a_file_in_conflict() {
+    with_app(|cx, main, fx| {
+        conflict_in_a(cx, main, fx);
+        std::fs::write(fx.a.path().join("new.txt"), "new\n").unwrap();
+        fx.a.git(&["add", "new.txt"]);
+        seconds_pass(cx, main, 2);
+
+        choose_third_in_menu(cx, main, "changed file notes.txt");
+        let status = fx.a.git(&["status", "--porcelain"]);
+        assert_eq!(status, "A  new.txt\nUU notes.txt");
+        // The third is Discard changes then, which asks first.
+        let asked = main.update(cx, |app, _, cx| {
+            cx.notify();
+            app.confirm.take().map(|asked| asked.action)
+        });
+        assert!(matches!(asked, Some(ConfirmAction::DiscardFilePath { .. })));
+
+        choose_third_in_menu(cx, main, "changed file new.txt");
+        let status = fx.a.git(&["status", "--porcelain"]);
+        assert_eq!(status, "UU notes.txt\n?? new.txt");
+        // gpui-component never lets go of a menu it opened, so gpui's leak check would
+        // fail this test when the app is dropped.
+        std::mem::forget(cx.clone());
+    });
+}
+
+/// The next click there would commit that project's files under it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_gives_no_message_back_in_another_project() {
+    with_app(|cx, main, fx| {
+        conflict_in_a(cx, main, fx);
+        let b = project_on_b(cx, main, fx);
+        main.update(cx, |app, window, cx| {
+            app.git_diff_commit_input
+                .update(cx, |input, cx| input.set_value("both", window, cx));
+            app.git_diff_panel_commit_all(window, cx);
+            app.select_project(b, window, cx);
+        });
+        seconds_pass(cx, main, 2);
+        let (failed, held) = main.update(cx, |app, _, cx| {
+            let held = app.git_diff_commit_input.read(cx).value().to_string();
+            (!app.notifications.is_empty(), held)
+        });
+        assert!(failed, "the commit went through");
+        assert_eq!(held, "");
+    });
+}
+
+/// To stage everything would commit git's markers, and mark the file as resolved.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_leaves_conflict_markers_alone_and_gives_the_message_back() {
+    with_app(|cx, main, fx| {
+        let work = conflict_in_a(cx, main, fx);
+        assert_eq!(commit_all(cx, main, "both"), ["", "both"]);
+        assert_eq!(fx.a.git(&["rev-parse", "HEAD"]), work);
+        assert_eq!(fx.a.git(&["status", "--porcelain"]), "UU notes.txt");
+        let said = main.update(cx, |app, _, _| {
+            app.notifications.last().map(|n| n.subtitle.clone())
+        });
+        assert!(said.is_some_and(|said| said.contains("in: notes.txt.")));
+
+        fx.a.git(&["add", "notes.txt"]);
+        assert_eq!(commit_all(cx, main, "they belong there"), ["", ""]);
+        let subject = fx.a.git(&["log", "-1", "--format=%s"]);
+        assert_eq!(subject, "they belong there");
+    });
+}
+
+/// Git still counts it as in conflict then. The two spaces are something else that git
+/// complains of where it looks for markers.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_takes_a_conflict_that_is_resolved_and_not_staged() {
+    with_app(|cx, main, fx| {
+        conflict_in_a(cx, main, fx);
+        std::fs::write(fx.a.path().join("notes.txt"), "both  \n").unwrap();
+        assert_eq!(fx.a.git(&["status", "--porcelain"]), "UU notes.txt");
+        assert_eq!(commit_all(cx, main, "both"), ["", ""]);
+        assert_eq!(fx.a.git(&["log", "-1", "--format=%s"]), "both");
+        assert_eq!(fx.a.git(&["show", "HEAD:notes.txt"]), "both");
+    });
+}
+
 /// Git that muxel runs outside its shared git task ends with a refresh too, also
 /// when it stopped halfway. No time passes.
 #[test]

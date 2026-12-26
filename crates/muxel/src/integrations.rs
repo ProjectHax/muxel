@@ -2025,10 +2025,55 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// Stage **all** changes (tracked, untracked, and deletions) and commit them at
 /// `loc`. Used where committing an entire worktree's work is the intent (e.g.
 /// disposing a worktree). For a reviewed, file-by-file commit use
-/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure.
+/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure. It takes in a
+/// file in conflict as it stands, so look for one first.
 pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
     git_run_loc(loc, &["add", "-A"])?;
     git_run_loc(loc, &["commit", "-m", msg])
+}
+
+/// Fail if a file to be committed at `loc`, one of `paths` or any with no `paths`, is in
+/// conflict and still has git's markers in it.
+pub fn refuse_conflict_markers(loc: &RepoLoc, paths: Option<&[String]>) -> Result<()> {
+    let unmerged = git_read(loc, &["ls-files", "-u", "-z", "--full-name", ":/"])?;
+    if unmerged.is_empty() {
+        return Ok(());
+    }
+    let check = ["-c", "diff.relative=false", "diff", "--check"];
+    let out = git_output(loc, &check)?;
+    // It exits with 2 for a marker, and for spaces at the end of a line.
+    if !matches!(out.status.code(), Some(0 | 2)) {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut files = files_with_markers(&unmerged, &String::from_utf8_lossy(&out.stdout));
+    files.retain(|file| paths.is_none_or(|paths| paths.iter().any(|path| path == file)));
+    if !files.is_empty() {
+        bail!(tf(
+            "Nothing was committed, since there are still conflict markers in: {files}. If they belong there, stage the file first.",
+            &[("files", &files.join(", "))],
+        ));
+    }
+    Ok(())
+}
+
+/// The files in conflict that still have git's markers in them, going by what
+/// `git ls-files -u -z` and `git diff --check` print. The first alone isn't enough: until
+/// a file is staged, git counts it as in conflict, also once it's resolved in an editor.
+pub(crate) fn files_with_markers<'a>(unmerged: &'a str, check: &str) -> Vec<&'a str> {
+    // Git doesn't translate these words.
+    let marked: HashSet<_> = check
+        .lines()
+        .filter_map(|line| line.strip_suffix(": leftover conflict marker"))
+        .filter_map(|place| Some(place.rsplit_once(':')?.0))
+        .collect();
+    let mut files: Vec<_> = unmerged
+        .split_terminator('\0')
+        .filter_map(|entry| Some(entry.split_once('\t')?.1))
+        .filter(|file| marked.contains(file))
+        .collect();
+    // It lists a file once for each side that has it.
+    files.dedup();
+    files
 }
 
 /// Stage `paths` (`git add -- <paths>`), relative to the repo root. A directory
@@ -2324,9 +2369,17 @@ pub fn git_stage_path(loc: &RepoLoc, path: &str) -> Result<String> {
 }
 
 /// Unstage a single file at `loc` (`git restore --staged -- <path>`), `path`
-/// as [`git_status_files`] lists it.
+/// as [`git_status_files`] lists it. Fails for one in conflict: git would forget
+/// the conflict and leave its markers in the file, where the next commit takes them.
 pub fn git_unstage_path(loc: &RepoLoc, path: &str) -> Result<String> {
-    git_run_loc(loc, &["restore", "--staged", "--", &from_root(path)])
+    let spec = from_root(path);
+    if !git_read(loc, &["ls-files", "-u", "--", &spec])?.is_empty() {
+        bail!(tf(
+            "{path} is still in conflict, so nothing was changed. Resolve the conflict and stage the file, or discard your changes.",
+            &[("path", path)],
+        ));
+    }
+    git_run_loc(loc, &["restore", "--staged", "--", &spec])
 }
 
 /// Discard all changes to a single file at `loc`, `path` as
@@ -2619,12 +2672,13 @@ pub fn delete_branch_loc(loc: &RepoLoc, branch: &str) -> Result<String> {
 /// Stage exactly `paths` (their additions, modifications, and deletions, via
 /// `git add -A -- <paths>`) and commit only those paths at `loc` (`git commit
 /// --only`). Files outside `paths` are left untouched — even if already staged.
-/// `paths` are as [`git_status_files`] lists them. Errors on an empty selection
-/// or git failure.
+/// `paths` are as [`git_status_files`] lists them. Errors on an empty selection,
+/// on conflict markers in them (see [`refuse_conflict_markers`]) or git failure.
 pub fn git_commit_paths(loc: &RepoLoc, msg: &str, paths: &[String]) -> Result<String> {
     if paths.is_empty() {
         bail!("Select at least one file to commit");
     }
+    refuse_conflict_markers(loc, Some(paths))?;
     let specs: Vec<String> = paths.iter().map(|path| from_root(path)).collect();
     let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
 
@@ -9598,6 +9652,91 @@ chmod +x .git/hooks/reference-transaction";
         assert!(git_commit_paths(&loc, "noop", &[]).is_err());
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// In a merge git refuses to commit chosen files, but only after muxel has staged them,
+    /// and then notes.txt no longer counts as in conflict. In done.txt it's resolved, and
+    /// nobody has staged that.
+    #[test]
+    fn a_file_with_conflict_markers_is_not_committed_until_it_is_staged() {
+        let text = |[notes, done]: [&'static str; 2]| {
+            [
+                ("src/notes.txt", notes),
+                ("src/done.txt", done),
+                ("src/other.txt", "other\n"),
+            ]
+        };
+        for begin in [["merge", "topic"], ["stash", "pop"]] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.git(&["config", "diff.relative", "true"]);
+            repo.commit(&text(["first\n", "first\n"]), "seed");
+            repo.git(&["switch", "-q", "-c", "topic"]);
+            repo.commit(&text(["topic\n", "topic\n"]), "topic work");
+            repo.git(&["switch", "-q", "main"]);
+            let src = repo.path().join("src");
+            for file in ["notes.txt", "done.txt"] {
+                std::fs::write(src.join(file), "stashed\n").unwrap();
+            }
+            repo.git(&["stash", "push", "-q"]);
+            let main = repo.commit(&text(["main\n", "main\n"]), "main work");
+            std::fs::write(src.join("other.txt"), "edited\n").unwrap();
+            let loc = RepoLoc::Local(src.clone());
+            // Exits 1 on the conflict, which `TestRepo::git` would panic on.
+            let begun = git_write_output(&loc, &begin).unwrap();
+            assert_eq!(begun.status.code(), Some(1));
+            std::fs::write(src.join("done.txt"), "both  \n").unwrap();
+
+            let chosen = ["src/notes.txt", "src/done.txt", "src/other.txt"].map(str::to_string);
+            let refused = git_commit_paths(&loc, "chosen", &chosen);
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains("in: src/notes.txt."), "{begin:?}: {said}");
+            let status = repo.git(&["status", "--porcelain"]);
+            let expected = "UU src/done.txt\nUU src/notes.txt\n M src/other.txt";
+            assert_eq!(status, expected, "{begin:?}");
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]), main);
+
+            if begin[0] == "stash" {
+                git_commit_paths(&loc, "the others", &chosen[1..]).unwrap();
+                assert_eq!(repo.git(&["status", "--porcelain"]), "UU src/notes.txt");
+                repo.git(&["add", "src/notes.txt"]);
+                git_commit_paths(&loc, "with its markers", &chosen[..1]).unwrap();
+                assert_eq!(repo.git(&["status", "--porcelain"]), "");
+            }
+        }
+    }
+
+    /// A menu item that is greyed out can still be chosen, with the pointer over it and
+    /// Enter, and a menu can be open since before the conflict.
+    #[test]
+    fn a_file_in_conflict_is_not_unstaged() {
+        let files = |text: &'static str| [("src/notes.txt", text), ("src/resolved.txt", text)];
+        for begin in [["merge", "topic"], ["stash", "pop"]] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.commit(&files("first\n"), "seed");
+            repo.git(&["switch", "-q", "-c", "topic"]);
+            repo.commit(&files("topic\n"), "topic work");
+            repo.git(&["switch", "-q", "main"]);
+            for (file, text) in files("stashed\n") {
+                std::fs::write(repo.path().join(file), text).unwrap();
+            }
+            repo.git(&["stash", "push", "-q"]);
+            repo.commit(&files("main\n"), "main work");
+            let loc = RepoLoc::Local(repo.path().join("src"));
+            // Exits 1 on the conflict, which `TestRepo::git` would panic on.
+            let begun = git_write_output(&loc, &begin).unwrap();
+            assert_eq!(begun.status.code(), Some(1));
+            std::fs::write(repo.path().join("src/resolved.txt"), "both\n").unwrap();
+            repo.git(&["add", "src/resolved.txt"]);
+
+            let refused = git_unstage_path(&loc, "src/notes.txt").unwrap_err();
+            let said = refused.to_string();
+            assert!(said.starts_with("src/notes.txt is still in"), "{said}");
+            git_unstage_path(&loc, "src/resolved.txt").unwrap();
+            let status = repo.git(&["status", "--porcelain"]);
+            assert_eq!(status, "UU src/notes.txt\n M src/resolved.txt", "{begin:?}");
+        }
     }
 
     #[test]
