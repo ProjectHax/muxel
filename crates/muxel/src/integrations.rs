@@ -1913,7 +1913,19 @@ pub fn work_only_there(
     made_from: Option<&str>,
 ) -> Result<UnlandedWork> {
     let mut others = Vec::new();
-    others.extend(branch.map(|branch| format!("--exclude={branch}")));
+    if let Some(branch) = branch {
+        // Where the file system ignores case, git can list it as `Topic/new` when `Topic/old`
+        // was there first, and would take it for another one.
+        let itself = branch_ref(branch).to_lowercase();
+        let loc = RepoLoc::Local(repo.to_path_buf());
+        let listed = git_read(
+            &loc,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )?;
+        let spelled = listed.lines().filter(|name| name.to_lowercase() == itself);
+        let names = spelled.filter_map(|name| name.strip_prefix("refs/heads/"));
+        others.extend(names.map(|name| format!("--exclude={name}")));
+    }
     others.extend(["--branches", "--remotes", "--tags"].map(String::from));
     if let Some(made_from) = made_from {
         let loc = RepoLoc::Local(repo.to_path_buf());
@@ -1966,18 +1978,31 @@ fn work_outside(
 }
 
 /// How many files at `loc` were changed or never added, whatever the config there
-/// would hide.
+/// would hide. A new folder counts as one.
 pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
-    let status = git_read(
-        loc,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ],
-    )?;
-    Ok(status.lines().count())
+    Ok(read_status(loc, "--untracked-files=normal")?
+        .lines()
+        .count())
+}
+
+/// [`uncommitted_files`], with every file in a new folder, which can be a lot to read.
+/// Also says whether another repository is among them. Git doesn't look into one, so it
+/// stays a single folder.
+pub fn every_uncommitted_file(loc: &RepoLoc) -> Result<(usize, bool)> {
+    let status = read_status(loc, "--untracked-files=all")?;
+    let is_folder =
+        |line: &str| line.starts_with("?? ") && line.trim_end_matches('"').ends_with('/');
+    Ok((status.lines().count(), status.lines().any(is_folder)))
+}
+
+fn read_status(loc: &RepoLoc, untracked: &str) -> Result<String> {
+    let args = [
+        "status",
+        "--porcelain",
+        untracked,
+        "--ignore-submodules=none",
+    ];
+    git_read(loc, &args)
 }
 
 /// Whether a merge or rebase at `loc` left files in conflict that nobody has marked
@@ -2000,13 +2025,8 @@ fn worktree_folder_exists(path: &Path) -> Result<bool> {
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
 /// branch a worktree still has checked out.
 pub fn delete_branch(repo: &Path, branch: &str) -> bool {
-    let deleted = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["branch", "-D", branch])
-        .profiled_output()
-        .is_ok_and(|out| out.status.success());
-    deleted || !branch_exists(repo, branch)
+    let loc = RepoLoc::Local(repo.to_path_buf());
+    delete_branch_loc(&loc, branch).is_ok() || !branch_exists(repo, branch)
 }
 
 /// Whether `repo` has a local branch `branch`; yes when git can't say. A missing
@@ -2025,17 +2045,64 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// Stage **all** changes (tracked, untracked, and deletions) and commit them at
 /// `loc`. Used where committing an entire worktree's work is the intent (e.g.
 /// disposing a worktree). For a reviewed, file-by-file commit use
-/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure.
+/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure. It takes in a
+/// file in conflict as it stands, so look for one first.
 pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
     git_run_loc(loc, &["add", "-A"])?;
     git_run_loc(loc, &["commit", "-m", msg])
 }
 
+/// Fail if a file to be committed at `loc`, one of `paths` or any with no `paths`, is in
+/// conflict and still has git's markers in it.
+pub fn refuse_conflict_markers(loc: &RepoLoc, paths: Option<&[String]>) -> Result<()> {
+    let unmerged = git_read(loc, &["ls-files", "-u", "-z", "--full-name", ":/"])?;
+    if unmerged.is_empty() {
+        return Ok(());
+    }
+    let check = ["-c", "diff.relative=false", "diff", "--check"];
+    let out = git_output(loc, &check)?;
+    // It exits with 2 for a marker, and for spaces at the end of a line.
+    if !matches!(out.status.code(), Some(0 | 2)) {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut files = files_with_markers(&unmerged, &String::from_utf8_lossy(&out.stdout));
+    files.retain(|file| paths.is_none_or(|paths| paths.iter().any(|path| path == file)));
+    if !files.is_empty() {
+        bail!(tf(
+            "Nothing was committed, since there are still conflict markers in: {files}. If they belong there, stage the file first.",
+            &[("files", &files.join(", "))],
+        ));
+    }
+    Ok(())
+}
+
+/// The files in conflict that still have git's markers in them, going by what
+/// `git ls-files -u -z` and `git diff --check` print. The first alone isn't enough: until
+/// a file is staged, git counts it as in conflict, also once it's resolved in an editor.
+pub(crate) fn files_with_markers<'a>(unmerged: &'a str, check: &str) -> Vec<&'a str> {
+    // Git doesn't translate these words.
+    let marked: HashSet<_> = check
+        .lines()
+        .filter_map(|line| line.strip_suffix(": leftover conflict marker"))
+        .filter_map(|place| Some(place.rsplit_once(':')?.0))
+        .collect();
+    let mut files: Vec<_> = unmerged
+        .split_terminator('\0')
+        .filter_map(|entry| Some(entry.split_once('\t')?.1))
+        .filter(|file| marked.contains(file))
+        .collect();
+    // It lists a file once for each side that has it.
+    files.dedup();
+    files
+}
+
 /// Stage `paths` (`git add -- <paths>`), relative to the repo root. A directory
-/// stages everything under it. Works local or remote.
+/// stages everything under it. A name is taken as it's spelled: `[id].txt` alone is a
+/// pattern to git, which `i.txt` fits too. Works local or remote.
 pub fn git_add_paths(loc: &RepoLoc, paths: &[String]) -> Result<()> {
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
     let mut args: Vec<&str> = vec!["add", "--"];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(specs.iter().map(String::as_str));
     git_run_loc(loc, &args).map(|_| ())
 }
 
@@ -2229,12 +2296,10 @@ fn base_rev(base: &str) -> Option<String> {
 /// [`muxel_core::Worktree::base`]), renames found, with paths from the
 /// repository's root as [`git_status_files`] lists them and each status a
 /// letter padded to that list's two columns (`"M "`, `"R "`). Its uncommitted
-/// edits are [`git_status_files`]'s. Empty when nothing was committed since,
-/// or git can't find `base` or where HEAD left it.
-pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
-    let Some(range) = since_base(base) else {
-        return Vec::new();
-    };
+/// edits are [`git_status`]'s. Empty when nothing was committed since; an error
+/// when git can't find `base` or where HEAD left it.
+pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Result<Vec<GitChange>> {
+    let range = since_base(base).with_context(|| format!("{base} isn't a branch"))?;
     let args = [
         "-c",
         "diff.relative=false",
@@ -2245,11 +2310,11 @@ pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
         &range,
         "--",
     ];
-    git_output(loc, &args)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_name_status_z(&o.stdout))
-        .unwrap_or_default()
+    let out = git_output(loc, &args)?;
+    if !out.status.success() {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(parse_name_status_z(&out.stdout))
 }
 
 /// Parse `git diff --name-status -z`: a status field (`M`, `A`, `D`, `T`, or
@@ -2322,9 +2387,27 @@ pub fn git_stage_path(loc: &RepoLoc, path: &str) -> Result<String> {
 }
 
 /// Unstage a single file at `loc` (`git restore --staged -- <path>`), `path`
-/// as [`git_status_files`] lists it.
+/// as [`git_status_files`] lists it. Fails for one in conflict: git would forget
+/// the conflict and leave its markers in the file, where the next commit takes them.
 pub fn git_unstage_path(loc: &RepoLoc, path: &str) -> Result<String> {
-    git_run_loc(loc, &["restore", "--staged", "--", &from_root(path)])
+    let spec = from_root(path);
+    if lists_a_conflict(&git_read(loc, &["ls-files", "-u", "--", &spec])?) {
+        bail!(tf(
+            "{path} is still in conflict, so nothing was changed. Resolve the conflict and stage the file, or discard your changes.",
+            &[("path", path)],
+        ));
+    }
+    git_run_loc(loc, &["restore", "--staged", "--", &spec])
+}
+
+/// Whether `listed`, what `git ls-files -u` printed, has a file in it. A host's shell can
+/// print something of its own first, as from its startup files.
+fn lists_a_conflict(listed: &str) -> bool {
+    listed.lines().any(|line| {
+        let entry = line.split_once('\t').map(|(entry, _)| entry);
+        let stage = entry.and_then(|entry| entry.rsplit_once(' '));
+        stage.is_some_and(|(_, stage)| matches!(stage, "1" | "2" | "3"))
+    })
 }
 
 /// Discard all changes to a single file at `loc`, `path` as
@@ -2608,21 +2691,180 @@ pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String>
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Whether git at `loc` lists a worktree at `path`.
+fn lists_worktree(loc: &RepoLoc, path: &Path) -> Result<bool> {
+    if let RepoLoc::Local(repo) = loc {
+        return Ok(listed_worktree(repo, path)?.is_some());
+    }
+    let list = git_read(loc, &["worktree", "list", "--porcelain"])?;
+    Ok(host_may_list(&list, &path.to_string_lossy()))
+}
+
+/// Whether `list`, from `git worktree list` on a host, can have the worktree at `path`.
+/// The host can spell its folder another way, as behind a link, so the folder's own name
+/// decides. For one that it doesn't have after all, git refuses the removal.
+fn host_may_list(list: &str, path: &str) -> bool {
+    let name = |path: &str| {
+        path.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let mut listed = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "));
+    listed.any(|listed| name(listed) == name(path))
+}
+
+/// Whether a folder is at `path`, at `loc`.
+fn folder_at(loc: &RepoLoc, path: &Path) -> Result<bool> {
+    let RepoLoc::Remote(c) = loc else {
+        return Ok(path.try_exists()?);
+    };
+    let ask = remote_ops::test_dir(c.host.os, &path.to_string_lossy());
+    let out = remote_ssh_command(c, ask).profiled_output()?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("{}", ssh_error_message(&out)),
+    }
+}
+
+/// Remove the worktree at `path` and its `branch`, whatever they hold. Returns what is
+/// left of the worktree and whether the branch is gone, if git can say. That goes by what
+/// git lists, before and after, and never by its words, which can be in any language. The
+/// branch stays with a worktree that git keeps, and with a folder that it doesn't list.
+/// When the worktree has gone already, it stays unless its commits are [`held_elsewhere`].
+pub fn delete_worktree(
+    loc: &RepoLoc,
+    path: &Path,
+    branch: &str,
+) -> (Result<(), WorktreeLeft>, Result<bool>) {
+    let left = |registered, error| {
+        Err(WorktreeLeft {
+            registered,
+            forced: true,
+            error,
+        })
+    };
+    let branch_gone = || -> Result<bool> {
+        let there = verified_ref(loc, &[&branch_ref(branch)])?;
+        Ok(there.is_none())
+    };
+    // Whether git lists it, and whether there's a folder.
+    let look = || -> Result<(bool, bool)> {
+        let listed = lists_worktree(loc, path)?;
+        Ok((listed, listed || folder_at(loc, path)?))
+    };
+    let removed = match look() {
+        Err(why) => left(None, format!("{why:#}")),
+        // Nobody can say whose folder that is.
+        Ok((false, true)) => {
+            let unknown = left(Some(true), "git lists no worktree there".to_string());
+            return (unknown, branch_gone());
+        }
+        // It has gone already. That can be wrong, as behind a link to a drive that is away,
+        // so here the branch goes only if nothing is lost with it.
+        Ok((false, false)) => {
+            let deleted = match held_elsewhere(loc, branch) {
+                Ok(true) => delete_branch_loc(loc, branch).map(|_| true),
+                stays => stays,
+            };
+            return (Ok(()), deleted.or_else(|_| branch_gone()));
+        }
+        Ok((true, _)) => match loc {
+            RepoLoc::Local(repo) => remove_worktree(repo, path),
+            RepoLoc::Remote(_) => remove_worktree_loc(loc, &path.to_string_lossy())
+                .map(drop)
+                .or_else(|why| match look() {
+                    // Only the answer was lost.
+                    Ok((false, false)) => Ok(()),
+                    now => left(now.ok().map(|(listed, _)| listed), format!("{why:#}")),
+                }),
+        },
+    };
+    if removal_refused(&removed) {
+        return (removed, Ok(false));
+    }
+    let deleted = delete_branch_loc(loc, branch).map(|_| true);
+    (removed, deleted.or_else(|_| branch_gone()))
+}
+
+/// Whether another branch, a remote-tracking branch or a tag has all the commits of local
+/// branch `branch`. `git branch -d` also takes what is checked out for an answer, and with
+/// no branch there, the next switch leaves those commits on none.
+fn held_elsewhere(loc: &RepoLoc, branch: &str) -> Result<bool> {
+    let full = branch_ref(branch);
+    Ok(names_another_ref(&git_read(loc, &refs_with(&full))?, &full))
+}
+
+/// Whether `listed`, git's answer to [`refs_with`], has a ref other than `full`. A host's
+/// shell can print something of its own before it, and that is none.
+fn names_another_ref(listed: &str, full: &str) -> bool {
+    const KINDS: [&str; 3] = ["refs/heads/", "refs/remotes/", "refs/tags/"];
+    // Where the file system ignores case, git can list the branch as `Topic/new` when
+    // `Topic/old` was there first.
+    let itself = full.to_lowercase();
+    listed
+        .lines()
+        // A symbolic one holds nothing.
+        .filter_map(|line| line.strip_suffix(':'))
+        .filter(|name| KINDS.iter().any(|kind| name.starts_with(kind)))
+        .any(|name| name.to_lowercase() != itself)
+}
+
+/// Lists the branches, remote-tracking branches and tags that have the commit `tip`, each
+/// with a colon and what it points at if it is symbolic.
+fn refs_with(tip: &str) -> [&str; 7] {
+    [
+        "for-each-ref",
+        "--format=%(refname):%(symref)",
+        "--contains",
+        tip,
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ]
+}
+
 /// Delete `branch` (force, `git branch -D`) at `loc`. `RepoLoc` (local + remote)
 /// variant of [`delete_branch`].
 pub fn delete_branch_loc(loc: &RepoLoc, branch: &str) -> Result<String> {
+    if let Some(folder) = checked_out_in(loc, branch)? {
+        bail!("{branch} is checked out in {folder}");
+    }
     git_run_loc(loc, &["branch", "-D", branch])
+}
+
+/// The folder that has `branch` checked out, of the project at `loc` or of a worktree. Git
+/// looks before it deletes a branch too, but by the exact name. Where the file system
+/// ignores case, `topic/new` can be checked out as `Topic/new`, and git would delete it.
+pub fn checked_out_in(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
+    let full = branch_ref(branch).to_lowercase();
+    let listed = git_read(loc, &["worktree", "list", "--porcelain"])?;
+    let mut folder = "";
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = path;
+        } else if let Some(name) = line.strip_prefix("branch ")
+            && name.to_lowercase() == full
+        {
+            return Ok(Some(folder.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Stage exactly `paths` (their additions, modifications, and deletions, via
 /// `git add -A -- <paths>`) and commit only those paths at `loc` (`git commit
 /// --only`). Files outside `paths` are left untouched — even if already staged.
-/// `paths` are as [`git_status_files`] lists them. Errors on an empty selection
-/// or git failure.
+/// `paths` are as [`git_status_files`] lists them. Errors on an empty selection,
+/// on conflict markers in them (see [`refuse_conflict_markers`]) or git failure.
 pub fn git_commit_paths(loc: &RepoLoc, msg: &str, paths: &[String]) -> Result<String> {
     if paths.is_empty() {
         bail!("Select at least one file to commit");
     }
+    refuse_conflict_markers(loc, Some(paths))?;
     let specs: Vec<String> = paths.iter().map(|path| from_root(path)).collect();
     let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
 
@@ -2707,8 +2949,8 @@ pub fn discard_worktree_changes(worktree_path: &Path, base_ref: &str) -> Result<
 #[derive(Debug)]
 pub struct WorktreeLeft {
     /// Whether git still lists the worktree. `Some(true)`: git refused the
-    /// removal (a locked worktree, a repository error), so nothing was removed
-    /// and the folder is still a working checkout. `Some(false)`: git dropped
+    /// removal (a locked worktree, a repository error, or, for [`delete_worktree`],
+    /// a folder it doesn't list), so nothing was removed. `Some(false)`: git dropped
     /// the worktree and only its folder is left. `None`: git can't be asked,
     /// or the folder can't be checked, so neither is known.
     pub registered: Option<bool>,
@@ -2756,9 +2998,16 @@ fn remove_worktree_with(
         .args(remove)
         .arg(worktree_path)
         .profiled_output();
+    let done = removed.as_ref().is_ok_and(|out| out.status.success());
     // A folder that can't be read is not known to be gone.
     let exists = worktree_path.try_exists();
-    if matches!(exists, Ok(false)) {
+    let registered = match exists {
+        Ok(false) if done => return Ok(()),
+        Ok(_) => worktree_registered(repo, worktree_path),
+        Err(_) => None,
+    };
+    // Git also refuses one whose folder is away, as when it's locked, and still lists it.
+    if matches!(exists, Ok(false)) && registered == Some(false) {
         return Ok(());
     }
     let error = match (removed, &exists) {
@@ -2774,9 +3023,7 @@ fn remove_worktree_with(
         (Err(e), _) => format!("running git worktree remove: {e}"),
     };
     Err(WorktreeLeft {
-        registered: exists
-            .ok()
-            .and_then(|_| worktree_registered(repo, worktree_path)),
+        registered,
         forced: remove.contains(&"--force"),
         error,
     })
@@ -8574,6 +8821,104 @@ mod tests {
         ));
     }
 
+    /// Git refuses that in whatever language it's set to.
+    #[test]
+    fn a_folder_that_git_never_listed_stays_and_so_does_the_branch() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("file.txt", "hello\n")], "init");
+        repo.git(&["branch", "topic"]);
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let folder = crate::test_support::short_temp_path();
+        std::fs::create_dir_all(&folder).unwrap();
+        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic");
+        let there = folder.exists();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(there && removal_refused(&left), "{left:?}");
+        assert!(!branch_gone.unwrap());
+
+        // With no folder there either, it has gone already.
+        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic");
+        assert!(left.is_ok(), "{left:?}");
+        assert!(branch_gone.unwrap());
+    }
+
+    /// The project can have its commits checked out on no branch, to look at them.
+    #[test]
+    fn the_branch_of_a_worktree_that_has_gone_goes_only_if_another_ref_has_its_commits() {
+        for (holder, goes) in [
+            ("switch -q --detach topic/new", false),
+            ("symbolic-ref refs/heads/alias refs/heads/topic/new", false),
+            ("branch keep topic/new", true),
+            ("update-ref refs/remotes/origin/new topic/new", true),
+            ("tag v1 topic/new", true),
+        ] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.commit(&[("file.txt", "hello\n")], "init");
+            // On Windows and macOS git then lists the other one as Topic/new.
+            repo.git(&["branch", "Topic/old"]);
+            repo.git(&["switch", "-q", "-c", "topic/new"]);
+            repo.commit(&[("file.txt", "changed\n")], "work");
+            repo.git(&["switch", "-q", "main"]);
+            repo.git(&holder.split(' ').collect::<Vec<_>>());
+            let loc = RepoLoc::Local(repo.path().to_path_buf());
+            let gone = crate::test_support::short_temp_path();
+            let (left, branch_gone) = delete_worktree(&loc, &gone, "topic/new");
+            assert!(left.is_ok(), "{holder}: {left:?}");
+            assert_eq!(branch_gone.unwrap(), goes, "{holder}");
+            assert_eq!(branch_exists(repo.path(), "topic/new"), !goes, "{holder}");
+        }
+    }
+
+    /// The command for a host, run here by a Unix shell as ssh runs it there. The shell can
+    /// print something first, as from the host's startup files.
+    #[test]
+    fn a_host_says_which_refs_have_a_commit() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("file.txt", "hello\n")], "init");
+        repo.git(&["switch", "-q", "-c", "topic"]);
+        repo.commit(&[("file.txt", "changed\n")], "work");
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/topic"]);
+        let loc = RepoLoc::remote(
+            RemoteHost::new("test", "test.example"),
+            repo.path().to_string_lossy().replace('\\', "/"),
+            "/control".into(),
+            None,
+        );
+        let ssh = git_command_at(&loc, &refs_with("refs/heads/topic"), true);
+        let ask: Vec<_> = ssh.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let ask = format!("echo 'Available modules:'; {}", ask.last().unwrap());
+        for held in [false, true] {
+            if held {
+                repo.git(&["branch", "keep", "topic"]);
+            }
+            let out = host_sh()
+                .arg("-c")
+                .arg(&ask)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("\nrefs/heads/topic:\n"), "{out:?}");
+            assert_eq!(names_another_ref(&said, "refs/heads/topic"), held, "{said}");
+        }
+        // Without a line break, it can't be told from the name, and the branch stays.
+        let said = "Welcome refs/heads/keep:\nrefs/heads/topic:\n";
+        assert!(!names_another_ref(said, "refs/heads/topic"));
+    }
+
+    #[test]
+    fn a_host_lists_a_worktree_however_it_spells_its_folder() {
+        let list = "worktree /srv/shop\nHEAD 1\n\nworktree /data/home/me/wt/shop_1\nlocked\n";
+        for (path, listed) in [
+            ("/home/me/wt/shop_1", true),
+            (r"D:\wt\shop_1", true),
+            ("/home/me/wt/shop_2", false),
+        ] {
+            assert_eq!(host_may_list(list, path), listed, "{path}");
+        }
+    }
+
     /// Git won't delete a branch a worktree has checked out: `delete_branch`
     /// says it stayed, and says it is gone once deleted, or already gone.
     #[test]
@@ -8601,6 +8946,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(removed.is_ok(), "{removed:?}");
         assert_eq!([while_checked_out, deleted, again], [false, true, true]);
+    }
+
+    #[test]
+    fn a_branch_checked_out_under_another_spelling_is_not_deleted() {
+        let repo = crate::test_support::TestRepo::init();
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        repo.commit(&[("a.txt", "one\n")], "one");
+        repo.git(&["branch", "Topic/old"]);
+        repo.git(&["branch", "topic/new"]);
+        if !list_branches(&loc).contains(&"Topic/new".to_string()) {
+            return; // Case counts here.
+        }
+        repo.git(&["switch", "-q", "Topic/new"]);
+        let deleted = delete_branch_loc(&loc, "topic/new");
+        assert!(deleted.is_err(), "{deleted:?}");
+        repo.git(&["switch", "-q", "main"]);
+        delete_branch_loc(&loc, "topic/new").unwrap();
+        assert_eq!(list_branches(&loc), ["Topic/old", "main"]);
     }
 
     #[test]
@@ -9096,7 +9459,7 @@ chmod +x .git/hooks/reference-transaction";
             path: path.into(),
             orig: orig.map(str::to_string),
         };
-        let mut files = files;
+        let mut files = files.unwrap();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             files,
@@ -9110,9 +9473,11 @@ chmod +x .git/hooks/reference-transaction";
         assert!(notes.contains("+committed"), "{notes}");
         assert!(!notes.contains("uncommitted"), "{notes}");
         assert!(moved.contains("rename from old.txt"), "{moved}");
-        assert!(gone.is_empty(), "{gone:?}");
+        let gone = gone.unwrap_err().to_string();
+        assert!(gone.contains("no-such-branch"), "{gone}");
         assert!(gone_diff.contains("Can't compare with no-such-branch"));
-        assert!(option.is_empty(), "a leading `-` never reaches git");
+        // A leading `-` never reaches git.
+        assert_eq!(option.unwrap_err().to_string(), "--output=x isn't a branch");
     }
 
     #[test]
@@ -9600,6 +9965,99 @@ chmod +x .git/hooks/reference-transaction";
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// In a merge git refuses to commit chosen files, but only after muxel has staged them,
+    /// and then notes.txt no longer counts as in conflict. In done.txt it's resolved, and
+    /// nobody has staged that.
+    #[test]
+    fn a_file_with_conflict_markers_is_not_committed_until_it_is_staged() {
+        let text = |[notes, done]: [&'static str; 2]| {
+            [
+                ("src/notes.txt", notes),
+                ("src/done.txt", done),
+                ("src/other.txt", "other\n"),
+            ]
+        };
+        for begin in [["merge", "topic"], ["stash", "pop"]] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.git(&["config", "diff.relative", "true"]);
+            repo.commit(&text(["first\n", "first\n"]), "seed");
+            repo.git(&["switch", "-q", "-c", "topic"]);
+            repo.commit(&text(["topic\n", "topic\n"]), "topic work");
+            repo.git(&["switch", "-q", "main"]);
+            let src = repo.path().join("src");
+            for file in ["notes.txt", "done.txt"] {
+                std::fs::write(src.join(file), "stashed\n").unwrap();
+            }
+            repo.git(&["stash", "push", "-q"]);
+            let main = repo.commit(&text(["main\n", "main\n"]), "main work");
+            std::fs::write(src.join("other.txt"), "edited\n").unwrap();
+            let loc = RepoLoc::Local(src.clone());
+            // Exits 1 on the conflict, which `TestRepo::git` would panic on.
+            let begun = git_write_output(&loc, &begin).unwrap();
+            assert_eq!(begun.status.code(), Some(1));
+            std::fs::write(src.join("done.txt"), "both  \n").unwrap();
+
+            let chosen = ["src/notes.txt", "src/done.txt", "src/other.txt"].map(str::to_string);
+            let refused = git_commit_paths(&loc, "chosen", &chosen);
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains("in: src/notes.txt."), "{begin:?}: {said}");
+            let status = repo.git(&["status", "--porcelain"]);
+            let expected = "UU src/done.txt\nUU src/notes.txt\n M src/other.txt";
+            assert_eq!(status, expected, "{begin:?}");
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]), main);
+
+            if begin[0] == "stash" {
+                git_commit_paths(&loc, "the others", &chosen[1..]).unwrap();
+                assert_eq!(repo.git(&["status", "--porcelain"]), "UU src/notes.txt");
+                repo.git(&["add", "src/notes.txt"]);
+                git_commit_paths(&loc, "with its markers", &chosen[..1]).unwrap();
+                assert_eq!(repo.git(&["status", "--porcelain"]), "");
+            }
+        }
+    }
+
+    /// A menu item that is greyed out can still be chosen, with the pointer over it and
+    /// Enter, and a menu can be open since before the conflict.
+    #[test]
+    fn a_file_in_conflict_is_not_unstaged() {
+        let files = |text: &'static str| [("src/notes.txt", text), ("src/resolved.txt", text)];
+        for begin in [["merge", "topic"], ["stash", "pop"]] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.commit(&files("first\n"), "seed");
+            repo.git(&["switch", "-q", "-c", "topic"]);
+            repo.commit(&files("topic\n"), "topic work");
+            repo.git(&["switch", "-q", "main"]);
+            for (file, text) in files("stashed\n") {
+                std::fs::write(repo.path().join(file), text).unwrap();
+            }
+            repo.git(&["stash", "push", "-q"]);
+            repo.commit(&files("main\n"), "main work");
+            let loc = RepoLoc::Local(repo.path().join("src"));
+            // Exits 1 on the conflict, which `TestRepo::git` would panic on.
+            let begun = git_write_output(&loc, &begin).unwrap();
+            assert_eq!(begun.status.code(), Some(1));
+            std::fs::write(repo.path().join("src/resolved.txt"), "both\n").unwrap();
+            repo.git(&["add", "src/resolved.txt"]);
+
+            // As a host whose shell prints something first answers.
+            let motd = "Welcome\nDisk:\t81% used\n";
+            for (file, conflict) in [("notes.txt", true), ("resolved.txt", false)] {
+                let listed = git_read(&loc, &["ls-files", "-u", "--", file]).unwrap();
+                let listed = format!("{motd}{listed}");
+                assert_eq!(lists_a_conflict(&listed), conflict, "{listed}");
+            }
+
+            let refused = git_unstage_path(&loc, "src/notes.txt").unwrap_err();
+            let said = refused.to_string();
+            assert!(said.starts_with("src/notes.txt is still in"), "{said}");
+            git_unstage_path(&loc, "src/resolved.txt").unwrap();
+            let status = repo.git(&["status", "--porcelain"]);
+            assert_eq!(status, "UU src/notes.txt\n M src/resolved.txt", "{begin:?}");
+        }
+    }
+
     #[test]
     fn stage_unstage_discard_and_diff_single_file() {
         let repo = std::env::temp_dir().join("muxel-it-per-file-ops");
@@ -9813,6 +10271,53 @@ chmod +x .git/hooks/reference-transaction";
             sibling, "two\n",
             "discarding [ab].txt also reverted sibling a.txt"
         );
+    }
+
+    /// As `discarding_a_wildcard_named_file_leaves_matching_siblings_alone`, and a folder
+    /// still stages everything below it. The files are committed first, since not every git
+    /// takes a new `i.txt` along.
+    #[test]
+    fn adding_a_wildcard_named_file_leaves_matching_siblings_alone() {
+        let (repo, folder) = repo_with_a_project_folder();
+        let below = folder.join("pages").join("[id]");
+        std::fs::create_dir_all(below.join("deep")).unwrap();
+        let write = |text: &str| {
+            for file in [
+                "[id].txt",
+                "i.txt",
+                "pages/i",
+                "pages/[id]/page.txt",
+                "pages/[id]/deep/more.txt",
+            ] {
+                std::fs::write(folder.join(file), text).unwrap();
+            }
+        };
+        write("one\n");
+        crate::test_support::git_out(&repo, &["add", "."]);
+        crate::test_support::git_out(&repo, &["commit", "-q", "-m", "wildcard names"]);
+        write("two\n");
+        std::fs::write(below.join("new.txt"), "new\n").unwrap();
+
+        let loc = RepoLoc::Local(folder.clone());
+        let staged_after = |path: &Path| {
+            git_add_paths(&loc, &[path.display().to_string()])?;
+            let files = git_status(&loc)?.into_iter();
+            let staged = files.filter(|file| !file.status.starts_with([' ', '?']));
+            anyhow::Ok(staged.map(|file| file.path).collect::<Vec<_>>())
+        };
+        let file = staged_after(Path::new("[id].txt"));
+        // With this system's separator, as the file browser has it.
+        let all = staged_after(below.strip_prefix(&folder).unwrap());
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(file.unwrap(), ["crates/app/[id].txt"]);
+        let expected = [
+            "crates/app/[id].txt",
+            "crates/app/pages/[id]/deep/more.txt",
+            "crates/app/pages/[id]/new.txt",
+            "crates/app/pages/[id]/page.txt",
+        ];
+        assert_eq!(all.unwrap(), expected);
     }
 
     // ---- Team libraries: non-interactive git runner ----

@@ -2036,6 +2036,8 @@ pub struct TerminalSession {
     observe_program_status_for_bench: AtomicBool,
     read_clock: Mutex<OutputReadClock>,
     writer: SharedWriter,
+    /// The same queue for what nobody typed: a hold on input doesn't stop it.
+    reply_writer: SharedWriter,
     output_queue: Arc<OutputQueueState>,
     // `MasterPty` is Send but not Sync. Access is rare (settled resize and a
     // Unix foreground-process query), so a mutex lets a fully spawned session
@@ -2099,8 +2101,8 @@ pub struct TerminalSession {
     scrollbar_drag: Mutex<Option<f32>>,
     /// Resize debounce state (skips redundant resizes + coalesces bursts).
     resize: Mutex<ResizeState>,
-    /// Holds a signal once a new size was applied; see [`Self::resized`].
-    resize_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    /// Holds a signal once its output shouldn't wait; see [`Self::read_now`].
+    read_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// What the reader thread reports for `CSI 18 t`; see [`GridSize`].
     grid_size: Arc<GridSize>,
     /// A resize away and back still invalidates a controller's input-frame proof.
@@ -2640,7 +2642,7 @@ impl TerminalSession {
             closed: input_closed.clone(),
             actor: None,
         })));
-        let replies = Arc::new(Replies::new(reply_writer));
+        let replies = Arc::new(Replies::new(reply_writer.clone()));
         let program_status = Arc::new(Mutex::new(ProgramStatusSnapshot::default()));
         if matches!(&spec.binding, LaunchBinding::Known(_)) {
             program_status.lock().adopt_binding(1);
@@ -2762,6 +2764,7 @@ impl TerminalSession {
             observe_program_status_for_bench: AtomicBool::new(true),
             read_clock: Mutex::new(OutputReadClock::default()),
             writer,
+            reply_writer,
             master,
             output_queue,
             killer,
@@ -2803,7 +2806,7 @@ impl TerminalSession {
                 applied_at: None,
                 cut: None,
             }),
-            resize_signal: async_channel::bounded(1),
+            read_signal: async_channel::bounded(1),
             resize_revision: AtomicU64::new(0),
             search: Mutex::new(Vec::new()),
             local_paste: Mutex::new(None),
@@ -2874,6 +2877,26 @@ impl TerminalSession {
     pub(crate) fn process_drained(&self, output: &PtyOutput) {
         self.parse(output.chunks());
         self.output_held.store(false, Ordering::Relaxed);
+    }
+
+    /// A way to print as this session's program, and the output for a view to read in
+    /// place of what the program does print. Dropping the program's own output ends
+    /// both.
+    #[cfg(test)]
+    pub(crate) fn test_output(&self) -> (impl Fn(&[u8]) + use<>, ProfiledPtyReceiver) {
+        let state = self.output_queue.clone();
+        let (tx, rx) = async_channel::unbounded();
+        let program = PtyChunkSender::Profiled(OutputQueueSender {
+            tx,
+            state: state.clone(),
+        });
+        let print = move |bytes: &[u8]| {
+            assert!(program.send_output(bytes.to_vec(), None, SystemTime::now()));
+        };
+        let output = OutputQueueReceiver {
+            inner: Arc::new(OutputQueueReceiverInner { rx, state }),
+        };
+        (print, output)
     }
 
     pub(crate) fn hold_output(&self) {
@@ -3901,15 +3924,11 @@ impl TerminalSession {
     }
 
     /// Write bytes to the PTY without touching the scroll position (used for
-    /// non-input writes like focus reports).
+    /// non-input writes like focus reports). Like a reply, they also go out while
+    /// input is held, as after a close that can be undone.
     fn write_raw(&self, data: &[u8]) {
-        let _ = self.try_write_raw(data);
-    }
-
-    fn try_write_raw(&self, data: &[u8]) -> std::io::Result<()> {
-        let mut writer = self.writer.lock();
-        writer.write_all(data)?;
-        writer.flush()
+        let mut writer = self.reply_writer.lock();
+        let _ = writer.write_all(data).and_then(|()| writer.flush());
     }
 
     /// Scroll the viewport by a mouse-wheel delta. `delta_y` is the pixel delta
@@ -4012,10 +4031,11 @@ impl TerminalSession {
         self.resize_revision.load(Ordering::Relaxed)
     }
 
-    /// Receives a signal when this terminal gets a new size, from this call on.
-    pub(crate) fn resized(&self) -> &async_channel::Receiver<()> {
-        let _ = self.resize_signal.1.try_recv();
-        &self.resize_signal.1
+    /// Receives a signal when this terminal gets a new size or the keyboard, from this
+    /// call on.
+    pub(crate) fn read_now(&self) -> &async_channel::Receiver<()> {
+        let _ = self.read_signal.1.try_recv();
+        &self.read_signal.1
     }
 
     /// Whether the console may be waiting for an answer about a new size.
@@ -4068,7 +4088,7 @@ impl TerminalSession {
         drop(term);
         st.applied = (cols, rows);
         st.applied_at = Some(Instant::now());
-        let _ = self.resize_signal.0.try_send(());
+        let _ = self.read_signal.0.try_send(());
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
         self.trigger_runtime();
@@ -4472,6 +4492,9 @@ impl TerminalSession {
     /// know whether their pane is the one the user is looking at.
     pub fn report_focus(&self, focused: bool) {
         self.focused.store(focused, Ordering::Relaxed);
+        if focused {
+            let _ = self.read_signal.0.try_send(());
+        }
         if self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
             // Raw write: a focus report must not yank the viewport to the bottom
             // (e.g. clicking a scrolled-up pane to read its history).
@@ -9998,15 +10021,18 @@ mod narrow_pane_tests {
 
 #[cfg(test)]
 mod focus_report_tests {
-    use super::CommandSpec;
     use super::clipboard_refusal_tests::RecordingWriter;
+    use super::{ChannelWriter, CommandSpec, PtyInput, TerminalSession};
     use crate::{TerminalLaunch, TerminalView};
     use gpui::{
         AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
-        Render, TestAppContext, Window, div,
+        Render, TestAppContext, Window, WindowHandle, div,
     };
     use parking_lot::Mutex;
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        sync::{Arc, mpsc},
+        time::Instant,
+    };
 
     /// While it is starting, something else in the pane holds its keyboard.
     struct Pane {
@@ -10050,7 +10076,7 @@ mod focus_report_tests {
             })
             .unwrap();
         let written = Arc::new(Mutex::new(Vec::new()));
-        *session.writer.lock() = Box::new(RecordingWriter(written.clone()));
+        *session.reply_writer.lock() = Box::new(RecordingWriter(written.clone()));
         // The reports of getting the keyboard and of losing it. The terminal
         // answers what the program asks, too.
         let mut heard_after = |act: fn(&mut Pane, &mut Window, &mut Context<Pane>)| {
@@ -10119,7 +10145,7 @@ mod focus_report_tests {
         });
         session.process_probe_output(b"\x1b[?1004hready");
         let written = Arc::new(Mutex::new(Vec::new()));
-        *session.writer.lock() = Box::new(RecordingWriter(written.clone()));
+        *session.reply_writer.lock() = Box::new(RecordingWriter(written.clone()));
         // What it was told last, and whether it was told anything.
         let told = |cx: &mut TestAppContext| {
             cx.run_until_parked();
@@ -10165,6 +10191,168 @@ mod focus_report_tests {
             assert_eq!(told(&mut cx), Some(true));
         }
         session.kill();
+    }
+
+    /// A program whose pane is still starting and has the keyboard, and another
+    /// window. The program asked for reports before it printed anything.
+    struct Starting {
+        pane: WindowHandle<Pane>,
+        other: WindowHandle<Shows>,
+        terminal: Entity<TerminalView>,
+        session: Arc<TerminalSession>,
+        queue: mpsc::Receiver<PtyInput>,
+        // Dropped last: gpui panics if an app goes while something still holds a view.
+        cx: TestAppContext,
+    }
+
+    impl Starting {
+        fn new() -> Self {
+            #[cfg(windows)]
+            let spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+            );
+            #[cfg(not(windows))]
+            let spec = CommandSpec::program("/bin/cat", vec![]);
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            let mut cx = TestAppContext::single();
+            let other = cx.add_window(|_, _| Shows(None));
+            let pane = cx.add_window(|window, cx| {
+                let id = uuid::Uuid::new_v4();
+                Pane {
+                    terminal: cx
+                        .new(|cx| TerminalView::new(launch, id, Instant::now(), window, cx)),
+                    starting: true,
+                }
+            });
+            let terminal = pane
+                .update(&mut cx, |pane, window, cx| {
+                    window.focus(&pane.terminal.read(cx).focus_handle(cx), cx);
+                    window.activate_window();
+                    pane.terminal.clone()
+                })
+                .unwrap();
+            let session = terminal.read_with(&cx, |view, _| view.session().clone());
+            let (tx, queue) = mpsc::channel();
+            let writer = |actor| {
+                Box::new(ChannelWriter {
+                    tx: tx.clone(),
+                    profile: false,
+                    closed: session.input_closed.clone(),
+                    actor,
+                })
+            };
+            *session.writer.lock() = writer(Some((
+                session.input_gate.clone(),
+                session.actor_writes.clone(),
+            )));
+            *session.reply_writer.lock() = writer(None);
+            session.process_probe_output(b"\x1b[?1004h");
+            let mut starting = Self {
+                pane,
+                other,
+                terminal,
+                session,
+                queue,
+                cx,
+            };
+            assert_eq!(starting.heard(), [0, 0]);
+            starting
+        }
+
+        /// The reports of getting the keyboard and of losing it that got through to
+        /// the program since the last call.
+        fn heard(&mut self) -> [usize; 2] {
+            self.cx.run_until_parked();
+            let written: Vec<u8> = self
+                .queue
+                .try_iter()
+                .filter_map(|input| match input {
+                    PtyInput::Write(write) if write.admitted(&self.session.input_gate) => {
+                        Some(write.bytes)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let written = String::from_utf8_lossy(&written);
+            ["\x1b[I", "\x1b[O"].map(|report| written.matches(report).count())
+        }
+
+        fn drawn(&mut self) {
+            self.pane
+                .update(&mut self.cx, |pane, _, cx| {
+                    pane.starting = false;
+                    cx.notify();
+                })
+                .unwrap();
+        }
+
+        fn close_its_window(&mut self) {
+            self.pane
+                .update(&mut self.cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+
+        fn drawn_in_the_other_window(&mut self, with_keyboard: bool) {
+            let terminal = self.terminal.clone();
+            self.other
+                .update(&mut self.cx, |shows, window, cx| {
+                    window.activate_window();
+                    if with_keyboard {
+                        window.focus(&terminal.read(cx).focus_handle(cx), cx);
+                    }
+                    shows.0 = Some(terminal);
+                    cx.notify();
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_still_starting_hears_that_you_left() {
+        let mut starting = Starting::new();
+        starting
+            .other
+            .update(&mut starting.cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let left = starting.heard();
+        starting
+            .pane
+            .update(&mut starting.cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let back = starting.heard();
+        starting.drawn();
+        let drawn = starting.heard();
+        starting.session.kill();
+        assert_eq!([left, back, drawn], [[0, 1], [0, 0], [1, 0]]);
+    }
+
+    #[test]
+    fn a_program_isnt_told_of_a_keyboard_its_closed_window_had() {
+        let mut starting = Starting::new();
+        starting.close_its_window();
+        let closed = starting.heard();
+        starting.drawn_in_the_other_window(false);
+        let drawn = starting.heard();
+        starting.session.kill();
+        assert_eq!([closed, drawn], [[0, 1], [0, 0]]);
+    }
+
+    /// Input is held from a close until its Undo.
+    #[test]
+    fn a_program_hears_that_its_window_closed_while_its_input_is_held() {
+        let mut starting = Starting::new();
+        starting.drawn();
+        let drawn = starting.heard();
+        starting.session.hold_input();
+        starting.close_its_window();
+        let closed = starting.heard();
+        starting.session.resume_input();
+        starting.drawn_in_the_other_window(true);
+        let back = starting.heard();
+        starting.session.kill();
+        assert_eq!([drawn, closed, back], [[1, 0], [0, 1], [1, 0]]);
     }
 }
 

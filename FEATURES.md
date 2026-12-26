@@ -549,7 +549,8 @@ feature is added or changed, update the matching entry here in the same change**
   agent pane of every project in turn, relaunching each one whose process isn't
   running, then lands back on the pane you started from. Nothing is drawn over the
   workspace — the sweep moves through the real panes, so you watch them come back.
-  Panes still running are left untouched, and the transcript that triggers it is
+  A pane detached from its tmux session goes back to it, also when tmux has been
+  turned off since. Panes still running are left untouched, and the transcript that triggers it is
   treated as a command: it isn't typed into any agent. Matching ignores case,
   punctuation and surrounding filler, so however whisper hears it ("Wake up,
   Daddy's home!") it fires; the phrase itself is editable. A project shown in a
@@ -975,10 +976,13 @@ feature is added or changed, update the matching entry here in the same change**
   Settings → Snippets) are typed straight into an already-running pane, unlike
   runners (which spawn a new agent). Each snippet records whether it **auto-submits**
   (presses Enter) or just drops the text into the input for you to review.
-- **Three ways to send** — the toolbar **Snippets** dropdown (sends to the active
-  pane), the command palette (*Send snippet: …*), or right-click a terminal tab →
-  **Send snippet** (sends to that specific pane). Multi-line text goes in via a
-  bracketed-paste-aware insert so it won't submit on its own newlines.
+- **Three ways to send** — the toolbar **Snippets** dropdown, the command palette
+  (*Send snippet: …*), or right-click a terminal tab → **Send snippet** (sends to that
+  specific pane). The first two send to what ran in the active pane when you opened
+  them, or was still starting there. If muxel has seen that end, restart or reconnect
+  by the time you pick, nothing is typed anywhere, and the notifications say so.
+  Multi-line text goes in via a bracketed-paste-aware insert so it won't submit on its
+  own newlines.
 - **Shared snippets** — snippets from a team library appear in their own section of
   the Snippets dropdown (see *Team libraries*).
 
@@ -1091,11 +1095,14 @@ feature is added or changed, update the matching entry here in the same change**
   or readiness times out; it never replays a submitted task automatically.
 - **Post-run policy** — leave the agent running, or exit it once it finishes its
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
-  copy, also while its agent goes on in tmux after somebody detached it, or
-  attached to it again. That one isn't closed after its run. A loop whose agent
-  starts through a deferred launch (Claude's launch check) is tracked from the moment it fires and adopts only the terminal that
-  launch installs; if the pane is relaunched first or the launch starts
-  nothing, the run ends without closing anything. A launch that fails and
+  copy. Nor does one whose agent may go on in tmux after somebody detached it, the
+  connection was lost or the pane was restarted, until tmux says that the session
+  has ended, the pane is closed or the cap is reached. Attaching to it again
+  doesn't change that, and its pane isn't closed after a turn there. A loop whose
+  agent starts through a deferred launch (Claude's launch check) is tracked from
+  the moment it fires and adopts only the terminal that launch installs; if the
+  pane is relaunched first or the launch starts nothing, the run ends without
+  closing anything. A launch that fails and
   leaves a fallback shell showing the error holds the loop until the runtime
   cap, so a missing program can't open a pane at every fire. A run finishes
   once the agent has been seen working after the loop's prompt (checked every
@@ -1109,8 +1116,8 @@ feature is added or changed, update the matching entry here in the same change**
   conversation known before the first submitted turn: the one muxel launched
   the pane into (a Claude loop's minted session id), or the first one an agent
   such as Codex names. A later first identity cannot establish which
-  conversation received that prompt. Switching conversations or reopening
-  its pane stops tracking the old run without closing the new one. At the
+  conversation received that prompt. Switching conversations, or reopening
+  its pane outside tmux, stops tracking the old run without closing the new one. At the
   runtime cap, uncertain or unidentified runs stop tracking without closing the
   pane, so later scheduled runs can fire. If a prompt preceded the agent naming
   its conversation, even an Exit-policy loop leaves its pane open for a human
@@ -1142,9 +1149,16 @@ feature is added or changed, update the matching entry here in the same change**
   passes review. A choice that would make workflows run after each other in a
   circle is not offered.
 - **Worktree or in place** — each run gets a new git worktree, or works in the
-  project folder itself.
+  project folder itself. A worktree in which a run changed nothing is removed again,
+  unless submodules are set up in it, since they can hold commits of their own.
+  **Discard worktree…** in the sidebar removes it then. With five worktrees left
+  from earlier runs, the workflow starts no more. The feed says so once: merge what
+  you need from them, then discard some.
 - **Draft pull request on pass** — when every review passes, open a draft pull
-  request for the run's changes (a worktree run with at least one review).
+  request for the run's changes (a worktree run with at least one review). If a file
+  is still in conflict and git finds conflict markers in it, nothing is committed or
+  pushed. The run's details in the Workflows view say why a pull request couldn't be
+  opened.
 - **Task on changes** — when a review still wants changes at the end of a run,
   file a task for it (a muxel Cloud feature).
 - **Keep the run's panes open** — leave a run's panes where they are once it ends.
@@ -2356,18 +2370,26 @@ feature is added or changed, update the matching entry here in the same change**
     selectable + copyable (read-only); **Split** is a side-by-side view (old left /
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
-    View diff, Stage, Unstage, Discard (with confirmation), Open file. A footer
-    commits **all** changes with a message. A project opened in a folder below
-    its repository's root lists the whole repository's changes, as git does, and
-    every action works on the file listed, inside the folder or not.
+    View diff, Stage, Unstage (not for a file in conflict), Discard (with
+    confirmation), Open file. A footer commits **all** changes with a message. A
+    project opened in a folder below its repository's root lists the whole
+    repository's changes, as git does, and every action works on the file listed,
+    inside the folder or not.
   - **Worktrees** — every worktree of the active project, expandable to its changed
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
-    only), then what it hasn't committed. For one of a remote project, no
-    files are listed. Per worktree: **Merge into…** any branch
+    only), then what it hasn't committed, or what git said when it couldn't list
+    either. For one of a remote project, no files are listed. Per worktree:
+    **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
     work is in that branch and it has no submodules set up), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it).
+    worktree + its branch (enabled only when no instance is loaded in it). muxel
+    looks in it first. The question then names the branch and says how many commits and
+    uncommitted files aren't in the project yet, also when another branch is checked
+    out in the worktree, and whether it has submodules or other repositories in it, or
+    that muxel couldn't check, as on a host. The worktree stays in the list until git
+    has removed it, unless git can't read it, and no pane of that worktree opens
+    meanwhile.
   Works for local and remote (SSH) projects; panel width persists per workspace.
   While the panel is on screen, docked or as the **Changes** view, its list
   refreshes 1.5 s after the last read, and as soon as it can after a git action in
@@ -2439,7 +2461,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Reviewed commit** — the commit dialog lists every changed/untracked file with
   a checkbox (all checked by default); only the checked files are committed, so
   stray files are never swept in. The button shows the count (e.g. *Commit (3)*),
-  and a clean tree just toasts “Nothing to commit”.
+  and a clean tree just toasts “Nothing to commit”. Neither this nor **Commit all** in
+  the Changes panel commits a file that git lists as in conflict while git still finds
+  conflict markers in it. When **Commit all** fails, you get your message back if the
+  same project is open and the message box is empty.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
   discoverable alternative; the order persists. Swap/move instances between panes
@@ -2623,7 +2648,9 @@ feature is added or changed, update the matching entry here in the same change**
   Service / macOS Keychain / Windows Credential Manager), never in muxel's config,
   and fed to ssh via `sshpass`. Password auth requires `sshpass` (Linux/macOS only;
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
-  which work everywhere.
+  which work everywhere. A password you type is only used for the address and login
+  it was asked for. If those change while the prompt is open, muxel asks again when
+  the new ones need a password that isn't saved.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host without tmux starts nothing in that pane, which says so:

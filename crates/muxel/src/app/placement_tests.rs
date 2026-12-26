@@ -9,7 +9,8 @@ use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
     AgentPreset, ConfirmAction, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView,
-    PendingConfirm, Project, ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
+    PendingConfirm, PlacementMode, Project, ResourceOrigin, SecondaryWindow, SttState,
+    WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -2589,6 +2590,139 @@ fn only_the_agent_in_the_window_in_front_is_told_it_has_focus() {
     });
 }
 
+/// Two terminals beside each other in `pid`, both started from `window`.
+fn two_in_one_project(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    pid: Uuid,
+) -> [(Uuid, Arc<TerminalSession>); 2] {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let [a, b] = [(); 2].map(|()| {
+                let (iid, view) = live_terminal(app, pid, window, cx);
+                (iid, view.read(cx).session().clone())
+            });
+            let mut layout = Some(PaneNode::leaf(a.0));
+            assert!(split(&mut layout, a.0, SplitDirection::Horizontal, b.0));
+            app.workspace.project_mut(pid).unwrap().layout = layout;
+            [a, b]
+        })
+    })
+    .unwrap()
+}
+
+/// Move `pid` from the main window to one of its own.
+fn to_its_own_window(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    pid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(main, |_, window, cx| {
+        let display = cx.displays().into_iter().next().expect("a test display");
+        app.update(cx, |app, cx| {
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let own = app.secondary_windows.iter().find(|own| own.pid == pid);
+        own.expect("the project's window").handle
+    })
+}
+
+/// Move pane `iid` from `window` to one of its own.
+fn to_a_popout(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    iid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.pop_out_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| app.popouts[&iid].window.into())
+}
+
+/// Go on in `iid`, as a click on it does.
+fn click_on(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWindowHandle, iid: Uuid) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Agents only call for you while you're elsewhere.
+#[test]
+fn an_agent_docked_out_of_sight_is_told_it_lost_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "repo"));
+        let [_, (iid, agent)] = two_in_one_project(cx, &app, main, pid);
+        let popout = to_a_popout(cx, &app, main, iid);
+        to_front(cx, popout);
+        assert!(agent.is_focused());
+        app.update(cx, |app, _| app.main_view = MainView::Dashboard);
+        dock_behind(cx, &app, popout, iid);
+        cx.run_until_parked();
+        assert!(!agent.is_focused());
+    });
+}
+
+/// Another agent can dock it while you're in a third window.
+#[test]
+fn an_agent_docked_behind_another_window_is_told_once_you_go_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        let [_, (iid, agent)] = two_in_one_project(cx, &app, main, here);
+        let third = to_its_own_window(cx, &app, main, there);
+        let popout = to_a_popout(cx, &app, main, iid);
+        to_front(cx, popout);
+        to_front(cx, third);
+        dock_behind(cx, &app, popout, iid);
+        cx.run_until_parked();
+        let behind = agent.is_focused();
+        to_front(cx, main);
+        assert_eq!([behind, agent.is_focused()], [false, true]);
+    });
+}
+
+/// A minimized window draws nothing. gpui compares frames, so if none came in between, it
+/// says nothing when the window is back.
+#[test]
+fn a_pane_has_the_keyboard_again_when_its_window_comes_back() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "repo"));
+        let [(popped, there), (docked, here)] = two_in_one_project(cx, &app, main, pid);
+        to_front(cx, main);
+        click_on(cx, &app, main, docked);
+        let popout = to_a_popout(cx, &app, main, popped);
+        let told = [(main, here), (popout, there)].map(|(window, agent)| {
+            to_front(cx, window);
+            let before = agent.is_focused();
+            // A test draws a frame after every change, so only what the pane was told
+            // as the window left can be played here.
+            agent.report_focus(false);
+            cx.update_window(window, |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            [before, agent.is_focused()]
+        });
+        assert_eq!(told, [[true, true]; 2]);
+    });
+}
+
 #[test]
 fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
     with_app_drawing(true, |cx, main| {
@@ -2701,6 +2835,109 @@ fn a_window_that_picked_an_agent_elsewhere_gets_its_address_bar_back() {
     });
 }
 
+/// Also with half an address in it, which the tick then replaces with the page's
+/// own. The pane in use is the terminal beside it, which gets nothing.
+#[test]
+fn a_window_gets_back_the_address_bar_a_tick_put_right_meanwhile() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        let address = "https://example.test/first";
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(here.iid);
+                    let focus = OpenFocus::Background;
+                    let page = app
+                        .open_browser_in_project(
+                            here.pid,
+                            address.into(),
+                            near,
+                            Some(PlacementMode::Split(SplitDirection::Horizontal)),
+                            focus,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.commit_for_test(address);
+                page.type_address_for_test("example.test/th", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let bar = focused(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.show_agent(there.iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.tick(window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let shown =
+            |cx: &mut TestAppContext| page.read_with(cx, |page, cx| page.address_for_test(cx));
+        assert_eq!(shown(cx), address);
+
+        to_front(cx, main);
+        assert_eq!(focused(cx, main), bar);
+        let before = here.session.input_rev();
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted.test".into())));
+        cx.simulate_keystrokes(main, "ctrl-v");
+        assert_eq!(
+            here.session.input_rev(),
+            before,
+            "the terminal got the paste"
+        );
+        assert_eq!(shown(cx), "pasted.test");
+    });
+}
+
+/// A page has a bar in each window it was in. A closed window's would blink on with
+/// nobody to stop it.
+#[test]
+fn a_closed_window_leaves_no_address_bar_behind() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        let page = cx
+            .update_window(there.window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(there.iid);
+                    let url = "https://example.test".into();
+                    let place = Some(PlacementMode::Split(SplitDirection::Horizontal));
+                    let focus = OpenFocus::Background;
+                    let page = app
+                        .open_browser_in_project(there.pid, url, near, place, focus, window, cx)
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let bars =
+            |cx: &mut TestAppContext| page.read_with(cx, |page, _| page.address_windows_for_test());
+        assert_eq!(bars(cx), [there.window.window_id()]);
+
+        app.update(cx, |app, cx| app.bring_project_to_main(there.pid, cx));
+        cx.run_until_parked();
+        assert_eq!(bars(cx), [main.window_id()]);
+    });
+}
+
 /// Docking a popped-out pane puts it in front of its tab group. The active pane
 /// in that group stays on screen all the same, and keeps the keyboard.
 #[test]
@@ -2784,12 +3021,22 @@ fn pop_out(
     popout
 }
 
-/// Dock `iid` as the button in its window does. That window closes, and the
-/// main one comes to the front.
+/// [`dock_behind`], and the main window comes to the front.
 fn dock(
     cx: &mut TestAppContext,
     app: &Entity<MuxelApp>,
     main: AnyWindowHandle,
+    popout: AnyWindowHandle,
+    iid: Uuid,
+) {
+    dock_behind(cx, app, popout, iid);
+    to_front(cx, main);
+}
+
+/// Dock `iid` as the button in its window does. That window closes.
+fn dock_behind(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
     popout: AnyWindowHandle,
     iid: Uuid,
 ) {
@@ -2798,7 +3045,6 @@ fn dock(
         window.remove_window();
     })
     .unwrap();
-    to_front(cx, main);
 }
 
 /// Type in the main window: which of the two terminals gets it.
@@ -2850,6 +3096,295 @@ fn import_brings_up_the_window_of_the_pane_that_has_the_conversation() {
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
         assert_eq!(focused(cx, popout), Some(holder.keyboard));
+    });
+}
+
+/// Text and an Enter, to pick in the palette by typing "zebra".
+fn zebra() -> muxel_core::Snippet {
+    muxel_core::Snippet {
+        id: Uuid::new_v4(),
+        name: "Zebra".into(),
+        text: "run the tests".into(),
+        submit: true,
+    }
+}
+
+/// What becomes of an agent while the palette is open on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Closes,
+    Dies,
+    Restarts,
+    PopsOut,
+}
+
+/// Open the palette on the second terminal, let `meanwhile` happen to that, then pick
+/// a snippet that presses Enter. Returns how often the first terminal and the second
+/// pane were written to, and whether the feed says that nothing was sent.
+fn snippet_picked_after(own_window: bool, meanwhile: Meanwhile) -> ([u64; 2], bool) {
+    let mut result = ([0; 2], false);
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [beside, on] = if own_window {
+            two_terminals(cx, &app, main)
+        } else {
+            side_by_side(cx, &app, main)
+        };
+        app.update(cx, |app, _| app.snippets = vec![zebra()]);
+        cx.simulate_keystrokes(on.window, "ctrl-shift-p");
+        cx.simulate_input(main, "zebra");
+        cx.update_window(on.window, |_, window, cx| {
+            app.update(cx, |app, cx| match meanwhile {
+                Meanwhile::Nothing => {}
+                // As the tick does when its program has ended.
+                Meanwhile::Closes => app.close_pane(on.iid, "auto-close (exit)", false, cx),
+                Meanwhile::Dies => on.session.kill(),
+                Meanwhile::Restarts => {
+                    let spec = CommandSpec::program("cmd.exe", WAIT.map(String::from).to_vec());
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, on.iid, Instant::now(), window, cx));
+                    app.terminals.insert(on.iid, view);
+                }
+                Meanwhile::PopsOut => app.pop_out_instance(on.iid, window, cx),
+            });
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while meanwhile == Meanwhile::Dies
+            && !app.read_with(cx, |app, cx| app.terminals[&on.iid].read(cx).exited())
+        {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        to_front(cx, main);
+
+        // The one in the pane now, if it's still there.
+        let second = app.read_with(cx, |app, cx| {
+            let view = app.terminal_view(on.iid);
+            view.map_or(on.session.clone(), |view| view.read(cx).session().clone())
+        });
+        let written = || [&beside.session, &second].map(|session| session.input_rev());
+        let before = written();
+        cx.simulate_keystrokes(main, "enter");
+        cx.run_until_parked();
+        let after = written();
+        result = app.read_with(cx, |app, _| {
+            assert!(!app.show_search_palette, "nothing was picked");
+            let said = |note: &super::Notification| note.title == "Snippet not sent";
+            (
+                [0, 1].map(|i| after[i] - before[i]),
+                app.notifications.iter().any(said),
+            )
+        });
+    });
+    result
+}
+
+/// A snippet is for the agent the palette was opened on, in whatever window that is by
+/// now. If it has ended or restarted when you pick, no other one gets the text and the
+/// Enter.
+#[test]
+fn a_snippet_goes_to_the_agent_the_palette_was_opened_on_or_to_none() {
+    use Meanwhile::{Closes, Dies, Nothing, PopsOut, Restarts};
+    let (sent, kept) = (([0, 2], false), ([0, 0], true));
+    let expected = [
+        (false, Nothing, sent),
+        (false, Closes, kept),
+        (false, Dies, kept),
+        (false, Restarts, kept),
+        (true, Nothing, sent),
+        (true, Closes, kept),
+        (true, PopsOut, sent),
+    ];
+    let got = expected.map(|(own_window, meanwhile, _)| {
+        let picked = snippet_picked_after(own_window, meanwhile);
+        (own_window, meanwhile, picked)
+    });
+    assert_eq!(got, expected);
+}
+
+/// Press the toolbar's Snippets button in `window`.
+fn press_snippets(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_snippets_menu(gpui::Point::default(), window, cx)
+        })
+    })
+    .unwrap();
+}
+
+/// The same for the toolbar's Snippets menu.
+#[test]
+fn a_snippet_in_the_toolbars_menu_goes_to_no_other_agent_either() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        let written = || panes.each_ref().map(|on| on.session.input_rev());
+        let before = written();
+        let snippet = zebra();
+        let id = snippet.id;
+        for closes in [false, true] {
+            press_snippets(cx, &app, main);
+            app.update(cx, |app, cx| {
+                app.snippets = vec![snippet.clone()];
+                if closes {
+                    app.close_pane(panes[1].iid, "auto-close (exit)", false, cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let target = app.snippets_menu_target.clone();
+                    app.send_picked_snippet(target, id, window, cx)
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(written(), [before[0], before[1] + 2], "closes: {closes}");
+        }
+    });
+}
+
+/// Wait until a program other than `old` runs in `iid`.
+fn started(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    iid: Uuid,
+    old: Option<&Arc<TerminalSession>>,
+) -> Arc<TerminalSession> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        let session = app.read_with(cx, |app, cx| {
+            let view = app.terminals.get(&iid)?;
+            Some(view.read(cx).session().clone())
+        });
+        if let Some(session) = session
+            && old.is_none_or(|old| !Arc::ptr_eq(old, &session))
+        {
+            return session;
+        }
+        assert!(Instant::now() < deadline, "the program didn't start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// You open a tab and the palette or the menu right after it. The program is there by the
+/// time you pick, so it gets the snippet. One that has taken its place by then doesn't.
+#[test]
+fn a_snippet_goes_to_an_agent_that_was_still_starting() {
+    let sent = [false, true].map(|restarts| {
+        let mut written = [0; 3];
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let [beside, on] = side_by_side(cx, &app, main);
+            let snippet = zebra();
+            let id = snippet.id;
+            app.update(cx, |app, _| app.snippets = vec![snippet]);
+            let tab = open_a_tab(cx, &app, &on, Start::NotThereYet);
+            press_snippets(cx, &app, main);
+            cx.simulate_keystrokes(main, "ctrl-p");
+            app.read_with(cx, |app, _| {
+                assert!(app.show_search_palette && !app.terminals.contains_key(&tab));
+            });
+            let mut session = started(cx, &app, tab, None);
+            cx.simulate_input(main, "zebra");
+            if restarts {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.terminals.remove(&tab);
+                        session.kill();
+                        let reason = muxel_core::TerminalLaunchReason::Restart;
+                        app.spawn_terminal_deferred(tab, reason, window, cx);
+                    })
+                })
+                .unwrap();
+                session = started(cx, &app, tab, Some(&session));
+            }
+            let sessions = [&beside.session, &on.session, &session];
+            let before = sessions.map(|session| session.input_rev());
+            cx.simulate_keystrokes(main, "enter");
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| assert!(!app.show_search_palette));
+            // The menu is still open.
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let target = app.snippets_menu_target.clone();
+                    app.send_picked_snippet(target, id, window, cx)
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            written = [0, 1, 2].map(|i| sessions[i].input_rev() - before[i]);
+        });
+        written
+    });
+    assert_eq!(sent, [[0, 0, 4], [0, 0, 0]]);
+}
+
+/// The palette is open in the main window, and you open the menu in a project's own one.
+#[test]
+fn the_palette_and_the_snippets_menu_each_keep_their_agent() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let on = two_terminals(cx, &app, main);
+        let snippet = zebra();
+        let id = snippet.id;
+        app.update(cx, |app, _| app.snippets = vec![snippet]);
+        let written = || on.each_ref().map(|on| on.session.input_rev());
+
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-shift-p");
+        cx.simulate_input(main, "zebra");
+        to_front(cx, on[1].window);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_instance, Some(on[1].iid))
+        });
+        press_snippets(cx, &app, on[1].window);
+        to_front(cx, main);
+        let before = written();
+        cx.simulate_keystrokes(main, "enter");
+        cx.run_until_parked();
+        let palette = written();
+        assert_eq!(palette, [before[0] + 2, before[1]], "the palette's");
+        cx.update_window(on[1].window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let target = app.snippets_menu_target.clone();
+                app.send_picked_snippet(target, id, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(written(), [palette[0], palette[1] + 2], "the menu's");
+    });
+}
+
+/// The press that brings a window to the front can come before that window knows that it's
+/// there. The menu is still for the agent in it.
+#[test]
+fn the_snippets_menu_is_for_the_window_it_was_opened_in() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let on = two_terminals(cx, &app, main);
+        for (here, there) in [(0, 1), (1, 0)] {
+            to_front(cx, on[there].window);
+            press_snippets(cx, &app, on[here].window);
+            app.read_with(cx, |app, cx| {
+                assert_eq!(app.active_instance, Some(on[there].iid));
+                let target = app.snippets_menu_target.as_ref();
+                assert_eq!(app.snippet_pane(target, cx), Some(on[here].iid));
+            });
+        }
     });
 }
 
@@ -3585,6 +4120,30 @@ fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
             })
         });
         assert_eq!(left, [[true; 3]; 2]);
+    });
+}
+
+/// Its terminal isn't drawn yet, so nothing but the spinner shows where it went.
+#[test]
+fn an_agent_that_changes_windows_while_it_starts_is_told_that_you_left() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, own] = two_terminals(cx, &app, main);
+        let third = app.update(cx, |app, _| add_project(app, main, "third window"));
+        let third = to_its_own_window(cx, &app, main, third);
+        let iid = open_a_tab(cx, &app, &own, Start::Silent);
+        let agent = app.read_with(cx, |app, cx| app.terminals[&iid].read(cx).session().clone());
+        cx.update_window(own.window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        click_on(cx, &app, main, iid);
+        // That you're there waits for its first draw. So say it here, or the test
+        // couldn't see that it's taken back.
+        agent.report_focus(true);
+        to_front(cx, third);
+        assert!(!agent.is_focused());
     });
 }
 
