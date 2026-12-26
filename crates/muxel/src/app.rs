@@ -22409,7 +22409,7 @@ impl MuxelApp {
                         ));
                     } else {
                         let left = integrations::remove_clean_worktree(&root, &path);
-                        self.report_worktree_removal(&path, left, None);
+                        self.report_worktree_removal(&path, left, None, None);
                     }
                 }
             }
@@ -23539,7 +23539,10 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let refused = integrations::removal_refused(&left);
-        self.report_worktree_removal(path, left, branch);
+        let held_in = branch
+            .filter(|(_, gone)| !gone && !refused)
+            .and_then(|(branch, _)| self.branch_checked_out_in(wid, branch));
+        self.report_worktree_removal(path, left, branch, held_in);
         if refused {
             return self.keep_worktree(wid, cx);
         }
@@ -23548,6 +23551,13 @@ impl MuxelApp {
         self.persist();
         self.request_changes(cx);
         cx.notify();
+    }
+
+    /// The folder on this machine that has `branch` of worktree `wid` checked out.
+    fn branch_checked_out_in(&self, wid: Uuid, branch: &str) -> Option<String> {
+        let project = self.workspace.worktree(wid)?.project_id;
+        let loc = integrations::RepoLoc::Local(self.local_root(project).ok()?);
+        integrations::checked_out_in(&loc, branch).ok()?
     }
 
     /// Leave worktree `wid` on disk and, with no pane in it, in the sidebar. It
@@ -23668,12 +23678,14 @@ impl MuxelApp {
 
     /// Say what removing the worktree at `path` (`left`) and its branch
     /// (`branch`: its name and whether it is gone, `None` when it stays by
-    /// design) didn't do, as git tells it afterwards.
+    /// design) didn't do, as git tells it afterwards. `held_in` is the folder that
+    /// still has the branch checked out.
     fn report_worktree_removal(
         &mut self,
         path: &Path,
         left: Result<(), integrations::WorktreeLeft>,
         branch: Option<(&str, bool)>,
+        held_in: Option<String>,
     ) {
         if let Err(left) = &left {
             log::warn!(
@@ -23683,9 +23695,16 @@ impl MuxelApp {
                 left.error
             );
         }
-        if let Some((title, detail)) =
+        if let Some((title, mut detail)) =
             worktree_removal_report(&path.display().to_string(), left.as_ref().copied(), branch)
         {
+            if let Some(folder) = held_in {
+                let why = tf(
+                    "The branch is checked out in {folder}.",
+                    &[("folder", &folder)],
+                );
+                detail = format!("{detail} {why}");
+            }
             self.add_event(NotifKind::Error, title, detail);
         }
     }

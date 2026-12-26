@@ -279,6 +279,58 @@ fn a_branch_that_git_spells_another_way_does_not_hold_its_own_commits() {
     assert!(went.is_empty(), "without a question: {went:?}");
 }
 
+/// Git goes by the exact name when it looks whether a branch is checked out. So the project
+/// can have the worktree's as Muxel/wt, as the menu lists it, and git would delete muxel/wt.
+#[test]
+fn a_branch_that_the_project_has_under_another_spelling_stays() {
+    use crate::integrations::{RepoLoc, checkout_branch, list_branches};
+    let discard: Step = |cx, main, wt| {
+        main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx));
+    };
+    let [closed, reviewed] = LOOKS;
+    let ways = [
+        ("last pane closed", closed),
+        ("review", reviewed),
+        ("discard", discard),
+    ];
+    let mut lost = Vec::new();
+    for (way, step) in ways {
+        with_app(|cx, main, fx| {
+            fx.a.git(&["branch", "Muxel/old"]);
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            let project = RepoLoc::Local(fx.a.path().to_path_buf());
+            let listed = "Muxel/wt".to_string();
+            if !list_branches(&project).contains(&listed) {
+                return; // Case counts here.
+            }
+            checkout_branch(&project, &listed).unwrap();
+            let work = git_out(&wt.path, &["rev-parse", "HEAD"]);
+            step(cx, main, &wt);
+            assert!(!wt.path.exists(), "{way}: the project has all of it");
+            if fx
+                .a
+                .git(&["for-each-ref", "--contains", work.trim()])
+                .is_empty()
+            {
+                return lost.push(way);
+            }
+            assert_eq!(
+                fx.a.git(&["rev-parse", "HEAD"]).trim(),
+                work.trim(),
+                "{way}"
+            );
+            let notice = last_notice(cx, main);
+            let folder = fx.a.path().file_name().unwrap().to_string_lossy();
+            let why = notice.split_once("kept its branch muxel/wt. The branch is checked out in ");
+            assert!(
+                why.is_some_and(|(_, at)| at.contains(&*folder)),
+                "{way}: {notice}"
+            );
+        });
+    }
+    assert!(lost.is_empty(), "the commits are on no branch: {lost:?}");
+}
+
 /// With the project on a commit that is on no branch, such as a tag's, what the
 /// worktree started with isn't work of its own.
 #[test]

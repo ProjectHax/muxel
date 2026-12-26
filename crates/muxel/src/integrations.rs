@@ -2012,13 +2012,8 @@ fn worktree_folder_exists(path: &Path) -> Result<bool> {
 /// Delete `branch` from `repo` (force), and say whether it is gone. Git keeps a
 /// branch a worktree still has checked out.
 pub fn delete_branch(repo: &Path, branch: &str) -> bool {
-    let deleted = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["branch", "-D", branch])
-        .profiled_output()
-        .is_ok_and(|out| out.status.success());
-    deleted || !branch_exists(repo, branch)
+    let loc = RepoLoc::Local(repo.to_path_buf());
+    delete_branch_loc(&loc, branch).is_ok() || !branch_exists(repo, branch)
 }
 
 /// Whether `repo` has a local branch `branch`; yes when git can't say. A missing
@@ -2623,7 +2618,29 @@ pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String>
 /// Delete `branch` (force, `git branch -D`) at `loc`. `RepoLoc` (local + remote)
 /// variant of [`delete_branch`].
 pub fn delete_branch_loc(loc: &RepoLoc, branch: &str) -> Result<String> {
+    if let Some(folder) = checked_out_in(loc, branch)? {
+        bail!("{branch} is checked out in {folder}");
+    }
     git_run_loc(loc, &["branch", "-D", branch])
+}
+
+/// The folder that has `branch` checked out, of the project at `loc` or of a worktree. Git
+/// looks before it deletes a branch too, but by the exact name. Where the file system
+/// ignores case, `topic/new` can be checked out as `Topic/new`, and git would delete it.
+pub fn checked_out_in(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
+    let full = branch_ref(branch).to_lowercase();
+    let listed = git_read(loc, &["worktree", "list", "--porcelain"])?;
+    let mut folder = "";
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = path;
+        } else if let Some(name) = line.strip_prefix("branch ")
+            && name.to_lowercase() == full
+        {
+            return Ok(Some(folder.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Stage exactly `paths` (their additions, modifications, and deletions, via
@@ -8611,6 +8628,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(removed.is_ok(), "{removed:?}");
         assert_eq!([while_checked_out, deleted, again], [false, true, true]);
+    }
+
+    #[test]
+    fn a_branch_checked_out_under_another_spelling_is_not_deleted() {
+        let repo = crate::test_support::TestRepo::init();
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        repo.commit(&[("a.txt", "one\n")], "one");
+        repo.git(&["branch", "Topic/old"]);
+        repo.git(&["branch", "topic/new"]);
+        if !list_branches(&loc).contains(&"Topic/new".to_string()) {
+            return; // Case counts here.
+        }
+        repo.git(&["switch", "-q", "Topic/new"]);
+        let deleted = delete_branch_loc(&loc, "topic/new");
+        assert!(deleted.is_err(), "{deleted:?}");
+        repo.git(&["switch", "-q", "main"]);
+        delete_branch_loc(&loc, "topic/new").unwrap();
+        assert_eq!(list_branches(&loc), ["Topic/old", "main"]);
     }
 
     #[test]
