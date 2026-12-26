@@ -28,7 +28,11 @@ feature is added or changed, update the matching entry here in the same change**
   space returns to the pane it came from, so every other pane is left exactly as
   it was. A pane dragged next to another pane takes half of that pane the same way.
   A pane from a layout saved before this existed gives its space to the pane before
-  it (or after it, if it was first).
+  it (or after it, if it was first). After you close a pane, you go on typing in its next
+  tab, or in another pane of that window. If a pane goes by itself, as when its program
+  ends, or a text field or a button outside the panes goes while you're in it, no pane
+  gets what you type until you click somewhere or pick one. Shortcuts keep working. The
+  same pane keeps the keyboard when its program is started again after a lost connection.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
@@ -136,8 +140,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Tab context menu** — right-click a tab to Rename, Duplicate, Pin/Unpin, Restart
   agent, Close tabs to the left / right, Close others, or Close. Duplicate clears
   copied conversation state so a harness can mint a new session instead of
-  deliberately resuming the source. **Restart agent** (resume-capable agents only)
-  does what the toolbar Restart does for that tab.
+  deliberately resuming the source. The sidebar has it too: the copy of a pane that
+  another window shows opens there, and that window comes to the front. **Restart
+  agent** (resume-capable agents only) does what the toolbar Restart does for that
+  tab.
 - **Restart** — the toolbar Restart (also the tab menu's *Restart agent* and the
   palette's *Restart agent*) stops the pane's process *and* its tmux session,
   local or remote, then relaunches in place in a fresh session. A host doesn't need
@@ -924,7 +930,8 @@ feature is added or changed, update the matching entry here in the same change**
   **Security Review** (spawns that runner *inside* the worktree to review its
   diff), **Discard changes** (reset the worktree to its base, keeping it), or
   **Discard worktree** (close its panes + delete the worktree and branch, unless
-  git has the worktree locked).
+  git has the worktree locked). A review of a worktree that another window shows
+  starts there, and that window comes to the front.
 - **GitHub PRs** — when the `gh` CLI is installed, the worktree menu also offers
   **Push branch**, **Create PR…** (push + open the PR-create page), and **Open PR**
   (open the branch's PR in a browser); these run off the main thread and toast the

@@ -2,6 +2,7 @@ use super::codex_capture_tests::{TempRoot, stop_app_processes};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
 use crate::theme;
 use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, WindowHandle};
+use gpui_component::input::InputState;
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
 use scheduler::{TestScheduler, TestSchedulerConfig};
 use std::cell::Cell;
@@ -1932,6 +1933,102 @@ fn the_run_dialog_takes_the_keyboard_and_gives_it_back() {
     });
 }
 
+/// Each of these goes with the keyboard in one of its fields or on a button. What you type
+/// then is for no pane, and shortcuts work.
+#[test]
+fn a_dialog_that_goes_leaves_its_typing_to_no_pane_and_shortcuts_work() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("f7", super::ToggleSettings, None)]));
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (pane, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let go_to = |cx: &mut TestAppContext, find: fn(&MuxelApp) -> Entity<InputState>| {
+            let focus = window.update_app(cx, |app, window, cx| {
+                let focus = gpui::Focusable::focus_handle(find(app).read(cx), cx);
+                window.focus(&focus, cx);
+                focus
+            });
+            cx.run_until_parked();
+            let drawn = window.update_app(cx, |_, window, _| focus.is_focused(window));
+            assert!(drawn, "the field isn't there");
+        };
+        let settings_shown = |cx: &TestAppContext| app.read_with(cx, |app, _| app.show_settings);
+        let mut after = Vec::new();
+        let mut look = |cx: &mut TestAppContext, gone: &'static str| {
+            let before = session.input_rev();
+            cx.simulate_keystrokes(main, "x");
+            let typed = session.input_rev() != before;
+            cx.simulate_keystrokes(main, "f7");
+            let works = settings_shown(cx);
+            if works {
+                cx.simulate_keystrokes(main, "f7");
+            }
+            after.push((gone, typed, works));
+            // Typing was cut off, and stays so until a pane is picked.
+            window.update_app(cx, |app, window, cx| app.focus_instance(pane, window, cx));
+            cx.run_until_parked();
+        };
+
+        window.update_app(cx, |app, window, cx| {
+            app.settings.settings_floating = false;
+            app.toggle_settings(window, cx);
+        });
+        go_to(cx, |app| app.settings_ui.search.clone());
+        cx.simulate_keystrokes(main, "f7");
+        assert!(!settings_shown(cx));
+        look(cx, "Settings");
+
+        window.update_app(cx, |app, window, cx| {
+            let host = muxel_core::RemoteHost::new("build box", "unused.invalid");
+            app.remotes.push(host);
+            app.open_remote_project_modal(window, cx);
+        });
+        go_to(cx, |app| app.nr_name.clone());
+        window.update_app(cx, |app, _, cx| app.close_remote_project_modal(cx));
+        cx.run_until_parked();
+        look(cx, "New remote project");
+
+        window.update_app(cx, |app, window, cx| {
+            app.open_auto_message_popup(pane, window, cx)
+        });
+        go_to(cx, |app| app.auto_message_input.clone());
+        cx.simulate_keystrokes(main, "enter");
+        assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+        look(cx, "the Auto message");
+
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        cx.simulate_keystrokes(main, "tab");
+        window.update_app(cx, |app, window, cx| {
+            assert!(app.show_run_dialog);
+            let field = gpui::Focusable::focus_handle(app.runner_input.read(cx), cx);
+            assert!(!field.is_focused(window), "Tab stayed in the field");
+            assert!(window.focused(cx).is_some(), "Tab went nowhere");
+        });
+        cx.simulate_keystrokes(main, "escape");
+        assert!(!app.read_with(cx, |app, _| app.show_run_dialog));
+        look(cx, "a button of Run task");
+
+        for (gone, typed, works) in after {
+            assert!(!typed, "{gone}: in the pane");
+            assert!(works, "{gone}: no shortcut works");
+        }
+    });
+}
+
 /// Cancelled details are still there when the same task is opened again. They
 /// aren't for another task.
 #[test]
@@ -2001,7 +2098,10 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
         cx.run_until_parked();
         window.update_app(cx, |app, window, cx| {
             assert!(app.runners.is_empty() && app.show_run_dialog);
-            assert!(details.is_focused(window), "the details field lost focus");
+            assert!(
+                !details.is_focused(window),
+                "keys go to a field that is gone"
+            );
             app.show_quit_confirm = true;
             cx.notify();
         });

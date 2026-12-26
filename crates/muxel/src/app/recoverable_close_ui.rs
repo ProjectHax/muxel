@@ -492,7 +492,9 @@ impl MuxelApp {
             }
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
                 self.confirm = None;
+                let typing = self.windows_typing_in(&[iid]);
                 self.close_instance_inner(iid, "close (without saving)", cx);
+                self.go_on_in_the_next_pane(typing);
                 self.continue_close_request(
                     rest.into_iter().filter(|&other| other != iid).collect(),
                     cx,

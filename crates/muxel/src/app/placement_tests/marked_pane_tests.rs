@@ -1,0 +1,1974 @@
+//! One pane is shown as the active one. What is typed goes to it, and Close pane
+//! closes it, also after a pane beside it closed.
+
+use super::super::popout_lifecycle_tests::with_visual_app;
+use super::super::{
+    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+};
+use super::{
+    MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
+    to_front,
+};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
+    VisualTestContext, Window, point, px, size,
+};
+use gpui_component::input::InputState;
+use muxel_core::{
+    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const CLOSE_PANE: &str = "ctrl-shift-w";
+const DASHBOARD: &str = "ctrl-shift-e";
+const SEARCH: &str = "ctrl-shift-f";
+const PALETTE: &str = "ctrl-shift-p";
+
+/// Named live terminals, in the main window and a project's own.
+struct Panes {
+    app: Entity<MuxelApp>,
+    all: Vec<(&'static str, OnTerminal)>,
+}
+
+impl Panes {
+    fn get(&self, name: &str) -> &OnTerminal {
+        let found = self.all.iter().find(|(known, _)| *known == name);
+        &found.expect("a pane of this test").1
+    }
+
+    /// Show `groups` of tabs side by side in `window`. The last one has the
+    /// keyboard.
+    fn fill(
+        &mut self,
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        pid: Uuid,
+        groups: &[&[&'static str]],
+    ) {
+        let app = self.app.clone();
+        let made = cx
+            .update_window(window, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    app.settings.confirm_close_terminal = false;
+                    app._status_timer = gpui::Task::ready(());
+                    let mut made = Vec::new();
+                    let mut last = None;
+                    for group in groups {
+                        let mut front = None;
+                        for &name in *group {
+                            let (iid, view) = live_terminal(app, pid, window, cx);
+                            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                            match (front, last) {
+                                (Some(front), _) => assert!(add_tab(layout, front, iid)),
+                                (None, Some(last)) => {
+                                    assert!(split(layout, last, SplitDirection::Horizontal, iid))
+                                }
+                                (None, None) => *layout = Some(PaneNode::leaf(iid)),
+                            }
+                            front = Some(iid);
+                            last = Some(iid);
+                            made.push((name, iid, view));
+                        }
+                    }
+                    app.focus_instance(last.unwrap(), window, cx);
+                    made
+                })
+            })
+            .unwrap();
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(1600.0), px(900.0)));
+        cx.run_until_parked();
+        for (name, iid, view) in made {
+            let (keyboard, session) = view.read_with(cx, |view, cx| {
+                (view.focus_handle(cx), view.session().clone())
+            });
+            let on = OnTerminal {
+                window,
+                pid,
+                iid,
+                keyboard,
+                session,
+            };
+            self.all.push((name, on));
+        }
+    }
+
+    /// The pane shown as the active one, the one that gets what is typed in
+    /// `window`, and those that were closed.
+    fn look(&self, cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+        let active = self.app.read_with(cx, |app, _| app.active_instance);
+        let active = self.all.iter().find(|(_, on)| Some(on.iid) == active);
+        let active = active.map_or("none", |(name, _)| *name);
+        // A pane that was launched again has another session.
+        let received = |cx: &TestAppContext| {
+            self.app.read_with(cx, |app, cx| {
+                let all = self.all.iter();
+                all.map(|(_, on)| match app.terminals.get(&on.iid) {
+                    Some(view) => view.read(cx).session().input_rev(),
+                    None => on.session.input_rev(),
+                })
+                .collect::<Vec<_>>()
+            })
+        };
+        let before = received(cx);
+        cx.simulate_input(window, "y");
+        let typed = received(cx).into_iter().zip(before);
+        let typed = self.all.iter().zip(typed);
+        let typed: Vec<_> = typed
+            .filter(|(_, (after, before))| after != before)
+            .map(|((name, _), _)| *name)
+            .collect();
+        format!(
+            "active: {active}, typed in: {}, {}",
+            if typed.is_empty() {
+                "none".to_string()
+            } else {
+                typed.join(" ")
+            },
+            self.closed(cx),
+        )
+    }
+
+    fn closed(&self, cx: &mut TestAppContext) -> String {
+        let closed: Vec<_> = self.app.read_with(cx, |app, _| {
+            let gone = |iid| app.is_closing(iid) || app.workspace.instance(iid).is_none();
+            let all = self.all.iter().filter(|(_, on)| gone(on.iid));
+            all.map(|(name, _)| *name).collect()
+        });
+        format!("closed: {}", closed.join(" "))
+    }
+}
+
+fn open_its_own_window(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    pid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(main, |_, window, cx| {
+        let display = cx.displays().into_iter().next().expect("a test display");
+        app.update(cx, |app, cx| {
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| app.secondary_windows[0].handle)
+}
+
+/// "one" beside "two" in the main window, and "three" beside "four" in a
+/// project's own, which is in front.
+fn two_windows(cx: &mut TestAppContext, app: &Entity<MuxelApp>, main: AnyWindowHandle) -> Panes {
+    let mut panes = Panes {
+        app: app.clone(),
+        all: Vec::new(),
+    };
+    let [shown, other] = ["main window", "second window"]
+        .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+    panes.fill(cx, main, shown, &[&["one"], &["two"]]);
+    let own = open_its_own_window(cx, app, main, other);
+    panes.fill(cx, own, other, &[&["three"], &["four"]]);
+    panes
+}
+
+/// Run `test` with these panes in the main window, and no other window.
+fn in_the_main_window(
+    groups: &[&[&'static str]],
+    test: impl FnOnce(&mut TestAppContext, AnyWindowHandle, &Panes),
+) {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "main window"));
+        let mut panes = Panes {
+            app,
+            all: Vec::new(),
+        };
+        panes.fill(cx, main, pid, groups);
+        test(cx, main, &panes);
+    });
+}
+
+/// Run `test` with [`two_windows`], and hand it the project's own.
+fn in_its_own_window(test: impl FnOnce(&mut TestAppContext, AnyWindowHandle, &Panes)) {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = two_windows(cx, &app, main);
+        test(cx, panes.get("four").window, &panes);
+    });
+}
+
+/// As a click on the empty part of the toolbar does.
+fn click_beside_the_panes(cx: &mut TestAppContext, window: AnyWindowHandle, panes: &Panes) {
+    cx.update_window(window, |_, window, cx| {
+        panes
+            .app
+            .update(cx, |app, cx| app.deselect_pane(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Pick pane `name`, as a click on its row in the sidebar does.
+fn pick(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    cx.update_window(on.window, |_, window, cx| {
+        panes
+            .app
+            .update(cx, |app, cx| app.focus_instance(on.iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Open a file near the pane `on`, and be in it.
+fn open_a_file(cx: &mut TestAppContext, app: &Entity<MuxelApp>, on: &OnTerminal) {
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let (near, focus) = (ResourceOrigin::Pane(on.iid), OpenFocus::Focus);
+            let path = Some(text_file(app, on.pid, "notes.txt"));
+            app.open_editor_at(on.pid, path, near, focus, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Where `id` of the pane or tab `on` is drawn.
+fn drawn(cx: &mut TestAppContext, id: &str, on: &OnTerminal) -> Bounds<Pixels> {
+    drawn_in(cx, on.window, format!("{id}-{}", on.iid.simple()))
+}
+
+fn drawn_in(cx: &mut TestAppContext, window: AnyWindowHandle, id: String) -> Bounds<Pixels> {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    for _ in 0..8 {
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+    let bounds = visual.debug_bounds(id.clone().leak());
+    bounds.unwrap_or_else(|| panic!("{id} isn't drawn"))
+}
+
+fn press(cx: &mut TestAppContext, on: &OnTerminal, at: Point<Pixels>, button: MouseButton) {
+    let mut visual = VisualTestContext::from_window(on.window, cx);
+    visual.simulate_mouse_down(at, button, Modifiers::none());
+    visual.simulate_mouse_up(at, button, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[test]
+fn closing_a_pane_leaves_the_keyboard_to_the_one_beside_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+#[test]
+fn closing_a_tab_leaves_the_keyboard_to_the_next_one_in_its_pane() {
+    in_the_main_window(&[&["one"], &["two", "three"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: two, closed: three"
+        );
+    });
+}
+
+/// You close its panes when you discard a worktree.
+#[test]
+fn discarding_a_worktree_leaves_the_keyboard_to_the_pane_beside_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let wid = Uuid::new_v4();
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| {
+            let root = &app.workspace.project(two.pid).unwrap().root_path;
+            let worktree = Worktree {
+                id: wid,
+                project_id: two.pid,
+                name: "discarded".into(),
+                path: root.join("discarded"),
+                branch: "muxel/discarded-keyboard-test".into(),
+                color: 0,
+                detached: false,
+                base: None,
+            };
+            app.workspace.add_worktree(worktree);
+            app.workspace.instance_mut(two.iid).unwrap().worktree_id = Some(wid);
+            let discard = ConfirmAction::DiscardWorktree(wid);
+            app.request_confirm("Discard worktree?", "", "Discard", discard, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.run_confirm(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+/// Its program ended in the middle of a sentence. The rest of what is typed must
+/// not land in the agent beside it.
+#[test]
+fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let [one, two] = ["one", "two"].map(|name| panes.get(name));
+        let before = one.session.input_rev();
+        cx.simulate_input(main, "half a sen");
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(two.iid, cx));
+        cx.run_until_parked();
+        cx.simulate_input(main, "tence");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(one.session.input_rev(), before);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+    });
+}
+
+#[test]
+fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        app.update(cx, |app, cx| app.close_instance(four, cx));
+        cx.run_until_parked();
+        let once = panes.look(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [once, panes.closed(cx)],
+            [
+                "active: three, typed in: none, closed: four",
+                "closed: three four"
+            ]
+        );
+    });
+}
+
+/// You go on in the box you were in, not in the text or the page beside it.
+#[test]
+fn a_box_in_a_pane_is_typed_in_again_after_the_dashboard() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        let (page, file) = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
+                    let url = "https://example.test/first".to_string();
+                    let focus = OpenFocus::Focus;
+                    let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
+                    let path = Some(text_file(app, pid, "notes.txt"));
+                    let file = app.open_editor_at(pid, path, near, focus, window, cx);
+                    (page.unwrap(), file.unwrap())
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for iid in [page, file] {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let of_the_pane = focused(cx, main);
+            if iid == file {
+                cx.simulate_keystrokes(main, "ctrl-f");
+            } else {
+                let view = app.read_with(cx, |app, _| app.browsers[&page].clone());
+                cx.update_window(main, |_, window, cx| {
+                    view.update(cx, |view, cx| view.focus_address_for_test(window, cx))
+                })
+                .unwrap();
+            }
+            cx.run_until_parked();
+            let bar = focused(cx, main);
+            assert_ne!(bar, of_the_pane, "no bar was opened");
+            for covered in [true, false] {
+                cx.simulate_keystrokes(main, DASHBOARD);
+                assert_eq!(
+                    app.read_with(cx, |app, _| app.main_panes_covered()),
+                    covered
+                );
+                assert_eq!(focused(cx, main) == bar, !covered);
+            }
+        }
+    });
+}
+
+/// The message for a commit, in the Changes panel beside the panes.
+fn a_commit_message(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.show_git_diff = true;
+    let field = app.git_diff_commit_input.read(cx).focus_handle(cx);
+    window.focus(&field, cx);
+    cx.notify();
+}
+
+fn hide_or_show_behind_the_selector(app: &mut MuxelApp, cx: &mut Context<MuxelApp>) {
+    if app.show_workspace_selector {
+        app.leave_workspace_selector(cx);
+    } else {
+        app.open_workspace_selector(cx);
+    }
+}
+
+/// Switch workspace and the Dashboard only hide it. You come back, and write on.
+#[test]
+fn a_text_field_that_was_hidden_is_typed_in_again() {
+    type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+    type Field = fn(&MuxelApp) -> &Entity<InputState>;
+    type Toggle = fn(&mut MuxelApp, &mut Context<MuxelApp>);
+    let behind: [(Open, Field, Toggle); 3] = [
+        (
+            MuxelApp::open_term_search,
+            |app| &app.term_search_input,
+            hide_or_show_behind_the_selector,
+        ),
+        (
+            MuxelApp::toggle_broadcast,
+            |app| &app.broadcast_input,
+            hide_or_show_behind_the_selector,
+        ),
+        (
+            a_commit_message,
+            |app| &app.git_diff_commit_input,
+            MuxelApp::toggle_dashboard,
+        ),
+    ];
+    let written = behind.map(|(open, field, toggle)| {
+        let mut written = String::new();
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "half");
+            for _ in ["hide", "show"] {
+                app.update(cx, toggle);
+                cx.run_until_parked();
+            }
+            cx.simulate_input(main, " of it");
+            written = app.read_with(cx, |app, cx| field(app).read(cx).value().to_string());
+        });
+        written
+    });
+    assert_eq!(written, ["half of it"; 3]);
+}
+
+/// Quit closes the workspace selector and asks over the workspace. What you type then is for
+/// nobody. After Cancel you go on in the field, unless you were in another one in between.
+#[test]
+fn a_text_field_that_was_hidden_isnt_typed_in_behind_a_question() {
+    for name_it in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.current_workspace = Some(Uuid::new_v4());
+                    app.toggle_broadcast(window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "half");
+            app.update(cx, |app, cx| app.open_workspace_selector(cx));
+            cx.run_until_parked();
+            if name_it {
+                let name = app.read_with(cx, |app, cx| {
+                    app.workspace_name_input.read(cx).focus_handle(cx)
+                });
+                cx.update_window(main, |_, window, cx| window.focus(&name, cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            app.update(cx, |app, cx| app.quit_or_ask(cx));
+            cx.run_until_parked();
+            assert!(app.read_with(cx, |app, _| app.main_draws_quit()
+                && !app.show_workspace_selector));
+            let sent = || ["one", "two"].map(|name| panes.get(name).session.input_rev());
+            let before = sent();
+            cx.simulate_keystrokes(main, "enter");
+            assert_eq!(sent(), before, "every agent got half a message");
+            app.update(cx, |app, cx| {
+                app.cancel_quit_dialog();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_input(main, " of it");
+            let written = app.read_with(cx, |app, cx| {
+                app.broadcast_input.read(cx).value().to_string()
+            });
+            assert_eq!(written, if name_it { "half" } else { "half of it" });
+        });
+    }
+}
+
+/// Enter on the button that has the keyboard. That's pressed once the key goes up.
+fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    let keystroke = Keystroke::parse("enter").unwrap();
+    visual.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// The toolbar's button that is off while `file` is the active one: Restart agent. Tab goes
+/// there while `agent` is.
+fn restart_button(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    file: Uuid,
+    agent: Uuid,
+) -> FocusHandle {
+    let app = &panes.app;
+    let pick = |cx: &mut TestAppContext, iid: Uuid| {
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click_beside_the_panes(cx, main, panes);
+    };
+    pick(cx, agent);
+    let mut stops = Vec::new();
+    loop {
+        cx.simulate_keystrokes(main, "tab");
+        let stop = focused(cx, main).unwrap();
+        if stops.contains(&stop) {
+            break;
+        }
+        stops.push(stop);
+    }
+    pick(cx, file);
+    let root = app.read_with(cx, |app, _| app.focus_handle.clone());
+    let off = cx.update_window(main, |_, window, _| {
+        stops.into_iter().find(|stop| !root.contains(stop, window))
+    });
+    pick(cx, agent);
+    off.unwrap().expect("every button works on a file")
+}
+
+/// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
+/// next, which can't be restarted, and then another agent. Your Enter doesn't restart that one.
+#[test]
+fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
+    for closed in [false, true] {
+        in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+            let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
+            open_a_file(cx, &app, two);
+            let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
+            let file = active(cx).unwrap();
+            app.update(cx, |app, _| {
+                let layout = &mut app.workspace.project_mut(two.pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(two.iid));
+                assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
+            });
+            let button = restart_button(cx, main, panes, file, two.iid);
+            cx.update_window(main, |_, window, cx| window.focus(&button, cx))
+                .unwrap();
+            cx.run_until_parked();
+            if closed {
+                for next in [file, one.iid] {
+                    let close = drawn_in(cx, main, "toolbar-close".into()).center();
+                    press(cx, two, close, MouseButton::Left);
+                    assert_eq!(active(cx), Some(next));
+                }
+            }
+            press_enter(cx, main);
+            let still_runs = |on: &OnTerminal| {
+                app.read_with(cx, |app, cx| {
+                    let view = app.terminals.get(&on.iid);
+                    view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &on.session))
+                })
+            };
+            if closed {
+                assert!(still_runs(one), "the other agent was restarted");
+            } else {
+                assert!(!still_runs(two), "that wasn't Restart agent");
+            }
+        });
+    }
+}
+
+/// You had clicked the toolbar before, so you weren't typing.
+#[test]
+fn the_pane_is_typed_in_after_the_workspace_selector_and_the_palette() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        click_beside_the_panes(cx, main, panes);
+        for _ in ["hide", "show"] {
+            panes.app.update(cx, hide_or_show_behind_the_selector);
+            cx.run_until_parked();
+        }
+        open_and_close_a_box(cx, main, panes);
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+    });
+}
+
+fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.runners = vec![Runner {
+        id: Uuid::new_v4(),
+        name: "Review".into(),
+        prompt: "Review {{input}}".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }];
+    app.open_run_dialog(0, window, cx);
+    assert!(app.show_run_dialog);
+}
+
+/// Closing the palette, Find in project, Run task or the terminal search gives the
+/// keyboard back to the pane you were in. If that ended meanwhile, no other one gets it.
+#[test]
+fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
+    for open in [
+        MuxelApp::open_search_palette,
+        MuxelApp::open_find_panel,
+        open_run_task,
+        MuxelApp::open_term_search,
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two").iid;
+            let app = panes.app.clone();
+            let seen = [false, true].map(|ends| {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| open(app, window, cx))
+                })
+                .unwrap();
+                cx.run_until_parked();
+                if ends {
+                    app.update(cx, |app, cx| app.close_instance(two, cx));
+                    cx.run_until_parked();
+                }
+                cx.simulate_keystrokes(main, "escape");
+                panes.look(cx, main)
+            });
+            assert_eq!(
+                seen,
+                [
+                    "active: two, typed in: two, closed: ",
+                    "active: one, typed in: none, closed: two"
+                ]
+            );
+        });
+    }
+}
+
+/// The palette opens in the main window. Its own one is in front again later.
+#[test]
+fn a_pane_that_ends_behind_the_palette_of_another_window_leaves_its_typing_to_no_other_one() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, four) = (panes.app.clone(), panes.get("four").iid);
+        let main = panes.get("one").window;
+        let seen = [false, true].map(|ends| {
+            cx.simulate_keystrokes(own, "ctrl-shift-p");
+            assert!(app.read_with(cx, |app, _| app.show_search_palette));
+            if ends {
+                app.update(cx, |app, cx| app.close_instance(four, cx));
+                cx.run_until_parked();
+            }
+            cx.simulate_keystrokes(main, "escape");
+            to_front(cx, own);
+            panes.look(cx, own)
+        });
+        assert_eq!(
+            seen,
+            [
+                "active: four, typed in: four, closed: ",
+                "active: three, typed in: none, closed: four"
+            ]
+        );
+    });
+}
+
+#[test]
+fn closing_twice_in_a_projects_own_window_closes_its_two_panes() {
+    in_its_own_window(|cx, own, panes| {
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        let once = panes.look(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [once, panes.closed(cx)],
+            [
+                "active: three, typed in: three, closed: four",
+                "closed: three four"
+            ]
+        );
+    });
+}
+
+#[test]
+fn closing_twice_after_a_click_beside_the_panes_stays_in_that_window() {
+    in_its_own_window(|cx, own, panes| {
+        click_beside_the_panes(cx, own, panes);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        let once = panes.closed(cx);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [once, panes.closed(cx)],
+            ["closed: four", "closed: three four"]
+        );
+    });
+}
+
+#[test]
+fn closing_again_after_the_first_close_asked_stays_in_that_window() {
+    in_its_own_window(|cx, own, panes| {
+        let four = panes.get("four").iid;
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| {
+            let close = ConfirmAction::CloseBatch(vec![four]);
+            app.request_confirm("Close terminals?", "", "Close", close, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| app.run_confirm(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let once = panes.closed(cx);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [once, panes.closed(cx)],
+            ["closed: four", "closed: three four"]
+        );
+    });
+}
+
+#[test]
+fn a_panes_close_button_in_a_projects_own_window_leaves_the_keyboard_there() {
+    in_its_own_window(|cx, own, panes| {
+        let four = panes.get("four");
+        let button = drawn(cx, "close", four).center();
+        press(cx, four, button, MouseButton::Left);
+        assert_eq!(
+            panes.look(cx, own),
+            "active: three, typed in: three, closed: four"
+        );
+    });
+}
+
+#[test]
+fn windows_keep_their_keyboard_after_a_close_in_one_of_them() {
+    in_its_own_window(|cx, own, panes| {
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        let there = panes.look(cx, main);
+        to_front(cx, own);
+        assert_eq!(
+            [there, panes.look(cx, own)],
+            [
+                "active: two, typed in: two, closed: four",
+                "active: three, typed in: three, closed: four"
+            ]
+        );
+    });
+}
+
+/// Then it's the one you go on in after the palette.
+#[test]
+fn a_page_left_by_a_pane_that_went_by_itself_is_picked_by_a_click_into_it() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let near = ResourceOrigin::Pane(one.iid);
+                    let url = "https://example.test/first".to_string();
+                    let focus = OpenFocus::Focus;
+                    app.open_browser_in_project(one.pid, url, near, None, focus, window, cx)
+                })
+            })
+            .unwrap()
+            .unwrap();
+        pick(cx, panes, "one");
+        app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+        cx.run_until_parked();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(page));
+        let view = app.read_with(cx, |app, _| app.browsers[&page].clone());
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.take_page_focus(page, &view, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "ctrl-shift-p");
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        cx.simulate_keystrokes(main, "escape");
+        let keyboard = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        assert_eq!(focused(cx, main), Some(keyboard));
+    });
+}
+
+#[test]
+fn the_toolbars_close_button_leaves_the_keyboard_to_the_next_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let button = drawn_in(cx, main, "toolbar-close".into()).center();
+        press(cx, panes.get("two"), button, MouseButton::Left);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+/// Open a menu with a press at `at` in the window of `on`.
+fn open_a_menu(cx: &mut TestAppContext, on: &OnTerminal, at: Point<Pixels>, button: MouseButton) {
+    // gpui-component never lets go of a menu it opened, so gpui's leak check would fail the
+    // test when the app is dropped.
+    std::mem::forget(cx.clone());
+    press(cx, on, at, button);
+    let opened = cx.update_window(on.window, |_, window, _| {
+        let in_it = window.context_stack();
+        in_it.iter().any(|c| c.contains("PopupMenu"))
+    });
+    assert!(opened.unwrap(), "no menu was opened");
+}
+
+/// From the menu of its tab, or of its row in the sidebar. Closing it is the last item in
+/// both.
+#[test]
+fn a_pane_closed_from_its_menu_leaves_the_keyboard_to_the_next_one() {
+    for place in ["tab", "inst-row"] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            let at = drawn(cx, place, two).center();
+            open_a_menu(cx, two, at, MouseButton::Right);
+            for keys in ["up", "enter"] {
+                cx.simulate_keystrokes(main, keys);
+            }
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: two",
+                "{place}"
+            );
+        });
+    }
+}
+
+/// You are about to pick something in the tab's menu when its pane ends. The Enter must not
+/// send what is half written in the one you were in.
+#[test]
+fn an_enter_for_the_menu_of_a_tab_that_ends_sends_nothing_in_another_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (one, two) = (panes.get("one"), panes.get("two"));
+        cx.simulate_input(main, "half a prompt");
+        let tab = drawn(cx, "tab", one).center();
+        open_a_menu(cx, one, tab, MouseButton::Right);
+        cx.simulate_keystrokes(main, "down");
+        panes
+            .app
+            .update(cx, |app, cx| app.close_instance(one.iid, cx));
+        cx.run_until_parked();
+        let before = two.session.input_rev();
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(two.session.input_rev(), before, "it got the Enter");
+    });
+}
+
+#[test]
+fn closing_a_projects_own_window_leaves_the_keyboard_to_its_pane_in_the_main_one() {
+    in_its_own_window(|cx, own, panes| {
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: four, typed in: four, closed: "
+        );
+    });
+}
+
+/// The one typed in there had gone by itself. You go on in the project you
+/// brought back, not in what is left of the other one.
+#[test]
+fn a_project_that_comes_back_to_the_main_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        app.update(cx, |app, cx| app.close_instance(two.iid, cx));
+        cx.run_until_parked();
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, two.window);
+        assert_eq!(
+            panes.look(cx, two.window),
+            "active: four, typed in: four, closed: two"
+        );
+    });
+}
+
+/// It isn't the one shown in the main window, and the file is all it has.
+#[test]
+fn the_only_file_of_a_project_that_gets_its_own_window_is_typed_in_there() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, shown) = (panes.app.clone(), panes.get("one").pid);
+        let (other, file) = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let other = add_project(app, main, "other");
+                    let path = Some(text_file(app, other, "notes.txt"));
+                    let near = ResourceOrigin::Chrome { near: None };
+                    let focus = OpenFocus::Focus;
+                    let file = app.open_editor_at(other, path, near, focus, window, cx);
+                    app.select_project(shown, window, cx);
+                    (other, file.unwrap())
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let own = open_its_own_window(cx, &app, main, other);
+        to_front(cx, own);
+        cx.simulate_input(own, "y");
+        let text = app.read_with(cx, |app, cx| app.editors[&file].read(cx).text(cx));
+        assert!(text.contains('y'), "{text}");
+    });
+}
+
+/// The one typed in there had gone by itself, and nobody got the rest. Closing the window
+/// ends that.
+#[test]
+fn a_project_that_comes_back_without_the_pane_typed_in_is_typed_in_again() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (panes.app.clone(), panes.get("one").window);
+        app.update(cx, |app, cx| app.close_instance(panes.get("four").iid, cx));
+        cx.run_until_parked();
+        let there = panes.look(cx, own);
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        assert_eq!(
+            [there, panes.look(cx, main)],
+            [
+                "active: three, typed in: none, closed: four",
+                "active: three, typed in: three, closed: four"
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_project_that_gets_its_own_window_is_typed_in_there() {
+    for (before, expected) in [
+        ("nothing", "active: two, typed in: two, closed: "),
+        ("a file", "active: two, typed in: two, closed: "),
+        ("it ends", "active: one, typed in: one, closed: two"),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, two) = (panes.app.clone(), panes.get("two"));
+            match before {
+                "a file" => {
+                    open_a_file(cx, &app, two);
+                    pick(cx, panes, "two");
+                }
+                "it ends" => app.update(cx, |app, cx| app.close_instance(two.iid, cx)),
+                _ => {}
+            }
+            cx.run_until_parked();
+            let own = open_its_own_window(cx, &app, main, two.pid);
+            to_front(cx, own);
+            assert_eq!(panes.look(cx, own), expected);
+        });
+    }
+}
+
+/// "three" goes by itself.
+fn cut_off_after_three(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes) {
+    let (app, three) = (panes.app.clone(), panes.get("three").iid);
+    app.update(cx, |app, cx| app.close_instance(three, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        panes.look(cx, main),
+        "active: one, typed in: none, closed: three"
+    );
+}
+
+#[test]
+fn the_pane_you_pick_after_one_went_by_itself_is_typed_in() {
+    for how in ["a click into it", "its row in the sidebar", "a shortcut"] {
+        in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+            cut_off_after_three(cx, main, panes);
+            let two = panes.get("two");
+            match how {
+                "a click into it" => {
+                    let tab = drawn(cx, "tab", two);
+                    let inside = point(tab.left() + px(50.0), tab.bottom() + px(300.0));
+                    press(cx, two, inside, MouseButton::Left);
+                }
+                "its row in the sidebar" => {
+                    let row = drawn(cx, "inst-row", two).center();
+                    press(cx, two, row, MouseButton::Left);
+                }
+                _ => cx.simulate_keystrokes(main, "ctrl-alt-right"),
+            }
+            let look = panes.look(cx, main);
+            assert_eq!(look, "active: two, typed in: two, closed: three", "{how}");
+        });
+    }
+}
+
+/// You clicked the toolbar, so you're not in the middle of a sentence any more. The palette
+/// gives the keyboard to the pane you see then.
+#[test]
+fn a_click_beside_the_panes_ends_what_a_pane_that_went_cut_off() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        cut_off_after_three(cx, main, panes);
+        let close = drawn_in(cx, main, "toolbar-close".into()).center();
+        let toolbar = point(px(1000.0), close.y);
+        press(cx, panes.get("one"), toolbar, MouseButton::Left);
+        let after_it = panes.look(cx, main);
+        open_and_close_a_box(cx, main, panes);
+        assert_eq!(
+            [after_it, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: three",
+                "active: one, typed in: one, closed: three"
+            ]
+        );
+    });
+}
+
+/// The shade behind it covers the window, and it closes with your click there.
+#[test]
+fn a_click_beside_the_palette_ends_what_a_pane_that_went_cut_off() {
+    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, two) = (panes.app.clone(), panes.get("two").iid);
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            app.update(cx, |app, cx| app.close_instance(two, cx));
+            cx.run_until_parked();
+            let shade = point(px(5.0), px(300.0));
+            press(cx, panes.get("one"), shade, MouseButton::Left);
+            assert!(!app.read_with(cx, |app, _| app.show_search_palette || app.show_find_panel));
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: two"
+            );
+        });
+    }
+}
+
+#[test]
+fn the_pane_you_open_after_one_went_by_itself_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        cut_off_after_three(cx, main, panes);
+        let app = panes.app.clone();
+        let new = cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.new_agent(window, cx);
+                app.workspace.instances.last().unwrap().id
+            })
+        });
+        assert_eq!(launched(cx, panes, new.unwrap()), focused(cx, main));
+    });
+}
+
+/// The keyboard of pane `iid`, once its terminal is there.
+fn launched(cx: &mut TestAppContext, panes: &Panes, iid: Uuid) -> Option<FocusHandle> {
+    wait_until(cx, panes, |app, _| app.terminals.contains_key(&iid));
+    cx.run_until_parked();
+    let view = panes
+        .app
+        .read_with(cx, |app, _| app.terminals[&iid].clone());
+    Some(view.read_with(cx, |view, cx| view.focus_handle(cx)))
+}
+
+/// As one that comes with the project's shared layout. You had clicked the toolbar before
+/// you went to that project, or the pane you were in had gone by itself.
+#[test]
+fn the_first_pane_in_an_empty_project_is_typed_in() {
+    for cut_off in [false, true] {
+        in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+            if cut_off {
+                cut_off_after_three(cx, main, panes);
+            } else {
+                click_beside_the_panes(cx, main, panes);
+            }
+            let app = panes.app.clone();
+            let mut on_app =
+                |change: &mut dyn FnMut(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>)| {
+                    cx.update_window(main, |_, window, cx| {
+                        app.update(cx, |app, cx| change(app, window, cx))
+                    })
+                    .unwrap();
+                    cx.run_until_parked();
+                };
+            let (mut empty, mut first) = (Uuid::nil(), Uuid::nil());
+            on_app(&mut |app, window, cx| {
+                empty = add_project(app, main, "empty");
+                app.select_project(empty, window, cx);
+            });
+            on_app(&mut |app, window, cx| {
+                first = pane(app, empty, None);
+                app.active_instance = Some(first);
+                app.ensure_project_terminals_deferred(empty, window, cx);
+            });
+            assert_eq!(launched(cx, panes, first), focused(cx, main), "{cut_off}");
+        });
+    }
+}
+
+/// Its shortcut works there, and brings the panes back.
+#[test]
+fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let seen = [true, false].map(|covered| {
+            cx.simulate_keystrokes(main, DASHBOARD);
+            let now = panes.app.read_with(cx, |app, _| app.main_panes_covered());
+            assert_eq!(now, covered);
+            panes.look(cx, main)
+        });
+        assert_eq!(
+            seen,
+            [
+                "active: two, typed in: none, closed: ",
+                "active: two, typed in: two, closed: "
+            ]
+        );
+    });
+}
+
+/// Close pane works there too, so the next one gets the keyboard after it.
+#[test]
+fn a_pane_closed_behind_the_dashboard_leaves_the_keyboard_to_the_next_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, DASHBOARD);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let behind = panes.look(cx, main);
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert_eq!(
+            [behind, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: two",
+                "active: one, typed in: one, closed: two"
+            ]
+        );
+    });
+}
+
+/// Open the palette and leave it again. It had the keyboard, and it's gone.
+fn open_and_close_a_box(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes) {
+    let open = |cx: &TestAppContext| panes.app.read_with(cx, |app, _| app.show_search_palette);
+    cx.simulate_keystrokes(main, PALETTE);
+    assert!(open(cx));
+    cx.simulate_keystrokes(main, "escape");
+    assert!(!open(cx));
+}
+
+/// Escape closes it, also from one of its buttons.
+#[test]
+fn a_pane_is_typed_in_again_after_its_search() {
+    for on_a_button in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            cx.simulate_keystrokes(main, SEARCH);
+            if on_a_button {
+                let field = focused(cx, main);
+                cx.simulate_keystrokes(main, "tab");
+                assert_ne!(focused(cx, main), field, "Tab stayed in the field");
+            }
+            cx.simulate_keystrokes(main, "escape");
+            assert!(panes.app.read_with(cx, |app, _| app.term_search.is_none()));
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+/// Its search bar stays in the main window.
+#[test]
+fn the_pane_beside_one_that_popped_out_is_typed_in_after_the_search() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, SEARCH);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        to_front(cx, main);
+        let searching =
+            |cx: &TestAppContext| panes.app.read_with(cx, |app, _| app.term_search.is_some());
+        assert!(searching(cx));
+        cx.simulate_keystrokes(main, "escape");
+        assert!(!searching(cx));
+        assert_eq!(panes.look(cx, main), "active: one, typed in: one, closed: ");
+    });
+}
+
+/// It asks in the popped-out window. You leave it open and go on in the main one.
+#[test]
+fn a_question_in_a_popped_out_window_keeps_the_keyboard_from_no_other_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two").iid);
+        pop_out(cx, &app, main, two);
+        app.update(cx, |app, cx| {
+            let close = ConfirmAction::CloseBatch(vec![two]);
+            app.request_confirm("Close terminals?", "", "Close", close, cx);
+        });
+        to_front(cx, main);
+        pick(cx, panes, "one");
+        for keys in [SEARCH, "escape"] {
+            cx.simulate_keystrokes(main, keys);
+        }
+        assert!(app.read_with(cx, |app, _| app.confirm.is_some()));
+        assert_eq!(panes.look(cx, main), "active: one, typed in: one, closed: ");
+    });
+}
+
+/// The bar is drawn in the main window. What you type for it must not run in the shell
+/// you opened it from.
+#[test]
+fn a_search_from_a_projects_own_window_is_typed_in_no_pane() {
+    in_its_own_window(|cx, own, panes| {
+        cx.simulate_keystrokes(own, SEARCH);
+        assert!(panes.app.read_with(cx, |app, _| app.term_search.is_some()));
+        let searching = panes.look(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            [searching, panes.closed(cx)],
+            ["active: four, typed in: none, closed: ", "closed: four"]
+        );
+    });
+}
+
+/// An editor is a text field itself. This one didn't go by itself.
+#[test]
+fn closing_an_editor_leaves_the_keyboard_to_the_pane_beside_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        open_a_file(cx, &panes.app, panes.get("two"));
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let look = panes.look(cx, main);
+        assert!(!look.contains("typed in: none"), "{look}");
+    });
+}
+
+/// You leave Run task from its Cancel button and go on in the search bar, which is still
+/// there. It must not run in the shell.
+#[test]
+fn a_search_under_run_task_is_typed_in_no_pane_after_its_cancel_button() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        cx.simulate_input(main, "half a prompt");
+        cx.simulate_keystrokes(main, SEARCH);
+        cx.simulate_input(main, "half a que");
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| open_run_task(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for keys in ["tab", "escape"] {
+            cx.simulate_keystrokes(main, keys);
+        }
+        assert!(app.read_with(cx, |app, _| app.term_search.is_some()
+            && !app.show_run_dialog));
+        let before = two.session.input_rev();
+        cx.simulate_input(main, "ry");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(two.session.input_rev(), before, "it got the search");
+    });
+}
+
+/// You are in `stays` and write the message for `ends`, whose program ends before you
+/// are done. Its dialog goes, also when you have just opened the palette over it, or are
+/// away in another program. Or you open and close the palette after it.
+fn typed_after_the_auto_message(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    [stays, ends]: [&str; 2],
+    then: &str,
+) -> bool {
+    pick(cx, panes, stays);
+    let (on, ends, app) = (panes.get(stays), panes.get(ends), panes.app.clone());
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_auto_message_popup(ends.iid, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let before = on.session.input_rev();
+    cx.simulate_input(on.window, "half a sen");
+    match then {
+        "palette over it" => {
+            cx.simulate_keystrokes(on.window, PALETTE);
+            assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        }
+        "away" => {
+            VisualTestContext::from_window(on.window, cx).deactivate_window();
+            cx.run_until_parked();
+            let here = cx.update_window(on.window, |_, window, _| window.is_window_active());
+            assert!(!here.unwrap());
+        }
+        _ => {}
+    }
+    app.update(cx, |app, cx| app.close_instance(ends.iid, cx));
+    cx.run_until_parked();
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| app.tick(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+    match then {
+        "palette over it" => cx.simulate_keystrokes(main, "escape"),
+        "palette after it" => open_and_close_a_box(cx, main, panes),
+        "away" => to_front(cx, on.window),
+        _ => {}
+    }
+    assert!(!app.read_with(cx, |app, _| app.show_search_palette));
+    cx.simulate_input(on.window, "tence");
+    cx.simulate_keystrokes(on.window, "enter");
+    on.session.input_rev() != before
+}
+
+#[test]
+fn the_message_for_a_pane_that_ends_is_typed_in_no_other_one() {
+    let mut typed = Vec::new();
+    for then in ["write on", "palette over it", "palette after it", "away"] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let after = typed_after_the_auto_message(cx, main, panes, ["two", "one"], then);
+            typed.push(after);
+        });
+    }
+    in_its_own_window(|cx, _, panes| {
+        let main = panes.get("one").window;
+        let after = typed_after_the_auto_message(cx, main, panes, ["four", "three"], "write on");
+        typed.push(after);
+    });
+    assert_eq!(typed, [false; 5]);
+}
+
+/// You wrote the message for "one" and are on a button of its dialog when "one" ends. The
+/// Enter was for that button. It must not send what is half written in "two".
+#[test]
+fn an_enter_for_the_message_of_a_pane_that_ends_sends_nothing_in_another_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
+        cx.simulate_input(main, "half a prompt");
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_auto_message_popup(one.iid, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let field = focused(cx, main);
+        for keys in ["tab", "tab"] {
+            cx.simulate_keystrokes(main, keys);
+        }
+        assert_ne!(focused(cx, main), field, "Tab stayed in the field");
+        app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.tick(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+        let before = two.session.input_rev();
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(two.session.input_rev(), before, "it got the Enter");
+    });
+}
+
+/// You write the message for pane `name`, and muxel launches that one again after a
+/// lost connection. Its dialog goes with the old terminal. What is typed in once the
+/// new one is there, if you write on, close the palette you had just opened over it, or
+/// pick the pane before that.
+fn typed_after_its_pane_reconnects(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    name: &str,
+    then: &str,
+) -> String {
+    let (on, app) = (panes.get(name), panes.app.clone());
+    pick(cx, panes, name);
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_auto_message_popup(on.iid, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_input(on.window, "half a sen");
+    if then == "close the palette" {
+        cx.simulate_keystrokes(on.window, PALETTE);
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+    }
+    end(cx, panes, name);
+    // As the status tick does for a Claude pane.
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.terminals.remove(&on.iid);
+            app.spawn_terminal_deferred(on.iid, TerminalLaunchReason::Recovery, window, cx);
+            app.tick(window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+    match then {
+        "close the palette" => cx.simulate_keystrokes(main, "escape"),
+        "pick it" => pick(cx, panes, name),
+        _ => {}
+    }
+    assert!(!app.read_with(cx, |app, _| app.show_search_palette));
+    wait_until_launched(cx, panes, name);
+    panes.look(cx, on.window)
+}
+
+#[test]
+fn the_message_for_a_pane_that_reconnects_isnt_typed_in_it() {
+    let mut seen = Vec::new();
+    for then in ["write on", "close the palette", "pick it"] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let after = typed_after_its_pane_reconnects(cx, main, panes, "two", then);
+            seen.push((then, after));
+        });
+    }
+    for then in ["write on", "pick it"] {
+        in_its_own_window(|cx, _, panes| {
+            let main = panes.get("one").window;
+            let after = typed_after_its_pane_reconnects(cx, main, panes, "four", then);
+            seen.push((then, after));
+        });
+    }
+    let after = [
+        ("write on", "active: two, typed in: none, closed: "),
+        ("close the palette", "active: two, typed in: none, closed: "),
+        ("pick it", "active: two, typed in: two, closed: "),
+        ("write on", "active: four, typed in: none, closed: "),
+        ("pick it", "active: four, typed in: four, closed: "),
+    ];
+    assert_eq!(seen, after.map(|(then, after)| (then, after.to_string())));
+}
+
+/// You picked another one there, which is still being launched. The one you left
+/// doesn't get the keyboard back.
+#[test]
+fn a_pane_picked_behind_the_dashboard_is_the_active_one_after_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        cx.simulate_keystrokes(main, DASHBOARD);
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                one.session.kill();
+                app.terminals.remove(&one.iid);
+                app.focus_instance(one.iid, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert!(!app.read_with(cx, |app, _| app.main_panes_covered()));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
+/// Close pane `goes`, with a dialog about `stays` over the panes, and see what is
+/// typed in behind it and after it. So it is when the close asks what to do with
+/// the files.
+fn behind_a_dialog(cx: &mut TestAppContext, panes: &Panes, goes: &str, stays: &str) -> [String; 2] {
+    let window = panes.get(goes).window;
+    let [goes, stays] = [goes, stays].map(|name| panes.get(name).iid);
+    let app = panes.app.clone();
+    app.update(cx, |app, cx| {
+        app.request_close_instance(goes, cx);
+        let close = ConfirmAction::CloseBatch(vec![stays]);
+        app.request_confirm("Close terminals?", "", "Close", close, cx);
+    });
+    cx.run_until_parked();
+    let asked = panes.look(cx, window);
+    app.update(cx, |app, cx| {
+        app.confirm = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    [asked, panes.look(cx, window)]
+}
+
+#[test]
+fn a_pane_behind_a_dialog_is_typed_in_once_that_is_gone() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, _, panes| {
+        assert_eq!(
+            behind_a_dialog(cx, panes, "two", "one"),
+            [
+                "active: one, typed in: none, closed: two",
+                "active: one, typed in: one, closed: two"
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_pane_behind_a_dialog_in_a_projects_own_window_is_typed_in_once_that_is_gone() {
+    in_its_own_window(|cx, _, panes| {
+        assert_eq!(
+            behind_a_dialog(cx, panes, "four", "three"),
+            [
+                "active: three, typed in: none, closed: four",
+                "active: three, typed in: three, closed: four"
+            ]
+        );
+    });
+}
+
+fn wait_until(cx: &mut TestAppContext, panes: &Panes, done: impl Fn(&MuxelApp, &App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !panes.app.read_with(cx, |app, cx| done(app, cx)) {
+        assert!(Instant::now() < deadline, "it never came to that");
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The program in pane `name` ends.
+fn end(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    on.session.kill();
+    wait_until(cx, panes, |app, cx| {
+        app.terminals[&on.iid].read(cx).exited()
+    });
+}
+
+/// Until pane `name` shows what a program that was launched again prints.
+fn wait_until_launched(cx: &mut TestAppContext, panes: &Panes, name: &str) {
+    let on = panes.get(name);
+    wait_until(cx, panes, |app, cx| {
+        app.terminals.get(&on.iid).is_some_and(|view| {
+            let view = view.read(cx);
+            !Arc::ptr_eq(view.session(), &on.session) && view.has_visible_content()
+        })
+    });
+}
+
+/// The program in the pane that has the keyboard ends, `launch` starts it again,
+/// and someone goes on typing.
+fn typed_after(launch: fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>)) -> String {
+    let mut seen = String::new();
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        end(cx, panes, "two");
+        let (app, two) = (panes.app.clone(), panes.get("two").iid);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| launch(app, two, window, cx))
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "two");
+        seen = panes.look(cx, main);
+    });
+    seen
+}
+
+/// As `resolve_remote_tmux_owner` goes on for a pane on a host, once that has named
+/// its session. The ended terminal is on screen until the new one is there.
+fn reconnect_to_its_host(
+    app: &mut MuxelApp,
+    iid: Uuid,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    let reason = TerminalLaunchReason::Recovery;
+    app.next_terminal_launch_token += 1;
+    let token = app.next_terminal_launch_token;
+    app.terminal_launching.insert(
+        iid,
+        LaunchTicket {
+            token,
+            reason,
+            since: Instant::now(),
+            startup: None,
+            pending_startup: None,
+            suppress_startup: false,
+        },
+    );
+    app.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
+}
+
+#[test]
+fn a_pane_that_was_restarted_is_still_typed_in() {
+    let seen = typed_after(|app, iid, window, cx| app.restart_agent(iid, window, cx));
+    assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// From the menu of its row in the sidebar of the main window. That one gets no letters any
+/// more, also where a desktop keeps it in front.
+#[test]
+fn a_copy_of_a_pane_in_another_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, two, four) = (panes.app.clone(), panes.get("two"), panes.get("four"));
+        let main = two.window;
+        to_front(cx, main);
+        let row = drawn_in(cx, main, format!("inst-row-{}", four.iid.simple()));
+        open_a_menu(cx, two, row.center(), MouseButton::Right);
+        for keys in ["up", "up", "enter"] {
+            cx.simulate_keystrokes(main, keys);
+        }
+        let front = cx.update(|cx| cx.active_window()).unwrap();
+        // The copy has no name here.
+        assert_eq!(
+            panes.look(cx, front),
+            "active: none, typed in: none, closed: "
+        );
+        let copy = app.read_with(cx, |app, cx| {
+            let view = &app.terminals[&app.active_instance.unwrap()];
+            view.read(cx).focus_handle(cx)
+        });
+        assert_eq!((front, focused(cx, own)), (own, Some(copy)));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: none, typed in: none, closed: "
+        );
+    });
+}
+
+/// The palette is in the main window, where you were writing a commit message. You write on.
+#[test]
+fn an_agent_in_another_window_restarted_from_the_palette_leaves_you_in_your_text_field() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (panes.app.clone(), panes.get("one").window);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| a_commit_message(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(main, "half");
+        to_front(cx, own);
+        let sent = || ["one", "two"].map(|name| panes.get(name).session.input_rev());
+        let before = sent();
+        cx.simulate_keystrokes(own, PALETTE);
+        cx.simulate_input(main, "restart agent");
+        cx.simulate_keystrokes(main, "enter");
+        cx.simulate_input(main, " of it");
+        assert_eq!(sent(), before, "an agent got the rest");
+        let (written, restarted) = app.read_with(cx, |app, cx| {
+            let four = panes.get("four");
+            let view = app.terminals[&four.iid].read(cx);
+            assert!(!Arc::ptr_eq(view.session(), &four.session));
+            let message = app.git_diff_commit_input.read(cx).value().to_string();
+            (message, view.focus_handle(cx))
+        });
+        assert_eq!(written, "half of it");
+        assert_eq!(focused(cx, own), Some(restarted));
+    });
+}
+
+/// From the sidebar of the main window, also when it has a pane already.
+#[test]
+fn every_startup_agent_of_a_project_in_its_own_window_starts() {
+    for has in [0, 1] {
+        in_the_main_window(&[&["one"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            let other = app.update(cx, |app, _| add_project(app, main, "second window"));
+            open_its_own_window(cx, &app, main, other);
+            to_front(cx, main);
+            let shown = cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    for _ in 0..has {
+                        pane(app, other, None);
+                    }
+                    let agent = StartupAgent {
+                        preset_id: Some(app.presets[0].id),
+                        use_worktree: false,
+                    };
+                    let project = app.workspace.project_mut(other).unwrap();
+                    project.startup = vec![agent.clone(), agent];
+                    app.launch_project_startup(other, window, cx);
+                    app.workspace.project(other).unwrap().instances().len()
+                })
+            });
+            assert_eq!(shown.unwrap(), has + 2);
+        });
+    }
+}
+
+/// You dictate in the window of "three" and "four", and go back to the main one meanwhile.
+#[test]
+fn a_shortcut_for_another_pane_goes_by_the_window_you_press_it_in() {
+    type Groups = [&'static [&'static str]];
+    let beside: [&Groups; 2] = [&[&["one"], &["two"]], &[&["three"], &["four"]]];
+    let tabs: [&Groups; 2] = [&[&["one", "two"]], &[&["three", "four"]]];
+    for (keys, [here, there]) in [("ctrl-alt-left", beside), ("alt-1", tabs)] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let mut panes = Panes {
+                app: app.clone(),
+                all: Vec::new(),
+            };
+            let [shown, other] = ["main window", "second window"]
+                .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+            panes.fill(cx, main, shown, here);
+            let own = open_its_own_window(cx, &app, main, other);
+            panes.fill(cx, own, other, there);
+            dictate(cx, &app);
+            to_front(cx, main);
+            cx.simulate_keystrokes(main, keys);
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: ",
+                "{keys}"
+            );
+            let last = app.read_with(cx, |app, _| {
+                app.workspace.project(other).unwrap().last_focused_instance
+            });
+            assert_eq!(last, Some(panes.get("four").iid), "{keys}");
+        });
+    }
+}
+
+/// From its worktree in the sidebar of the main window, where a command waits for its Enter.
+#[test]
+fn a_review_started_in_another_window_is_typed_in_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, two, four) = (panes.app.clone(), panes.get("two"), panes.get("four"));
+        to_front(cx, two.window);
+        cx.simulate_input(two.window, "echo two");
+        cx.update_window(two.window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (review, worktree) = (Uuid::new_v4(), Uuid::new_v4());
+                app.runners = vec![Runner {
+                    id: review,
+                    name: "Review".into(),
+                    prompt: "Review".into(),
+                    preset_id: None,
+                    auto_mode_presses: 0,
+                }];
+                let path = app.workspace.project(four.pid).unwrap().root_path.clone();
+                app.workspace.add_worktree(Worktree {
+                    id: worktree,
+                    project_id: four.pid,
+                    name: "reviewed".into(),
+                    path,
+                    branch: "muxel/reviewed-keyboard-test".into(),
+                    color: 0,
+                    detached: false,
+                    base: None,
+                });
+                app.workspace.instance_mut(four.iid).unwrap().worktree_id = Some(worktree);
+                app.run_runner_in_worktree(review, worktree, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let front = cx.update(|cx| cx.active_window()).unwrap();
+        let before = two.session.input_rev();
+        cx.simulate_keystrokes(front, "enter");
+        assert_eq!(two.session.input_rev(), before, "it got the Enter");
+        assert!(front == own);
+        let active = app.read_with(cx, |app, _| {
+            let shown = app.workspace.project(four.pid).unwrap().instances();
+            assert_eq!(shown.len(), 3);
+            app.active_instance
+        });
+        // The agent has no name here.
+        assert!(!panes.all.iter().any(|(_, on)| Some(on.iid) == active));
+    });
+}
+
+/// The main window shows the new project, and stays behind. What you type next can be for
+/// its agent, so the pane you were in doesn't get it.
+#[test]
+fn a_project_added_behind_a_projects_own_window_leaves_its_typing_to_no_pane() {
+    in_its_own_window(|cx, own, panes| {
+        let app = panes.app.clone();
+        cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let shown = app.workspace.project(panes.get("four").pid).unwrap();
+                let folder = shown.root_path.join("added");
+                std::fs::create_dir_all(&folder).unwrap();
+                app.create_project_at(folder, "added".into(), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, own),
+            "active: four, typed in: none, closed: "
+        );
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(panes.closed(cx), "closed: four");
+    });
+}
+
+/// It showed an empty project since muxel started.
+#[test]
+fn a_file_that_comes_back_to_a_main_window_nobody_was_in_is_typed_in_and_saved_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, other] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        let own = open_its_own_window(cx, &app, main, other);
+        let file = cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let file = text_file(app, other, "notes.txt");
+                let (near, focus) = (ResourceOrigin::Chrome { near: None }, OpenFocus::Focus);
+                app.open_editor_at(other, Some(file.clone()), near, focus, window, cx);
+                file
+            })
+        });
+        to_front(cx, own);
+        cx.simulate_input(own, "here ");
+        assert_eq!(focused(cx, main), None);
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        cx.simulate_input(main, "and there ");
+        cx.simulate_keystrokes(main, "ctrl-s");
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(file.unwrap()).unwrap();
+        assert!(saved.contains("here and there "), "{saved}");
+    });
+}
+
+/// As for a Claude pane, whose ended terminal goes first. Tab would take the keyboard
+/// to a button there, and the next Enter would press it. The same after a click beside
+/// the panes meanwhile.
+#[test]
+fn tab_leaves_the_keyboard_to_a_pane_that_reconnects_in_a_projects_own_window() {
+    for click in [false, true] {
+        in_its_own_window(|cx, own, panes| {
+            end(cx, panes, "four");
+            let (app, four) = (panes.app.clone(), panes.get("four").iid);
+            cx.update_window(own, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.terminals.remove(&four);
+                    app.spawn_terminal_deferred(four, TerminalLaunchReason::Recovery, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            if click {
+                click_beside_the_panes(cx, own, panes);
+            }
+            assert!(app.read_with(cx, |app, _| app.terminal_launching.contains_key(&four)));
+            for keys in ["tab", "enter"] {
+                cx.simulate_keystrokes(own, keys);
+            }
+            wait_until_launched(cx, panes, "four");
+            assert_eq!(
+                panes.look(cx, own),
+                "active: four, typed in: four, closed: "
+            );
+        });
+    }
+}
+
+/// As the status tick does for a local tmux pane.
+#[test]
+fn a_pane_that_reconnected_by_itself_is_still_typed_in() {
+    let seen = typed_after(|app, iid, window, cx| app.spawn_terminal(iid, window, cx));
+    assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+#[test]
+fn a_pane_on_a_host_that_reconnected_by_itself_is_still_typed_in() {
+    let seen = typed_after(reconnect_to_its_host);
+    assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// The host was away. "two" had ended there, and "one" is back a moment later.
+#[test]
+fn a_pane_that_reconnects_doesnt_get_the_typing_of_one_that_went() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        end(cx, panes, "one");
+        let app = panes.app.clone();
+        let [one, two] = ["one", "two"].map(|name| panes.get(name).iid);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                reconnect_to_its_host(app, one, window, cx);
+                app.close_instance(two, cx);
+            })
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "one");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+    });
+}
+
+/// "two" is restarted on its host, which takes a while. You go on in "one"
+/// meanwhile, and that ends.
+#[test]
+fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
+    for (goes_on, expected) in [
+        (false, "active: two, typed in: two, closed: "),
+        (true, "active: two, typed in: none, closed: one"),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            let [one, two] = ["one", "two"].map(|name| panes.get(name));
+            let restart = app.update(cx, |app, _| {
+                let instance = app.workspace.instance(two.iid).unwrap().clone();
+                RemoteRestartCompletion {
+                    instance: two.iid,
+                    project: two.pid,
+                    workspace: app.current_workspace,
+                    token: app.terminal_restarts.begin(&instance).unwrap(),
+                    owner_generation: app.terminal_restarts.owner_generation(two.iid),
+                    host: "test host".into(),
+                    session: "test session".into(),
+                    killed: Ok(()),
+                }
+            });
+            // As the restart does when it's asked for.
+            pick(cx, panes, "two");
+            if goes_on {
+                pick(cx, panes, "one");
+                app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+                cx.run_until_parked();
+            }
+            MuxelApp::complete_remote_restart(&app.downgrade(), restart, cx);
+            wait_until_launched(cx, panes, "two");
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
+}
+
+/// As for a Claude pane, whose ended terminal goes before its conversation is
+/// looked up. No terminal is there to have the keyboard until the new one is.
+#[test]
+fn a_claude_pane_that_reconnected_by_itself_is_still_typed_in() {
+    let seen = typed_after(|app, iid, window, cx| {
+        app.terminals.remove(&iid);
+        app.spawn_terminal_deferred(iid, TerminalLaunchReason::Recovery, window, cx);
+    });
+    assert_eq!(seen, "active: two, typed in: two, closed: ");
+}

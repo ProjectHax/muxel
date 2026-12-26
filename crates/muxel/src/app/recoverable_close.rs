@@ -492,6 +492,9 @@ impl MuxelApp {
             return;
         }
         self.settle_worktree_answers(&steps);
+        let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
+        let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
+        let typing = self.windows_typing_in(&going);
         let mut holds = Vec::new();
         for (iid, step) in steps {
             match step {
@@ -501,6 +504,7 @@ impl MuxelApp {
             }
         }
         self.hold_closes_with_facts(holds, None, cx);
+        self.go_on_in_the_next_pane(typing);
     }
 
     /// A file answer covers a close only if that close takes every pane it counted.
@@ -678,9 +682,11 @@ impl MuxelApp {
             }
             self.cancel_pending_control_startup(iid);
             self.release_maximize(&[iid]);
-            if let Some(held) = self.closing.get(&iid)
-                && let Some(project) = self.workspace.project_mut(held.project)
-            {
+            let pid = self.closing.get(&iid).map(|held| held.project);
+            let mut survivor = None;
+            if let Some(project) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
+                let layout = project.layout.as_ref();
+                survivor = layout.and_then(|l| l.surviving_active_after_remove(iid));
                 remove(&mut project.layout, iid);
             }
             if let Some(popout) = self.popouts.remove(&iid) {
@@ -693,7 +699,7 @@ impl MuxelApp {
                 });
             }
             if self.active_instance == Some(iid) {
-                self.active_instance = self.workspace.active().and_then(Project::first_instance);
+                self.active_instance = self.active_after_close(pid, survivor);
             }
         }
         if let Some(group) = self.close_groups.iter_mut().find(|group| group.id == gid) {
@@ -858,8 +864,9 @@ impl MuxelApp {
             muxel_store::append_event_log(&format!("close: a peer closed held pane [{iid}]"));
             self.forget_close(iid);
         }
-        if self.active_instance.is_some_and(|iid| self.is_closing(iid)) {
-            self.active_instance = self.workspace.active().and_then(Project::first_instance);
+        let active = self.active_instance.and_then(|iid| self.closing.get(&iid));
+        if let Some(pid) = active.map(|held| held.project) {
+            self.active_instance = self.active_after_close(Some(pid), None);
         }
     }
 

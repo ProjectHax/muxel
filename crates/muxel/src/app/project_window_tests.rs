@@ -12,7 +12,7 @@ fn own_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> AnyWindowHandl
     let handle = cx.add_window(|window, cx| {
         let weak = app.downgrade();
         let view = cx.new(|cx| WorkspaceWindow::new(weak, pid, display, window, cx));
-        app.update(cx, |app, _| {
+        app.update(cx, |app, cx| {
             let other = Project::new("other", muxel_store::data_dir().unwrap());
             app.workspace.active_project = Some(app.workspace.add_project(other));
             app.secondary_windows.push(SecondaryWindow {
@@ -20,6 +20,7 @@ fn own_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> AnyWindowHandl
                 display_uuid: display,
                 handle: window.window_handle(),
                 window_id: window.window_handle().window_id(),
+                focus_handle: view.read(cx).focus_handle.clone(),
                 view: view.clone(),
                 active: false,
             });

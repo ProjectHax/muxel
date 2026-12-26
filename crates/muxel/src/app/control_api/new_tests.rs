@@ -122,22 +122,6 @@ impl MuxelApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn place_and_spawn(
-        &mut self,
-        pid: Uuid,
-        instance: Instance,
-        placement: PlacementMode,
-        target: Option<Uuid>,
-        worktree: Option<WorktreeChoice>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.place_and_spawn_with_focus(
-            pid, instance, placement, target, worktree, true, window, cx,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn place_and_spawn_with_focus(
         &mut self,
         pid: Uuid,

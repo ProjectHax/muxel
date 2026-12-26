@@ -4,6 +4,7 @@
 //! the pane holding it.
 
 mod editor_owner_window_tests;
+mod marked_pane_tests;
 
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
@@ -177,12 +178,13 @@ fn secondary_window(
         cx.add_window(|window, cx| WorkspaceWindow::new(weak, pid, display_uuid, window, cx));
     let view = secondary.entity(cx).unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    app.update(cx, |app, _| {
+    app.update(cx, |app, cx| {
         app.secondary_windows.push(SecondaryWindow {
             pid,
             display_uuid,
             window_id: handle.window_id(),
             handle,
+            focus_handle: view.read(cx).focus_handle.clone(),
             view,
             active: true,
         });
@@ -3290,10 +3292,17 @@ fn a_palette_command_leaves_the_pane_of_the_window_in_front_active() {
         let windows = two_terminals(cx, &app, main);
         cx.simulate_keystrokes(windows[1].window, "ctrl-shift-p");
         cx.simulate_input(main, "clear scrollback");
+        // The agent there prints something, so that window is the last one drawn.
+        cx.update_window(windows[1].window, |_, window, _| window.refresh())
+            .unwrap();
         cx.simulate_keystrokes(main, "enter");
         assert_eq!(have_history(&windows), [true, false]);
         let active = app.read_with(cx, |app, _| app.active_instance);
-        assert_eq!(active, Some(windows[0].iid));
+        let [here, _] = windows;
+        assert_eq!(
+            (active, focused(cx, main)),
+            (Some(here.iid), Some(here.keyboard))
+        );
     });
 }
 
@@ -3354,8 +3363,12 @@ fn a_dictation_ends_on_its_agent_in_that_agents_window() {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
         let [_, there] = two_terminals(cx, &app, main);
+        // You had clicked its toolbar.
+        let root = app.read_with(cx, |app, cx| {
+            app.secondary_windows[0].view.read(cx).focus_handle.clone()
+        });
         for in_front in [true, false] {
-            cx.update_window(there.window, |_, window, _| window.blur())
+            cx.update_window(there.window, |_, window, cx| window.focus(&root, cx))
                 .unwrap();
             to_front(cx, main);
             if !in_front {
@@ -3454,8 +3467,9 @@ fn a_dictation_doesnt_bring_back_an_agent_you_left() {
         let [here, _] = two_terminals(cx, &app, main);
         to_front(cx, main);
         let before = here.session.input_rev();
+        let root = app.read_with(cx, |app, _| app.focus_handle.clone());
         cx.update_window(main, |_, window, cx| {
-            window.blur();
+            window.focus(&root, cx);
             app.update(cx, |app, cx| {
                 app.main_view = MainView::Dashboard;
                 let target = app.terminal_input_admission(here.iid, cx);
@@ -3466,7 +3480,7 @@ fn a_dictation_doesnt_bring_back_an_agent_you_left() {
         .unwrap();
         cx.run_until_parked();
         assert_ne!(here.session.input_rev(), before, "the words went nowhere");
-        assert_eq!(focused(cx, main), None);
+        assert_eq!(focused(cx, main), Some(root));
         app.read_with(cx, |app, _| {
             assert!(
                 app.main_view == MainView::Dashboard,

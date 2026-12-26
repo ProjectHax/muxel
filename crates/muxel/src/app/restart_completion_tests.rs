@@ -145,12 +145,13 @@ fn pending_secondary_restart(
         cx.add_window(|window, cx| WorkspaceWindow::new(weak, project, display_uuid, window, cx));
     let view = secondary.entity(cx).unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    app.update(cx, |app, _| {
+    app.update(cx, |app, cx| {
         app.secondary_windows.push(SecondaryWindow {
             pid: project,
             display_uuid,
             window_id: handle.window_id(),
             handle,
+            focus_handle: view.read(cx).focus_handle.clone(),
             view,
             active: true,
         });
