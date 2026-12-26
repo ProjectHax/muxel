@@ -160,12 +160,13 @@ impl OwnWindow {
             let weak = app.downgrade();
             let view = cx.new(|cx| WorkspaceWindow::new(weak, pid, display_uuid, window, cx));
             let handle = window.window_handle();
-            app.update(cx, |app, _| {
+            app.update(cx, |app, cx| {
                 app.secondary_windows.push(SecondaryWindow {
                     pid,
                     display_uuid,
                     window_id: handle.window_id(),
                     handle,
+                    focus_handle: view.read(cx).focus_handle.clone(),
                     view: view.clone(),
                     active: true,
                 })
