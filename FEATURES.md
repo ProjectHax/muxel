@@ -455,8 +455,11 @@ feature is added or changed, update the matching entry here in the same change**
   new UUID, and the pane follows it: within thirty seconds while muxel runs, or at
   the next launch. The pane reads that from the end of the old transcript, so a
   Claude version that stops noting it there leaves the pane where it was. It also
-  stays there when another pane has the new conversation, and when you went back to
-  the old one with `/resume`, also after muxel was closed. A pane
+  stays there when another pane has the new conversation, while Claude can't open that
+  one (before its first message only the background session has it), and when you went
+  back to the old one with `/resume`, also after muxel was closed. `/background` ends
+  Claude, but the pane stays open, also with **Close a pane when its process exits**
+  on, and Restart opens the conversation in it. A pane
   whose conversation is in a background session opens it with `claude attach`,
   with the flags the session already has. If that fails, the pane says so and
   Restart resumes the conversation in the pane instead. Closing the pane leaves

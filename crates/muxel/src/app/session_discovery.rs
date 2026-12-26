@@ -1701,12 +1701,12 @@ fn continued_claude(
     let saved = key.binding_path.as_deref();
     let transcript =
         session_binding::claude_transcript(home, &key.cwd, saved, key.binding.as_deref()?)?;
-    // A conversation that hasn't had a message has no transcript yet. And the
-    // new one needs its own: a pane saved in a conversation Claude can't find
-    // would start an empty one at its next launch.
+    // A conversation that hasn't had a message has no transcript yet. And Claude has to
+    // find the new one: a pane saved in one it can't find would start an empty one at its
+    // next launch.
     session_binding::claude_continued_in(&transcript)
         .ok()?
-        .filter(|next| next.path.is_file())
+        .filter(|next| session_binding::claude_can_open(home, next))
 }
 
 /// Called only after the UI has validated the worker key and launch owner.

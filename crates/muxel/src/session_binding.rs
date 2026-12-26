@@ -1102,15 +1102,41 @@ pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
 
 /// The short id `claude attach` takes for the background session that has the
 /// conversation `session`, while Claude lists it. It names the session's folder,
-/// and the conversation's id begins with it. The folder goes when someone
-/// deletes the session. One that has merely stopped keeps it, and attaching
-/// starts that one again.
+/// the conversation's id begins with it, and the state in the folder has the whole
+/// id. The folder goes when someone deletes the session. One that has merely stopped
+/// keeps it, and attaching starts that one again.
 pub(crate) fn claude_background_session(home: &Path, session: &str) -> Option<String> {
     let id = session.get(..8)?;
-    home.join(".claude/jobs")
-        .join(id)
-        .is_dir()
-        .then(|| id.to_owned())
+    let state = home.join(".claude/jobs").join(id).join("state.json");
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(state).ok()?;
+    file.take(16 << 20).read_to_end(&mut bytes).ok()?;
+    let state: Value = serde_json::from_slice(&bytes).ok()?;
+    (state.get("sessionId").and_then(Value::as_str) == Some(session)).then(|| id.to_owned())
+}
+
+/// Whether Claude can open the conversation `next` that it went on in. Right after the
+/// move the new transcript has no message, only a title, say. `claude --resume` finds no
+/// conversation in that, so until the first message only its background session has it.
+pub(crate) fn claude_can_open(home: &Path, next: &ClaudeContinued) -> bool {
+    next.path.is_file()
+        && (claude_background_session(home, &next.session_id).is_some()
+            || claude_has_message(&next.path))
+}
+
+fn claude_has_message(transcript: &Path) -> bool {
+    use std::io::BufRead as _;
+    const LOOK: u64 = 4 << 20;
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return false;
+    };
+    // One this long isn't new.
+    file.metadata().is_ok_and(|file| file.len() > LOOK)
+        || std::io::BufReader::new(file)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
+            .any(|line| matches!(line["type"].as_str(), Some("user" | "assistant")))
 }
 
 /// Where the transcript of a pane's conversation `session` is: at the `saved` path,
@@ -1242,10 +1268,10 @@ pub(crate) fn claude_went_on(
 ///
 /// It ends before a conversation in `taken`, which another pane has: what comes
 /// after that is that pane's. A move from before `entered` doesn't count: the
-/// pane went back to the old conversation later. A new conversation without a
-/// transcript can't be resumed, and the old one still has everything up to
-/// there.
+/// pane went back to the old conversation later. It ends at the last one that Claude
+/// can open: the old one still has everything up to there.
 pub(crate) fn claude_continuations(
+    home: &Path,
     transcript: &Path,
     entered: Option<SystemTime>,
     taken: &std::collections::HashSet<String>,
@@ -1268,6 +1294,12 @@ pub(crate) fn claude_continuations(
                 break;
             }
         }
+    }
+    while steps
+        .last()
+        .is_some_and(|last| !claude_can_open(home, last))
+    {
+        steps.pop();
     }
     steps
 }
@@ -2596,15 +2628,28 @@ mod tests {
         assert_eq!(read(&[&message, &to_b, &long]), Some(b.clone()));
 
         // It moved again. That one counts once it has a transcript.
-        std::fs::write(at(&b), moved(&b, &c)).unwrap();
+        std::fs::write(at(&b), format!("{message}\n{}", moved(&b, &c))).unwrap();
         let steps = |entered: Option<SystemTime>, taken: &[&String]| {
             let taken = taken.iter().map(|id| id.to_string()).collect();
-            claude_continuations(&at(&a), entered, &taken)
+            claude_continuations(&root, &at(&a), entered, &taken)
                 .into_iter()
                 .map(|step| step.session_id)
                 .collect::<Vec<_>>()
         };
         assert_eq!(steps(None, &[]), [b.as_str()]);
+        // Before its first message only the background session has it. A folder that is
+        // left over, or another session's, doesn't.
+        let title = json!({"type": "ai-title", "sessionId": c}).to_string();
+        std::fs::write(at(&c), title).unwrap();
+        let job = root.join(".claude/jobs").join(&c[..8]);
+        std::fs::create_dir_all(&job).unwrap();
+        assert_eq!(steps(None, &[]), [b.as_str()]);
+        for (session, last) in [(format!("{}{}", &c[..8], &b[8..]), &b), (c.clone(), &c)] {
+            let state = json!({"state": "blocked", "sessionId": session}).to_string();
+            std::fs::write(job.join("state.json"), state).unwrap();
+            assert_eq!(steps(None, &[]).last(), Some(last));
+        }
+        std::fs::remove_dir_all(&job).unwrap();
         std::fs::write(at(&c), &message).unwrap();
         assert_eq!(steps(None, &[]), [b.as_str(), c.as_str()]);
         // Another pane has one of them. What follows belongs to that pane.

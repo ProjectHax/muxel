@@ -7295,6 +7295,9 @@ pub struct MuxelApp {
     /// Panes whose latest launch opened a conversation that Claude has in a
     /// background session (runtime only).
     claude_background: HashMap<Uuid, ClaudeBackgroundLaunch>,
+    /// Per pane whose Claude ended with 0, that launch and whether it had moved the
+    /// conversation to a background session. None while its transcript is read.
+    claude_left: HashMap<Uuid, (Uuid, Option<bool>)>,
     /// Each restored Codex pane's one pre-launch history lookup (runtime only).
     codex_restore_lookups: muxel_core::session_discovery::CodexRestoreLookups,
     /// Panes whose latest launch is armed by `arms_tmux_resume_recovery`
@@ -10454,6 +10457,7 @@ impl MuxelApp {
             grok_observations: HashMap::new(),
             claude_hook_seen: HashMap::new(),
             claude_background: HashMap::new(),
+            claude_left: HashMap::new(),
             codex_restore_lookups: Default::default(),
             codex_unconfirmed_resumes: HashSet::new(),
             theme: settings.theme.clone(),
@@ -17510,6 +17514,7 @@ impl MuxelApp {
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
             self.claude_background.remove(&iid);
+            self.claude_left.remove(&iid);
             if let Some(data_dir) = muxel_store::data_dir() {
                 crate::session_binding::clear_muse_binding(&data_dir, iid);
             }
@@ -18433,6 +18438,13 @@ impl MuxelApp {
                 if !self.session_left.contains_key(&iid) {
                     self.ask_after_session(iid, session, cx);
                 }
+            } else if exited
+                && exit_code == Some(0)
+                && !unopened
+                && self.left_for_background(iid, cx) != Some(false)
+            {
+                // `/background` ends Claude too, but the conversation goes on, and the pane
+                // is how to get back to it. Also until muxel has read which it was.
             } else if exited && exit_code == Some(0) && self.settings.close_on_exit && !unopened {
                 // Close-on-exit keys off the actual process exit, not the display
                 // state (Done also means "finished a turn" while still running).
@@ -23643,6 +23655,7 @@ impl MuxelApp {
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
         self.claude_background.remove(&iid);
+        self.claude_left.remove(&iid);
 
         if self.active_instance == Some(iid) {
             self.active_instance = self.active_after_close(pid, survivor);
@@ -30419,6 +30432,72 @@ impl MuxelApp {
             })
     }
 
+    /// Whether the Claude of pane `iid`, which ended with 0, had moved its conversation to a
+    /// background session, as `/background` does. The end of its transcript says so, which
+    /// is read off the UI thread. None until then.
+    fn left_for_background(&mut self, iid: Uuid, cx: &mut Context<Self>) -> Option<bool> {
+        let Some((launch, transcript, entered, home)) = self.claude_that_ended(iid, cx) else {
+            return Some(false);
+        };
+        if let Some((asked, moved)) = self.claude_left.get(&iid)
+            && *asked == launch
+        {
+            return *moved;
+        }
+        self.claude_left.insert(iid, (launch, None));
+        cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move {
+                crate::session_binding::claude_continued_in(&transcript)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|next| {
+                        next.at >= entered && crate::session_binding::claude_can_open(&home, &next)
+                    })
+            });
+            let moved = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((asked, answer)) = this.claude_left.get_mut(&iid)
+                    && *asked == launch
+                {
+                    *answer = Some(moved);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
+    /// For [`Self::left_for_background`]: the launch of a Claude on this computer, its
+    /// transcript, when it came to the conversation in that, and the home it's under.
+    fn claude_that_ended(
+        &self,
+        iid: Uuid,
+        cx: &App,
+    ) -> Option<(Uuid, PathBuf, SystemTime, PathBuf)> {
+        let instance = self.workspace.instance(iid)?;
+        let project = self.workspace.project(instance.project_id)?;
+        if instance.literal_argv
+            || project.remote.is_some()
+            || !is_claude_program(instance.program.as_deref())
+        {
+            return None;
+        }
+        let home = home_dir()?;
+        let cwd = instance.working_directory().unwrap_or(&project.root_path);
+        let transcript = crate::session_binding::claude_transcript(
+            &home,
+            cwd,
+            instance.session_path.as_deref(),
+            instance.session_id.as_deref()?,
+        )?;
+        let session = self.terminal_view(iid)?.read(cx).session();
+        let launched_at = session.launched_at();
+        let entered = instance.conversation_entered();
+        let entered = entered.map_or(launched_at, |entered| entered.max(launched_at));
+        Some((session.id, transcript, entered, home))
+    }
+
     /// Ask the owner of `session`, whose client in pane `iid` ended with 0, whether it
     /// still runs.
     fn ask_after_session(&mut self, iid: Uuid, session: SessionTarget, cx: &mut Context<Self>) {
@@ -32744,6 +32823,10 @@ impl MuxelApp {
                             t("Waiting for the host…")
                         } else if detached.is_some() {
                             t("Restart attaches to it again")
+                        } else if matches!(self.claude_left.get(&iid), Some((_, Some(true)))) {
+                            t(
+                                "Claude moved this conversation to a background session. Restart opens it here.",
+                            )
                         } else {
                             self.claude_background
                                 .get(&iid)

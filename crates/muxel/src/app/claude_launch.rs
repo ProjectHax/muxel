@@ -264,6 +264,7 @@ fn resolve_batch(jobs: Vec<(Request, async_channel::Sender<Resolution>)>) {
             // muxel there to see it.
             Ok(Some(session)) => {
                 let mut steps = session_binding::claude_continuations(
+                    home,
                     &session.path,
                     entered,
                     &request.siblings,
@@ -1316,12 +1317,13 @@ pub(super) mod tests {
         for (index, session) in sessions.iter().enumerate() {
             let path = muxel_core::claude_session_path(home, &cwd, session);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let line = match sessions.get(index + 1) {
-                Some(next) => serde_json::json!({"type": "continued-in", "timestamp": at,
-                    "sessionId": session, "continuedInSessionId": next}),
-                None => serde_json::json!({"type": "user", "sessionId": session}),
-            };
-            std::fs::write(path, line.to_string()).unwrap();
+            let mut lines = serde_json::json!({"type": "user", "sessionId": session}).to_string();
+            if let Some(next) = sessions.get(index + 1) {
+                let moved = serde_json::json!({"type": "continued-in", "timestamp": at,
+                    "sessionId": session, "continuedInSessionId": next});
+                lines.push_str(&format!("\n{moved}"));
+            }
+            std::fs::write(path, lines).unwrap();
         }
     }
 
@@ -1458,6 +1460,7 @@ pub(super) mod tests {
             let at = |session: &str| muxel_core::claude_session_path(&home, &cwd, session);
             let [old, next, last] = [(); 3].map(|_| Uuid::new_v4().to_string());
             moved_transcripts(&home, an_hour_ago(), &[&old, &next, &last]);
+            let written = std::fs::read(at(&last)).unwrap();
             std::fs::remove_file(at(&last)).unwrap();
             let id = window
                 .update(cx, |app, _, _| {
@@ -1468,18 +1471,19 @@ pub(super) mod tests {
                 .unwrap();
             let args = restart_args(cx, window, &home, id);
             assert!(args.contains(&next), "{args:?}");
-            std::fs::write(at(&last), "{}\n").unwrap();
+            std::fs::write(at(&last), written).unwrap();
             let args = restart_args(cx, window, &home, id);
             assert!(args.contains(&last), "{args:?}");
 
             let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
             w8lm_hook(&home, id, &old, "resume", true);
             moved_transcripts(&home, std::time::SystemTime::now(), &[&old, &next]);
+            let written = std::fs::read(at(&next)).unwrap();
             std::fs::remove_file(at(&next)).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(5));
             let args = restart_args(cx, window, &home, id);
             assert!(args.contains(&old), "{args:?}");
-            std::fs::write(at(&next), "{}\n").unwrap();
+            std::fs::write(at(&next), written).unwrap();
             let args = restart_args(cx, window, &home, id);
             assert!(args.contains(&next), "{args:?}");
         });
@@ -1546,6 +1550,8 @@ pub(super) mod tests {
             std::fs::write(at(&next), message.to_string()).unwrap();
             let session = home.join(".claude/jobs").join(&next[..8]);
             std::fs::create_dir_all(&session).unwrap();
+            let state = serde_json::json!({"sessionId": next}).to_string();
+            std::fs::write(session.join("state.json"), state).unwrap();
 
             let resumes = |args: &[String]| {
                 args.windows(2)
@@ -1568,7 +1574,7 @@ pub(super) mod tests {
             assert_eq!(restart_args(cx, window, &home, id), ["attach", &next[..8]]);
 
             // Someone deleted the session. Its conversation is still there.
-            std::fs::remove_dir(&session).unwrap();
+            std::fs::remove_dir_all(&session).unwrap();
             let args = restart_args(cx, window, &home, id);
             assert!(resumes(&args), "{args:?}");
         });

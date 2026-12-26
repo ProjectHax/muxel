@@ -455,6 +455,82 @@ fn a_pane_whose_session_ended_isnt_reconnecting() {
     }
 }
 
+/// `/background` ends Claude with 0, as quitting it does, but the conversation goes on, and
+/// the pane is how to get back to it.
+#[test]
+fn a_pane_whose_claude_moved_its_conversation_to_the_background_stays_open() {
+    let hour = Duration::from_secs(3600);
+    for (moved_before, opens, stays) in [
+        (Some(Duration::ZERO), true, true),
+        // Claude doesn't list the new one any more, and it never had a message.
+        (Some(Duration::ZERO), false, false),
+        // Somebody went back to it here, and quit.
+        (Some(hour), true, false),
+        (None, true, false),
+    ] {
+        with_app(|cx, window, _| {
+            let data = muxel_store::data_dir().unwrap();
+            let home = data.join("home");
+            let _home = super::claude_test_home(Some(home.clone()));
+            let iid = remote_pane_ended_with(cx, window, 0, false);
+            let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
+            let transcript = |id: &str, lines: &[serde_json::Value]| {
+                let path = muxel_core::claude_session_path(&home, &data.join("project"), id);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+                std::fs::write(path, lines).unwrap();
+            };
+            let message = serde_json::json!({"type": "user", "sessionId": old});
+            let line = moved_before.map(|before| {
+                let at =
+                    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now() - before);
+                serde_json::json!({"type": "continued-in", "timestamp": at.to_rfc3339(),
+                    "sessionId": old, "continuedInSessionId": next})
+            });
+            transcript(
+                &old,
+                &[Some(message), line]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            );
+            transcript(
+                &next,
+                &[serde_json::json!({"type": "ai-title", "sessionId": next})],
+            );
+            let job = home.join(".claude/jobs").join(&next[..8]);
+            std::fs::create_dir_all(&job).unwrap();
+            if opens {
+                let state = serde_json::json!({"sessionId": next}).to_string();
+                std::fs::write(job.join("state.json"), state).unwrap();
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    app.settings.close_on_exit = true;
+                    app.reconnecting.clear();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    instance.program = Some("claude".into());
+                    instance.session_id = Some(old.clone());
+                    instance.use_tmux = false;
+                    instance.tmux_session = None;
+                    let pid = instance.project_id;
+                    app.workspace.project_mut(pid).unwrap().remote = None;
+                    app.tick(window, cx);
+                    assert!(app.workspace.instance(iid).is_some(), "before it was read");
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    let open = app.workspace.instance(iid).is_some();
+                    assert_eq!(open, stays, "moved {moved_before:?} ago, opens: {opens}");
+                })
+                .unwrap();
+        });
+    }
+}
+
 /// Claude couldn't open a conversation that it has in a background session, and the pane
 /// has to say so. In tmux the client ends with 0 then, as when somebody quits Claude. Only
 /// the early end tells them apart, however late the session's owner answers.
