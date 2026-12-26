@@ -957,6 +957,9 @@ impl Host for AppHost<'_, '_> {
         let iid = instance.id;
         match &spawn.worktree {
             Some(worktree) => {
+                if self.app.worktrees_going.contains(&worktree.id) {
+                    return Err("the run's worktree is being deleted".into());
+                }
                 let choice = WorktreeChoice::Resume(worktree.id);
                 self.app.apply_worktree_choice(pid, &mut instance, choice);
                 // Never the project's folder in its place.
