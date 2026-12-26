@@ -385,6 +385,15 @@ fn an_exit_loop_closes_its_pane_once_its_session_has_ended() {
         kill(cx, window, pane, &session);
         window
             .update(cx, |app, _, cx| {
+                // Other machines have this layout, too.
+                app.use_tmux = true;
+                let row = app.workspace.instance_mut(pane).unwrap();
+                row.use_tmux = true;
+                row.tmux_session = Some("work".into());
+                app.workspace.project_mut(pid).unwrap().layout_updated_at = Some(1);
+                let shared = app.sync_capture(pid, 0).unwrap().edit_key();
+                app.layout_edit_keys.insert(pid, shared);
+                app.remote_synced.insert(pid);
                 app.ask_after_session(pane, SessionTarget::new("work", None), cx);
             })
             .unwrap();
@@ -393,6 +402,15 @@ fn an_exit_loop_closes_its_pane_once_its_session_has_ended() {
         answer(cx, Ok(false));
         assert_eq!(panes(cx, window, pid), 0, "its pane stays open");
         assert!(!tracked(cx, window, pane), "the loop still waits for it");
+        window
+            .update(cx, |app, _, _| {
+                // Not an edit made now: one that somebody made elsewhere has to win.
+                let revision = app.workspace.project(pid).unwrap().layout_updated_at;
+                assert_eq!(revision, Some(2));
+                let closed = app.sync_capture(pid, 0).unwrap().edit_key();
+                assert_eq!(app.layout_edit_keys.get(&pid), Some(&closed));
+            })
+            .unwrap();
     });
 }
 

@@ -18339,13 +18339,7 @@ impl MuxelApp {
                 tf("{title}: closed on exit", &[("title", &title)]),
                 t("The process exited cleanly.").to_string(),
             );
-            let session_end = self.session_end_close(iid);
-            // Not its tmux session: that ended first. If one of that name is there after
-            // all, it's somebody else's, as when another machine restarted the pane.
-            self.close_pane(iid, "auto-close (exit)", false, cx); // re-renders on its own
-            if let Some(pid) = session_end {
-                self.stamp_session_end_close(pid);
-            }
+            self.close_ended_pane(iid, "auto-close (exit)", cx); // re-renders on its own
         }
 
         for iid in to_read_aloud {
@@ -18786,9 +18780,11 @@ impl MuxelApp {
         );
         self.running_loops.extend(runs);
         for iid in close {
-            // One that has ended is left alone, as in any pane that closes by itself.
-            let ends_session = self.session_left.get(&iid) != Some(&SessionLeft::Ended);
-            self.close_pane(iid, "loop post-run", ends_session, cx);
+            if self.session_left.get(&iid) == Some(&SessionLeft::Ended) {
+                self.close_ended_pane(iid, "loop post-run", cx);
+            } else {
+                self.close_pane(iid, "loop post-run", true, cx);
+            }
         }
     }
 
@@ -21411,7 +21407,7 @@ impl MuxelApp {
             return;
         }
         self.show_search_palette = true;
-        self.palette_target = self.active_snippet_target(cx);
+        self.palette_target = self.snippet_target(self.active_instance, cx);
         self.search_selected = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -24336,6 +24332,17 @@ impl MuxelApp {
         .detach();
     }
 
+    /// Close pane `iid`, whose process ended by itself. Its tmux session is left alone: that
+    /// ended first. If one of that name is there after all, it's somebody else's, as when
+    /// another machine restarted the pane.
+    fn close_ended_pane(&mut self, iid: Uuid, reason: &'static str, cx: &mut Context<Self>) {
+        let session_end = self.session_end_close(iid);
+        self.close_pane(iid, reason, false, cx);
+        if let Some(pid) = session_end {
+            self.stamp_session_end_close(pid);
+        }
+    }
+
     /// The layout-synced project of a tmux pane about to close on a clean exit, when
     /// that close should be stamped as its session ending rather than as an edit
     /// ([`Self::stamp_session_end_close`]). A tmux client exits cleanly when its
@@ -26289,20 +26296,26 @@ impl MuxelApp {
     }
 
     /// `window` came to the front, or left it, or something that acted on
-    /// another window's pane is done. In front, make the pane with its keyboard the
-    /// active one again: that is one pane for the whole app, and another window
-    /// may have had it since. With the keyboard on no pane, as after a click on
-    /// the toolbar, it's the one this window used last. Nothing was picked, so
-    /// nothing is marked as seen. A terminal tells its agent about the keyboard.
+    /// another window's pane is done. In front, make its pane the active one again
+    /// ([`Self::window_pane`]): that is one pane for the whole app, and another window
+    /// may have had it since. Nothing was picked, so nothing is marked as seen. A
+    /// terminal tells its agent about the keyboard.
     fn follow_window_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
             return;
         }
         self.take_back_keyboard(window, cx);
         if !self.active_pane_in_use(window) {
-            let keyboard = self.pane_with_keyboard(window, cx);
-            self.active_instance = keyboard.or_else(|| self.project_pane(self.window_pid(window)));
+            self.active_instance = self.window_pane(window, cx);
         }
+    }
+
+    /// The pane that is the active one while `window` is in front: the one with its
+    /// keyboard. With the keyboard on no pane, as after a click on the toolbar, it's the
+    /// one this window used last.
+    fn window_pane(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        self.pane_with_keyboard(window, cx)
+            .or_else(|| self.project_pane(self.window_pid(window)))
     }
 
     /// Whether something open still has to act on the active pane, so `window`
@@ -28813,9 +28826,9 @@ impl MuxelApp {
         self.focus_resource(iid, OpenFocus::Focus, window, cx);
     }
 
-    /// Where a snippet goes that is picked in a list opened now.
-    fn active_snippet_target(&self, cx: &App) -> Option<SnippetTarget> {
-        let iid = self.active_instance?;
+    /// Where a snippet goes that is picked in a list opened now, on pane `iid`.
+    fn snippet_target(&self, iid: Option<Uuid>, cx: &App) -> Option<SnippetTarget> {
+        let iid = iid?;
         let launch = self
             .terminal_input_admission(iid, cx)
             .filter(|launch| self.still_runs(launch, cx));
@@ -28846,10 +28859,18 @@ impl MuxelApp {
         self.still_runs(launch, cx).then_some(launch.iid)
     }
 
-    fn open_snippets_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// The toolbar's Snippets button was pressed in `window`. On Windows and macOS the press
+    /// that brings a window to the front comes before the news that it's there, and until
+    /// then the active pane is the one of the window that was in front.
+    fn open_snippets_menu(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let on = if window.is_window_active() || self.active_pane_in_use(window) {
+            self.active_instance
+        } else {
+            self.window_pane(window, cx)
+        };
         self.snippets_menu = Some(at);
         self.snippets_menu_scroll.set_offset(Point::default());
-        self.snippets_menu_target = self.active_snippet_target(cx);
+        self.snippets_menu_target = self.snippet_target(on, cx);
         cx.notify();
     }
 
@@ -35623,8 +35644,8 @@ impl MuxelApp {
                     .tooltip(t("Type a saved snippet into the active pane"))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, _w, cx| {
-                            this.open_snippets_menu(e.position, cx)
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            this.open_snippets_menu(e.position, window, cx)
                         }),
                     ),
             )

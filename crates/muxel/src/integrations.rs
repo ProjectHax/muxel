@@ -2391,13 +2391,23 @@ pub fn git_stage_path(loc: &RepoLoc, path: &str) -> Result<String> {
 /// the conflict and leave its markers in the file, where the next commit takes them.
 pub fn git_unstage_path(loc: &RepoLoc, path: &str) -> Result<String> {
     let spec = from_root(path);
-    if !git_read(loc, &["ls-files", "-u", "--", &spec])?.is_empty() {
+    if lists_a_conflict(&git_read(loc, &["ls-files", "-u", "--", &spec])?) {
         bail!(tf(
             "{path} is still in conflict, so nothing was changed. Resolve the conflict and stage the file, or discard your changes.",
             &[("path", path)],
         ));
     }
     git_run_loc(loc, &["restore", "--staged", "--", &spec])
+}
+
+/// Whether `listed`, what `git ls-files -u` printed, has a file in it. A host's shell can
+/// print something of its own first, as from its startup files.
+fn lists_a_conflict(listed: &str) -> bool {
+    listed.lines().any(|line| {
+        let entry = line.split_once('\t').map(|(entry, _)| entry);
+        let stage = entry.and_then(|entry| entry.rsplit_once(' '));
+        stage.is_some_and(|(_, stage)| matches!(stage, "1" | "2" | "3"))
+    })
 }
 
 /// Discard all changes to a single file at `loc`, `path` as
@@ -10028,6 +10038,14 @@ chmod +x .git/hooks/reference-transaction";
             assert_eq!(begun.status.code(), Some(1));
             std::fs::write(repo.path().join("src/resolved.txt"), "both\n").unwrap();
             repo.git(&["add", "src/resolved.txt"]);
+
+            // As a host whose shell prints something first answers.
+            let motd = "Welcome\nDisk:\t81% used\n";
+            for (file, conflict) in [("notes.txt", true), ("resolved.txt", false)] {
+                let listed = git_read(&loc, &["ls-files", "-u", "--", file]).unwrap();
+                let listed = format!("{motd}{listed}");
+                assert_eq!(lists_a_conflict(&listed), conflict, "{listed}");
+            }
 
             let refused = git_unstage_path(&loc, "src/notes.txt").unwrap_err();
             let said = refused.to_string();

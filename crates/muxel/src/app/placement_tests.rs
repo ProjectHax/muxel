@@ -3165,6 +3165,16 @@ fn a_snippet_goes_to_the_agent_the_palette_was_opened_on_or_to_none() {
     assert_eq!(got, expected);
 }
 
+/// Press the toolbar's Snippets button in `window`.
+fn press_snippets(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_snippets_menu(gpui::Point::default(), window, cx)
+        })
+    })
+    .unwrap();
+}
+
 /// The same for the toolbar's Snippets menu.
 #[test]
 fn a_snippet_in_the_toolbars_menu_goes_to_no_other_agent_either() {
@@ -3177,9 +3187,9 @@ fn a_snippet_in_the_toolbars_menu_goes_to_no_other_agent_either() {
         let snippet = zebra();
         let id = snippet.id;
         for closes in [false, true] {
+            press_snippets(cx, &app, main);
             app.update(cx, |app, cx| {
                 app.snippets = vec![snippet.clone()];
-                app.open_snippets_menu(gpui::Point::default(), cx);
                 if closes {
                     app.close_pane(panes[1].iid, "auto-close (exit)", false, cx);
                 }
@@ -3237,9 +3247,7 @@ fn a_snippet_goes_to_an_agent_that_was_still_starting() {
             let id = snippet.id;
             app.update(cx, |app, _| app.snippets = vec![snippet]);
             let tab = open_a_tab(cx, &app, &on, Start::NotThereYet);
-            app.update(cx, |app, cx| {
-                app.open_snippets_menu(gpui::Point::default(), cx)
-            });
+            press_snippets(cx, &app, main);
             cx.simulate_keystrokes(main, "ctrl-p");
             app.read_with(cx, |app, _| {
                 assert!(app.show_search_palette && !app.terminals.contains_key(&tab));
@@ -3295,10 +3303,10 @@ fn the_palette_and_the_snippets_menu_each_keep_their_agent() {
         cx.simulate_keystrokes(main, "ctrl-shift-p");
         cx.simulate_input(main, "zebra");
         to_front(cx, on[1].window);
-        app.update(cx, |app, cx| {
-            assert_eq!(app.active_instance, Some(on[1].iid));
-            app.open_snippets_menu(gpui::Point::default(), cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_instance, Some(on[1].iid))
         });
+        press_snippets(cx, &app, on[1].window);
         to_front(cx, main);
         let before = written();
         cx.simulate_keystrokes(main, "enter");
@@ -3314,6 +3322,26 @@ fn the_palette_and_the_snippets_menu_each_keep_their_agent() {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(written(), [palette[0], palette[1] + 2], "the menu's");
+    });
+}
+
+/// The press that brings a window to the front can come before that window knows that it's
+/// there. The menu is still for the agent in it.
+#[test]
+fn the_snippets_menu_is_for_the_window_it_was_opened_in() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let on = two_terminals(cx, &app, main);
+        for (here, there) in [(0, 1), (1, 0)] {
+            to_front(cx, on[there].window);
+            press_snippets(cx, &app, on[here].window);
+            app.read_with(cx, |app, cx| {
+                assert_eq!(app.active_instance, Some(on[there].iid));
+                let target = app.snippets_menu_target.as_ref();
+                assert_eq!(app.snippet_pane(target, cx), Some(on[here].iid));
+            });
+        }
     });
 }
 
