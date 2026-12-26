@@ -1,6 +1,7 @@
 //! One pane is shown as the active one. What is typed goes to it, and Close pane
 //! closes it, also after a pane beside it closed.
 
+use super::super::hotbar::MainView;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
     ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
@@ -130,6 +131,14 @@ impl Panes {
             },
             self.closed(cx),
         )
+    }
+
+    /// Those with no more history than what their shell may still print as it starts.
+    fn cleared(&self) -> String {
+        let all = self.all.iter();
+        let cleared = all.filter(|(_, on)| on.session.grid_metrics().0 <= 100);
+        let cleared: Vec<_> = cleared.map(|(name, _)| *name).collect();
+        cleared.join(" ")
     }
 
     fn closed(&self, cx: &mut TestAppContext) -> String {
@@ -1193,21 +1202,102 @@ fn a_pane_behind_the_dashboard_is_typed_in_again_after_it() {
     });
 }
 
-/// Close pane works there too, so the next one gets the keyboard after it.
+/// Fill the history of every pane, press the shortcuts for Clear and for Close, and see whom
+/// they hit.
+fn clear_and_close(cx: &mut TestAppContext, window: AnyWindowHandle, panes: &Panes) -> String {
+    for (_, on) in &panes.all {
+        let lines = "a line\r\n".repeat(300);
+        on.session.process_probe_output(lines.as_bytes());
+        assert!(on.session.grid_metrics().0 > 100, "no history");
+    }
+    cx.simulate_keystrokes(window, "ctrl-shift-k");
+    let cleared = panes.cleared();
+    cx.simulate_keystrokes(window, CLOSE_PANE);
+    format!("cleared: {cleared}, {}", panes.closed(cx))
+}
+
+/// Put `view` in the place of the panes, or show them again.
+fn show(cx: &mut TestAppContext, panes: &Panes, view: MainView) {
+    let main = panes.get("two").window;
+    cx.update_window(main, |_, window, cx| {
+        panes
+            .app
+            .update(cx, |app, cx| app.set_main_view(view, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// "two" is the active pane. Cleared history doesn't come back. Once you see "two" again, both
+/// shortcuts work on it.
 #[test]
-fn a_pane_closed_behind_the_dashboard_leaves_the_keyboard_to_the_next_one() {
+fn clear_and_close_leave_a_pane_alone_that_you_dont_see() {
+    let (nobody, two) = ("cleared: , closed: ", "cleared: two, closed: two");
+    let mut seen = Vec::new();
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        cx.simulate_keystrokes(main, DASHBOARD);
-        cx.simulate_keystrokes(main, CLOSE_PANE);
-        let behind = panes.look(cx, main);
-        cx.simulate_keystrokes(main, DASHBOARD);
-        assert_eq!(
-            [behind, panes.look(cx, main)],
-            [
-                "active: one, typed in: none, closed: two",
-                "active: one, typed in: one, closed: two"
-            ]
-        );
+        let one = panes.get("one");
+        let maximize = |cx: &mut TestAppContext| {
+            let button = drawn(cx, "max", one).center();
+            press(cx, one, button, MouseButton::Left);
+            panes.app.read_with(cx, |app, _| app.maximized)
+        };
+        assert_eq!(maximize(cx), Some(one.iid));
+        let hidden = clear_and_close(cx, main, panes);
+        assert!(panes.look(cx, main).contains("typed in: none"));
+        assert_eq!(maximize(cx), None);
+        let shown = clear_and_close(cx, main, panes);
+        seen.push(("another one is maximized".to_string(), hidden, shown));
+    });
+    for view in MainView::HOTBAR {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            show(cx, panes, view);
+            let hidden = clear_and_close(cx, main, panes);
+            assert!(panes.look(cx, main).contains("typed in: none"), "{view:?}");
+            show(cx, panes, MainView::Panes);
+            let shown = clear_and_close(cx, main, panes);
+            seen.push((format!("{view:?}"), hidden, shown));
+        });
+    }
+    let expected = seen
+        .iter()
+        .map(|(name, ..)| (name.clone(), nobody.into(), two.into()));
+    let expected: Vec<(String, String, String)> = expected.collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn clear_and_close_hit_the_pane_you_see() {
+    let rows: [(&str, &[&[&'static str]], bool); 3] = [
+        ("side by side", &[&["one"], &["two"]], false),
+        ("it's maximized", &[&["one"], &["two"]], true),
+        ("it's in front", &[&["one", "two"]], false),
+    ];
+    for (name, groups, maximized) in rows {
+        in_the_main_window(groups, |cx, main, panes| {
+            if maximized {
+                let two = panes.get("two");
+                let button = drawn(cx, "max", two).center();
+                press(cx, two, button, MouseButton::Left);
+                let maximized = panes.app.read_with(cx, |app, _| app.maximized);
+                assert_eq!(maximized, Some(two.iid));
+            }
+            assert_eq!(
+                clear_and_close(cx, main, panes),
+                "cleared: two, closed: two",
+                "{name}"
+            );
+        });
+    }
+}
+
+/// You see it in its own window, and dictate to it. Clear scrollback never reached one there.
+#[test]
+fn close_still_hits_a_popped_out_pane() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        dictate(cx, &panes.app);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        to_front(cx, main);
+        assert_eq!(clear_and_close(cx, main, panes), "cleared: , closed: two");
     });
 }
 
