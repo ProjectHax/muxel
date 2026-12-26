@@ -31,7 +31,11 @@ feature is added or changed, update the matching entry here in the same change**
   it (or after it, if it was first). You go on typing in the next tab of a pane you
   close, or in another pane of that window. If a pane goes by itself, as when its
   program ends, no other pane gets what you type until you click one. The same pane
-  keeps the keyboard when its program is started again after a lost connection.
+  keeps the keyboard when its program is started again after a lost connection. When a
+  text field or a button outside the panes goes, whoever closed it, no pane gets the
+  keyboard until you pick one, but shortcuts work. Escape in the text field of the
+  palette, Find in project, Run task or the terminal search gives it back to the pane you
+  were in.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.

@@ -993,6 +993,7 @@ enum TabChange {
     Narrow,
     Escape,
     Next,
+    Palette,
 }
 
 fn check_editor_input(change: TabChange) {
@@ -1038,10 +1039,18 @@ fn check_editor_input(change: TabChange) {
             TabChange::Narrow => cx.simulate_resize(size(px(260.0), px(1400.0))),
             TabChange::Escape => cx.simulate_keystrokes("escape"),
             TabChange::Next => cx.simulate_keystrokes("ctrl-tab"),
+            TabChange::Palette => {
+                cx.simulate_keystrokes("ctrl-shift-p");
+                cx.update(|_, cx| assert!(app.read(cx).show_search_palette));
+                cx.simulate_keystrokes("escape");
+            }
         }
         // Probe the first frame without the trigger (resize) or list (key).
         // A later pointer event could repair lost focus and mask the failure.
-        let keep_trigger = matches!(change, TabChange::Escape | TabChange::Next);
+        let keep_trigger = matches!(
+            change,
+            TabChange::Escape | TabChange::Next | TabChange::Palette
+        );
         for _ in 0..8 {
             draw_frames(cx, 1);
             let disappearing = if keep_trigger { row(first) } else { trigger() };
@@ -1108,6 +1117,11 @@ fn resizing_without_the_tab_list_keeps_editor_input() {
 #[test]
 fn escape_from_the_tab_list_restores_editor_input() {
     check_editor_input(TabChange::Escape);
+}
+
+#[test]
+fn escape_from_the_palette_over_the_tab_list_restores_editor_input() {
+    check_editor_input(TabChange::Palette);
 }
 
 enum SplitClose {

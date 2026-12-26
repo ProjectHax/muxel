@@ -1933,69 +1933,10 @@ fn the_run_dialog_takes_the_keyboard_and_gives_it_back() {
     });
 }
 
-/// Tab goes on from the field to a button, and the dialog goes with that focused.
+/// Each of these goes with the keyboard in one of its fields or on a button. What you type
+/// then is for no pane, and shortcuts work.
 #[test]
-fn a_dialog_that_goes_with_a_button_focused_gives_the_keyboard_back() {
-    with_app_in_root(|cx, window| {
-        app_keymap(cx);
-        let app = window.app.clone();
-        let main = window.handle();
-        let project = showing_a_project(cx, window.clone());
-        let (_, view) = cx
-            .update_window(main, |_, window, cx| {
-                focused_pane(&app, project, window, cx)
-            })
-            .unwrap();
-        window.update_app(cx, |app, _, cx| {
-            app.runners = vec![a_runner("Review")];
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let panes = app.read_with(cx, |app, _| app.workspace.instances.len());
-        let mut after = Vec::new();
-        for leave in ["escape", "enter", "space", "beside"] {
-            click_on(cx, main, "run-task");
-            click_on(cx, main, "runner-item-0");
-            cx.simulate_keystrokes(main, "tab");
-            cx.run_until_parked();
-            window.update_app(cx, |app, window, cx| {
-                assert!(app.show_run_dialog);
-                let field = gpui::Focusable::focus_handle(app.runner_input.read(cx), cx);
-                assert!(!field.is_focused(window), "Tab stayed in the field");
-                assert!(window.focused(cx).is_some(), "Tab went nowhere");
-            });
-            if leave == "beside" {
-                let mut visual = gpui::VisualTestContext::from_window(main, &*cx);
-                let beside = gpui::point(gpui::px(3.0), gpui::px(3.0));
-                visual.simulate_click(beside, gpui::Modifiers::none());
-            } else {
-                cx.simulate_keystrokes(main, leave);
-                let keystroke = gpui::Keystroke::parse(leave).unwrap();
-                gpui::VisualTestContext::from_window(main, &*cx)
-                    .simulate_event(gpui::KeyUpEvent { keystroke });
-            }
-            cx.run_until_parked();
-            app.read_with(cx, |app, _| {
-                assert!(!app.show_run_dialog, "{leave} left the dialog open");
-                assert_eq!(app.workspace.instances.len(), panes, "{leave} ran the task");
-            });
-            after.push((leave, types_into(cx, main, &view) == DIALOG_KEYS));
-        }
-        assert_eq!(
-            after,
-            [
-                ("escape", true),
-                ("enter", true),
-                ("space", true),
-                ("beside", true)
-            ]
-        );
-    });
-}
-
-/// Each of these goes with the keyboard in one of its boxes.
-#[test]
-fn a_box_that_goes_gives_the_keyboard_back() {
+fn a_dialog_that_goes_leaves_its_typing_to_no_pane_and_shortcuts_work() {
     with_app_in_root(|cx, window| {
         app_keymap(cx);
         cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("f7", super::ToggleSettings, None)]));
@@ -2008,6 +1949,7 @@ fn a_box_that_goes_gives_the_keyboard_back() {
             })
             .unwrap();
         cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
         let go_to = |cx: &mut TestAppContext, find: fn(&MuxelApp) -> Entity<InputState>| {
             let focus = window.update_app(cx, |app, window, cx| {
                 let focus = gpui::Focusable::focus_handle(find(app).read(cx), cx);
@@ -2016,9 +1958,24 @@ fn a_box_that_goes_gives_the_keyboard_back() {
             });
             cx.run_until_parked();
             let drawn = window.update_app(cx, |_, window, _| focus.is_focused(window));
-            assert!(drawn, "the box isn't there");
+            assert!(drawn, "the field isn't there");
         };
+        let settings_shown = |cx: &TestAppContext| app.read_with(cx, |app, _| app.show_settings);
         let mut after = Vec::new();
+        let mut look = |cx: &mut TestAppContext, gone: &'static str| {
+            let before = session.input_rev();
+            cx.simulate_keystrokes(main, "x");
+            let typed = session.input_rev() != before;
+            cx.simulate_keystrokes(main, "f7");
+            let works = settings_shown(cx);
+            if works {
+                cx.simulate_keystrokes(main, "f7");
+            }
+            after.push((gone, typed, works));
+            // Typing was cut off, and stays so until a pane is picked.
+            window.update_app(cx, |app, window, cx| app.focus_instance(pane, window, cx));
+            cx.run_until_parked();
+        };
 
         window.update_app(cx, |app, window, cx| {
             app.settings.settings_floating = false;
@@ -2026,46 +1983,48 @@ fn a_box_that_goes_gives_the_keyboard_back() {
         });
         go_to(cx, |app| app.settings_ui.search.clone());
         cx.simulate_keystrokes(main, "f7");
-        cx.run_until_parked();
-        assert!(!app.read_with(cx, |app, _| app.show_settings));
-        after.push(("Settings", types_into(cx, main, &view)));
-
-        // The host is deleted, and its fields go before Settings does.
-        let host = || muxel_core::RemoteHost::new("build box", "unused.invalid");
-        window.update_app(cx, |app, window, cx| {
-            app.remotes.push(host());
-            app.toggle_settings(window, cx);
-            app.set_section(crate::settings_view::SettingsSection::Remotes, cx);
-            app.open_remote_editor(app.remotes[0].id, window, cx);
-        });
-        go_to(cx, |app| app.settings_ui.s_name.clone());
-        window.update_app(cx, |app, _, cx| app.delete_remote(0, cx));
-        cx.run_until_parked();
-        cx.simulate_keystrokes(main, "f7");
-        cx.run_until_parked();
-        assert!(!app.read_with(cx, |app, _| app.show_settings));
-        after.push(("a deleted host", types_into(cx, main, &view)));
+        assert!(!settings_shown(cx));
+        look(cx, "Settings");
 
         window.update_app(cx, |app, window, cx| {
-            app.remotes.push(host());
+            let host = muxel_core::RemoteHost::new("build box", "unused.invalid");
+            app.remotes.push(host);
             app.open_remote_project_modal(window, cx);
         });
         go_to(cx, |app| app.nr_name.clone());
         window.update_app(cx, |app, _, cx| app.close_remote_project_modal(cx));
         cx.run_until_parked();
-        after.push(("New remote project", types_into(cx, main, &view)));
+        look(cx, "New remote project");
 
         window.update_app(cx, |app, window, cx| {
             app.open_auto_message_popup(pane, window, cx)
         });
         go_to(cx, |app| app.auto_message_input.clone());
         cx.simulate_keystrokes(main, "enter");
-        cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
-        after.push(("the Auto message", types_into(cx, main, &view)));
+        look(cx, "the Auto message");
 
-        for (gone, typed) in after {
-            assert_eq!(typed, DIALOG_KEYS, "{gone}");
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        cx.simulate_keystrokes(main, "tab");
+        window.update_app(cx, |app, window, cx| {
+            assert!(app.show_run_dialog);
+            let field = gpui::Focusable::focus_handle(app.runner_input.read(cx), cx);
+            assert!(!field.is_focused(window), "Tab stayed in the field");
+            assert!(window.focused(cx).is_some(), "Tab went nowhere");
+        });
+        cx.simulate_keystrokes(main, "escape");
+        assert!(!app.read_with(cx, |app, _| app.show_run_dialog));
+        look(cx, "a button of Run task");
+
+        for (gone, typed, works) in after {
+            assert!(!typed, "{gone}: in the pane");
+            assert!(works, "{gone}: no shortcut works");
         }
     });
 }

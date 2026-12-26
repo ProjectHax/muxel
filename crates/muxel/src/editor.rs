@@ -333,7 +333,11 @@ impl EditorView {
         )
         .detach();
         if let Some(pos) = cursor {
-            input.update(cx, |s, cx| s.set_cursor_position(pos, window, cx));
+            // Not `set_cursor_position`, which takes the keyboard too.
+            input.update(cx, |s, cx| {
+                let at = s.text().position_to_offset(&pos);
+                s.set_selected_range(at..at, cx);
+            });
         }
         let stamp = path.as_deref().and_then(disk_stamp);
         let is_markdown = path.as_deref().is_some_and(is_markdown_path);
