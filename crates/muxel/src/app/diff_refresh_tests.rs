@@ -207,12 +207,13 @@ fn secondary_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> WindowHa
     });
     let view = view.unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    main.app.update(cx, |app, _| {
+    main.app.update(cx, |app, cx| {
         app.secondary_windows.push(SecondaryWindow {
             pid,
             display_uuid,
             window_id: handle.window_id(),
             handle,
+            focus_handle: view.read(cx).focus_handle.clone(),
             view,
             active: true,
         });

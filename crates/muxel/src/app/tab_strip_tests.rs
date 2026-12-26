@@ -579,6 +579,7 @@ fn move_to_second_window(
                 display_uuid: display,
                 handle: window.window_handle(),
                 window_id: window.window_handle().window_id(),
+                focus_handle: view.read(cx).focus_handle.clone(),
                 view: view.clone(),
                 active: false,
             });

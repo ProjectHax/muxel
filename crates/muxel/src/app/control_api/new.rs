@@ -186,12 +186,13 @@ impl MuxelApp {
             );
         } else {
             self.select_project(pid, window, cx);
-            self.place_and_spawn(
+            self.place_and_spawn_with_focus(
                 pid,
                 instance,
                 placement,
                 target,
                 Some(WorktreeChoice::None),
+                true,
                 window,
                 cx,
             );
