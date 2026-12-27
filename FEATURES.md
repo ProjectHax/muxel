@@ -533,8 +533,9 @@ feature is added or changed, update the matching entry here in the same change**
   Send) writes it + a newline to every agent pane in the active project at once.
 - **Speech-to-text dictation** — a toolbar mic button (or `Ctrl+Shift+M` to
   toggle, or hold `Ctrl+Shift+H` to push-to-talk) records the microphone and
-  types the transcript into the **focused** agent's prompt, left unsubmitted so
-  you can review before pressing Enter (or enable auto-submit). Going to another
+  types the transcript into the prompt of the agent that was **focused** when you
+  began, left unsubmitted so you can review before pressing Enter (or enable
+  auto-submit). Going to another
   app while you hold the key ends the recording once you've been away for about
   half a second, and so does clicking Settings in its own window or a popped-out
   pane. Switching workspaces, or deleting the one you're in, drops what you said,
@@ -550,7 +551,15 @@ feature is added or changed, update the matching entry here in the same change**
   use. If the mic can't be used you're told as soon as you press the button, rather
   than after speaking: no input device says so plainly, and a *blocked* mic (which
   macOS otherwise reports only as silence) comes with an **Open Settings** button
-  that opens the OS microphone privacy screen. Dictation settings disable **Local** when
+  that opens the OS microphone privacy screen. The words go to the agent you spoke to,
+  or to another one you pick before you stop. A plain click picks one. A click with
+  the link key (`Ctrl`, or `Cmd` on macOS) is for links and picks nobody, unless you hold
+  that key to talk, as part of `Ctrl+Shift+H`: then a click picks the agent, and opens no
+  link. If you are somewhere else by the time
+  they are there, as in a search or a file, the keyboard stays with you. If your agent
+  has ended, or doesn't run yet, no other one gets them: they wait in Notifications,
+  with a **Copy** button, until you dismiss them. If it fails while another window than
+  the main one is in front, Notifications says so too. Dictation settings disable **Local** when
   the build omits the default `local-whisper` Cargo feature or runs on Windows
   ARM64. Choose **Provider** explicitly to dictate in those builds.
 - **Spoken wake command** — an opt-in toggle in Settings → Dictation: say the wake
@@ -1517,6 +1526,8 @@ feature is added or changed, update the matching entry here in the same change**
   failures report once per cause, not on every autosave). Agent rows are
   click-to-navigate (jump to the pane + dismiss) and go when you switch workspaces;
   all rows are individually dismissable, with a clear-all. Collected even when desktop notifications are off.
+  Dictated words that no agent got have a Copy button, are kept in memory only, and
+  stay when you click the row or switch workspaces.
   Each row shows one line of title and one of detail; hovering it shows both in
   full, so a long message (a path in an error) can be read without the developer
   console. Click the NOTIFICATIONS header to collapse the section to one line showing how
@@ -2555,7 +2566,7 @@ feature is added or changed, update the matching entry here in the same change**
   shortcuts and toolbar buttons act on the agent in front of you. A dictation
   started in another window still goes to the agent it was started for, and ends
   on it, in its own window. That window comes to the front if you're still in
-  muxel when the words arrive. Where the desktop won't let muxel bring another
+  muxel when the words arrive, and didn't go on somewhere else in between. Where the desktop won't let muxel bring another
   window forward, as Wayland may, what you type goes to no agent until you click
   one.
   Every project window's monitor + exact position/size is saved **in the

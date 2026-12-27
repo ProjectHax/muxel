@@ -1931,7 +1931,10 @@ impl MuxelApp {
         }
         if let Some(pane) = self.workflow_pane(card) {
             actions = actions.child(button("pane").label(t("Open pane")).on_click(cx.listener(
-                move |this, _e, window, cx| this.focus_resource(pane, OpenFocus::Focus, window, cx),
+                move |this, _e, window, cx| {
+                    this.speak_to(pane, cx);
+                    this.focus_resource(pane, OpenFocus::Focus, window, cx)
+                },
             )));
         }
         if let Some(target) = self.card_changes(card) {

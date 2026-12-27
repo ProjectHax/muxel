@@ -628,7 +628,7 @@ fn the_pane_is_typed_in_after_the_workspace_selector_and_the_palette() {
     });
 }
 
-fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+pub(super) fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
     app.runners = vec![Runner {
         id: Uuid::new_v4(),
         name: "Review".into(),

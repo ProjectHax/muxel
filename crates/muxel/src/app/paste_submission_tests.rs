@@ -62,6 +62,9 @@ fn rejected_paste_keeps_draft(transcript: bool) {
                         app.notifications.iter().any(|notification| {
                             matches!(notification.kind, NotifKind::Error)
                                 && notification.subtitle.contains("U+0008")
+                                // Dictated words can be copied from there.
+                                && notification.words.as_deref()
+                                    == transcript.then_some("prefix\u{8}suffix")
                         }),
                     ));
                 }

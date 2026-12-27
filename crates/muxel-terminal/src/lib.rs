@@ -42,6 +42,7 @@ pub use control_input::{
     ControlInput, ControlWrite, ControlWriteError, QueuedWriteProgress, TmuxInputRoute, TmuxRunner,
     TmuxTaskTarget,
 };
+pub use element::TalkKeys;
 pub use git_remote::{IssueRepo, IssueRepoLookup, issue_repo_of};
 pub use links::{
     FileLinkTarget, IssueSource, RemoteFileLinkTarget, file_target_from_uri, file_uri,
