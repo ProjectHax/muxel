@@ -138,6 +138,13 @@ fn with_app_drawing(
         theme::apply_initial_theme("", cx);
     });
     let window = cx.add_window(MuxelApp::new);
+    window
+        .update(&mut cx, |app, _, _| {
+            // While one of these is open, no pane is drawn or gets the keyboard.
+            app.show_terms = false;
+            app.show_workspace_selector = false;
+        })
+        .unwrap();
     let app = window.entity(&cx).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run(&mut cx, window, &probes)
@@ -1481,8 +1488,6 @@ fn a_layout_from_another_computer_keeps_a_popped_out_panes_place() {
             let iid = exited_pane(cx, window, 37);
             let (pid, remote) = window
                 .update(cx, |app, _, _| {
-                    app.show_terms = false;
-                    app.show_workspace_selector = false;
                     let first = app.workspace.instance(iid).unwrap().clone();
                     let pid = first.project_id;
                     let other = Instance {
@@ -1575,6 +1580,59 @@ fn a_popped_out_pane_that_cannot_start_docks_behind_the_tab_in_front() {
                     let shown = layout.unwrap().shown_tabs(Some(beside), None);
                     let docked = if in_front { iid } else { tab };
                     assert_eq!(shown, [docked, beside], "in front: {in_front}");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Nobody asked it to dock, so what is typed in another pane goes on there.
+#[test]
+fn a_popped_out_pane_that_cannot_start_takes_the_keyboard_only_from_its_own_window() {
+    for in_front in [false, true] {
+        with_app(|cx, window, _| {
+            let iid = exited_pane(cx, window, 37);
+            let other = window
+                .update(cx, |app, window, cx| {
+                    let pid = app.workspace.instance(iid).unwrap().project_id;
+                    let instance = Instance::shell(pid);
+                    let other = instance.id;
+                    app.workspace.add_instance(instance);
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    assert!(split(layout, iid, SplitDirection::Horizontal, other));
+                    let args = ["/d", "/q", "/c", "more"].map(str::to_string).into();
+                    let command = CommandSpec::program("cmd.exe", args);
+                    let launch = TerminalLaunch::spawn_for_instance(command, (80, 24), other);
+                    let launch = launch.unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, other, Instant::now(), window, cx));
+                    app.terminals.insert(other, view);
+                    other
+                })
+                .unwrap();
+            pop_out(cx, window, iid);
+            let front: AnyWindowHandle = window
+                .update(cx, |app, main, cx| {
+                    app.focus_instance(other, main, cx);
+                    if in_front {
+                        app.popouts[&iid].window.into()
+                    } else {
+                        window.into()
+                    }
+                })
+                .unwrap();
+            cx.update_window(front, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            tick(cx, window);
+            land(cx, window, iid, Err(anyhow::anyhow!("no terminal left")));
+            window
+                .update(cx, |app, window, cx| {
+                    assert!(app.failed_launches.contains_key(&iid));
+                    let keyboard = app.terminals[&other].read(cx).focus_handle(cx);
+                    assert_eq!(keyboard.is_focused(window), !in_front);
+                    let typed_in = if in_front { iid } else { other };
+                    assert_eq!(app.active_instance, Some(typed_in));
                 })
                 .unwrap();
         });

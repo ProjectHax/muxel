@@ -28572,6 +28572,11 @@ impl MuxelApp {
     /// pop-out window's Dock button BEFORE it closes its window, so the ensuing
     /// `on_window_closed` finds nothing to terminate.
     fn redock_popout(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        self.redock_popout_and_type(iid, true, cx);
+    }
+
+    /// [`Self::redock_popout`]. A terminal gets the keyboard only with `typing`.
+    fn redock_popout_and_type(&mut self, iid: Uuid, typing: bool, cx: &mut Context<Self>) {
         let Some(popout) = self.popouts.remove(&iid) else {
             return;
         };
@@ -28593,7 +28598,9 @@ impl MuxelApp {
                 }
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
-                    self.focus_where_shown(iid, pid, cx);
+                    if typing {
+                        self.focus_where_shown(iid, pid, cx);
+                    }
                 }
             }
             PaneView::Editor(ed) => {
@@ -29430,6 +29437,10 @@ impl MuxelApp {
     }
 
     fn redock_for_restart(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        self.redock_and_close(iid, true, cx);
+    }
+
+    fn redock_and_close(&mut self, iid: Uuid, typing: bool, cx: &mut Context<Self>) {
         let Some(handle) = self
             .popouts
             .get(&iid)
@@ -29438,7 +29449,7 @@ impl MuxelApp {
         else {
             return;
         };
-        self.redock_popout(iid, cx);
+        self.redock_popout_and_type(iid, typing, cx);
         // Return the app lease before closing the window so synchronous close
         // observers can inspect its ownership without a nested mutable borrow.
         cx.defer(move |cx| {
@@ -29448,7 +29459,8 @@ impl MuxelApp {
 
     /// Dock a popped-out terminal whose launch came to nothing: the error and Restart
     /// are in the app's window. Nobody asked for that, so it goes behind the tab in
-    /// front there, unless the window that goes is the one in front.
+    /// front there and leaves the keyboard where it is, unless the window that goes is
+    /// the one in front.
     fn redock_unstarted(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if !self.popouts.contains_key(&iid) {
             return;
@@ -29457,7 +29469,7 @@ impl MuxelApp {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         let layout = pid.and_then(|pid| self.workspace.project(pid)?.layout.as_ref());
         let fronts = layout.map(|layout| layout.shown_tabs(None, None));
-        self.redock_for_restart(iid, cx);
+        self.redock_and_close(iid, in_front, cx);
         if in_front {
             return;
         }
