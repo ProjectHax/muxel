@@ -17,6 +17,14 @@ pub(super) enum NextWorkspace {
     New(String),
 }
 
+/// The editors that go when something else does.
+#[derive(Clone, Copy)]
+pub(super) enum Dropped {
+    /// All that are open.
+    All,
+    OfProject(Uuid),
+}
+
 /// An editor with unsaved text.
 struct Unsaved {
     pane: Uuid,
@@ -56,8 +64,9 @@ impl MuxelApp {
             .map(|(iid, view)| (*iid, view.read(cx).session().clone()))
     }
 
-    /// The editors with unsaved text. A pane that is closing was already asked about.
-    fn unsaved_editors(&self, cx: &App) -> Vec<Unsaved> {
+    /// Those of the editors `of` with unsaved text. A pane that is closing was already
+    /// asked about.
+    fn unsaved_editors(&self, of: Dropped, cx: &App) -> Vec<Unsaved> {
         // On its way between two windows, an editor is only its text.
         let rebuilt = self
             .pending_editor_rebuild
@@ -79,6 +88,10 @@ impl MuxelApp {
         self.workspace
             .instances
             .iter()
+            .filter(|pane| match of {
+                Dropped::All => true,
+                Dropped::OfProject(project) => pane.project_id == project,
+            })
             .filter(|pane| !self.is_closing(pane.id))
             .filter_map(|pane| {
                 let text = unsaved(pane.id)?;
@@ -94,22 +107,23 @@ impl MuxelApp {
     }
 
     /// The names of the editors with unsaved text now, each with its project.
-    pub(super) fn unsaved_rows(&self, cx: &App) -> Vec<String> {
-        let unsaved = self.unsaved_editors(cx).into_iter();
+    pub(super) fn unsaved_rows(&self, of: Dropped, cx: &App) -> Vec<String> {
+        let unsaved = self.unsaved_editors(of, cx).into_iter();
         unsaved.map(|unsaved| unsaved.name).collect()
     }
 
-    /// What to ask before the editors here are dropped. `None` with nothing unsaved,
+    /// What to ask before the editors `of` are dropped. `None` with nothing unsaved,
     /// or with nothing that `answered` didn't name already: other windows can still be
     /// typed in while a question is open.
     pub(super) fn unsaved_question(
         &self,
+        of: Dropped,
         answered: Option<&UnsavedQuestion>,
         cx: &App,
     ) -> Option<UnsavedQuestion> {
         let named = answered.map(|answered| answered.named.as_slice());
         let named = named.unwrap_or_default();
-        let unsaved = self.unsaved_editors(cx);
+        let unsaved = self.unsaved_editors(of, cx);
         let covered = unsaved.iter().all(|now| {
             let mut named = named.iter();
             named.any(|then| then.pane == now.pane && then.text == now.text)
@@ -129,7 +143,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let stays = matches!(next, NextWorkspace::Listed(id) if self.current_workspace == Some(id));
-        if stays || self.unsaved_rows(cx).is_empty() {
+        if stays || self.unsaved_rows(Dropped::All, cx).is_empty() {
             self.go_to_workspace(next, window, cx);
             return;
         }
