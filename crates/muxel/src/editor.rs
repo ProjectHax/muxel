@@ -895,6 +895,11 @@ impl EditorView {
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.dirty || (self.diff_dir.is_none() && self.input.read(cx).text() != &self.clean_text)
     }
+    /// What goes with this editor if it is dropped now.
+    pub(crate) fn unsaved_text(&self, cx: &App) -> Option<Rope> {
+        self.is_dirty(cx)
+            .then(|| self.input.read(cx).text().clone())
+    }
     #[cfg(test)]
     pub(crate) fn input_for_test(&self) -> Entity<InputState> {
         self.input.clone()

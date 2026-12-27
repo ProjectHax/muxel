@@ -290,7 +290,10 @@ feature is added or changed, update the matching entry here in the same change**
   next time. Saving an untitled editor on close writes the path picked in the
   save dialog on this machine, as Save As does.
 - **Workspace changes** — switching workspaces closes the previous workspace's
-  pop-out and per-monitor project windows without interrupting the switch.
+  pop-out and per-monitor project windows without interrupting the switch. Its
+  editors close too, so with unsaved text in one, choosing or creating another
+  workspace asks first and names them. If there's newer text when you say yes, it
+  asks again.
 
 ## Agents
 
@@ -1536,7 +1539,8 @@ feature is added or changed, update the matching entry here in the same change**
   menu lists every agent with its live status and the most recent notifications;
   clicking one restores muxel and focuses that project + pane. "Show muxel"
   restores the main window, whichever other windows are open. Tray Quit exits
-  immediately when no input is pending. Otherwise it opens the Quit confirmation.
+  immediately when no input is pending and no editor has unsaved text. Otherwise
+  it opens the Quit confirmation.
   Linux uses StatusNotifierItem (needs an AppIndicator/SNI
   host — standard on KDE, the AppIndicator extension on GNOME); Windows/macOS
   use the notification-area / status-bar item. (Stock GPUI can only iconify, so
@@ -3088,6 +3092,9 @@ feature is added or changed, update the matching entry here in the same change**
   kill remote tmux sessions** — both off by default; the kills are
   fire-and-forget (remote ones reuse the warm SSH connection), so quitting never
   waits on a slow host.
+- **Unsaved text on Quit** — the confirmation names each editor with unsaved text
+  and its project, whichever window it's in. If there's newer text when you say
+  yes, it asks again.
 - **Pending input on Quit** — the confirmation lists any input muxel is still
   preparing or typing, including control sends and keys, dictation, remote upload
   pastes, startup prompts, auto-continue messages and workflow fix prompts
