@@ -145,6 +145,8 @@ mod remote_links_tests;
 mod remote_reconnect_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod remote_worktree_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod rename_box_tests;
 #[cfg(all(test, windows))]
 mod restart_completion_tests;
 mod restart_guard;
@@ -7652,6 +7654,10 @@ pub struct MuxelApp {
     /// Inline rename editor: the target being renamed + the shared input widget.
     rename: Option<RenameTarget>,
     rename_origin: Option<RenameOrigin>,
+    /// The window it was begun in, or has moved to since.
+    rename_window: Option<WindowId>,
+    /// It has moved, with what was typed before.
+    rename_moved: bool,
     rename_input: Entity<InputState>,
     /// A changed OSC title is held briefly so chatty programs do not rewrite the
     /// workspace file for every intermediate title.
@@ -10223,7 +10229,7 @@ impl MuxelApp {
             InputState::new(window, cx).placeholder(t("Commit message (default: worktree name)"))
         });
         Self::on_input_event(cx, &rename_input, |this, input, ev, window, cx| match ev {
-            InputEvent::Focus if this.rename.is_some() => {
+            InputEvent::Focus if this.rename.is_some() && !this.rename_moved => {
                 input.read(cx).focus_handle(cx).dispatch_action(
                     &gpui_component::input::SelectAll,
                     window,
@@ -10586,6 +10592,8 @@ impl MuxelApp {
             settings_ui,
             rename: None,
             rename_origin: None,
+            rename_window: None,
+            rename_moved: false,
             rename_input,
             auto_name_save_due: None,
             collapsed: HashSet::new(),
@@ -28095,7 +28103,7 @@ impl MuxelApp {
                         .fixed_size(px(saved))
                         .size_range(px(160.0)..px(half))
                         .child(ui_profile::region(ui_profile::Region::Sidebar, || {
-                            self.render_sidebar(cx)
+                            self.render_sidebar(window, cx)
                         })),
                 )
                 .child(resizable_panel().child(main_column))
@@ -31462,17 +31470,35 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let draft = matches!(self.rename, Some(RenameTarget::NewItem { .. }));
+        let here = Some(window.window_handle().window_id());
+        self.rename_moved = self.rename.as_ref() == Some(&target) && self.rename_window != here;
         self.rename = Some(target);
         self.rename_origin = Some(origin);
+        self.rename_window = here;
         if draft {
             // Its row in the tree would show this name's input too.
             self.rebuild_file_browser_rows(cx);
         }
-        self.rename_input
-            .update(cx, |s, cx| s.set_value(current, window, cx));
+        // Begun in another window, the box comes here with what was typed there.
+        if !self.rename_moved {
+            self.rename_input
+                .update(cx, |s, cx| s.set_value(current, window, cx));
+        }
         let handle = self.rename_input.read(cx).focus_handle(cx);
         cx.notify();
         window.defer(cx, move |window, cx| handle.focus(window, cx));
+    }
+
+    /// Whether the sidebar in `window` draws the box for the new name. A project's own
+    /// window can have a sidebar too, and two windows that draw one box have each other
+    /// draw again without end.
+    fn sidebar_has_rename_box(&self, window: &Window) -> bool {
+        let mut own = self.secondary_windows.iter();
+        match own.find(|own| Some(own.window_id) == self.rename_window) {
+            Some(own) => own.window_id == window.window_handle().window_id(),
+            // Also for a window that has closed since.
+            None => self.is_main_window(window),
+        }
     }
 
     fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -34963,6 +34989,7 @@ impl MuxelApp {
         &self,
         wid: Uuid,
         entity: &Entity<Self>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(w) = self.workspace.worktree(wid) else {
@@ -34990,6 +35017,7 @@ impl MuxelApp {
             .child(div().size(px(7.0)).rounded_full().flex_none().bg(color));
         if self.rename == Some(RenameTarget::Worktree(wid))
             && self.rename_origin == Some(RenameOrigin::WorktreeHeader)
+            && self.sidebar_has_rename_box(window)
         {
             return base
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
@@ -35007,6 +35035,7 @@ impl MuxelApp {
         }
         let entity = entity.clone();
         base.id(SharedString::from(format!("wt-hdr-{}", wid.simple())))
+            .debug_selector(move || format!("wt-hdr-{wid}"))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -35848,7 +35877,7 @@ impl MuxelApp {
         col.into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pid = self.workspace.active_project;
         let project_count = self.workspace.projects.len();
         let entity = cx.entity();
@@ -35879,7 +35908,8 @@ impl MuxelApp {
             let is_last = ix + 1 == project_count;
             let collapsed = self.collapsed.contains(&pid);
             let renaming = self.rename == Some(RenameTarget::Project(pid))
-                && self.rename_origin == Some(RenameOrigin::ProjectSidebar);
+                && self.rename_origin == Some(RenameOrigin::ProjectSidebar)
+                && self.sidebar_has_rename_box(window);
             let name: SharedString = project.name.clone().into();
             let has_startup = !project.startup.is_empty();
             let memory_on = project.memory_enabled;
@@ -36548,7 +36578,8 @@ impl MuxelApp {
                     if let Some(wid) = wid_opt
                         && shown_wt.insert(wid)
                     {
-                        list = list.child(self.sidebar_worktree_subheader(wid, &entity, cx));
+                        list =
+                            list.child(self.sidebar_worktree_subheader(wid, &entity, window, cx));
                     }
                     let inst = self.workspace.instance(iid);
                     let program = inst.and_then(|i| i.program.clone());
@@ -36613,7 +36644,8 @@ impl MuxelApp {
                     let ghost_label: SharedString = display.clone().into();
                     let is_sel = self.active_instance == Some(iid);
                     let renaming = self.rename == Some(RenameTarget::Instance(iid))
-                        && self.rename_origin == Some(RenameOrigin::InstanceSidebar);
+                        && self.rename_origin == Some(RenameOrigin::InstanceSidebar)
+                        && self.sidebar_has_rename_box(window);
                     let hover_col = cx.theme().sidebar_accent.opacity(0.45);
                     let drop_hl = cx.theme().primary.opacity(0.3);
                     let mut base = div()
@@ -36777,7 +36809,7 @@ impl MuxelApp {
 
                 // Kept (detached) worktrees: a subheader with no instances.
                 for wid in self.kept_without_panes(project) {
-                    list = list.child(self.sidebar_worktree_subheader(wid, &entity, cx));
+                    list = list.child(self.sidebar_worktree_subheader(wid, &entity, window, cx));
                 }
             }
         }
@@ -42114,7 +42146,7 @@ impl Render for MuxelApp {
                         .fixed_size(px(saved))
                         .size_range(px(160.0)..px(half))
                         .child(ui_profile::region(ui_profile::Region::Sidebar, || {
-                            self.render_sidebar(cx)
+                            self.render_sidebar(window, cx)
                         })),
                 )
                 .child(
