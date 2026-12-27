@@ -1,18 +1,20 @@
 use super::diff_refresh_tests::draws;
+use super::remote_editor_tests;
 use super::{
     ClaudeBackgroundLaunch, LoopLaunch, LoopRun, MuxelApp, SessionLeft, SttState,
     TerminalSpawnMeta, launch_token_current,
 };
 use crate::theme;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Focusable, TestAppContext, Window, WindowHandle,
+    AnyWindowHandle, App, AppContext, Context, EntityInputHandler, Focusable, TestAppContext,
+    Window, WindowHandle,
 };
 use muxel_core::control::AgentState;
 use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_UNLISTED_EXIT};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{
-    AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteOs, RemoteRef,
-    SplitDirection, SshAuth, add_tab, split,
+    AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteLayout, RemoteOs,
+    RemoteRef, SplitDirection, SshAuth, add_tab, remove, split,
 };
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute};
 use std::cell::{Cell, RefCell};
@@ -1479,6 +1481,34 @@ fn a_popped_out_pane_closes_after_the_words_you_dictate_for_it() {
     });
 }
 
+/// Another computer has written `layout`. It's read while project `pid` is open, or
+/// `at_connect`.
+fn take_over(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    layout: RemoteLayout,
+    at_connect: bool,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    if at_connect {
+        let local = app.sync_capture(pid, 1).unwrap();
+        app.pull_remote_layout(pid, local, layout, window, cx);
+    } else {
+        app.adopt_peer_layout(pid, layout, window, cx);
+    }
+}
+
+/// Project `pid`'s layout as another computer has it: first with `iid` docked, then without.
+fn docked_then_gone(app: &MuxelApp, pid: Uuid, iid: Uuid) -> [RemoteLayout; 2] {
+    let docked = app.sync_capture(pid, 2).unwrap();
+    let mut gone = docked.clone();
+    assert!(remove(&mut gone.layout, iid));
+    gone.instances.retain(|pane| pane.id != iid);
+    gone.updated_at = 3;
+    [docked, gone]
+}
+
 /// It was docked when the other computer last read the layout, so the one that computer
 /// writes still has it. Taken out here, it would be closed there with the next push.
 #[test]
@@ -1506,12 +1536,7 @@ fn a_layout_from_another_computer_keeps_a_popped_out_panes_place() {
             window
                 .update(cx, |app, window, cx| {
                     let written = remote.clone();
-                    if at_connect {
-                        let local = app.sync_capture(pid, 1).unwrap();
-                        app.pull_remote_layout(pid, local, remote, window, cx);
-                    } else {
-                        app.adopt_peer_layout(pid, remote, window, cx);
-                    }
+                    take_over(app, pid, remote, at_connect, window, cx);
                     let shared = app.sync_capture(pid, 2).unwrap();
                     assert_eq!(shared.layout, written.layout, "at connect: {at_connect}");
                     let entries = [shared, written].map(|layout| {
@@ -1535,6 +1560,124 @@ fn a_layout_from_another_computer_keeps_a_popped_out_panes_place() {
                     let docked = app.workspace.project(pid).unwrap().instances();
                     let places = docked.iter().filter(|docked| **docked == iid).count();
                     assert_eq!(places, 1, "at connect: {at_connect}");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The other computer still had it docked, and then closes it or pops it out there.
+#[test]
+fn a_popped_out_pane_goes_on_when_its_docked_place_goes() {
+    for at_connect in [false, true] {
+        with_app_drawing(true, |cx, window, _| {
+            let iid = exited_pane(cx, window, 37);
+            let (pid, [docked, gone]) = window
+                .update(cx, |app, _, _| {
+                    let first = app.workspace.instance(iid).unwrap().clone();
+                    let pid = first.project_id;
+                    // It waits for Run again, so it's not what the project would connect for.
+                    let other = Instance {
+                        id: Uuid::new_v4(),
+                        literal_argv: true,
+                        ..first
+                    };
+                    let beside = other.id;
+                    app.workspace.add_instance(other);
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    assert!(add_tab(layout, iid, beside));
+                    (pid, docked_then_gone(app, pid, iid))
+                })
+                .unwrap();
+            pop_out(cx, window, iid);
+            window
+                .update(cx, |app, window, cx| {
+                    app.workspace.instance_mut(iid).unwrap().grid = Some((101, 31));
+                    take_over(app, pid, docked, at_connect, window, cx);
+                    let entries = app.workspace.instances.iter();
+                    let entries: Vec<_> = entries.filter(|pane| pane.id == iid).collect();
+                    assert_eq!(entries.len(), 1, "at connect: {at_connect}");
+                    assert_eq!(entries[0].grid, Some((101, 31)), "at connect: {at_connect}");
+
+                    app.remote_synced.insert(pid);
+                    app.ensure_project_terminals(pid, window, cx);
+                    assert!(
+                        !app.remote_connecting.contains(&pid),
+                        "it connects for a terminal that is in its own window"
+                    );
+
+                    app.active_instance = Some(iid);
+                    take_over(app, pid, gone, at_connect, window, cx);
+                    assert!(app.popouts.contains_key(&iid));
+                    assert!(
+                        app.workspace.instance(iid).is_some(),
+                        "its window is open and muxel doesn't know it, at connect: {at_connect}"
+                    );
+                    assert_ne!(app.active_instance, Some(iid), "keys go to a hidden pane");
+                    app.redock_popout(iid, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    let docked = app.workspace.project(pid).unwrap().instances();
+                    let places = docked.iter().filter(|docked| **docked == iid).count();
+                    assert_eq!(places, 1, "at connect: {at_connect}");
+                    assert!(app.terminals.contains_key(&iid));
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The same with unsaved text for a file on a host. It's still saved there.
+#[test]
+fn an_editor_in_its_own_window_goes_on_when_its_docked_place_goes() {
+    for at_connect in [false, true] {
+        remote_editor_tests::with_app(|cx, window| {
+            let pid = remote_editor_tests::remote_project(cx, window);
+            let (iid, [docked, gone]) = window
+                .update(cx, |app, window, cx| {
+                    let path = "/remote-project/notes.md";
+                    let panes = [path, "/remote-project/main.rs"]
+                        .map(|path| Instance::editor(pid, Some(path.into())));
+                    let [iid, beside] = [panes[0].id, panes[1].id];
+                    for pane in panes {
+                        app.workspace.add_instance(pane);
+                    }
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    *layout = Some(PaneNode::leaf(iid));
+                    assert!(add_tab(layout, iid, beside));
+                    app.spawn_project_pane(iid, window, cx);
+                    let text = Ok(Some("saved".into()));
+                    app.apply_remote_editor_content(iid, path, text, window, cx);
+                    let input = app.editors[&iid].read(cx).input_for_test().clone();
+                    input.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, "typed, ", window, cx);
+                    });
+                    (iid, docked_then_gone(app, pid, iid))
+                })
+                .unwrap();
+            pop_out(cx, window, iid);
+            window
+                .update(cx, |app, window, cx| {
+                    take_over(app, pid, docked, at_connect, window, cx);
+                    take_over(app, pid, gone, at_connect, window, cx);
+                    app.notifications.clear();
+                    app.save_editor(iid, window, cx);
+                    // No host is set up here, so that's as far as it gets.
+                    let said = app.notifications.iter().map(|note| &note.subtitle);
+                    assert_eq!(
+                        said.collect::<Vec<_>>(),
+                        ["The remote host for this project is not configured."],
+                        "at connect: {at_connect}"
+                    );
+
+                    app.redock_popout(iid, cx);
+                    assert!(app.drain_editor_redocks(window, cx));
+                    let docked = app.workspace.project(pid).unwrap().instances();
+                    assert!(docked.contains(&iid), "at connect: {at_connect}");
+                    assert_eq!(app.editors[&iid].read(cx).text(cx), "typed, saved");
                 })
                 .unwrap();
         });

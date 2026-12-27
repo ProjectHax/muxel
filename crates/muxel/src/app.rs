@@ -13547,6 +13547,7 @@ impl MuxelApp {
                 }) && !self.terminals.contains_key(&iid)
                     && !self.editors.contains_key(&iid)
                     && !self.browsers.contains_key(&iid)
+                    && !self.popouts.contains_key(&iid)
             });
         if !needs && !first_sync {
             if !is_remote {
@@ -17738,7 +17739,8 @@ impl MuxelApp {
             reminders_enabled,
             ..
         } = remote;
-        let mut instances = muxel_core::merge_peer_instances(&local, instances, pid);
+        let known = self.known_panes(pid);
+        let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
         // A page this machine shows that a peer pointed at another project file
         // keeps its view: it is pointed at this machine's copy of that file below.
         let refiled: Vec<(Uuid, String)> = instances
@@ -17763,6 +17765,10 @@ impl MuxelApp {
         // already tore down its tmux session and worktree.
         self.release_maximize(&closed);
         for &iid in &closed {
+            // Only its place goes. The pane is in its own window here, and stays there.
+            if self.popouts.contains_key(&iid) {
+                continue;
+            }
             ui_profile::unregister_focus_pane(iid);
             self.terminal_launching.remove(&iid);
             self.clear_notifications_for(iid);
@@ -17826,6 +17832,16 @@ impl MuxelApp {
         // The peer's new panes attach to their sessions (`tmux new-session -A`).
         self.spawn_project_terminals_now(pid, window, cx);
         cx.notify();
+    }
+
+    /// What this machine knows of project `pid`'s panes, for a peer's layout to build on.
+    /// One in its own window isn't in the layout here, but can be in the peer's.
+    fn known_panes(&self, pid: Uuid) -> Vec<Instance> {
+        let panes = self.workspace.instances.iter();
+        panes
+            .filter(|pane| pane.project_id == pid)
+            .cloned()
+            .collect()
     }
 
     /// A pane whose launch failed on its old tmux binding gets another go when a
@@ -25845,6 +25861,7 @@ impl MuxelApp {
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
         let remote_key = remote.content_key();
+        let known = self.known_panes(pid);
 
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
@@ -25854,6 +25871,10 @@ impl MuxelApp {
             .map(|p| p.instances())
             .unwrap_or_default()
         {
+            // A pane in its own window goes on there.
+            if self.popouts.contains_key(&iid) {
+                continue;
+            }
             self.terminal_restarts.cancel(iid);
             if let Some(view) = self.terminals.remove(&iid) {
                 view.read(cx).session().kill();
@@ -25896,9 +25917,13 @@ impl MuxelApp {
         }
         // What this machine observed of each pane (program title, grid, activity) is
         // its own; a structural pull must not replace it with the peer's.
-        let mut instances = muxel_core::merge_peer_instances(&local.instances, instances, pid);
+        let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
         self.bind_peer_sessions(pid, &mut instances);
-        self.retry_rebound_launches(&local.instances, &instances);
+        self.retry_rebound_launches(&known, &instances);
+        for pane in &instances {
+            // One in its own window keeps its terminal, and still has its entry.
+            self.bump_session_binding_generation(pane.id);
+        }
         for wt in &mut worktrees {
             wt.project_id = pid;
         }
@@ -25908,6 +25933,7 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {

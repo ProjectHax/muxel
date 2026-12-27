@@ -187,7 +187,8 @@ feature is added or changed, update the matching entry here in the same change**
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
   needs-input card. If another computer's layout still has the pane docked, that place
-  says it's open in its own window, and the Dock button puts it there.
+  says it's open in its own window, and the Dock button puts it there. The window goes
+  on when that computer takes the pane out of the layout again.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
