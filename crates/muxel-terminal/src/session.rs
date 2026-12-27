@@ -3617,6 +3617,12 @@ impl TerminalSession {
                         .flat_map(|key| key.bytes(*app_cursor))
                         .collect::<Vec<u8>>(),
                 ),
+                ControlInput::Answer { keys, .. } => self.try_write_input(
+                    &keys
+                        .iter()
+                        .flat_map(|key| key.bytes(false))
+                        .collect::<Vec<u8>>(),
+                ),
                 ControlInput::Submit => self.try_submit_input(b"\r"),
                 ControlInput::SubmitKey => self.try_submit(b"\r", false),
             };
@@ -3631,7 +3637,7 @@ impl TerminalSession {
         let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
         let (nonempty, landing) = match &input {
             ControlInput::Paste(text) => (!text.is_empty(), Some(Landing::Paste)),
-            ControlInput::Keys { keys, .. } => {
+            ControlInput::Keys { keys, .. } | ControlInput::Answer { keys, .. } => {
                 let typed = !matches!(keys[..], [] | [muxel_core::control::Key::Escape]);
                 (!keys.is_empty(), typed.then_some(Landing::Keys))
             }
@@ -3774,6 +3780,12 @@ impl TerminalSession {
             PanePlace::Away | PanePlace::Gone => false,
             PanePlace::Unknown => true,
         }
+    }
+
+    /// Whether nothing but the agent is on the screen that muxel reads: without tmux, or while
+    /// tmux tells where the agent's pane is.
+    pub fn shows_only_the_agent(&self) -> bool {
+        !self.delivers_through_tmux() || matches!(self.agent_place(), PanePlace::Here(_))
     }
 
     /// Whether tmux told that the agent's session has a pane that isn't the agent's. Closing

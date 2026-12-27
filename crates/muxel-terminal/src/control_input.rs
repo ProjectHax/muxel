@@ -75,6 +75,13 @@ pub enum ControlInput {
     /// written terminal's arrow bytes are encoded for; tmux encodes keys for its
     /// own pane's modes.
     Keys { keys: Vec<Key>, app_cursor: bool },
+    /// The number of a choice that was read off the screen. A tmux pane gets it only while a
+    /// client is in its session, and that is `session` (`$3`) where muxel knows it. Otherwise
+    /// that screen can have been another session's.
+    Answer {
+        keys: Vec<Key>,
+        session: Option<String>,
+    },
     /// The Enter that submits a pasted prompt or task. Its lifecycle facts are
     /// recorded only once the Enter is admitted, as a prompt submission.
     Submit,
@@ -754,6 +761,23 @@ fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool
             }
             Ok(())
         }
+        ControlInput::Answer { keys, session } => {
+            let asked = run(&tmux::control_attached_args(pane), None);
+            let answer = asked.ok().filter(|out| out.status.success());
+            let answer = answer.map(|out| tmux_answer(&out.stdout));
+            let clients = answer
+                .as_deref()
+                .and_then(|answer| answer.split_once(' '))
+                .filter(|(id, _)| session.as_deref().is_none_or(|known| known == *id))
+                .and_then(|(_, clients)| clients.parse::<usize>().ok());
+            if clients.is_none_or(|clients| clients == 0) {
+                return Err(ControlWriteError::Refused(
+                    "the agent's tmux session isn't on the screen, or tmux didn't answer".into(),
+                ));
+            }
+            let args = tmux::control_keys_args(pane, keys);
+            step(run, pane, &args, None, atomic)
+        }
         ControlInput::Submit | ControlInput::SubmitKey => step(
             run,
             pane,
@@ -1009,6 +1033,71 @@ mod tests {
         assert_eq!(calls[2].0, ["send-keys", "-t", "%7", "C-b", "0x63"]);
         assert_eq!(calls[3].0, ["send-keys", "-t", "%7", "Enter"]);
         assert!(calls[2].1.is_none() && calls[3].1.is_none());
+    }
+
+    /// The choice was read off the screen. That can have been another session's when no client is
+    /// in the agent's, when its pane was moved to another one, or when tmux doesn't say.
+    #[test]
+    fn a_choice_is_typed_only_while_a_client_is_in_the_agents_session() {
+        type Asked = fn() -> io::Result<Output>;
+        let known = Some("$3");
+        let asked: [(Asked, Option<&str>, bool); 10] = [
+            (|| Ok(output(0, "$3 1\n", "")), known, true),
+            (|| Ok(output(0, "Welcome back\n$3 2\n", "")), known, true),
+            (|| Ok(output(0, "$3 0\n", "")), known, false),
+            (|| Ok(output(0, "$4 1\n", "")), known, false),
+            (|| Ok(output(0, "\n", "")), known, false),
+            (|| Ok(output(1, "$3 1\n", "lost server")), known, false),
+            (|| Err(io::ErrorKind::TimedOut.into()), known, false),
+            // Muxel doesn't know the number of a session that somebody else made.
+            (|| Ok(output(0, "$4 1\n", "")), None, true),
+            (|| Ok(output(0, "$4 0\n", "")), None, false),
+            (|| Ok(output(0, "\n", "")), None, false),
+        ];
+        for (i, (clients, session, typed)) in asked.into_iter().enumerate() {
+            let calls: Calls = Arc::default();
+            let seen = calls.clone();
+            let run = move |args: &[String], _: Option<&[u8]>| {
+                let args = admitted_args(args);
+                seen.lock().push((args.clone(), None));
+                match args.last().unwrap().as_str() {
+                    "#{session_id} #{session_attached}" => clients(),
+                    "#{pane_id}" => Ok(output(0, "%7\n", "")),
+                    _ if args[0] == "list-panes" => Ok(output(0, AGENT_PANES, "")),
+                    _ => Ok(output(0, "", "")),
+                }
+            };
+            let route = TmuxInputRoute::new("muxel_p_1", true, run);
+            let input = TmuxInput::new(route, Arc::default());
+            let keys = vec![Key::Char('1')];
+            let choice = ControlInput::Answer {
+                keys: keys.clone(),
+                session: session.map(String::from),
+            };
+            let answered = deliver(&input, choice);
+            let sent = || {
+                commands(&calls)
+                    .iter()
+                    .filter(|c| *c == "send-keys")
+                    .count()
+            };
+            assert_eq!(
+                (answered.is_ok(), sent()),
+                (typed, usize::from(typed)),
+                "{i}"
+            );
+            if let Err(error) = answered {
+                assert!(
+                    matches!(error, ControlWriteError::Refused(_)),
+                    "{i}: {error}"
+                );
+            }
+            // `ctl keys` presses what it was told to, whatever is on the screen.
+            let before = sent();
+            let app_cursor = false;
+            deliver(&input, ControlInput::Keys { keys, app_cursor }).unwrap();
+            assert_eq!(sent(), before + 1, "{i}");
+        }
     }
 
     #[test]
@@ -2432,6 +2521,67 @@ mod real_tmux_tests {
             agent.write(ControlInput::Submit).unwrap();
             agent.until_received(b"\x1b[200~yes\x1b[201~\r");
         }
+    }
+
+    /// `switch-client` leaves the agent's session with no client, and another session's question
+    /// on muxel's screen. When the agent's pane is moved to that session, too, it has a client
+    /// again, and the question still isn't the agent's.
+    #[test]
+    fn a_choice_isnt_typed_while_the_client_is_in_another_session() {
+        let Some(agent) = Agent::start() else { return };
+        let own = agent.format("#{session_id}");
+        let answer = |key| {
+            agent.write(ControlInput::Answer {
+                keys: vec![Key::Char(key)],
+                session: Some(own.clone()),
+            })
+        };
+        answer('1').unwrap();
+        agent.until_received(b"1");
+        let pane = agent.format("#{pane_id}");
+        let other = format!("{}_other", agent.name);
+        agent.tmux(&["new-session", "-d", "-s", &other, "sleep 60"]);
+        let client = agent.tmux(&["list-clients", "-F", "#{client_name}"]).stdout;
+        let client = String::from_utf8(client).unwrap();
+        let switch = |session: &str| {
+            let to = format!("={session}");
+            agent.tmux(&["switch-client", "-c", client.trim(), "-t", &to]);
+        };
+        switch(&other);
+        agent.until("the client left", |agent| {
+            agent.format("#{session_attached}") == "0"
+        });
+        let refused = answer('2').unwrap_err();
+        assert!(
+            matches!(refused, ControlWriteError::Refused(_)),
+            "{refused}"
+        );
+        // `ctl keys` presses what it was told to, whatever is on the screen.
+        agent.keys(&[Key::Char('3')]).unwrap();
+        agent.until_received(b"13");
+        switch(&agent.name);
+        agent.until("the client came back", |agent| {
+            agent.format("#{session_attached}") == "1"
+        });
+        answer('4').unwrap();
+        agent.until_received(b"134");
+
+        // Its session goes on without the pane.
+        agent.tmux(&["new-window", "-d", "-t", &agent.target(), "sleep 60"]);
+        switch(&other);
+        let behind = format!("={other}:behind");
+        let into = format!("={other}:");
+        agent.tmux(&["new-window", "-d", "-n", "behind", "-t", &into, "sleep 60"]);
+        agent.tmux(&["join-pane", "-d", "-s", &pane, "-t", &behind]);
+        let now = agent.tmux(&["display-message", "-p", "-t", &pane, "#{session_attached}"]);
+        assert_eq!(String::from_utf8(now.stdout).unwrap().trim(), "1");
+        let refused = answer('5').unwrap_err();
+        assert!(
+            matches!(refused, ControlWriteError::Refused(_)),
+            "{refused}"
+        );
+        agent.keys(&[Key::Char('6')]).unwrap();
+        agent.until_received(b"1346");
     }
 
     #[test]

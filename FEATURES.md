@@ -795,7 +795,10 @@ feature is added or changed, update the matching entry here in the same change**
   still count, as before, where muxel can't pick out the box whole: a rule drawn
   below it, a draft line that lands on the box's edge, or bash mode's `!` prompt.
   Grok's unanswered question card reports **blocked** in a pane without a tmux
-  status bar. A marker-based agent whose turn finishes
+  status bar. A Codex approval or question, and a Claude form with numbered
+  choices, reports **blocked** from the screen as well, for a pane whose tmux passes
+  on neither their status reports nor their titles. A menu you opened yourself, such
+  as Claude's `/model`, isn't taken for one. A marker-based agent whose turn finishes
   is held at **done** until the agent works again — even if it never rang the bell —
   and that completion survives a muxel restart. Focusing the pane marks its
   notification read without rewriting lifecycle state or age. Sidebar badges include
@@ -1707,9 +1710,12 @@ feature is added or changed, update the matching entry here in the same change**
   transcript, otherwise the pane's scrollback), and for a blocked
   agent the question with its numbered options read off the screen (each option's
   label, and the description Codex and Grok print beside it). In tmux, where only its
-  title says that a Codex asks, `show` gives no question and `answer` refuses, because the
+  title says that a Codex asks, or a card that tmux doesn't place in the agent's own pane,
+  `show` gives no question and `answer` refuses, because the
   one on the screen can be another split's: bring the agent's own pane to the front in
-  tmux and answer it there. `wait` blocks
+  tmux and answer it there. A Claude form that one of the preset's markers tells of
+  is still answered there. `answer` also refuses while muxel's tmux client is in another
+  session, whose question would be the one on the screen. `wait` blocks
   until the agent's turn ends — it finishes, asks something, or exits — then
   returns the same, so a caller can `send` then `wait` without polling. An answer
   to a question counts as a turn too, so `answer` then `wait` works the same way.

@@ -1130,6 +1130,13 @@ fn unbox(line: &str) -> &str {
         .trim()
 }
 
+/// How far in a row's text begins, behind a frame's side and the cursor.
+fn indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace() || is_box_char(*c) || SELECT_GLYPHS.contains(c))
+        .count()
+}
+
 /// A horizontal rule or a frame's top or bottom edge (`────`, `╭──╮`) — not an
 /// empty line inside a frame (`│    │`), which is only its sides.
 fn is_rule(line: &str) -> bool {
@@ -1184,6 +1191,12 @@ fn option_line(line: &str) -> Option<QuestionOption> {
 /// the prompt is drawn under. A prompt with no numbered options (`Allow? (y/n)`)
 /// comes back as the last lines of the screen, `None` when there are none.
 pub fn pending_question(screen: &str) -> Option<Question> {
+    question_on(screen, false)
+}
+
+/// [`pending_question`], on a screen that is the agent's `own` and shows nothing else. A label
+/// can wrap over any number of rows there. Beside a tmux split its rows could be another's.
+pub fn question_on(screen: &str, own: bool) -> Option<Question> {
     let lines: Vec<&str> = screen.lines().collect();
     let bottom = lines.iter().rposition(|l| !l.trim().is_empty())?;
     let reach = bottom.saturating_sub(QUESTION_REACH);
@@ -1198,6 +1211,8 @@ pub fn pending_question(screen: &str) -> Option<Question> {
         // Rule and blank lines crossed since the last option.
         let mut divider = (0, 0);
         let mut expect: Option<u32> = None;
+        // Where the labels begin.
+        let mut column = 0;
         for i in (reach..=last).rev() {
             let line = lines[i];
             let blank = line.trim().is_empty();
@@ -1208,6 +1223,7 @@ pub fn pending_question(screen: &str) -> Option<Question> {
                     if expect.is_some_and(|e| n != e) {
                         break;
                     }
+                    column = indent(line) + opt.key.len() + 2;
                     options.push(opt);
                     first = Some(i);
                     (gap, divider) = (0, (0, 0));
@@ -1216,8 +1232,10 @@ pub fn pending_question(screen: &str) -> Option<Question> {
                     }
                     expect = Some(n - 1);
                 }
-                // A label wrapped onto the next line, or a hint under an option.
-                None if gap < 2 && !blank && !is_rule(line) => gap += 1,
+                // A label wrapped onto the next lines, or a hint under an option.
+                None if !blank && !is_rule(line) && (gap < 2 || own && indent(line) >= column) => {
+                    gap += 1;
+                }
                 // Claude's question card draws a rule between its choices and
                 // `Chat about this`. One rule, with a blank beside it, doesn't
                 // end the options: the next one up must still carry on the
@@ -1268,6 +1286,95 @@ pub fn pending_question(screen: &str) -> Option<Question> {
         text: text.join("\n"),
         options,
     })
+}
+
+/// Whether `keys`, as named below some choices, are those of a question that Claude asks: one of
+/// its lines, the whole of it. A menu that somebody opened has other keys, as `/model` has `Enter
+/// to set as default`, and a numbered draft can name a key, too. The lines are from recordings of
+/// 2.1.312 and 2.1.322. The last is for several questions at once, as reported.
+pub fn claude_question_keys(keys: &str) -> bool {
+    matches!(
+        keys,
+        "esc to cancel"
+            | "esc to cancel tab to amend"
+            | "esc to cancel tab to amend ctrl+e to explain"
+            | "enter to confirm esc to cancel"
+            | "enter to select ↑/↓ to navigate esc to cancel"
+            | "enter to select tab/arrow keys to navigate esc to cancel"
+    )
+}
+
+/// The same for Codex. These are the lines that `approval_overlay.rs` and
+/// `request_user_input/mod.rs` of codex-rs/tui put together, in 0.164.0 as in 0.180.0. Its menus
+/// have `esc to go back`.
+pub fn codex_question_keys(keys: &str) -> bool {
+    // Its questions, and only those, say first which choice it is when they don't all fit, as in
+    // `option 2/5`.
+    let number = |n: &str| n.bytes().all(|b| b.is_ascii_digit()) && n.bytes().any(|b| b != b'0');
+    let question = keys
+        .strip_prefix("option ")
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(place, _)| {
+            place
+                .split_once('/')
+                .is_some_and(|(n, of)| number(n) && number(of))
+        })
+        .map_or(keys, |(_, question)| question);
+    matches!(
+        keys,
+        "press enter to confirm or esc to cancel"
+            | "press enter to confirm or esc to cancel or o to open thread"
+    ) || matches!(
+        question,
+        "tab to add notes enter to submit answer esc to interrupt"
+            | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
+            | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
+    )
+}
+
+/// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
+/// is on one of several, and right below them stand the keys to take one and nothing else.
+/// `question_keys` tells them, in small letters and without the marks between them.
+/// Below that there's nothing, or tmux's bar on the last row when the screen isn't the agent's
+/// `own` (see [`question_on`]).
+pub fn asks_for_a_choice(screen: &str, own: bool, question_keys: fn(&str) -> bool) -> bool {
+    let rows: Vec<&str> = screen.lines().collect();
+    let last = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, row)| Some((i, option_line(row)?)));
+    let Some((last, choice)) = last else {
+        return false;
+    };
+    let column = indent(rows[last]) + choice.key.len() + 2;
+    let below: Vec<&str> = rows[last + 1..]
+        .iter()
+        // The last choice can wrap, too.
+        .skip_while(|row| indent(row) >= column && !unbox(row).is_empty())
+        .map(|row| if is_rule(row) { "" } else { unbox(row) })
+        .collect();
+    // One text, the keys. A narrow pane wraps them, and Codex leaves out the mark between two of
+    // them there.
+    let are_keys = |rows: &[&str]| {
+        let mut texts = rows
+            .split(|row| row.is_empty())
+            .filter(|text| !text.is_empty());
+        let (Some(text), None) = (texts.next(), texts.next()) else {
+            return false;
+        };
+        let words = text.iter().flat_map(|row| row.split_whitespace());
+        let words: Vec<&str> = words.filter(|word| !matches!(*word, "·" | "|")).collect();
+        let keys = words.join(" ").to_lowercase();
+        question_keys(&keys)
+    };
+    // tmux's bar can stand right below the keys.
+    let above_bar = below.split_last().map(|(_, above)| above);
+    (are_keys(&below) || !own && above_bar.is_some_and(are_keys))
+        // Codex after one Esc: what was said, and no prompt until the next key.
+        && !below.iter().any(|row| row.contains("again to edit"))
+        && question_on(screen, own)
+            .is_some_and(|q| q.options.len() > 1 && q.options.iter().any(|o| o.selected))
 }
 
 // --- The last prompt -----------------------------------------------------------------
@@ -2483,9 +2590,14 @@ sessions use the lowest-pane lookup. Copy mode refuses input with
 `tmux_pane_in_mode`, leaving the user's scroll position intact. Leave copy mode
 before retrying. In tmux `show` reads the agent's own pane. While another window, a
 zoomed split or copy mode covers it, or when only the title tmux passes on says that the
-agent asks, `show` has no `question` and `answer` is refused. Bring the agent's own pane
-to the front in tmux and answer it there: `screen` shows what is in front, and `keys` go
-to the agent's pane.
+agent asks, `show` has no `question` and `answer` is refused. The same goes for a card with
+choices in a session where tmux doesn't say which pane is the agent's, unless one of the
+preset's markers tells of it. Bring the agent's own pane to the front in tmux and answer it
+there: `screen` shows what is in front, and `keys` go to the agent's pane. `answer` is also
+refused with `tmux_refused` while no client is in the agent's tmux session, or its pane was
+moved to another one: the question on the screen can be another session's then. In a session
+that muxel didn't start, or before the agent's first title there, muxel can't tell that the
+pane was moved.
 If the prompt was already pasted before Enter was refused,
 the failure has `pasted: true`: inspect `screen` before resending. An unanswered
 Enter also guards the turn as just submitted, because it may have landed.
@@ -2728,8 +2840,9 @@ or a writer failure can also withhold Enter and return an error without a code.
 mod tests {
     use super::{
         AgentEntry, AgentInfo, AgentState, CliCommand, Command, Error, ErrorCode, PaneNode,
-        Request, Response, WaitOutcome, awaiting_reply, describe_layout, flag_value, key_bytes,
-        option_line, parse_cli, pending_question, prompt_from_claude_transcript, resolve_agent,
+        Request, Response, WaitOutcome, asks_for_a_choice, awaiting_reply, claude_question_keys,
+        codex_question_keys, describe_layout, flag_value, key_bytes, option_line, parse_cli,
+        pending_question, prompt_from_claude_transcript, question_on, resolve_agent,
         resolve_project, short_id, skill, wait_outcome,
     };
     use crate::{AgentActivity, SplitDirection};
@@ -3807,6 +3920,160 @@ mod tests {
             shown,
             serde_json::json!({"key": "1", "label": "Yes", "selected": true})
         );
+    }
+
+    /// Claude's and Codex's.
+    const QUESTION_KEYS: [fn(&str) -> bool; 2] = [claude_question_keys, codex_question_keys];
+
+    /// Claude's form, wrapped by hand as a pane of 30 columns would.
+    const NARROW_CARD: &str = " Do you want to create\n note.txt?\n   1. Yes\n ❯ 2. Yes, and allow\n      Claude to edit its own\n      settings for this\n      session (shift+tab)\n   3. No\n\n Esc to cancel · Tab to\n amend\n";
+
+    /// The cards as Claude 2.1.322 and Codex 0.164.0 drew them.
+    #[test]
+    fn a_card_that_waits_for_a_choice_is_told_from_a_list() {
+        const BAR: &str = "[work] 0:claude*                 \"host\" 07:29 25-Dec-26";
+        let [claude, codex] = QUESTION_KEYS;
+        for card in [
+            " Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   \
+             3. No\n\n Esc to cancel · Tab to amend\n",
+            "Which one?\n\n  1. Alpha\n     Do Alpha.\n❯ 2. Beta\n     Do Beta.\n  3. Type \
+             something.\n────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc \
+             to cancel\n",
+            // Several questions at once.
+            "Which one?\n\n❯ 1. Alpha\n  2. Beta\n\nEnter to select · Tab/Arrow keys to navigate · \
+             Esc to cancel\n",
+            "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently \
+             (esc)\n\n  Press enter to confirm or esc to cancel\n",
+            "  Which one?\n\n  › 1. Alpha  Do Alpha.\n    2. Beta   Do Beta.\n\n  tab to add notes | \
+             enter to submit answer | esc to interrupt\n",
+            // Too small a pane for all the choices, and for the keys on one row.
+            "  Which one?\n\n    2. Beta\n  › 3. Gamma\n\n  option 3/5 | tab to add notes\n  enter to \
+             submit all\n  ←/→ to navigate questions\n  esc to interrupt\n",
+            // The last choice wraps, and the keys do.
+            "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex\n     what to do\n     \
+             differently (esc)\n\n  Press enter to\n  confirm or esc to\n  cancel\n",
+        ] {
+            let keys = if card.contains('›') { codex } else { claude };
+            for (below, own) in [("", true), ("", false), (BAR, false)] {
+                for blank in ["", "\n"] {
+                    let screen = format!("{card}{blank}{below}");
+                    assert!(asks_for_a_choice(&screen, own, keys), "{own}: {screen}");
+                }
+            }
+            // Nothing else is on the agent's own screen, so that's its text.
+            let more = format!("{card}\n{BAR}");
+            assert!(!asks_for_a_choice(&more, true, keys), "{more}");
+            let more = format!("{card}\n{BAR}\n{BAR}");
+            assert!(!asks_for_a_choice(&more, false, keys), "{more}");
+            let more = format!("{card}\nDone.\n\n{BAR}");
+            assert!(!asks_for_a_choice(&more, false, keys), "{more}");
+        }
+        assert!(asks_for_a_choice(NARROW_CARD, true, claude));
+        assert!(!asks_for_a_choice(NARROW_CARD, false, claude));
+        for text in [
+            "● Next:\n  1. Build\n  2. Test\n\nPress Esc to leave.\n",
+            "❯ 1. Build\n  2. Test\n\n● Both are done, as described.\n",
+            "> 1. Build it\n\n✦ Done. The description is in README.md.\n",
+            "● Done.\n\n  esc to interrupt\n",
+            // Codex after one Esc: what you sent, and no prompt until the next key.
+            "› 1. Explain the failure\n\n• The file was missing.\n\n  esc again to edit previous \
+             message\n",
+            "› 1. Explain the failure\n  2. Fix it\n\n• Done.\n\n  esc again to edit previous \
+             message\n",
+            "› 1. Which key is it?\n\n• Press enter to confirm.\n",
+            // Both the choices and the key, and neither is a card's.
+            "› 1. Which key confirms?\n  2. Which key cancels?\n\n• Press Enter to confirm, Esc to \
+             cancel.\n\n  esc again to edit previous message\n",
+            "› 1. Which key confirms?\n  2. Which key cancels?\n\n• Press Enter to confirm.\n",
+            "› 1. Which key confirms?\n  2. Which key cancels?\n\n• These:\n\n  Press Enter to \
+             confirm.\n",
+            "› 1. Which key confirms?\n  2. Which key cancels?\n\n  Press Enter to confirm.\n\n  \
+             esc again to edit previous message\n",
+            "",
+        ] {
+            for (own, keys) in [
+                (true, claude),
+                (false, claude),
+                (true, codex),
+                (false, codex),
+            ] {
+                assert!(!asks_for_a_choice(text, own, keys), "{own}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_that_somebody_opened_is_no_question() {
+        for keys in [
+            // `/model` in Claude Code 2.1.322.
+            "Enter to set as default · s to use this session only · Esc to cancel",
+            // Codex 0.164.0, `standard_popup_hint_line` and `picker_hint_line_for_keymap` in
+            // codex-rs/tui/src/bottom_pane/popup_consts.rs.
+            "Press enter to confirm or esc to go back",
+            "enter select · esc back",
+            // Words that muxel doesn't know.
+            "Enter to select · Esc to cancel",
+            "Press enter to confirm or esc to close",
+        ] {
+            for cursor in ['❯', '›'] {
+                let menu =
+                    format!("  Select a model\n\n  1. Alpha\n{cursor} 2. Beta\n\n  {keys}\n");
+                for own in [true, false] {
+                    for known in QUESTION_KEYS {
+                        assert!(!asks_for_a_choice(&menu, own, known), "{own}: {menu}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Codex marks a prompt as it marks a choice, and just after its start nothing is drawn below
+    /// one. So a list that somebody writes there looks like a card, up to its last line. In Claude
+    /// that goes for a prompt that muxel doesn't tell from the rest of the screen.
+    #[test]
+    fn a_draft_that_names_a_key_is_no_question() {
+        for last in [
+            "Use Enter to submit the form.",
+            "Keyboard shortcuts │ Enter to submit",
+            "Press Enter to confirm or Esc to cancel the upload.",
+            "Press Enter to confirm, Esc to cancel",
+            "Enter to submit answer",
+            // Only a question of Codex's says which choice it is, and in numbers.
+            "Option label: Press Enter to confirm or Esc to cancel",
+            "Option 2/5 Press Enter to confirm or Esc to cancel",
+            "Option label: Tab to add notes | Enter to submit answer | Esc to interrupt",
+            "Option 0/5 | Tab to add notes | Enter to submit answer | Esc to interrupt",
+            "Esc to cancel the upload",
+        ] {
+            let draft = format!("› 1. Add a name field.\n  2. Add a button.\n  {last}\n");
+            for own in [true, false] {
+                for keys in QUESTION_KEYS {
+                    assert!(!asks_for_a_choice(&draft, own, keys), "{own}: {draft}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_choice_that_wraps_over_many_rows_keeps_the_ones_above() {
+        let question = question_on(NARROW_CARD, true).unwrap();
+        let options: Vec<_> = question
+            .options
+            .iter()
+            .map(|o| (o.key.as_str(), o.label.as_str(), o.selected))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("1", "Yes", false),
+                ("2", "Yes, and allow", true),
+                ("3", "No", false)
+            ]
+        );
+        assert_eq!(question.text, "Do you want to create\nnote.txt?");
+        // Where a split can be beside it, no choice is read past a second row.
+        let question = pending_question(NARROW_CARD).unwrap();
+        assert!(question.options.iter().all(|o| o.key == "3"));
     }
 
     #[test]
