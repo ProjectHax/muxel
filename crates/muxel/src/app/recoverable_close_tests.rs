@@ -4701,6 +4701,9 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                     assert!(app.is_closing(pane));
                     assert!(path.join("draft.txt").is_file());
                     assert!(!child.exited());
+                    // **Resolve…** in the sidebar.
+                    app.review_worktree(wid, cx);
+                    assert!(app.pending_worktree_dispose.is_empty(), "it asks twice");
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(pane).is_none());
                     assert_eq!(path.is_dir(), choice == "keep");
