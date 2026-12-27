@@ -196,7 +196,11 @@ fn wait(cx: &mut TestAppContext, time: Duration) {
 }
 
 /// A second window showing `pid`, as a monitor's window does.
-fn secondary_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> WindowHandle<Root> {
+pub(super) fn secondary_window(
+    cx: &mut TestAppContext,
+    main: &Main,
+    pid: Uuid,
+) -> WindowHandle<Root> {
     let weak = main.app.downgrade();
     let display_uuid = Uuid::new_v4();
     let mut view = None;
