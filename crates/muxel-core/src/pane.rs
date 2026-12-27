@@ -1217,6 +1217,44 @@ pub fn place_peer_panes(tree: &mut Option<PaneNode>, peer: &PaneNode, panes: &[U
     }
 }
 
+/// Put `pane` back into this layout, which came from a peer and doesn't have it.
+/// `before` is the layout it replaced. The pane goes back to its tab group, in front if
+/// it was, or beside the pane next to it. With those gone too, it opens beside the last
+/// pane. Taking it out again with [`remove`] gives back the peer's layout, down to the
+/// active tabs, so it can be left out of what is shared.
+pub(crate) fn keep_pane(tree: &mut Option<PaneNode>, before: &PaneNode, pane: Uuid) {
+    let Some(root) = tree.as_ref() else {
+        *tree = Some(PaneNode::leaf(pane));
+        return;
+    };
+    let here = |id: Uuid| root.find_path(id).is_some();
+    if here(pane) {
+        return;
+    }
+    let group = before.leaf_containing(pane).and_then(PaneNode::tabs);
+    let (mates, active) = group.unwrap_or_default();
+    let mate = mates.iter().copied().find(|&id| here(id));
+    if let Some((tabs, front)) = mate
+        .and_then(|id| root.leaf_containing(id))
+        .and_then(PaneNode::tabs)
+    {
+        // Just before the active tab: with this one gone, that one is active again.
+        let next = tabs[front];
+        add_tab_at(tree, next, pane, front);
+        if mates.get(active) != Some(&pane) {
+            set_active_tab(tree, next);
+        }
+        return;
+    }
+    let beside = before.neighbor_of(pane).filter(|&(id, ..)| here(id));
+    let last = root
+        .last_instance()
+        .map(|id| (id, SplitDirection::Horizontal, false));
+    if let Some((id, direction, first)) = beside.or(last) {
+        split_beside(tree, id, direction, pane, first);
+    }
+}
+
 /// Move `dragged` out of wherever it sits and append it as the active tab of the
 /// pane holding `target` (drag-to-tabify). No-op (`false`) if `dragged == target`
 /// or both are already in the same pane; otherwise see [`move_tab_to`].
@@ -1396,6 +1434,13 @@ fn swap_walk(node: &mut PaneNode, a: Uuid, b: Uuid, found_a: &mut bool, found_b:
     }
 }
 
+/// Give pane `id` the id `new`, which no pane in the layout has, and leave it in its place.
+pub(crate) fn change_id(tree: &mut Option<PaneNode>, id: Uuid, new: Uuid) {
+    if let Some(root) = tree {
+        swap_walk(root, id, new, &mut false, &mut false);
+    }
+}
+
 /// Swap two whole panes (the leaves holding `a` and `b`) in the layout — every
 /// tab moves with its pane. The split structure is unchanged; only the two
 /// leaves' contents trade places. Returns false if `a`/`b` share a pane or
@@ -1508,6 +1553,49 @@ mod tests {
         let mut empty = None;
         place_peer_panes(&mut empty, &peer, &[d]);
         assert_eq!(empty.and_then(|t| t.first_instance()), Some(d));
+    }
+
+    #[test]
+    fn a_kept_pane_leaves_no_trace_in_the_peers_layout() {
+        let (a, b, c, kept) = (id(), id(), id(), id());
+        let (across, down) = (SplitDirection::Horizontal, SplitDirection::Vertical);
+        // A and B are tabs, and C is below them. The peer has B in front.
+        let mut peer = Some(PaneNode::leaf(a));
+        assert!(split(&mut peer, a, down, c));
+        assert!(add_tab(&mut peer, a, b));
+        let in_front = |tree: &Option<PaneNode>, id| {
+            let leaf = tree.as_ref().unwrap().leaf_containing(id).unwrap();
+            let (tabs, active) = leaf.tabs().unwrap();
+            tabs[active]
+        };
+        let keep = |before: &Option<PaneNode>, peer: &Option<PaneNode>| {
+            let mut tree = peer.clone();
+            keep_pane(&mut tree, before.as_ref().unwrap(), kept);
+            let mut shared = tree.clone();
+            assert!(remove(&mut shared, kept), "it isn't there");
+            assert_eq!(&shared, peer);
+            tree
+        };
+
+        // It was a tab beside A, in front or not.
+        let mut before = Some(PaneNode::leaf(a));
+        assert!(add_tab(&mut before, a, kept));
+        assert_eq!(in_front(&keep(&before, &peer), kept), kept);
+        assert!(set_active_tab(&mut before, a));
+        assert_eq!(in_front(&keep(&before, &peer), kept), b);
+
+        // It had a place of its own, on the left of C.
+        let mut before = Some(PaneNode::leaf(c));
+        assert!(split_beside(&mut before, c, across, kept, true));
+        let tree = keep(&before, &peer).unwrap();
+        assert_eq!(tree.neighbor_of(kept), Some((c, across, true)));
+
+        // Nothing that was near it is left, or nothing at all.
+        let before = Some(PaneNode::leaf(kept));
+        keep(&before, &peer);
+        let mut tree = None;
+        keep_pane(&mut tree, before.as_ref().unwrap(), kept);
+        assert_eq!(tree, before);
     }
 
     #[test]
