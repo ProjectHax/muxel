@@ -2782,8 +2782,8 @@ feature is added or changed, update the matching entry here in the same change**
   waking from sleep that finds a pane's session ended (another machine closed it)
   closes the pane without counting that as a newer change, so it takes the host's
   layout instead of pushing its old one over panes opened meanwhile. When both
-  machines changed the layout while apart, the newer change wins, but panes the
-  other machine opened in the meantime are kept, attached to their running agents,
+  machines changed the layout while apart, the newer change wins, but panes that
+  either of them opened in the meantime are kept, attached to their running agents,
   rather than dropped. Automatic
   for every remote project; no setup required. **Changes sync live**: while connected, each side re-reads the
   shared file every few seconds and applies a peer's changes in place — panes a peer
