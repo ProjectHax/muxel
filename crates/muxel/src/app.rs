@@ -156,6 +156,8 @@ mod restart_retry_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod quiet_worktree_tests;
 #[cfg(all(test, windows))]
 mod restart_pending_tests;
 mod restart_question;
@@ -2882,10 +2884,14 @@ fn program_stamp(presets: &[AgentPreset]) -> ProgramStamp {
     (programs, dirs)
 }
 
-/// How often worktrees' uncommitted changes are recounted (a `git status` each;
-/// nothing cheaper sees a file edit). Adding or removing a worktree, or a git
-/// action run from muxel, recounts at once.
+/// How often a worktree's uncommitted changes are recounted (a `git status`;
+/// nothing cheaper sees a file edit) while a pane in it prints. A new worktree, and
+/// one whose files muxel itself changed or staged, is counted at once.
 const WORKTREE_CHANGES_EVERY: Duration = Duration::from_secs(10);
+/// How often one is recounted while its panes are quiet. An edit made outside
+/// muxel, or by a job that prints nothing, waits for that, and for the counts taken
+/// with it: they're shown together.
+const QUIET_WORKTREE_CHANGES_EVERY: Duration = Duration::from_secs(30);
 /// How long the installed-program scan waits while no `PATH` directory changed.
 const PROGRAM_SCAN_BACKSTOP: Duration = Duration::from_secs(60);
 
@@ -2893,7 +2899,7 @@ const PROGRAM_SCAN_BACKSTOP: Duration = Duration::from_secs(60);
 /// and scans no `PATH` on most one-second ticks.
 struct StatusPolls {
     branches: RefreshGate<Uuid, integrations::GitRefStamp>,
-    worktrees: RefreshGate<(), Vec<(Uuid, PathBuf)>>,
+    worktrees: RefreshGate<Uuid, PathBuf>,
     programs: RefreshGate<(), ProgramStamp>,
 }
 
@@ -2902,7 +2908,7 @@ impl Default for StatusPolls {
         Self {
             // An unchanged project's branches wait for the stamp's own backstop.
             branches: RefreshGate::per_stamp(integrations::GitRefStamp::backstop),
-            worktrees: RefreshGate::new(WORKTREE_CHANGES_EVERY),
+            worktrees: RefreshGate::new(QUIET_WORKTREE_CHANGES_EVERY),
             programs: RefreshGate::new(PROGRAM_SCAN_BACKSTOP),
         }
     }
@@ -7273,9 +7279,9 @@ pub struct MuxelApp {
     alert_sound_error: Option<(AlertSound, String)>,
     /// What the status probes last saw; moved into each `refresh_status` job.
     status_polls: StatusPolls,
-    /// A git action ran from muxel: recount worktree changes on the next tick
-    /// instead of waiting out `WORKTREE_CHANGES_EVERY`.
-    worktree_changes_stale: bool,
+    /// Where muxel saved a file, or ran git in a worktree, since the last status
+    /// refresh. The next one recounts the worktree that holds it.
+    worktree_writes: Vec<PathBuf>,
     /// Parent-owned Codex thread names, keyed by the session UUID captured from
     /// that pane. Refreshed from Codex's append-only session index.
     codex_session_names: HashMap<String, String>,
@@ -10501,7 +10507,7 @@ impl MuxelApp {
             alert_playback: None,
             alert_sound_error: None,
             status_polls: StatusPolls::default(),
-            worktree_changes_stale: false,
+            worktree_writes: Vec::new(),
             codex_session_names: HashMap::new(),
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
@@ -16296,7 +16302,15 @@ impl MuxelApp {
         let Some(loc) = self.git_source_loc(src) else {
             return;
         };
-        self.run_git_task(window, cx, ok, err, move || op(&loc));
+        // Git in the project's own folder changes no worktree's count.
+        let worktree = match (src, &loc) {
+            (GitSource::Project(_), _) | (_, integrations::RepoLoc::Remote(_)) => None,
+            (_, integrations::RepoLoc::Local(path)) => Some(path.clone()),
+        };
+        let op = move || op(&loc);
+        self.run_git_task_then(window, cx, ok, err, op, move |this, _, _, _| {
+            this.worktree_writes.extend(worktree)
+        });
     }
 
     fn open_file_diff_window(&mut self, src: GitSource, path: String, cx: &mut Context<Self>) {
@@ -16444,7 +16458,7 @@ impl MuxelApp {
             return;
         };
         let commit_msg = msg.clone();
-        self.run_git_task_or(
+        self.run_git_task_then(
             window,
             cx,
             t("Committed all changes").into(),
@@ -16453,10 +16467,11 @@ impl MuxelApp {
                 integrations::refuse_conflict_markers(&loc, None)?;
                 integrations::git_commit(&loc, &commit_msg)
             },
-            // Unless the next message has been begun, or another project is open: the next
-            // click would commit that one's files under this message.
-            move |this, window, cx| {
-                if this.workspace.active_project != project {
+            // Give the message back if that failed, unless the next one has been begun, or
+            // another project is open: the next click would commit that one's files under
+            // this message.
+            move |this, committed, window, cx| {
+                if committed || this.workspace.active_project != project {
                     return;
                 }
                 this.git_diff_commit_input.update(cx, |s, cx| {
@@ -17185,12 +17200,15 @@ impl MuxelApp {
             .filter(|p| !p.is_remote())
             .map(|p| (p.id, p.root_path.clone()))
             .collect();
-        let worktrees: Vec<(Uuid, PathBuf)> = self
+        let printed = self.last_prints(cx);
+        let worktrees: Vec<(Uuid, PathBuf, Option<Instant>)> = self
             .workspace
             .worktrees
             .iter()
+            // A collapsed project shows none of its worktrees.
+            .filter(|w| !self.collapsed.contains(&w.project_id))
             .filter(|w| self.local_root(w.project_id).is_ok())
-            .map(|w| (w.id, w.path.clone()))
+            .map(|w| (w.id, w.path.clone(), printed.get(&w.id).copied()))
             .collect();
         let codex_home = self
             .workspace
@@ -17208,7 +17226,7 @@ impl MuxelApp {
             .flatten();
         let mut codex_name_index = std::mem::take(&mut self.codex_name_index);
         let mut polls = std::mem::take(&mut self.status_polls);
-        let recount_worktrees = std::mem::take(&mut self.worktree_changes_stale);
+        let writes = std::mem::take(&mut self.worktree_writes);
         cx.spawn(async move |this, cx| {
             let (programs, branches, changes, codex_names, codex_name_index, polls) = cx
                 .background_executor()
@@ -17249,16 +17267,40 @@ impl MuxelApp {
                         })
                         .collect();
                     drop(git_caller);
-                    let changes = (recount_worktrees || polls.worktrees.due(&(), &worktrees, now))
-                        .then(|| {
+                    // Forgotten, so due at once: what muxel wrote in, and what is
+                    // out of sight until its project is opened again.
+                    let writes: Vec<PathBuf> = writes
+                        .iter()
+                        .filter_map(|path| path.canonicalize().ok())
+                        .collect();
+                    let wrote_in = |path: &Path| {
+                        !writes.is_empty()
+                            && path
+                                .canonicalize()
+                                .is_ok_and(|dir| writes.iter().any(|at| at.starts_with(&dir)))
+                    };
+                    let kept: HashSet<Uuid> = worktrees
+                        .iter()
+                        .filter(|(_, path, _)| !wrote_in(path))
+                        .map(|(id, ..)| *id)
+                        .collect();
+                    polls.worktrees.retain(|id| kept.contains(id));
+                    let changes: Vec<(Uuid, usize)> = worktrees
+                        .into_iter()
+                        .filter_map(|(id, path, printed)| {
+                            let every = WORKTREE_CHANGES_EVERY;
+                            if !polls
+                                .worktrees
+                                .due_after_news(&id, &path, printed, every, now)
+                            {
+                                return None;
+                            }
                             let _git = ui_profile::git_caller("worktree-changes");
-                            let counts: Vec<(Uuid, usize)> = worktrees
-                                .iter()
-                                .map(|(id, path)| (*id, integrations::worktree_change_count(path)))
-                                .collect();
-                            polls.worktrees.record((), worktrees, now);
-                            counts
-                        });
+                            let count = integrations::worktree_change_count(&path);
+                            polls.worktrees.record(id, path, now);
+                            Some((id, count))
+                        })
+                        .collect();
                     let codex_names = codex_home.map(|home| {
                         codex_name_index
                             .refresh(&home)
@@ -17297,10 +17339,10 @@ impl MuxelApp {
                     this.project_branches.insert(id, b);
                     this.project_branch_lists.insert(id, list);
                 }
-                if let Some(changes) = changes {
-                    let changes = changes.into_iter().collect();
-                    changed |= set_changed(&mut this.worktree_changes, changes);
-                }
+                let known: HashSet<Uuid> = this.workspace.worktrees.iter().map(|w| w.id).collect();
+                let counted = this.worktree_changes.clone().into_iter().chain(changes);
+                let changes = counted.filter(|(id, _)| known.contains(id)).collect();
+                changed |= set_changed(&mut this.worktree_changes, changes);
                 match codex_names {
                     Some(Ok(Some(names))) => {
                         changed |= set_changed(&mut this.codex_session_names, names);
@@ -23001,7 +23043,10 @@ impl MuxelApp {
                     integrations::save_local_text(&p, &mut known, kept_over.as_ref(), &text)
                 };
                 match saved {
-                    Ok(None) => ed.update(cx, |e, cx| e.mark_saved(&text, cx)),
+                    Ok(None) => {
+                        ed.update(cx, |e, cx| e.mark_saved(&text, cx));
+                        self.worktree_writes.push(p.clone());
+                    }
                     // No edits to choose between: the pane takes the new text.
                     Ok(Some(ExternalChange::Modified(_))) if !ed.read(cx).is_dirty(cx) => {
                         let owner = self.editor_secondary_window(iid).or(self.main_window);
@@ -23095,6 +23140,7 @@ impl MuxelApp {
                     return;
                 }
                 ed.update(cx, |e, cx| e.saved_as(path.clone(), text, cx));
+                this.worktree_writes.push(path.clone());
                 if let Some(inst) = this.workspace.instance_mut(iid) {
                     inst.editor_path = Some(path.clone());
                     inst.title = path
@@ -24654,6 +24700,8 @@ impl MuxelApp {
     fn keep_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         if let Some(w) = self.workspace.worktree_mut(wid) {
             w.detached = true;
+            let path = w.path.clone();
+            self.worktree_writes.push(path);
         }
         self.persist();
         self.request_changes(cx);
@@ -24882,30 +24930,27 @@ impl MuxelApp {
     ) where
         F: FnOnce() -> anyhow::Result<String> + Send + 'static,
     {
-        self.run_git_task_or(window, cx, ok, err_title, op, |_, _, _| {});
+        self.run_git_task_then(window, cx, ok, err_title, op, |_, _, _, _| {});
     }
 
-    /// [`Self::run_git_task`], and `failed` if the operation fails.
-    fn run_git_task_or<F>(
+    /// [`Self::run_git_task`], then `then`, with whether the operation went well.
+    fn run_git_task_then<F>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         ok: String,
         err_title: String,
         op: F,
-        failed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
     ) where
         F: FnOnce() -> anyhow::Result<String> + Send + 'static,
     {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = cx.background_executor().spawn(async move { op() }).await;
-            if result.is_err() {
-                let _ = this.update_in(cx, failed);
-            }
+            let went_well = result.is_ok();
+            let _ = this.update_in(cx, |this, window, cx| then(this, went_well, window, cx));
             let _ = this.update(cx, |this, cx| {
-                // Commit, stash, pull… may have changed a worktree's change count,
-                // and what the Changes panel lists.
-                this.worktree_changes_stale = true;
+                // Commit, stash, pull… may have changed what the Changes panel lists.
                 this.request_changes(cx);
                 match result {
                     Ok(out) => this.add_event(NotifKind::Success, ok, git_notify_detail(&out)),
@@ -26047,9 +26092,7 @@ impl MuxelApp {
         result: anyhow::Result<integrations::GitCommandRun>,
         cx: &mut Context<Self>,
     ) {
-        // Whatever it was, it may have changed a worktree's change count, and
-        // what the Changes panel lists.
-        self.worktree_changes_stale = true;
+        // Whatever it was, it may have changed what the Changes panel lists.
         self.request_changes(cx);
         let result = result
             .map(GitCommandDone::new)
@@ -26941,6 +26984,7 @@ impl MuxelApp {
             log::warn!("discard worktree changes failed: {e}");
         }
         self.worktree_changes.insert(wid, 0);
+        self.worktree_writes.push(w.path);
         self.request_changes(cx);
         cx.notify();
     }
@@ -30533,6 +30577,31 @@ impl MuxelApp {
         terminal_view_in(iid, &self.terminals, &self.popouts, PopOut::terminal_view)
     }
 
+    /// When a pane in each worktree last printed, for those with a pane open.
+    fn last_prints(&self, cx: &App) -> HashMap<Uuid, Instant> {
+        let now = Instant::now();
+        let worktrees = self.workspace.worktrees.iter();
+        let at: HashMap<&Path, Uuid> = worktrees.map(|w| (&*w.path, w.id)).collect();
+        let mut printed = HashMap::new();
+        for instance in &self.workspace.instances {
+            let Some(view) = self.terminal_view(instance.id) else {
+                continue;
+            };
+            let Some(last) = now.checked_sub(view.read(cx).session().idle_for()) else {
+                continue;
+            };
+            // Its own worktree, or the one it was started in a folder of.
+            let started_in = instance
+                .working_directory()
+                .and_then(|dir| dir.ancestors().find_map(|dir| at.get(dir).copied()));
+            for id in instance.worktree_id.into_iter().chain(started_in) {
+                let latest = printed.entry(id).or_insert(last);
+                *latest = last.max(*latest);
+            }
+        }
+        printed
+    }
+
     /// How long ago `iid`'s current launch started.
     fn launch_elapsed(&self, iid: Uuid) -> Option<Duration> {
         self.terminal_launches
@@ -32544,6 +32613,7 @@ impl MuxelApp {
                     Err(e) => this.add_event(NotifKind::Error, t("git add"), format!("{e:#}")),
                 }
                 // Re-read status either way: a partial add still moved something.
+                this.worktree_writes.push(abs);
                 this.request_changes(cx);
                 if let Some(pid) = this.file_browser_pid {
                     this.load_file_browser(pid, cx);

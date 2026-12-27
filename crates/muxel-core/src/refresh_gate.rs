@@ -54,6 +54,23 @@ impl<K: Eq + Hash, S: PartialEq> RefreshGate<K, S> {
         })
     }
 
+    /// [`Self::due`], or something at `news` may have moved an input the stamp
+    /// can't see. The probe then runs again `pause` after its last run, and not
+    /// for news it has already seen.
+    pub fn due_after_news(
+        &self,
+        key: &K,
+        stamp: &S,
+        news: Option<Instant>,
+        pause: Duration,
+        now: Instant,
+    ) -> bool {
+        self.due(key, stamp, now)
+            || self.seen.get(key).is_some_and(|(_, at)| {
+                news.is_some_and(|news| news > *at) && now.saturating_duration_since(*at) >= pause
+            })
+    }
+
     /// `key`'s probe just ran against `stamp`.
     pub fn record(&mut self, key: K, stamp: S, now: Instant) {
         self.seen.insert(key, (stamp, now));
@@ -115,6 +132,23 @@ mod tests {
         assert!(gate.due(&1, &10, t0 + Duration::from_secs(10)));
         assert!(!gate.due(&2, &60, t0 + Duration::from_secs(59)));
         assert!(gate.due(&2, &60, t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn news_since_the_last_run_shortens_the_wait_to_the_pause() {
+        const PAUSE: Duration = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut gate = RefreshGate::new(BACKSTOP);
+        let second = Duration::from_secs(1);
+        assert!(gate.due_after_news(&1, &0, None, PAUSE, t0), "never ran");
+        gate.record(1, 0, t0);
+        let due = |news, now| gate.due_after_news(&1, &0, news, PAUSE, now);
+        let news = Some(t0 + second);
+        assert!(!due(news, t0 + PAUSE - second), "within the pause");
+        assert!(due(news, t0 + PAUSE), "news");
+        assert!(!due(Some(t0 - second), t0 + PAUSE), "it has seen that");
+        assert!(!due(None, t0 + PAUSE), "no news");
+        assert!(due(None, t0 + BACKSTOP), "backstop");
     }
 
     #[test]
