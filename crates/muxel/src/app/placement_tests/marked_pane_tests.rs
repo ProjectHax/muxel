@@ -331,6 +331,45 @@ fn discarding_a_worktree_leaves_the_keyboard_to_the_pane_beside_it() {
     });
 }
 
+/// Look up a shortcut in the middle of an address, and type on.
+#[test]
+fn the_shortcut_list_leaves_half_an_address_alone() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (near, focus) = (ResourceOrigin::Pane(two.iid), OpenFocus::Focus);
+                    let url = "https://example.test/first".to_string();
+                    let page = app
+                        .open_browser_in_project(two.pid, url, near, None, focus, window, cx)
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let field = page.read_with(cx, |page, _| page.address_input_for_test());
+        let address =
+            |cx: &TestAppContext| field.read_with(cx, |field, _| field.value().to_string());
+        cx.simulate_input(main, "exam");
+        assert!(address(cx).ends_with("exam"), "{}", address(cx));
+        let whole = format!("{}ple", address(cx));
+        for open in [true, false] {
+            cx.simulate_keystrokes(main, "ctrl-?");
+            assert_eq!(app.read_with(cx, |app, _| app.show_keys), open);
+        }
+        cx.simulate_input(main, "ple");
+        assert_eq!(address(cx), whole);
+    });
+}
+
 /// Its program ended in the middle of a sentence. The rest of what is typed must
 /// not land in the agent beside it.
 #[test]
@@ -1150,6 +1189,29 @@ fn closing_twice_in_a_projects_own_window_closes_its_two_panes() {
                 "active: three, typed in: three, closed: four",
                 "closed: three four"
             ]
+        );
+    });
+}
+
+/// It's open in the main window, and has the keyboard of a terminal there.
+#[test]
+fn the_shortcut_list_leaves_a_projects_own_window_alone() {
+    in_its_own_window(|cx, own, panes| {
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-?");
+        assert!(panes.app.read_with(cx, |app, _| app.show_keys));
+        to_front(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, own),
+            "active: three, typed in: three, closed: four"
+        );
+        cx.simulate_keystrokes(own, "ctrl-alt-z");
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, own),
+            "active: four, typed in: four, closed: "
         );
     });
 }

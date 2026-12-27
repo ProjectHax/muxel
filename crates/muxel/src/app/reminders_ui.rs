@@ -268,6 +268,8 @@ impl MuxelApp {
     pub(super) fn poll_reminders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Taken either way: a popup closed before this tick has nothing to show.
         if std::mem::take(&mut self.reminders.raise_pending) && self.reminders.popup {
+            // You can be typing somewhere else until then.
+            self.front.raised = !self.window_active;
             // Only the main window draws the popup.
             in_window(self.main_window, window, cx, |window, _| {
                 window.activate_window();
@@ -475,6 +477,13 @@ impl MuxelApp {
         sound::ring_repeating(AlertSound::Reminder, file, gain, SOUND_GAP, stop);
     }
 
+    /// You answered some of them. Once nothing is ringing, the sound stops and the popup
+    /// closes. It closes by itself when they go some other way.
+    fn ringing_answered(&mut self) {
+        self.front.by_you = Some(ByYou::Closed);
+        self.after_ringing_changed();
+    }
+
     /// Once nothing is ringing, the sound stops and the popup closes.
     fn after_ringing_changed(&mut self) {
         if self.reminders.ringing.is_empty() {
@@ -494,6 +503,7 @@ impl MuxelApp {
     pub(super) fn close_reminder_popup(&mut self, cx: &mut Context<Self>) {
         self.reminders.popup = false;
         self.reminders.silence();
+        self.front.by_you = Some(ByYou::Closed);
         cx.notify();
     }
 
@@ -501,6 +511,7 @@ impl MuxelApp {
     pub(super) fn open_reminder_popup(&mut self, cx: &mut Context<Self>) {
         if !self.reminders.ringing.is_empty() {
             self.reminders.popup = true;
+            self.front.by_you = Some(ByYou::Opened(FrontDialog::Reminder));
             cx.notify();
         }
     }
@@ -510,7 +521,7 @@ impl MuxelApp {
         self.reminders
             .ringing
             .retain(|r| !(r.pid == pid && r.id == id));
-        self.after_ringing_changed();
+        self.ringing_answered();
         self.edit_reminders(
             pid,
             move |list| {
@@ -522,7 +533,7 @@ impl MuxelApp {
 
     pub(super) fn dismiss_all_reminders(&mut self, cx: &mut Context<Self>) {
         let all = std::mem::take(&mut self.reminders.ringing);
-        self.after_ringing_changed();
+        self.ringing_answered();
         let mut by_project: HashMap<Uuid, Vec<String>> = HashMap::new();
         for r in all {
             by_project.entry(r.pid).or_default().push(r.id);
@@ -551,7 +562,7 @@ impl MuxelApp {
         self.reminders
             .ringing
             .retain(|r| !(r.pid == pid && r.id == id));
-        self.after_ringing_changed();
+        self.ringing_answered();
         let due = utc_now() + minutes * 60;
         self.edit_reminders(
             pid,
@@ -766,8 +777,16 @@ impl MuxelApp {
             .unwrap_or_default()
     }
 
-    /// Dismiss + snooze buttons for a ringing reminder.
-    fn ringing_actions(&self, pid: Uuid, id: &str, key: &str, cx: &mut Context<Self>) -> Div {
+    /// Dismiss + snooze buttons for a ringing reminder. Dismiss deletes its line, so in the
+    /// popup, which comes up by itself, no key presses it (`dismiss_by_key`).
+    fn ringing_actions(
+        &self,
+        pid: Uuid,
+        id: &str,
+        key: &str,
+        dismiss_by_key: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         for minutes in SNOOZE_MINUTES {
             let id = id.to_string();
@@ -788,15 +807,22 @@ impl MuxelApp {
             );
         }
         let id = id.to_string();
+        let dismiss = Button::new(SharedString::from(format!("rem-dismiss-{key}")))
+            .primary()
+            .xsmall()
+            .icon(IconName::Check)
+            .label(t("Dismiss"))
+            .tab_stop(dismiss_by_key)
+            .on_click(cx.listener(move |this, event: &ClickEvent, _w, cx| {
+                // A right click puts the keyboard there all the same.
+                if dismiss_by_key || !event.is_keyboard() {
+                    this.dismiss_reminder(pid, id.clone(), cx)
+                }
+            }));
         row.child(
-            Button::new(SharedString::from(format!("rem-dismiss-{key}")))
-                .primary()
-                .xsmall()
-                .icon(IconName::Check)
-                .label(t("Dismiss"))
-                .on_click(
-                    cx.listener(move |this, _e, _w, cx| this.dismiss_reminder(pid, id.clone(), cx)),
-                ),
+            div()
+                .debug_selector(|| format!("reminder-dismiss-{key}"))
+                .child(dismiss),
         )
     }
 
@@ -868,7 +894,7 @@ impl MuxelApp {
                     .bg(cx.theme().secondary)
                     .child(div().text_base().font_semibold().child(r.message.clone()))
                     .child(div().text_xs().text_color(muted).child(meta.join(" · ")))
-                    .child(self.ringing_actions(r.pid, &r.id, &format!("pop-{i}"), cx)),
+                    .child(self.ringing_actions(r.pid, &r.id, &format!("pop-{i}"), false, cx)),
             );
         }
         let sounding = self.reminders.sounding();
@@ -890,18 +916,23 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.close_reminder_popup(cx);
-                        }
-                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(Icon::new(IconName::Bell).text_color(cx.theme().warning))
-                            .child(div().text_lg().font_semibold().child(t("Reminder"))),
+                            .child(div().text_lg().font_semibold().child(t("Reminder")))
+                            .children(self.front.pressed_early().then(|| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(t("Esc works once you stop typing"))
+                            })),
                     )
                     .child(list)
                     .child(
@@ -924,6 +955,7 @@ impl MuxelApp {
                                     .ghost()
                                     .label(t("Later"))
                                     .tooltip(t("Hide this; the reminders stay due"))
+                                    .debug_selector(|| "reminder-later".into())
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.close_reminder_popup(cx)
                                     })),
@@ -932,8 +964,13 @@ impl MuxelApp {
                                 Button::new("rem-popup-dismiss-all")
                                     .primary()
                                     .label(t("Dismiss all"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.dismiss_all_reminders(cx)
+                                    .debug_selector(|| "reminder-dismiss-all".into())
+                                    // It deletes their lines, see `ringing_actions`.
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _w, cx| {
+                                        if !event.is_keyboard() {
+                                            this.dismiss_all_reminders(cx)
+                                        }
                                     }))
                             })),
                     ),
@@ -1027,7 +1064,7 @@ impl MuxelApp {
                     .map(|a| div().text_xs().text_color(muted).child(a)),
             );
         if ringing {
-            body = body.child(self.ringing_actions(pid, &id, &format!("row-{key}"), cx));
+            body = body.child(self.ringing_actions(pid, &id, &format!("row-{key}"), true, cx));
         }
         let mut row = div()
             .flex()
