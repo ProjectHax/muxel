@@ -212,8 +212,16 @@ feature is added or changed, update the matching entry here in the same change**
   ask for confirmation.
   Batch closes offer Close all, Close only the idle ones, or Cancel. A
   file answer needs the close to take every pane of its worktree, so leaving
-  one open, or one exiting or closed by a peer before the close is accepted,
-  drops the answer and that worktree asks again later.
+  one open drops the answer and that worktree asks again later. So does one
+  exiting or closed by a peer before the close is accepted, unless the answer is
+  **Keep**. Once accepted, **Discard**, **Commit** and **Merge** run only when every
+  pane they were given for has really closed through that close, and no other pane
+  has been in the worktree since. A close can end another way: a peer or a workflow
+  closes a pane before the countdown is over, or its tmux session stays or can't be
+  ended. The answer then becomes **Keep**. The worktree is listed as kept once its
+  last pane has left, and the feed says that nothing was done with its files. If
+  another pane was in there, or a closed one came back, muxel asks again as the last
+  pane closes, and keeps the worktree if git shows no work to ask about.
   Queued input, written to the terminal or sent through tmux, is cancelled
   across close and Undo, and hidden panes leave ctl listings; writes refuse
   with `closing`. Reads by id or name (`status`, `show`, `screen`, `wait`)
