@@ -374,6 +374,9 @@ mod imp {
         other_addresses: Vec<(gpui::WindowId, Entity<InputState>)>,
         /// The page moved, nobody was typing in the bar, and no draw has shown it yet.
         address_stale: bool,
+        /// What the bar holds if nobody has typed there since: the page's address as it was
+        /// last put in, or what was sent with Enter.
+        address_settled: String,
         /// The bar's text is from [`Self::show_address`]. Its caret and what Undo
         /// brings back still belong to the text before.
         address_text_only: bool,
@@ -448,6 +451,7 @@ mod imp {
                         }
                         if outdated {
                             let text = if stale {
+                                this.address_settled = this.url.clone();
                                 this.url.clone().into()
                             } else {
                                 input.read(cx).value()
@@ -465,6 +469,7 @@ mod imp {
                     InputEvent::PressEnter { .. } => {
                         let typed = input.read(cx).value().trim().to_string();
                         if !typed.is_empty() {
+                            this.address_settled = input.read(cx).value().to_string();
                             this.navigate(&muxel_core::normalize_url(&typed), cx);
                             // Navigation is done. Return GPUI focus to the pane,
                             // then hand OS keyboard focus back to the page.
@@ -512,6 +517,7 @@ mod imp {
                 return;
             }
             let text = if std::mem::take(&mut self.address_stale) {
+                self.address_settled = self.url.clone();
                 self.url.clone()
             } else {
                 self.address.read(cx).value().to_string()
@@ -743,6 +749,7 @@ mod imp {
                 address_window: Window::window_handle(window).window_id(),
                 other_addresses: Vec::new(),
                 address_stale: false,
+                address_settled: url.clone(),
                 address_text_only: false,
                 address_kept: false,
                 url,
@@ -1007,8 +1014,14 @@ mod imp {
 
         /// Pull the webview's current URL (the user may have clicked links);
         /// returns it when it changed since the last sync. Called from the app's
-        /// tick so `Instance.browser_url` and the address bar stay fresh.
-        pub fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        /// tick so `Instance.browser_url` and the address bar stay fresh. `back_to` gets the
+        /// keyboard back once it's shown again.
+        pub fn sync(
+            &mut self,
+            back_to: Option<&FocusHandle>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Option<String> {
             let current = self.committed(cx)?;
             if !self.says_where(&current) {
                 return None;
@@ -1025,12 +1038,19 @@ mod imp {
             if changed {
                 self.url = current.clone();
             }
-            // Don't stomp the address bar while the user is editing it. The new
-            // address waits for a draw: `window` is the main one when no window shows
-            // the page.
+            // Don't stomp the address bar while the user is editing it, nor what they typed
+            // there if the bar gets the keyboard back. The new address waits for a draw:
+            // `window` is the main one when no window shows the page.
             let was_stale = self.address_stale;
             if !self.address_focused(window, cx) {
-                self.address_stale = self.address.read(cx).value() != current;
+                let bar = self.address.read(cx);
+                // Typed and left, and the page got there another way.
+                if bar.value() == current {
+                    self.address_settled = current.clone();
+                }
+                let typed = bar.value() != self.address_settled;
+                let kept = typed && back_to == Some(&bar.focus_handle(cx));
+                self.address_stale = bar.value() != current && !kept;
             }
             if changed || (self.address_stale && !was_stale) {
                 cx.notify();
@@ -1259,7 +1279,12 @@ mod imp {
             cx.notify();
         }
 
-        pub fn sync(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        pub fn sync(
+            &mut self,
+            _back_to: Option<&FocusHandle>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<String> {
             None
         }
 

@@ -13,7 +13,7 @@ use gpui::{
     AppContext, ClipboardItem, Entity, Focusable, Modifiers, MouseButton, Pixels, Task,
     VisualTestContext, px, size,
 };
-use gpui_component::input::{InputState, MoveToEnd};
+use gpui_component::input::{InputEvent, InputState, MoveToEnd};
 use muxel_core::SplitDirection;
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::cell::Cell;
@@ -560,6 +560,103 @@ fn closing_the_palette_leaves_the_keyboard_in_the_address_bar() {
 #[test]
 fn closing_find_in_project_leaves_the_keyboard_in_the_address_bar() {
     leave_half_an_address_for("ctrl-shift-f", |app| app.show_find_panel);
+}
+
+/// You're in the bar of `page` and maximize the terminal beside it, with the button in its
+/// strip, which leaves the keyboard in the bar. After `meanwhile` you see the page again.
+/// The bar's text then, and whether it has the keyboard.
+fn behind_the_terminal(
+    cx: &mut VisualTestContext,
+    fx: &Fixture,
+    page: &Entity<BrowserView>,
+    meanwhile: impl FnOnce(&mut VisualTestContext),
+) -> (String, bool) {
+    let bar = page.read_with(cx, |page, _| page.address_input_for_test());
+    let maximize_or_restore = |cx: &mut VisualTestContext| {
+        fx.app
+            .update(cx, |app, cx| app.toggle_maximize(fx.terminal, cx));
+        cx.run_until_parked();
+    };
+    assert!(is_focused(cx, &bar));
+    maximize_or_restore(cx);
+    assert!(!is_focused(cx, &bar));
+    meanwhile(cx);
+    maximize_or_restore(cx);
+    let text = page.read_with(cx, |page, cx| page.address_for_test(cx));
+    (text, is_focused(cx, &bar))
+}
+
+/// What you typed is still there after the tick, also if the page has moved on. Not if you
+/// went on in another pane.
+#[test]
+fn half_an_address_outlasts_a_pane_that_was_maximized_over_it() {
+    let first = "https://example.test/first";
+    let second = "https://example.test/second";
+    let half = "example.test/th";
+    for (page_is_at, goes_on_in_the_terminal, expected) in [
+        (first, false, (half, true)),
+        (second, false, (half, true)),
+        (first, true, (first, false)),
+    ] {
+        with_terminal(|cx, fx| {
+            let page = fx.page(cx, first);
+            move_page(cx, fx, &page, first);
+            type_address(cx, &page, half);
+            let (text, focused) = behind_the_terminal(cx, fx, &page, |cx| {
+                if goes_on_in_the_terminal {
+                    fx.focus(cx, fx.terminal);
+                }
+                for _ in 0..2 {
+                    commit(cx, fx, &page, page_is_at);
+                }
+            });
+            assert_eq!((text.as_str(), focused), expected);
+        });
+    }
+}
+
+/// You clicked the bar, but typed nothing. The page is redirected while you don't see it, or
+/// just before. Or you had opened that page from the bar yourself, or typed its address and
+/// then followed a link there.
+#[test]
+fn an_untouched_address_follows_its_page_behind_a_maximized_pane() {
+    for before in ["nothing", "redirected", "opened", "followed a link"] {
+        with_terminal(|cx, fx| {
+            let [first, second] = ["https://example.test/first", "https://example.test/second"];
+            let page = fx.page(cx, first);
+            move_page(cx, fx, &page, first);
+            if before == "opened" {
+                let opened = "https://example.test/opened";
+                type_address(cx, &page, opened);
+                let bar = page.read_with(cx, |page, _| page.address_input_for_test());
+                bar.update(cx, |_, cx| {
+                    cx.emit(InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    })
+                });
+                cx.run_until_parked();
+                assert_eq!(page.read_with(cx, |page, _| page.url().to_string()), opened);
+                move_page(cx, fx, &page, opened);
+            }
+            if before == "followed a link" {
+                let linked = "https://example.test/linked";
+                type_address(cx, &page, linked);
+                fx.focus(cx, fx.terminal);
+                move_page(cx, fx, &page, linked);
+            }
+            click_address(cx, &page);
+            if before == "redirected" {
+                commit(cx, fx, &page, second);
+            }
+            let seen = behind_the_terminal(cx, fx, &page, |cx| {
+                for _ in 0..2 {
+                    commit(cx, fx, &page, second);
+                }
+            });
+            assert_eq!(seen, (second.to_string(), true), "{before}");
+        });
+    }
 }
 
 /// Each window has a bar of its own for the page, and gets it back with the page. The

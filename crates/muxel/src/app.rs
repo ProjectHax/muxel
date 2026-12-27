@@ -18053,13 +18053,19 @@ impl MuxelApp {
                     .and_then(|i| self.window_showing(i.project_id))
                     .filter(|shown_in| shown_in.window_id() != here);
                 let synced = match elsewhere {
-                    None => view.update(cx, |v, cx| v.sync(window, cx)),
-                    Some(shown_in) => shown_in
-                        .update(cx, |_, window, cx| {
-                            view.update(cx, |v, cx| v.sync(window, cx))
-                        })
-                        .ok()
-                        .flatten(),
+                    None => {
+                        let back_to = self.box_waiting(here);
+                        view.update(cx, |v, cx| v.sync(back_to.as_ref(), window, cx))
+                    }
+                    Some(shown_in) => {
+                        let back_to = self.box_waiting(shown_in.window_id());
+                        shown_in
+                            .update(cx, |_, window, cx| {
+                                view.update(cx, |v, cx| v.sync(back_to.as_ref(), window, cx))
+                            })
+                            .ok()
+                            .flatten()
+                    }
                 };
                 if let Some(url) = synced
                     && let Some(inst) = self.workspace.instance_mut(iid)
@@ -18135,7 +18141,7 @@ impl MuxelApp {
         let mut changed = false;
         for (iid, target, view) in popped_out {
             let synced = target.update(cx, |_, window, cx| {
-                let url = view.update(cx, |v, cx| v.sync(window, cx));
+                let url = view.update(cx, |v, cx| v.sync(None, window, cx));
                 // A click into the page. A pop-out shows one pane, so no active
                 // pane moves. An address bar that was typed in would keep GPUI's
                 // focus, so it's blurred once, as above.
@@ -27315,6 +27321,13 @@ impl MuxelApp {
             self.keyboard_panes.insert(window, last);
             self.hidden_fields.remove(&window);
         }
+    }
+
+    /// The box in a pane that gets `window`'s keyboard back once that pane is shown again.
+    fn box_waiting(&self, window: WindowId) -> Option<FocusHandle> {
+        let last = self.noted(window)?;
+        let waits = self.keyboard_waits.contains(&window);
+        waits.then(|| last.focus.as_ref()?.upgrade()).flatten()
     }
 
     /// The project `window` shows, the main one or a project's own.
