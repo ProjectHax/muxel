@@ -15697,8 +15697,8 @@ impl MuxelApp {
             self.clear_notifications_for(iid);
         }
         // Make `iid` the active tab of its pane, so the right tab is shown.
+        self.workspace.show_tab(iid);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
-            set_active_tab(&mut p.layout, iid);
             p.last_focused_instance = Some(iid);
         }
         // Keep the maximize anchored on the tab its group is showing, so dragging
@@ -21432,10 +21432,8 @@ impl MuxelApp {
         if focus == OpenFocus::Background {
             // The link's open then gives every window its focus back and keeps
             // the tab holding it in front.
-            if let Some(project) = self.workspace.project_mut(pid) {
-                set_active_tab(&mut project.layout, iid);
-                cx.notify();
-            }
+            self.workspace.show_tab(iid);
+            cx.notify();
             return;
         }
         match self.project_window(pid) {
@@ -29194,6 +29192,7 @@ impl MuxelApp {
             inst.use_tmux = false;
         }
         inst.pinned = false; // a duplicate starts unpinned
+        inst.only_here = None; // and is shared, as any new pane
         // A pane owns one resumable conversation. Reusing the source session id
         // lets two live Claudes create branches in one transcript; after restart
         // there is only one resumable id, so one pane appears to vanish. Start the
