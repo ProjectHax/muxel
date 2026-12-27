@@ -6749,7 +6749,8 @@ type WakeTarget = (Uuid, Uuid, Option<TerminalInputAdmission>);
 
 /// Where a snippet goes that is picked in a list: the pane that was active when the
 /// list opened, and what ran in it then. If that was still starting, `launch` is the
-/// first one after that. Another pane can be the active one by the time you pick.
+/// first one after that. Another pane can be the active one by the time you pick. The
+/// palette's commands for a pane go by it as well, see [`MuxelApp::palette_pane`].
 #[derive(Clone)]
 struct SnippetTarget {
     iid: Uuid,
@@ -7893,6 +7894,13 @@ pub struct MuxelApp {
     snippets_menu_target: Option<SnippetTarget>,
     /// The same for the command palette. Both can be open, in two windows.
     palette_target: Option<SnippetTarget>,
+    /// The project a runner picked in the palette starts in: that of the window the palette
+    /// was opened in. The main one draws it.
+    palette_project: Option<Uuid>,
+    /// The project the main window showed when the palette opened.
+    palette_main_project: Option<Uuid>,
+    /// Which opening of the palette this is, see [`MuxelApp::click_search_item`].
+    palette_opening: u64,
     /// Scroll state of the toolbar drop-down lists; reset when a popup opens.
     runners_menu_scroll: ScrollHandle,
     loops_menu_scroll: ScrollHandle,
@@ -8024,6 +8032,31 @@ enum PaletteCommand {
     PopOutChat,
     /// Run a saved workflow by hand.
     RunWorkflow(Uuid),
+}
+
+impl PaletteCommand {
+    /// Whether it does something to the pane the palette was opened on, and to no other.
+    /// `ReadAloudStop` isn't one: it silences whatever is speaking.
+    fn acts_on_pane(self) -> bool {
+        matches!(
+            self,
+            Self::ClosePane
+                | Self::RestartAgent
+                | Self::ClearScrollback
+                | Self::ReadAloud
+                | Self::ReadAloudRestart
+                | Self::CopyRichText
+        )
+    }
+
+    /// Whether it ends or wipes what is in that pane. The pane has to be in sight then, as
+    /// for the shortcuts of Close pane and Clear scrollback.
+    fn needs_pane_in_sight(self) -> bool {
+        matches!(
+            self,
+            Self::ClosePane | Self::RestartAgent | Self::ClearScrollback
+        )
+    }
 }
 
 /// The live view backing a pane — a terminal, a code editor, or a browser. Lets
@@ -10119,6 +10152,22 @@ impl MuxelApp {
         })
         .detach();
 
+        // After whatever made another pane the active one is done, and not while drawing.
+        cx.observe_self(|this, cx| {
+            let Some(main) = this.main_window.filter(|_| this.palette_is_over(cx)) else {
+                return;
+            };
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, main, cx, |this, window, cx| {
+                    if this.palette_is_over(cx) {
+                        this.end_palette(window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+
         // Persist the window geometry (debounced) on resize/move.
         cx.observe_window_bounds(window, |this, window, cx| {
             if this.bounds_save_task.is_some() {
@@ -10708,6 +10757,9 @@ impl MuxelApp {
             snippets_menu: None,
             snippets_menu_target: None,
             palette_target: None,
+            palette_project: None,
+            palette_main_project: None,
+            palette_opening: 0,
             runners_menu_scroll: ScrollHandle::new(),
             loops_menu_scroll: ScrollHandle::new(),
             snippets_menu_scroll: ScrollHandle::new(),
@@ -16041,10 +16093,31 @@ impl MuxelApp {
         self.window_active_instance(self.workspace.project(pid?)?)
     }
 
-    /// Whether the shortcuts for Close pane and Clear scrollback may act on the active pane.
-    /// They work in a window whose keyboard is on nothing too, and so with that pane hidden.
-    fn active_pane_on_screen(&self) -> bool {
-        self.active_instance.is_some_and(|iid| self.on_screen(iid))
+    /// The pane that a shortcut pressed in `window` is for, such as Close pane's: the active
+    /// one. That can be in another window. You can dictate to it there, or have picked it in the
+    /// sidebar here, and its window may not come to the front then.
+    ///
+    /// With the palette or Find in project open in the main window, the active pane stays as it
+    /// is when that window comes to the front. So it can be one of the window you were in, while
+    /// they are for another one. There's no telling then which one you mean, and it's none.
+    fn shortcut_pane(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        if self.stt_state == SttState::Recording || !self.is_main_window(window) {
+            return self.active_instance;
+        }
+        let palette = self.show_search_palette.then(|| self.palette_pane(cx));
+        let find = self
+            .show_find_panel
+            .then(|| self.project_pane(self.workspace.active_project));
+        let mut boxes = [palette, find].into_iter().flatten();
+        self.active_instance
+            .filter(|iid| boxes.all(|pane| pane == Some(*iid)))
+    }
+
+    /// [`Self::shortcut_pane`] for Close pane and Clear scrollback, if it's in sight. They work
+    /// in a window whose keyboard is on nothing too, and so with that pane hidden.
+    fn shortcut_pane_in_sight(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        let pane = self.shortcut_pane(window, cx);
+        pane.filter(|iid| self.on_screen(*iid))
     }
 
     /// Whether pane `iid` is in sight: it has a window of its own, or the one showing its
@@ -22255,11 +22328,68 @@ impl MuxelApp {
     // ===== Ctrl+P search palette =====
 
     fn open_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hand_to_main_window(Self::open_search_palette, window, cx) {
-            return;
+        // Opened again in the main window, it stays for its pane, though the active one can be
+        // in another window by now. If its pane is gone, it's for the main window's own.
+        let again = self.show_search_palette && self.is_main_window(window);
+        if !again || self.palette_pane(cx).is_none() || self.palette_is_over(cx) {
+            let pane = if again {
+                self.window_pane(window, cx)
+            } else {
+                self.active_instance
+            };
+            self.palette_target = self.snippet_target(pane, cx);
+            self.palette_project = self.window_pid(window);
         }
+        if !self.hand_to_main_window(Self::fill_search_palette, window, cx) {
+            self.fill_search_palette(window, cx);
+        }
+    }
+
+    /// Whether the open palette is out of date: the main window shows another project than
+    /// when it opened, or another pane there is the active one now, whoever made it that. The
+    /// palette never moves on to that one, so it closes ([`Self::end_palette`]).
+    ///
+    /// It stays if you go to another window, and if its own pane has closed or restarted. Then
+    /// it says so when you pick something for that, and you may be typing a file's name.
+    fn palette_is_over(&self, cx: &App) -> bool {
+        if !self.show_search_palette {
+            return false;
+        }
+        if self.palette_main_project != self.workspace.active_project {
+            return true;
+        }
+        let active = self.active_instance.filter(|iid| self.in_main_window(*iid));
+        let pane = self.palette_pane(cx);
+        pane.is_some() && active.is_some() && pane != active
+    }
+
+    /// Whether the main window shows the project of pane `iid`, and that isn't popped out.
+    fn in_main_window(&self, iid: Uuid) -> bool {
+        let project = self.workspace.instance(iid).map(|i| i.project_id);
+        let shown_in = project.and_then(|pid| self.window_showing(pid));
+        !self.popouts.contains_key(&iid) && shown_in.is_some() && shown_in == self.main_window
+    }
+
+    /// Close the palette, which is out of date. If you were typing in it, nobody gets the rest
+    /// of that, and the Enter after it.
+    fn end_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_search_palette = false;
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.gave_up.remove(&window.window_handle().window_id());
+            self.cut_off_typing(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn fill_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_search_palette = true;
-        self.palette_target = self.snippet_target(self.active_instance, cx);
+        self.palette_main_project = self.workspace.active_project;
+        self.palette_opening += 1;
         self.search_selected = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -22352,10 +22482,8 @@ impl MuxelApp {
             ReadAloud,
         ];
         // Start over / stop only mean something once there is a reading.
-        let has_reading = self.readings.current.is_some()
-            || self
-                .read_aloud_target()
-                .is_some_and(|iid| self.readings.state(iid) != ReadState::Idle);
+        let has_reading =
+            self.readings.current.is_some() || self.palette_reading() != ReadState::Idle;
         if has_reading {
             cmds.push(ReadAloudRestart);
             cmds.push(ReadAloudStop);
@@ -22414,10 +22542,7 @@ impl MuxelApp {
             PaletteCommand::PopOutAccomplishments => {
                 t("Pop out accomplishments (all projects)").into()
             }
-            PaletteCommand::ReadAloud => match self
-                .read_aloud_target()
-                .map_or(ReadState::Idle, |iid| self.readings.state(iid))
-            {
+            PaletteCommand::ReadAloud => match self.palette_reading() {
                 ReadState::Idle => t("Read the last reply aloud").into(),
                 ReadState::Playing => t("Pause reading aloud").into(),
                 ReadState::Paused => t("Resume reading aloud").into(),
@@ -22463,19 +22588,81 @@ impl MuxelApp {
         }
     }
 
+    /// The pane the palette was opened on, while it is there and what ran in it hasn't been
+    /// replaced. One whose program has ended counts, since that can be restarted.
+    fn palette_pane(&self, cx: &App) -> Option<Uuid> {
+        let SnippetTarget { iid, launch } = self.palette_target.as_ref()?;
+        let there = self.workspace.instance(*iid).is_some() && !self.is_closing(*iid);
+        let same = launch.as_ref().is_none_or(|launch| {
+            let sessions = launch.session.upgrade().zip(self.paste_session(*iid, cx));
+            sessions.is_some_and(|(then, now)| Arc::ptr_eq(&then, &now))
+        });
+        (there && same).then_some(*iid)
+    }
+
+    /// Where reading aloud stands in the pane the palette was opened on.
+    fn palette_reading(&self) -> ReadState {
+        let target = self.palette_target.as_ref();
+        target.map_or(ReadState::Idle, |target| self.readings.state(target.iid))
+    }
+
     fn run_palette_command(
         &mut self,
         cmd: PaletteCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pane = self.palette_pane(cx);
+        let refused = match pane {
+            None if self.palette_target.is_none() => {
+                cmd.needs_pane_in_sight().then(|| t("No pane was active."))
+            }
+            None if cmd.acts_on_pane() => Some(t("The pane it was for has closed or restarted.")),
+            Some(iid) if cmd.needs_pane_in_sight() && !self.on_screen(iid) => {
+                let instance = self.workspace.instance(iid);
+                let project = instance.and_then(|i| self.workspace.project(i.project_id));
+                let name = instance.map_or("", |i| i.display_name());
+                let project = project.map_or("", |p| &p.name);
+                let why = tf(
+                    "“{name}” in {project} is out of sight. Pick it by name in the palette first.",
+                    &[("name", name), ("project", project)],
+                );
+                Some(why.into())
+            }
+            _ => None,
+        };
+        if let Some(why) = refused {
+            self.add_event(NotifKind::Error, t("Command not run"), why.clone());
+            // Said, not only shown: whoever pressed this may not see the screen.
+            if matches!(
+                cmd,
+                PaletteCommand::ReadAloud | PaletteCommand::ReadAloudRestart
+            ) {
+                self.say_read_aloud_notice(why, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let agent = pane.filter(|iid| self.terminal_view(*iid).is_some());
         match cmd {
             PaletteCommand::SplitRight => self.add_agent(SplitDirection::Horizontal, window, cx),
             PaletteCommand::SplitDown => self.add_agent(SplitDirection::Vertical, window, cx),
             PaletteCommand::NewTab => self.new_tab(window, cx),
-            PaletteCommand::ClosePane => self.close_active(window, cx),
-            PaletteCommand::RestartAgent => self.restart_active(window, cx),
-            PaletteCommand::ClearScrollback => self.clear_active_terminal(cx),
+            PaletteCommand::ClosePane => {
+                if let Some(iid) = pane {
+                    self.request_close_instance(iid, cx);
+                }
+            }
+            PaletteCommand::RestartAgent => {
+                if let Some(iid) = pane {
+                    self.restart_agent(iid, window, cx);
+                }
+            }
+            PaletteCommand::ClearScrollback => {
+                if let Some(iid) = pane {
+                    self.clear_terminal_scrollback(iid, cx);
+                }
+            }
             PaletteCommand::ToggleWorktree => self.toggle_worktree(cx),
             PaletteCommand::FocusAttention => self.focus_attention(window, cx),
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(window, cx),
@@ -22500,19 +22687,16 @@ impl MuxelApp {
                 self.set_main_view(hotbar::MainView::Accomplishments, window, cx)
             }
             PaletteCommand::PopOutAccomplishments => self.pop_out_accomplishments(cx),
-            PaletteCommand::ReadAloud => self.toggle_read_aloud(cx),
-            PaletteCommand::ReadAloudRestart => match self.read_aloud_target() {
-                Some(iid) => self.restart_reading(iid, cx),
-                None => self.say_read_aloud_notice(t("Focus an agent pane first."), cx),
-            },
-            PaletteCommand::ReadAloudStop => self.stop_read_aloud_now(cx),
+            PaletteCommand::ReadAloud => self.toggle_read_aloud(agent, cx),
+            PaletteCommand::ReadAloudRestart => self.restart_read_aloud(agent, cx),
+            PaletteCommand::ReadAloudStop => self.stop_read_aloud_now(agent, cx),
             PaletteCommand::CopyRichText => {
                 if let Some(iid) = self.rich_copy_target(cx) {
                     self.copy_rich_text(iid, cx);
                 }
             }
             PaletteCommand::NewWindow => self.open_new_window(None),
-            PaletteCommand::RunRunner(id) => self.run_runner(id, String::new(), window, cx),
+            PaletteCommand::RunRunner(id) => self.run_palette_runner(id, window, cx),
             PaletteCommand::SendSnippet(id) => {
                 let target = self.palette_target.clone();
                 self.send_picked_snippet(target, id, window, cx)
@@ -22535,11 +22719,30 @@ impl MuxelApp {
         }
     }
 
-    /// The focused pane, when it is a Markdown editor showing its rendered view.
+    /// Run runner `id` in the project of the window the palette was opened in. It goes beside
+    /// the pane that was opened on or, if that isn't there, the one used last.
+    fn run_palette_runner(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.iter().find(|r| r.id == id).cloned() else {
+            return;
+        };
+        let project = self.palette_project;
+        let Some(project) = project.and_then(|pid| self.workspace.project(pid)) else {
+            let why = t("The project to run it in isn't open.");
+            self.add_event(NotifKind::Error, t("Command not run"), why);
+            cx.notify();
+            return;
+        };
+        let (pid, panes) = (project.id, project.instances());
+        let near = self.palette_pane(cx).filter(|iid| panes.contains(iid));
+        let target = near.or_else(|| self.window_active_instance(project));
+        self.run_runner_inner(runner, String::new(), pid, target, None, window, cx);
+    }
+
+    /// The pane the palette was opened on, when it is a Markdown editor showing its
+    /// rendered view.
     fn rich_copy_target(&self, cx: &App) -> Option<Uuid> {
-        self.active_instance.filter(|iid| {
-            self.editors
-                .get(iid)
+        self.palette_pane(cx).filter(|iid| {
+            self.close_editor(*iid)
                 .is_some_and(|editor| editor.read(cx).can_copy_rich_text())
         })
     }
@@ -22551,7 +22754,7 @@ impl MuxelApp {
     /// (html5ever's time grows with the square of the unclosed tags). While it
     /// runs, another copy of the same pane is ignored.
     fn copy_rich_text(&mut self, iid: Uuid, cx: &mut Context<Self>) {
-        let Some(editor) = self.editors.get(&iid).cloned() else {
+        let Some(editor) = self.close_editor(iid).cloned() else {
             return;
         };
         let Some(markdown) = editor.update(cx, |editor, cx| editor.begin_rich_copy(cx)) else {
@@ -22595,7 +22798,7 @@ impl MuxelApp {
         editor.update(cx, |editor, _| editor.end_rich_copy());
         // A closed pane's editor can outlive it while another task holds it,
         // such as a remote file's load, so the pane must still show it.
-        if self.editors.get(&iid) != Some(&editor) {
+        if self.close_editor(iid) != Some(&editor) {
             return;
         }
         // On the UI thread, like gpui's own clipboard write: on Windows both open
@@ -22629,8 +22832,8 @@ impl MuxelApp {
         let active_pid = self.workspace.active_project;
         let mut results: Vec<SearchItem> = Vec::new();
 
-        // `#12` or `owner/repo#12`: the issue's page, in the repository of the
-        // active session's folder, found as that session's links find it.
+        // `#12` or `owner/repo#12`: the issue's page, in the repository of the folder
+        // that the palette's session is in, found as that session's links find it.
         let (issue, issue_pending) = if muxel_terminal::is_issue_query(&query) {
             let lookup = self.palette_repo(cx);
             let pending = lookup.as_ref().is_some_and(|lookup| !lookup.is_ready());
@@ -22710,28 +22913,28 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// The repository the palette opens an issue number in: the active
-    /// terminal's, as its links use, else that of the active pane's folder or
-    /// the active project's, read once per folder. A remote project's folders
-    /// aren't on this machine, so it has none.
+    /// The repository the palette opens an issue number in: that of the terminal
+    /// it is for, as its links use, else that of its pane's folder or its
+    /// project's, read once per folder. A remote project's folders aren't on
+    /// this machine, so it has none.
     fn palette_repo(&mut self, cx: &mut Context<Self>) -> Option<muxel_terminal::IssueRepoLookup> {
-        let lookup = if let Some(view) = self
-            .active_instance
-            .and_then(|iid| self.terminals.get(&iid))
-        {
+        let pane = self.palette_pane(cx);
+        let lookup = if let Some(view) = pane.and_then(|iid| self.terminal_view(iid)) {
             view.read(cx)
                 .session()
                 .load_issue_repo(cx.background_executor())
                 .clone()
         } else {
-            let project = self.workspace.active()?;
+            let instance = pane.and_then(|iid| self.workspace.instance(iid));
+            let pid = instance.map(|instance| instance.project_id);
+            let pid = pid
+                .or(self.palette_project)
+                .or(self.workspace.active_project);
+            let project = self.workspace.project(pid?)?;
             if project.is_remote() {
                 return None;
             }
-            let folder = self
-                .active_instance
-                .and_then(|iid| self.workspace.instance(iid))
-                .filter(|instance| instance.project_id == project.id)
+            let folder = instance
                 .and_then(|instance| instance.working_directory())
                 .unwrap_or(&project.root_path)
                 .to_path_buf();
@@ -22779,12 +22982,30 @@ impl MuxelApp {
         self.activate_search_item(item, window, cx);
     }
 
+    /// Someone clicked a row of the palette that was drawn in its `opening`. A click hits what
+    /// was drawn last, so the palette can have closed by now, or opened again for another pane.
+    fn click_search_item(
+        &mut self,
+        item: SearchItem,
+        opening: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_search_palette && self.palette_opening == opening {
+            self.activate_search_item(item, window, cx);
+        }
+    }
+
     fn activate_search_item(
         &mut self,
         item: SearchItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette_is_over(cx) {
+            self.end_palette(window, cx);
+            return;
+        }
         self.show_search_palette = false;
         // First, so that what was picked can move it on, as its shortcut would.
         let field = self.search_input.read(cx).focus_handle(cx);
@@ -22807,10 +23028,11 @@ impl MuxelApp {
                 }
             }
             SearchItem::RunCommand(cmd) => self.run_palette_command(cmd, window, cx),
-            // Opened as a link from the active pane, so it goes where that
-            // pane's links go: the built-in browser when it's on.
+            // Opened as a link from the pane the palette was opened on, so it goes
+            // where that pane's links go: the built-in browser when it's on.
             SearchItem::OpenIssue { url, .. } => {
-                self.open_link_from(&url, self.active_instance, OpenFocus::Focus, window, cx);
+                let pane = self.palette_pane(cx);
+                self.open_link_from(&url, pane, OpenFocus::Focus, window, cx);
             }
         }
         // The palette is done with the pane it was opened on, maybe in another
@@ -22846,7 +23068,8 @@ impl MuxelApp {
         self.show_find_panel = false;
         let field = self.find_input.read(cx).focus_handle(cx);
         self.leave_palette(field, window, cx);
-        if self.stt_state != SttState::Recording {
+        // A palette under it can be for a pane in another window.
+        if !self.active_pane_in_use(window) {
             self.active_instance = self.project_pane(self.workspace.active_project);
         }
         // Free the cached file contents.
@@ -22925,7 +23148,7 @@ impl MuxelApp {
     // ===== Editor save / save-as =====
 
     fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(iid) = self.active_instance {
+        if let Some(iid) = self.shortcut_pane(window, cx) {
             self.save_editor(iid, window, cx);
         }
     }
@@ -23064,8 +23287,8 @@ impl MuxelApp {
         pending
     }
 
-    fn save_as_active_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(iid) = self.active_instance {
+    fn save_as_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(iid) = self.shortcut_pane(window, cx) {
             self.save_editor_as(iid, cx);
         }
     }
@@ -27917,8 +28140,8 @@ impl MuxelApp {
                 this.add_agent(SplitDirection::Vertical, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
-                if this.active_pane_on_screen() {
-                    this.close_active(window, cx);
+                if let Some(iid) = this.shortcut_pane_in_sight(window, cx) {
+                    this.request_close_instance(iid, cx);
                 }
             }))
             .on_action(
@@ -27961,9 +28184,9 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| {
                 this.save_as_active_editor(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ClearTerminal, _w, cx| {
-                if this.active_pane_on_screen() {
-                    this.clear_active_terminal(cx);
+            .on_action(cx.listener(|this, _: &ClearTerminal, window, cx| {
+                if let Some(iid) = this.shortcut_pane_in_sight(window, cx) {
+                    this.clear_terminal_scrollback(iid, cx);
                 }
             }))
             .on_action(
@@ -28004,16 +28227,15 @@ impl MuxelApp {
                 this.activate_main_window(window, cx);
                 this.start_hold(cx)
             }))
-            .on_action(cx.listener(|this, _: &ReadAloud, _window, cx| this.toggle_read_aloud(cx)))
-            .on_action(cx.listener(|this, _: &ReadAloudRestart, _window, cx| {
-                match this.read_aloud_target() {
-                    Some(iid) => this.restart_reading(iid, cx),
-                    None => this.say_read_aloud_notice(t("Focus an agent pane first."), cx),
-                }
+            .on_action(cx.listener(|this, _: &ReadAloud, window, cx| {
+                this.toggle_read_aloud(this.read_aloud_shortcut_target(window, cx), cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &ReadAloudStop, _window, cx| this.stop_read_aloud_now(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ReadAloudRestart, window, cx| {
+                this.restart_read_aloud(this.read_aloud_shortcut_target(window, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ReadAloudStop, window, cx| {
+                this.stop_read_aloud_now(this.read_aloud_shortcut_target(window, cx), cx)
+            }))
             // Push-to-hold: releasing any key while a hold dictation is active
             // stops recording and transcribes. Not only the chord's own, which can
             // come up under another name than it went down with. Key-ups bubble up
@@ -29856,16 +30078,9 @@ impl MuxelApp {
         self.request_recoverable_close(self.tabs_to_side(anchor, right), cx);
     }
 
-    /// Clear the active terminal's scrollback history.
-    fn clear_active_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Some(iid) = self.active_instance {
-            self.clear_terminal_scrollback(iid, cx);
-        }
-    }
-
     /// Clear terminal `iid`'s scrollback history.
     fn clear_terminal_scrollback(&mut self, iid: Uuid, cx: &mut Context<Self>) {
-        if let Some(view) = self.terminals.get(&iid) {
+        if let Some(view) = self.terminal_view(iid) {
             view.read(cx).session().clear_scrollback();
             cx.notify();
         }
@@ -30438,19 +30653,34 @@ impl MuxelApp {
 
     // --- Read aloud: speak an agent's last reply, per pane ---------------------
 
-    /// The pane the toolbar's read-aloud controls and shortcuts act on: the
-    /// focused one, when it is a live terminal.
+    /// The pane the toolbar's read-aloud controls act on: the focused one, when it is a live
+    /// terminal.
     fn read_aloud_target(&self) -> Option<Uuid> {
         self.active_instance
             .filter(|iid| self.terminals.contains_key(iid))
     }
 
-    /// The toolbar speaker / `ReadAloud`: read the focused pane's last reply, or
-    /// pause or resume its reading.
-    fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
-        match self.read_aloud_target() {
+    /// The pane the read-aloud shortcuts act on, pressed in `window`: a live terminal, also in a
+    /// window of its own, as for the palette's commands.
+    fn read_aloud_shortcut_target(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        self.shortcut_pane(window, cx)
+            .filter(|iid| self.terminal_view(*iid).is_some())
+    }
+
+    /// The toolbar speaker / `ReadAloud`: read `pane`'s last reply, or pause or resume
+    /// its reading.
+    fn toggle_read_aloud(&mut self, pane: Option<Uuid>, cx: &mut Context<Self>) {
+        match pane {
             Some(iid) => self.toggle_pane_reading(iid, cx),
             // Said, not only shown: whoever pressed this may not see the screen.
+            None => self.say_read_aloud_notice(t("Focus an agent pane first."), cx),
+        }
+    }
+
+    /// `ReadAloudRestart`: read `pane`'s reply from its start.
+    fn restart_read_aloud(&mut self, pane: Option<Uuid>, cx: &mut Context<Self>) {
+        match pane {
+            Some(iid) => self.restart_reading(iid, cx),
             None => self.say_read_aloud_notice(t("Focus an agent pane first."), cx),
         }
     }
@@ -30495,8 +30725,8 @@ impl MuxelApp {
     }
 
     /// `ReadAloudStop`: quiet, now — whatever is speaking, wherever it is — or,
-    /// with nothing speaking, drop the focused pane's paused reading.
-    fn stop_read_aloud_now(&mut self, cx: &mut Context<Self>) {
+    /// with nothing speaking, drop `pane`'s paused reading.
+    fn stop_read_aloud_now(&mut self, pane: Option<Uuid>, cx: &mut Context<Self>) {
         match self.readings.current {
             Some((Some(iid), _)) => self.stop_reading(iid, cx),
             Some((None, _)) => {
@@ -30507,7 +30737,7 @@ impl MuxelApp {
                 cx.notify();
             }
             None => {
-                if let Some(iid) = self.read_aloud_target() {
+                if let Some(iid) = pane {
                     self.stop_reading(iid, cx);
                 }
             }
@@ -30923,7 +31153,7 @@ impl MuxelApp {
                 .tooltip(tip)
                 .on_click(cx.listener(move |this, _e, _w, cx| match iid {
                     Some(iid) => this.toggle_pane_reading(iid, cx),
-                    None => this.toggle_read_aloud(cx),
+                    None => this.toggle_read_aloud(this.read_aloud_target(), cx),
                 })),
         ];
         if let Some(iid) = iid.filter(|_| state != ReadState::Idle) {
@@ -37151,10 +37381,11 @@ impl MuxelApp {
                     url.trim_start_matches("https://").to_string(),
                 ),
             };
-            let item_clone = item.clone();
+            let (item_clone, opening) = (item.clone(), self.palette_opening);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("pal-{i}")))
+                    .debug_selector(move || format!("pal-{i}"))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -37171,7 +37402,7 @@ impl MuxelApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, window, cx| {
-                            this.activate_search_item(item_clone.clone(), window, cx);
+                            this.click_search_item(item_clone.clone(), opening, window, cx);
                         }),
                     )
                     .child(div().flex_none().text_color(muted).child(icon))

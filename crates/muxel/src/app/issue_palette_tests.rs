@@ -42,6 +42,12 @@ fn project(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, name: &str, 
         .unwrap();
 }
 
+fn open_the_palette(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    window
+        .update(cx, |app, window, cx| app.open_search_palette(window, cx))
+        .unwrap();
+}
+
 /// The palette's rows for `query`, in order: an issue row as its text and
 /// page, an offer to create a file as `create`, anything else as `other`.
 fn rows(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, query: &str) -> Vec<String> {
@@ -88,9 +94,7 @@ fn the_palette_waits_for_background_git_discovery() {
             "background",
             "[remote \"origin\"]\n url = https://github.com/acme/widgets.git\n",
         );
-        window
-            .update(cx, |app, _, _| app.show_search_palette = true)
-            .unwrap();
+        open_the_palette(cx, window);
         let qualified = rows(cx, window, "other/thing#3");
         assert!(
             !qualified.contains(&"create".to_string()),
@@ -126,6 +130,7 @@ fn the_palette_waits_for_background_git_discovery() {
             "obsolete",
             "[remote \"origin\"]\n url = https://github.com/acme/widgets.git\n",
         );
+        open_the_palette(cx, window);
         rows(cx, window, "#12");
         assert!(rows(cx, window, "").len() > 1);
         window
