@@ -116,6 +116,9 @@ pub struct EditorView {
     diff_dir: Option<PathBuf>,
     /// The file is an image — offer a rendered (`img`) view.
     is_image: bool,
+    /// Loaded image bytes for a remote image (`on_host && is_image`), so GPUI
+    /// renders from memory and never probes the local disk for a remote path.
+    remote_image: Option<RemoteImage>,
     /// The file is markdown (`.md`/`.markdown`) — offer a rendered view.
     is_markdown: bool,
     /// Show the rendered view (image / markdown) vs the raw text editor.
@@ -153,6 +156,17 @@ pub struct EditorView {
     known_text: Arc<Mutex<Option<String>>>,
     #[cfg(all(test, windows))]
     last_input_window: std::cell::Cell<Option<WindowId>>,
+}
+
+/// State of a remote image fetched over SSH for [`EditorView`].
+#[derive(Clone)]
+pub(crate) enum RemoteImage {
+    /// Waiting for image bytes from the remote host.
+    Pending,
+    /// Image bytes ready for GPUI `img(Arc<gpui::Image>)`.
+    Ready(Arc<gpui::Image>),
+    /// Fetch failed or bytes aren't a recognized image format.
+    Failed,
 }
 
 #[derive(Clone)]
@@ -218,6 +232,20 @@ fn is_markdown_path(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
+/// Whether `path` is an HTML file by extension.
+pub(crate) fn is_html_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+/// Whether `path` is an SVG image by extension (both editable text and renderable).
+pub(crate) fn is_svg_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
 /// Whether `path` is a PDF by extension: shown as a page, never as text.
 pub(crate) fn is_pdf_path(p: &Path) -> bool {
     p.extension()
@@ -237,6 +265,26 @@ pub(crate) fn is_image_path(p: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
             )
         })
+}
+
+/// Build an in-memory GPUI [`Image`] from raw file bytes fetched over SSH.
+pub(crate) fn image_from_bytes(path: &Path, bytes: Vec<u8>) -> Option<Arc<gpui::Image>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let format = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Png) => gpui::ImageFormat::Png,
+        Ok(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
+        Ok(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
+        Ok(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
+        Ok(image::ImageFormat::Bmp) => gpui::ImageFormat::Bmp,
+        Ok(image::ImageFormat::Ico) => gpui::ImageFormat::Ico,
+        Ok(image::ImageFormat::Tiff) => gpui::ImageFormat::Tiff,
+        Ok(image::ImageFormat::Pnm) => gpui::ImageFormat::Pnm,
+        _ if is_svg_path(path) => gpui::ImageFormat::Svg,
+        _ => return None,
+    };
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
 }
 
 impl EditorView {
@@ -295,6 +343,7 @@ impl EditorView {
         editor.disk_stamp = None;
         editor.remote_pending = pending;
         editor.on_host = true;
+        editor.remote_image = editor.is_image.then_some(RemoteImage::Pending);
         editor
     }
 
@@ -315,6 +364,7 @@ impl EditorView {
         show_rendered: bool,
         remote_pending: bool,
         on_host: bool,
+        remote_image: Option<RemoteImage>,
         unreadable: Option<Unreadable>,
         known_text: Arc<Mutex<Option<String>>>,
         config: EditorConfig,
@@ -327,6 +377,7 @@ impl EditorView {
         editor.disk_stamp = disk_stamp;
         editor.remote_pending = remote_pending;
         editor.on_host = on_host;
+        editor.remote_image = remote_image;
         editor.known_text = known_text;
         if editor.is_renderable() {
             editor.show_rendered = show_rendered;
@@ -395,6 +446,7 @@ impl EditorView {
             config,
             diff_dir: None,
             is_image,
+            remote_image: None,
             is_markdown,
             show_rendered: is_markdown || is_image,
             view_focus: cx.focus_handle(),
@@ -441,6 +493,7 @@ impl EditorView {
             config,
             diff_dir: Some(dir),
             is_image: false,
+            remote_image: None,
             is_markdown: false,
             show_rendered: false,
             view_focus: cx.focus_handle(),
@@ -474,15 +527,55 @@ impl EditorView {
         self.is_image
     }
 
+    /// Whether this pane shows a binary raster image (no UTF-8 source editor).
+    pub(crate) fn is_raster_image(&self) -> bool {
+        self.is_image && !self.path.as_deref().is_some_and(is_svg_path)
+    }
+
+    pub(crate) fn remote_image(&self) -> Option<RemoteImage> {
+        self.remote_image.clone()
+    }
+
+    /// Store raw image bytes fetched over SSH. Raster images are marked
+    /// view-only (`Unreadable::NotText`) so they can never be saved over and
+    /// offer no Raw/Rendered toggle, matching local photos.
+    pub(crate) fn set_remote_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(RemoteImage::Ready(old)) = self.remote_image.take()
+            && Arc::strong_count(&old) == 1
+        {
+            old.remove_asset(cx);
+        }
+        let parsed = self
+            .path
+            .as_deref()
+            .and_then(|path| image_from_bytes(path, bytes.clone()));
+        self.remote_image = Some(match parsed {
+            Some(img) => RemoteImage::Ready(img),
+            None => RemoteImage::Failed,
+        });
+        if self.is_raster_image() {
+            self.remote_pending = false;
+            self.unreadable = Some(Unreadable::not_text(&bytes));
+        }
+        cx.notify();
+    }
+
+    /// Record that fetching a remote image over SSH failed.
+    pub(crate) fn set_remote_image_failed(
+        &mut self,
+        reason: Unreadable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_image = Some(RemoteImage::Failed);
+        self.set_unreadable(reason, window, cx);
+    }
+
     pub(crate) fn is_pollable_text(&self) -> bool {
         self.path.is_some() && self.diff_dir.is_none() && !self.is_image
     }
     pub fn is_html(&self) -> bool {
-        self.path
-            .as_deref()
-            .and_then(Path::extension)
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+        self.path.as_deref().is_some_and(is_html_path)
     }
 
     /// Whether the rendered view (vs raw editor) is currently shown.
@@ -496,6 +589,12 @@ impl EditorView {
         if self.is_renderable() {
             let focused = self.focus_handle(cx).contains_focused(window, cx);
             self.show_rendered = !self.show_rendered;
+            // Refresh a remote SVG preview from the current buffer when
+            // toggling back to Rendered.
+            if self.show_rendered && self.on_host && self.is_image {
+                let bytes = self.text(cx).into_bytes();
+                self.set_remote_image(bytes, cx);
+            }
             if focused {
                 window.focus(&self.focus_handle(cx), cx);
             }
@@ -720,6 +819,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.on_host && self.is_image && matches!(self.remote_image, Some(RemoteImage::Pending))
+        {
+            self.remote_image = Some(RemoteImage::Failed);
+        }
         if self.lacks_text() {
             self.remote_pending = false;
             self.show_unreadable(Some(reason), window, cx);
@@ -873,6 +976,9 @@ impl EditorView {
     pub fn set_content(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.unreadable.is_some() {
             self.show_unreadable(None, window, cx);
+        }
+        if self.on_host && self.is_image {
+            self.set_remote_image(text.as_bytes().to_vec(), cx);
         }
         self.known_text = Arc::new(Mutex::new(Some(text.clone())));
         self.input.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -1171,6 +1277,39 @@ impl Render for EditorView {
             && self.show_rendered
             && let Some(path) = self.path.clone()
         {
+            let body = if self.on_host {
+                match &self.remote_image {
+                    Some(RemoteImage::Ready(image)) => img(image.clone())
+                        .max_w_full()
+                        .with_fallback(|| {
+                            div()
+                                .child(t("Couldn't show this image"))
+                                .into_any_element()
+                        })
+                        .into_any_element(),
+                    Some(RemoteImage::Pending) => {
+                        let name = self.file_name();
+                        div()
+                            .child(tf(
+                                "Fetching {name} from the remote host…",
+                                &[("name", &name)],
+                            ))
+                            .into_any_element()
+                    }
+                    Some(RemoteImage::Failed) | None => div()
+                        .child(t("Couldn't show this image"))
+                        .into_any_element(),
+                }
+            } else {
+                img(path)
+                    .max_w_full()
+                    .with_fallback(|| {
+                        div()
+                            .child(t("Couldn't show this image"))
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            };
             div()
                 .id("img-view")
                 .track_focus(&self.view_focus)
@@ -1182,12 +1321,7 @@ impl Render for EditorView {
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                // A damaged picture, or a remote one: `img` loads from this machine.
-                .child(img(path).max_w_full().with_fallback(|| {
-                    div()
-                        .child(t("Couldn't show this image"))
-                        .into_any_element()
-                }))
+                .child(body)
                 .into_any_element()
         } else if let Some(reason) = &self.unreadable {
             div()

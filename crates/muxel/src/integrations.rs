@@ -297,13 +297,32 @@ pub fn read_remote_file(loc: &RepoLoc, abs_path: &str) -> Option<String> {
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Read a remote file of up to `max_bytes` for the editor. `Ok(None)`: there is
-/// no such file.
-pub(crate) fn read_remote_text(
+/// Whether `abs_path` exists as a regular file on the remote host.
+/// `Some(true)` = regular file, `Some(false)` = missing or not a regular file,
+/// `None` = SSH transport/auth error or local loc.
+pub fn remote_file_exists(loc: &RepoLoc, abs_path: &str) -> Option<bool> {
+    let RepoLoc::Remote(c) = loc else {
+        return None;
+    };
+    let cmd = remote_ops::test_file(c.host.os, abs_path);
+    let out = remote_ssh_command(c, cmd).output().ok()?;
+    // `ssh` itself exits 255 on transport errors (and `sshpass` uses 1..6 for
+    // its own failures; note sshpass exit 1 means invalid CLI which we never
+    // send, while remote `test -f` / PowerShell `Test-Path` exit 0 or 1).
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Read a remote file's raw bytes of up to `max_bytes`, distinguishing missing
+/// files, oversized files, and host/directory errors. `Ok(None)`: no such file.
+pub(crate) fn read_remote_bytes_checked(
     loc: &RepoLoc,
     abs_path: &str,
     max_bytes: u64,
-) -> std::result::Result<Option<String>, Unreadable> {
+) -> std::result::Result<Option<Vec<u8>>, Unreadable> {
     let RepoLoc::Remote(c) = loc else {
         return Err(Unreadable::Failed("not a remote file".into()));
     };
@@ -311,20 +330,44 @@ pub(crate) fn read_remote_text(
     let out = remote_ssh_command(c, cmd)
         .output()
         .map_err(|e| Unreadable::Failed(format!("{:#}", ssh_spawn_error(c.host.auth, e))))?;
-    editor_text(out)
+    editor_bytes(out)
 }
 
-/// What [`remote_ops::read_text`] said of the file.
+/// Read a remote file of up to `max_bytes` for the editor. `Ok(None)`: there is
+/// no such file.
+pub(crate) fn read_remote_text(
+    loc: &RepoLoc,
+    abs_path: &str,
+    max_bytes: u64,
+) -> std::result::Result<Option<String>, Unreadable> {
+    bytes_to_editor_text(read_remote_bytes_checked(loc, abs_path, max_bytes))
+}
+
+#[cfg(test)]
 fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>, Unreadable> {
+    bytes_to_editor_text(editor_bytes(out))
+}
+
+fn bytes_to_editor_text(
+    result: std::result::Result<Option<Vec<u8>>, Unreadable>,
+) -> std::result::Result<Option<String>, Unreadable> {
+    match result? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| Unreadable::not_text(error.as_bytes())),
+        None => Ok(None),
+    }
+}
+
+/// What [`remote_ops::read_text`] said of the file (raw bytes).
+fn editor_bytes(out: std::process::Output) -> std::result::Result<Option<Vec<u8>>, Unreadable> {
     if !out.status.success() {
         return Err(Unreadable::Failed(ssh_error_message(&out)));
     }
     match remote_ops::parse_text_reply(out.stdout) {
         Some(TextReply::Missing) => Ok(None),
         Some(TextReply::TooLarge) => Err(Unreadable::TooLarge),
-        Some(TextReply::Bytes(bytes)) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| Unreadable::not_text(error.as_bytes())),
+        Some(TextReply::Bytes(bytes)) => Ok(Some(bytes)),
         None => Err(Unreadable::Failed(
             "unexpected reply from the remote host".into(),
         )),
@@ -343,8 +386,9 @@ fn read_remote_bytes(loc: &RepoLoc, abs_path: &str, max_bytes: u64) -> Option<Ve
     out.status.success().then_some(out.stdout)
 }
 
-/// Cap on a remote file copied down to be viewed locally, such as a PDF (64 MiB).
-const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+/// Cap on a remote file copied down to be viewed locally, such as a PDF, HTML
+/// preview, or image (64 MiB).
+pub(crate) const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How long a remote file's copy is kept after its last fetch (a week).
 const REMOTE_COPY_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -357,11 +401,38 @@ const REMOTE_COPY_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub fn copy_remote_file(loc: &RepoLoc, pid: uuid::Uuid, abs_path: &str) -> Option<PathBuf> {
     let bytes =
         read_remote_bytes(loc, abs_path, MAX_REMOTE_COPY_BYTES).filter(|b| !b.is_empty())?;
-    let dir = remote_copies_dir()?;
+    write_remote_copy(pid, abs_path, &bytes).ok()
+}
+
+/// Copy project `pid`'s remote file to this machine, distinguishing missing
+/// files (`Ok(None)`), oversized files (`Err(Unreadable::TooLarge)`), and
+/// non-file/SSH/local-write failures (`Err(Unreadable::Failed(_))`).
+pub(crate) fn copy_remote_file_checked(
+    loc: &RepoLoc,
+    pid: uuid::Uuid,
+    abs_path: &str,
+) -> std::result::Result<Option<PathBuf>, Unreadable> {
+    let Some(bytes) = read_remote_bytes_checked(loc, abs_path, MAX_REMOTE_COPY_BYTES)? else {
+        return Ok(None);
+    };
+    write_remote_copy(pid, abs_path, &bytes)
+        .map(Some)
+        .map_err(Unreadable::Failed)
+}
+
+fn write_remote_copy(
+    pid: uuid::Uuid,
+    abs_path: &str,
+    bytes: &[u8],
+) -> std::result::Result<PathBuf, String> {
+    let dir = remote_copies_dir().ok_or_else(|| "no local cache directory".to_string())?;
     let local = remote_copy_path(&dir, pid, abs_path);
-    prune_remote_copies(&dir, local.parent()?, SystemTime::now());
-    replace_file(&local, &bytes).ok()?;
-    Some(local)
+    let parent = local
+        .parent()
+        .ok_or_else(|| "invalid cache path".to_string())?;
+    prune_remote_copies(&dir, parent, SystemTime::now());
+    replace_file(&local, bytes).map_err(|e| e.to_string())?;
+    Ok(local)
 }
 
 /// Where [`copy_remote_file`] puts project `pid`'s remote file on this machine.

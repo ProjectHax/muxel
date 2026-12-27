@@ -1074,12 +1074,31 @@ pub(crate) enum LinkScope {
     WithIssues,
 }
 
+/// Outcome of link hit-testing at a terminal pixel position.
+enum LinkHit {
+    Found(crate::session::HoveredLink),
+    /// A candidate remote file path whose background existence probe hasn't
+    /// completed yet. Hover waits for the probe; a fast Ctrl/Cmd+click runs the
+    /// probe and opens the link only if the file exists.
+    PendingRemote {
+        path: String,
+        url: String,
+    },
+    None,
+}
+
+enum CheckedUri {
+    Ready(String),
+    PendingRemote { path: String, url: String },
+    None,
+}
+
 /// The clickable link under a pixel position (relative to the terminal origin):
-/// an OSC 8 hyperlink on the cell (highest priority), an `http(s)` URL in the
-/// line text, a file path that resolves to an existing local file (relative
-/// paths resolve against the session's spawn cwd — remote panes have none, so
-/// their paths never match), and (when `scope` is [`LinkScope::WithIssues`]) an
-/// issue number in the repository of that spawn cwd.
+/// an OSC 8 hyperlink on the cell (highest priority), an `http(s)` or `file://`
+/// URL in the line text, a file path that resolves to an existing file (against
+/// the local spawn cwd, or against the SSH host's remote cwd via background
+/// probe), and (when `scope` is [`LinkScope::WithIssues`]) an issue number in
+/// the repository of a local spawn cwd.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn link_at(
     session: &TerminalSession,
@@ -1091,6 +1110,32 @@ pub(crate) fn link_at(
     scope: LinkScope,
     executor: &gpui::BackgroundExecutor,
 ) -> Option<crate::session::HoveredLink> {
+    match link_at_inner(
+        session,
+        local,
+        cell_width,
+        line_height,
+        cols,
+        rows,
+        scope,
+        executor,
+    ) {
+        LinkHit::Found(link) => Some(link),
+        LinkHit::PendingRemote { .. } | LinkHit::None => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_at_inner(
+    session: &TerminalSession,
+    local: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    cols: u16,
+    rows: u16,
+    scope: LinkScope,
+    executor: &gpui::BackgroundExecutor,
+) -> LinkHit {
     use crate::session::HoveredLink;
     session.with_term(|term| {
         let grid = term.grid();
@@ -1124,7 +1169,9 @@ pub(crate) fn link_at(
             while end < columns && same(end) {
                 end += 1;
             }
-            if let Some(url) = checked_link_uri(&normalize_link_uri(&raw_uri, session), session) {
+            if let CheckedUri::Ready(url) =
+                checked_link_uri(&raw_uri, session, scope, true, executor)
+            {
                 osc_link = Some(HoveredLink {
                     line: point.line.0,
                     start,
@@ -1217,7 +1264,7 @@ pub(crate) fn link_at(
         let clicked_row = (point.line.0 - first_line.0) as usize;
         let stitched = crate::links::stitch_rows(&rows, clicked_row, point.column.0);
         if !stitched.clicked_in_content {
-            return osc_link;
+            return osc_link.map_or(LinkHit::None, LinkHit::Found);
         }
         let chars = stitched.chars;
         let logical_column = stitched.clicked_col;
@@ -1242,17 +1289,25 @@ pub(crate) fn link_at(
                 }
             })
         };
+        let mut pending_remote: Option<(String, String)> = None;
 
-        if let Some((start, end, target)) = crate::links::markdown_link_at(&chars, logical_column)
-            && let Some(url) = checked_link_uri(&target, session)
-        {
-            return Some(prefer_candidate(hovered(start, end, url)));
+        if let Some((start, end, target)) = crate::links::markdown_link_at(&chars, logical_column) {
+            match checked_link_uri(&target, session, scope, false, executor) {
+                CheckedUri::Ready(url) => {
+                    return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
+                }
+                CheckedUri::PendingRemote { path, url } => {
+                    pending_remote.get_or_insert((path, url));
+                }
+                CheckedUri::None => {}
+            }
         }
         if let Some((start, end, target)) =
             crate::links::rendered_markdown_link_at(&chars, logical_column)
-            && let Some(url) = checked_link_uri(&target, session)
+            && let CheckedUri::Ready(url) =
+                checked_link_uri(&target, session, scope, false, executor)
         {
-            return Some(prefer_candidate(hovered(start, end, url)));
+            return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
         }
 
         // Literal Markdown can span real TUI rows whose wrap metadata is not
@@ -1300,28 +1355,44 @@ pub(crate) fn link_at(
             };
             if let Some((start, end, target)) =
                 crate::links::markdown_link_at(&paragraph.chars, paragraph.clicked_col)
-                && let Some(url) = checked_link_uri(&target, session)
             {
-                return Some(prefer_candidate(paragraph_hovered(start, end, url)));
+                match checked_link_uri(&target, session, scope, false, executor) {
+                    CheckedUri::Ready(url) => {
+                        return LinkHit::Found(prefer_candidate(paragraph_hovered(
+                            start, end, url,
+                        )));
+                    }
+                    CheckedUri::PendingRemote { path, url } => {
+                        pending_remote.get_or_insert((path, url));
+                    }
+                    CheckedUri::None => {}
+                }
             }
             if let Some((start, end, target)) =
                 crate::links::markdown_target_at(&paragraph.chars, paragraph.clicked_col)
-                && let Some(url) = checked_link_uri(&target, session)
             {
-                return Some(prefer_candidate(paragraph_hovered(start, end, url)));
+                match checked_link_uri(&target, session, scope, false, executor) {
+                    CheckedUri::Ready(url) => {
+                        return LinkHit::Found(prefer_candidate(paragraph_hovered(
+                            start, end, url,
+                        )));
+                    }
+                    CheckedUri::PendingRemote { path, url } => {
+                        pending_remote.get_or_insert((path, url));
+                    }
+                    CheckedUri::None => {}
+                }
             }
         }
         if let Some((start, end, url)) = crate::links::url_span_at(&chars, logical_column)
-            && let Some(url) = checked_link_uri(&url, session)
+            && let CheckedUri::Ready(url) = checked_link_uri(&url, session, scope, false, executor)
         {
-            return Some(prefer_candidate(hovered(start, end, url)));
+            return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
         }
-        if osc_link.is_some() {
-            return osc_link;
+        if let Some(osc) = osc_link {
+            return LinkHit::Found(osc);
         }
         if let Some((start, end, raw)) = crate::links::path_span_at(&chars, logical_column) {
-            // Remote sessions have no local cwd. Do not resolve an absolute
-            // remote path against a coincidentally matching local file.
             if session.cwd().is_some() {
                 let home = std::env::var_os("HOME")
                     .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1334,7 +1405,32 @@ pub(crate) fn link_at(
                     if let Some(fragment) = crate::links::source_fragment(&visible) {
                         url.push_str(&fragment);
                     }
-                    return Some(prefer_candidate(hovered(start, end, url)));
+                    return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
+                }
+            } else if let Some(remote) = session.remote_cwd() {
+                let visible: String = chars[start..end].iter().collect();
+                let (raw_path, path_frag) = crate::links::split_path_source_fragment(&raw);
+                let frag = path_frag.map(String::from).or_else(|| {
+                    crate::links::source_fragment(&visible)
+                        .map(|f| f.trim_start_matches('#').to_string())
+                });
+                if let Some(resolved) =
+                    crate::links::resolve_remote_path(raw_path, &remote.path, remote.os)
+                {
+                    let url = crate::links::remote_file_uri(&resolved, remote.os, frag.as_deref());
+                    match session.check_remote_file(
+                        &resolved,
+                        scope == LinkScope::WithIssues,
+                        executor,
+                    ) {
+                        crate::session::RemoteFileCheck::Exists => {
+                            return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
+                        }
+                        crate::session::RemoteFileCheck::Pending => {
+                            pending_remote.get_or_insert((resolved, url));
+                        }
+                        crate::session::RemoteFileCheck::Absent => {}
+                    }
                 }
             }
         }
@@ -1347,10 +1443,115 @@ pub(crate) fn link_at(
                     session.issue_sources()
                 })
         {
-            return Some(prefer_candidate(hovered(start, end, url)));
+            return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
         }
-        None
+        match pending_remote {
+            Some((path, url)) => LinkHit::PendingRemote { path, url },
+            None => LinkHit::None,
+        }
     })
+}
+
+/// Re-hit-test the pointer on `ModifiersChangedEvent` (registered on
+/// `TerminalView`'s focus-tracked div so it sits on the window's key dispatch
+/// path rather than a child element node).
+pub(crate) fn handle_modifiers_changed(
+    session: &Arc<TerminalSession>,
+    view_id: EntityId,
+    e: &ModifiersChangedEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !e.modifiers.secondary() {
+        session.set_hover_modifiers_active(false);
+        if session.set_hovered_link(None) {
+            cx.notify(view_id);
+        }
+        return;
+    }
+    // Secondary just went down (or is held through another mod change).
+    let Some(hit) = session.pointer_hit() else {
+        session.set_hover_modifiers_active(false);
+        return;
+    };
+    session.set_hover_modifiers_active(true);
+    let link = match link_at_inner(
+        session,
+        point(px(hit.local_x), px(hit.local_y)),
+        px(hit.cell_width),
+        px(hit.line_height),
+        hit.cols,
+        hit.rows,
+        LinkScope::WithIssues,
+        cx.background_executor(),
+    ) {
+        LinkHit::Found(link) => Some(link),
+        LinkHit::PendingRemote { .. } => {
+            refresh_hover_after_remote_probe(session, view_id, window.window_handle(), cx);
+            None
+        }
+        LinkHit::None => {
+            refresh_hover_after_issue_lookup(session, view_id, window.window_handle(), cx);
+            None
+        }
+    };
+    if session.set_hovered_link(link) {
+        cx.notify(view_id);
+    }
+}
+
+/// When `Ctrl`/`Cmd`+hover over a remote file path starts a background SSH
+/// probe, wait for it to finish and re-hit-test the current pointer position so
+/// the underline appears without another mouse move.
+fn refresh_hover_after_remote_probe(
+    session: &Arc<TerminalSession>,
+    view_id: EntityId,
+    window_handle: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let Some(waiter) = session.take_remote_probe_waiter() else {
+        return;
+    };
+    let session = session.clone();
+    cx.spawn(async move |cx| {
+        waiter.wait().await;
+        let _ = window_handle.update(cx, |_, window, cx| {
+            if !window.modifiers().secondary() || !session.hover_modifiers_active() {
+                return;
+            }
+            let Some(hit) = session.pointer_hit() else {
+                return;
+            };
+            let result = link_at_inner(
+                &session,
+                point(px(hit.local_x), px(hit.local_y)),
+                px(hit.cell_width),
+                px(hit.line_height),
+                hit.cols,
+                hit.rows,
+                LinkScope::WithIssues,
+                cx.background_executor(),
+            );
+            match result {
+                LinkHit::Found(link) => {
+                    if session.set_hovered_link(Some(link)) {
+                        cx.notify(view_id);
+                    }
+                }
+                LinkHit::PendingRemote { .. } => {
+                    // Another probe (e.g. pointer moved to a newer candidate) is
+                    // still in flight: wait for that one too.
+                    refresh_hover_after_remote_probe(&session, view_id, window_handle, cx);
+                }
+                LinkHit::None => {
+                    if session.set_hovered_link(None) {
+                        cx.notify(view_id);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// When the first `Ctrl`/`Cmd`+hover over an issue number starts background
@@ -1393,40 +1594,71 @@ fn refresh_hover_after_issue_lookup(
     .detach();
 }
 
-/// Turn a raw OSC 8 / pasted URI into something `OpenLink` can open: leave
-/// `http(s)`/`file://` alone; resolve bare filesystem paths against the pane cwd.
-fn normalize_link_uri(uri: &str, session: &TerminalSession) -> String {
-    if uri.starts_with("http://")
-        || uri.starts_with("https://")
-        || uri.starts_with("file://")
-        || uri.starts_with("mailto:")
-    {
-        return uri.to_string();
-    }
+/// Turn a raw local OSC 8 / Markdown target into a `file://` URI if it resolves
+/// to an existing local file.
+fn normalize_local_link_uri(uri: &str, session: &TerminalSession) -> Option<String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from);
-    if let Some(abs) = crate::links::resolve_path(uri, session.cwd(), home.as_deref())
-        && abs.exists()
-    {
-        return crate::links::file_uri(&abs);
-    }
-    uri.to_string()
+    let abs = crate::links::resolve_path(uri, session.cwd(), home.as_deref())?;
+    abs.exists().then(|| crate::links::file_uri(&abs))
 }
 
-fn checked_link_uri(uri: &str, session: &TerminalSession) -> Option<String> {
+fn checked_link_uri(
+    uri: &str,
+    session: &TerminalSession,
+    scope: LinkScope,
+    is_osc8: bool,
+    executor: &gpui::BackgroundExecutor,
+) -> CheckedUri {
     if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("mailto:") {
-        return Some(uri.to_string());
+        return CheckedUri::Ready(uri.to_string());
     }
-    if uri.starts_with("file://") {
-        // Remote sessions have no safe local filesystem namespace.
-        session.cwd()?;
-        return crate::links::path_from_file_uri(uri)
-            .filter(|path| path.exists())
-            .map(|_| uri.to_string());
+    if uri
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        if session.cwd().is_some() {
+            return crate::links::path_from_file_uri(uri)
+                .filter(|path| path.exists())
+                .map_or(CheckedUri::None, |_| CheckedUri::Ready(uri.to_string()));
+        }
+        if let Some(remote) = session.remote_cwd() {
+            return crate::links::remote_file_target_from_uri(uri, remote.os).map_or(
+                CheckedUri::None,
+                |target| {
+                    let frag = target.effective_fragment();
+                    CheckedUri::Ready(crate::links::remote_file_uri(
+                        &target.path,
+                        remote.os,
+                        frag.as_deref(),
+                    ))
+                },
+            );
+        }
+        return CheckedUri::None;
     }
-    let normalized = normalize_link_uri(uri, session);
-    (normalized != uri).then_some(normalized)
+    if session.cwd().is_some() {
+        return normalize_local_link_uri(uri, session).map_or(CheckedUri::None, CheckedUri::Ready);
+    }
+    if let Some(remote) = session.remote_cwd() {
+        let Some((path, fragment)) =
+            crate::links::parse_remote_link_target(uri, &remote.path, remote.os)
+        else {
+            return CheckedUri::None;
+        };
+        let url = crate::links::remote_file_uri(&path, remote.os, fragment.as_deref());
+        // OSC 8 is an explicit hyperlink sequence, never accidental prose.
+        if is_osc8 {
+            return CheckedUri::Ready(url);
+        }
+        return match session.check_remote_file(&path, scope == LinkScope::WithIssues, executor) {
+            crate::session::RemoteFileCheck::Exists => CheckedUri::Ready(url),
+            crate::session::RemoteFileCheck::Pending => CheckedUri::PendingRemote { path, url },
+            crate::session::RemoteFileCheck::Absent => CheckedUri::None,
+        };
+    }
+    CheckedUri::None
 }
 
 /// Map a pixel position (relative to the terminal origin) to a grid point +
@@ -1863,7 +2095,7 @@ impl TerminalElement {
                 if !hitbox.is_hovered(window) {
                     return;
                 }
-                if let Some(link) = link_at(
+                match link_at_inner(
                     &session,
                     e.position - origin,
                     cell_width,
@@ -1873,11 +2105,31 @@ impl TerminalElement {
                     LinkScope::WithIssues,
                     cx.background_executor(),
                 ) {
-                    let open = crate::view::OpenLink {
-                        url: link.url,
-                        pane,
-                    };
-                    focus.dispatch_action(&open, window, cx);
+                    LinkHit::Found(link) => {
+                        let open = crate::view::OpenLink {
+                            url: link.url,
+                            pane,
+                        };
+                        focus.dispatch_action(&open, window, cx);
+                    }
+                    LinkHit::PendingRemote { path, url } => {
+                        if let Some(task) =
+                            session.probe_remote_file_for_click(path, cx.background_executor())
+                        {
+                            let window_handle = window.window_handle();
+                            let focus = focus.clone();
+                            cx.spawn(async move |cx| {
+                                if task.await {
+                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                        let open = crate::view::OpenLink { url, pane };
+                                        focus.dispatch_action(&open, window, cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    LinkHit::None => {}
                 }
             });
         }
@@ -1943,8 +2195,8 @@ impl TerminalElement {
                     && e.pressed_button.is_none()
                     && hitbox.is_hovered(window);
                 session.set_hover_modifiers_active(hover_active);
-                let link = if hover_active {
-                    link_at(
+                let hit = if hover_active {
+                    link_at_inner(
                         &session,
                         local,
                         cell_width,
@@ -1955,46 +2207,31 @@ impl TerminalElement {
                         cx.background_executor(),
                     )
                 } else {
-                    None
+                    LinkHit::None
                 };
-                if hover_active && link.is_none() {
-                    refresh_hover_after_issue_lookup(&session, view_id, window.window_handle(), cx);
-                }
-                if session.set_hovered_link(link) {
-                    cx.notify(view_id);
-                }
-            });
-        }
-        // Ctrl/Cmd pressed or released: re-hit-test without waiting for a move.
-        {
-            let session = self.session.clone();
-            window.on_modifiers_changed(move |e: &ModifiersChangedEvent, window, cx| {
-                if !e.modifiers.secondary() {
-                    session.set_hover_modifiers_active(false);
-                    if session.set_hovered_link(None) {
-                        cx.notify(view_id);
+                let link = match hit {
+                    LinkHit::Found(link) => Some(link),
+                    LinkHit::PendingRemote { .. } => {
+                        refresh_hover_after_remote_probe(
+                            &session,
+                            view_id,
+                            window.window_handle(),
+                            cx,
+                        );
+                        None
                     }
-                    return;
-                }
-                // Secondary just went down (or is held through another mod change).
-                let Some(hit) = session.pointer_hit() else {
-                    session.set_hover_modifiers_active(false);
-                    return;
+                    LinkHit::None => {
+                        if hover_active {
+                            refresh_hover_after_issue_lookup(
+                                &session,
+                                view_id,
+                                window.window_handle(),
+                                cx,
+                            );
+                        }
+                        None
+                    }
                 };
-                session.set_hover_modifiers_active(true);
-                let link = link_at(
-                    &session,
-                    point(px(hit.local_x), px(hit.local_y)),
-                    px(hit.cell_width),
-                    px(hit.line_height),
-                    hit.cols,
-                    hit.rows,
-                    LinkScope::WithIssues,
-                    cx.background_executor(),
-                );
-                if link.is_none() {
-                    refresh_hover_after_issue_lookup(&session, view_id, window.window_handle(), cx);
-                }
                 if session.set_hovered_link(link) {
                     cx.notify(view_id);
                 }
@@ -2877,5 +3114,370 @@ mod tests {
 
         session.kill();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn remote_spec(
+        remote_cwd: &str,
+        os: muxel_core::RemoteOs,
+        probe: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
+    ) -> CommandSpec {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(not(windows))]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        spec.with_remote_cwd(remote_cwd, os)
+            .with_remote_file_probe(crate::RemoteFileProbe::new(probe))
+    }
+
+    #[test]
+    fn remote_terminal_recognizes_explicit_file_links_and_probed_paths() {
+        use crate::TerminalLaunch;
+        use crate::view::{OpenLink, OpenLinkBackground, TerminalView};
+        use gpui::{
+            AppContext as _, Context, Entity, InteractiveElement, IntoElement, Modifiers,
+            MouseButton, MouseMoveEvent, ParentElement, PlatformInput, Render, Styled,
+            VisualTestContext, Window, div,
+        };
+        use muxel_core::RemoteOs;
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        struct Host {
+            view: Entity<TerminalView>,
+            opened: Arc<Mutex<Vec<String>>>,
+            opened_bg: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let opened = self.opened.clone();
+                let opened_bg = self.opened_bg.clone();
+                div()
+                    .size_full()
+                    .on_action(move |action: &OpenLink, _, _| {
+                        opened.lock().push(action.url.clone());
+                    })
+                    .on_action(move |action: &OpenLinkBackground, _, _| {
+                        opened_bg.lock().push(action.url.clone());
+                    })
+                    .child(self.view.clone())
+            }
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_probe = probe_calls.clone();
+        let spec = remote_spec("/srv/app", RemoteOs::Unix, move |path| {
+            calls_for_probe.fetch_add(1, Ordering::SeqCst);
+            Some(matches!(path, "/srv/app/src/app.rs" | "/srv/app/fast.rs"))
+        });
+
+        let mut cx = TestAppContext::single();
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_bg = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pane = Uuid::new_v4();
+        let window = cx.add_window(|window, cx| {
+            let launch = TerminalLaunch::spawn(spec, (80, 12)).expect("spawn");
+            let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+            Host {
+                view,
+                opened: opened.clone(),
+                opened_bg: opened_bg.clone(),
+            }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let view = window.read_with(&cx, |host, _| host.view.clone()).unwrap();
+        let session = view.read_with(&cx, |v, _| v.session().clone());
+        assert!(session.cwd().is_none());
+
+        // Row 0: explicit Markdown file:/// link (immediate, zero SSH probe)
+        // Row 1: plain remote path with :line:col (uses background SSH probe)
+        // Row 2: non-existent prose token + arr[i](arg) (must never link)
+        // Row 3: fast-click remote path (clicked before hover finishes)
+        // Row 4: OSC 8 bare relative path (explicit hyperlink, immediate)
+        // Row 5: unsafe UNC file:// URI (must be refused)
+        session.process_output(
+            b"\x1b[2J\x1b[H\
+            [report](file:///srv/app/report.html#top)\r\n\
+            see src/app.rs:42:7 here\r\n\
+            use arr[i](arg) or missing/file.rs\r\n\
+            check fast.rs:9 now\r\n\
+            open \x1b]8;;docs/plan.md#L3\x07plan\x1b]8;;\x07\r\n\
+            bad file://evil/share/secret.txt",
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        // Read actual painted cell dimensions and origin inset.
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_move(point(px(20.0), px(20.0)), None, Modifiers::none());
+        }
+        let hit = session.pointer_hit().expect("pointer hit recorded");
+        let origin_x = 20.0 - hit.local_x;
+        let origin_y = 20.0 - hit.local_y;
+        let at_cell = |col: usize, row: usize| {
+            point(
+                px(origin_x + (col as f32 + 0.5) * hit.cell_width),
+                px(origin_y + (row as f32 + 0.5) * hit.line_height),
+            )
+        };
+
+        // 1. Explicit Markdown `file:///` link underlines and middle-/right-clicks
+        // immediately without invoking the remote probe.
+        let md_pos = at_cell(2, 0);
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: md_pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            session.hovered_link().map(|l| l.url),
+            Some("file:///srv/app/report.html#top".into())
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            0,
+            "explicit file:// link must not wait on SSH probe"
+        );
+        assert_eq!(
+            view.read_with(&cx, |v, cx| v.link_at_pointer(cx)),
+            Some("file:///srv/app/report.html#top".into())
+        );
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_down(md_pos, MouseButton::Middle, Modifiers::none());
+            visual.simulate_mouse_up(md_pos, MouseButton::Middle, Modifiers::none());
+        }
+        assert_eq!(
+            opened_bg.lock().as_slice(),
+            ["file:///srv/app/report.html#top"]
+        );
+
+        // 2. Plain remote path `src/app.rs:42:7`: first Ctrl+hover starts the
+        // background probe without blocking; once it completes, the underline
+        // appears automatically with no second mouse move.
+        let path_pos = at_cell(7, 1);
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: path_pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            session.hovered_link().is_none(),
+            "uncached remote plain path must not block UI thread"
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            session.hovered_link().map(|l| l.url),
+            Some("file:///srv/app/src/app.rs#L42C7".into()),
+            "completed remote probe must underline without another mouse move"
+        );
+        assert_eq!(
+            view.read_with(&cx, |v, cx| v.link_at_pointer(cx)),
+            Some("file:///srv/app/src/app.rs#L42C7".into())
+        );
+
+        // 3. `arr[i](arg)` and `missing/file.rs` do not underline or open.
+        for col in [8, 22] {
+            let pos = at_cell(col, 2);
+            cx.update_window(handle, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: pos,
+                        pressed_button: None,
+                        modifiers: Modifiers::secondary_key(),
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(
+                session.hovered_link().is_none(),
+                "non-existent remote token at col {col} must not link"
+            );
+        }
+
+        // 4. Fast Ctrl+click on an uncached existing path (`fast.rs:9`) probes
+        // in the background and dispatches OpenLink once confirmed.
+        let fast_pos = at_cell(8, 3);
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_down(fast_pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_up(fast_pos, MouseButton::Left, Modifiers::secondary_key());
+        }
+        cx.run_until_parked();
+        assert_eq!(opened.lock().as_slice(), ["file:///srv/app/fast.rs#L9"]);
+
+        // 5. OSC 8 bare relative path resolves immediately against remote_cwd.
+        let osc_pos = at_cell(6, 4);
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: osc_pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            session.hovered_link().map(|l| l.url),
+            Some("file:///srv/app/docs/plan.md#L3".into())
+        );
+
+        // 6. Foreign-host / UNC file:// URI is refused on remote sessions.
+        let bad_pos = at_cell(10, 5);
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: bad_pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(session.hovered_link().is_none());
+
+        session.kill();
+    }
+
+    #[test]
+    fn releasing_ctrl_before_remote_probe_completes_leaves_no_stale_underline() {
+        use crate::TerminalLaunch;
+        use crate::view::TerminalView;
+        use gpui::{
+            AppContext as _, Modifiers, ModifiersChangedEvent, MouseMoveEvent, PlatformInput,
+            VisualTestContext,
+        };
+        use muxel_core::RemoteOs;
+        use std::time::Instant;
+
+        let probed = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let probed_for_cb = probed.clone();
+        let spec = remote_spec("C:/dev/repo", RemoteOs::Windows, move |path| {
+            probed_for_cb.lock().push(path.to_string());
+            Some(path == "C:/dev/repo/src/lib.rs")
+        });
+        let mut cx = TestAppContext::single();
+        let pane = Uuid::new_v4();
+        let window = cx.add_window(|window, cx| {
+            let launch = TerminalLaunch::spawn(spec, (80, 12)).expect("spawn");
+            let view = TerminalView::new(launch, pane, Instant::now(), window, cx);
+            let focus = gpui::Focusable::focus_handle(&view, cx);
+            window.focus(&focus, cx);
+            view
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let view = window.entity(&cx).unwrap();
+        let session = view.read_with(&cx, |v, _| v.session().clone());
+        session.process_output(b"\x1b[2J\x1b[Hsee src\\lib.rs:10 here");
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        {
+            let mut visual = VisualTestContext::from_window(handle, &cx);
+            visual.simulate_mouse_move(point(px(20.0), px(20.0)), None, Modifiers::none());
+        }
+        let hit = session.pointer_hit().expect("pointer hit recorded");
+        let origin_x = 20.0 - hit.local_x;
+        let origin_y = 20.0 - hit.local_y;
+        let pos = point(
+            px(origin_x + 7.5 * hit.cell_width),
+            px(origin_y + 0.5 * hit.line_height),
+        );
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::secondary_key(),
+                    capslock: gpui::Capslock::default(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos,
+                    pressed_button: None,
+                    modifiers: Modifiers::secondary_key(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::none(),
+                    capslock: gpui::Capslock::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            probed.lock().as_slice(),
+            ["C:/dev/repo/src/lib.rs"],
+            "the background remote probe must have checked the resolved Windows path"
+        );
+        assert!(
+            !session.hover_modifiers_active(),
+            "ModifiersChanged(none) must clear hover_modifiers_active"
+        );
+        assert!(
+            session.hovered_link().is_none(),
+            "releasing Ctrl before remote probe completes must not leave a stale underline"
+        );
+
+        // Pressing Ctrl again over the cached Windows remote path underlines immediately.
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::secondary_key(),
+                    capslock: gpui::Capslock::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            session.hover_modifiers_active(),
+            "ModifiersChanged(secondary) must re-activate hover modifiers"
+        );
+        assert_eq!(
+            session.hovered_link().map(|l| l.url),
+            Some("file:///C:/dev/repo/src/lib.rs#L10".into())
+        );
+        assert_eq!(
+            probed.lock().len(),
+            1,
+            "second hover must reuse the cached remote probe result"
+        );
+
+        session.kill();
     }
 }

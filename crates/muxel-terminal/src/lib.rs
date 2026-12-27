@@ -44,8 +44,9 @@ pub use control_input::{
 };
 pub use git_remote::{IssueRepo, IssueRepoLookup, issue_repo_of};
 pub use links::{
-    FileLinkTarget, IssueSource, file_target_from_uri, file_uri, is_issue_query, issue_query,
-    path_from_file_uri,
+    FileLinkTarget, IssueSource, RemoteFileLinkTarget, file_target_from_uri, file_uri,
+    is_issue_query, issue_query, path_from_file_uri, remote_file_target_from_uri, remote_file_uri,
+    resolve_remote_path,
 };
 pub use pane_job::{HitStatus, MemoryLimitHit};
 #[cfg(windows)]
@@ -56,9 +57,10 @@ pub use program_status::ProgramStatusKind;
 pub use send_check::{InputBox, SendRefusal, without_zero_width};
 pub use session::{
     CommandSpec, InputFence, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY,
-    PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, ShellCloseCheck,
-    ShellCloseReading, TerminalSession, TitleSource, literal_program_for_spawn,
-    muse_config_supported, resolve_program_for_spawn, sanitize_appimage_command_env, spawning_task,
+    PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, RemoteCwd,
+    RemoteFileProbe, ShellCloseCheck, ShellCloseReading, TerminalSession, TitleSource,
+    literal_program_for_spawn, muse_config_supported, resolve_program_for_spawn,
+    sanitize_appimage_command_env, spawning_task,
 };
 pub use startup::StartupQuestion;
 pub use view::{

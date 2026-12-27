@@ -139,6 +139,8 @@ mod recoverable_layout_tests;
 mod reminders_ui;
 #[cfg(test)]
 mod remote_editor_tests;
+#[cfg(test)]
+mod remote_links_tests;
 #[cfg(all(test, windows))]
 mod remote_reconnect_tests;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -2983,10 +2985,7 @@ fn resolve_agent_launch(
             append_agent_instruction(&mut instance.system_prompt, instruction);
         }
     };
-    if !resuming
-        && instance.injection != InjectionMode::None
-        && project.is_none_or(|project| project.remote.is_none())
-    {
+    if !resuming && instance.injection != InjectionMode::None {
         add_automatic(file_link_instruction().to_string(), &mut instance);
     }
     if !resuming
@@ -3399,6 +3398,54 @@ mod launch_instruction_transport_tests {
         let instructions = control.startup_input.expect("TypeIn positive control");
         assert!(instructions.contains("MEMORY.md"));
         assert!(instructions.contains("file:"));
+    }
+
+    #[test]
+    fn remote_projects_receive_file_link_instruction_on_fresh_launches() {
+        let mut project = Project::new("remote-repo", "/tmp/remote-repo");
+        project.remote = Some(muxel_core::RemoteRef {
+            host_id: Uuid::new_v4(),
+            remote_root: "/srv/remote-repo".into(),
+        });
+        for preset in [
+            AgentPreset::claude(),
+            AgentPreset::codex(),
+            AgentPreset::opencode(),
+            AgentPreset::muse(),
+        ] {
+            let instance = Instance::from_preset(project.id, &preset);
+            let fresh = resolve_agent_launch(&instance, Some(&project), false);
+            let carries_file_link = fresh.args.iter().any(|arg| arg.contains("file:///"))
+                || fresh
+                    .startup_input
+                    .as_deref()
+                    .is_some_and(|s| s.contains("file:///"))
+                || fresh
+                    .session_context
+                    .as_deref()
+                    .is_some_and(|s| s.contains("file:///"));
+            assert!(
+                carries_file_link,
+                "{} on remote project must receive file-link instruction",
+                preset.name
+            );
+
+            let resumed = resolve_agent_launch(&instance, Some(&project), true);
+            let resumed_has_link = resumed.args.iter().any(|arg| arg.contains("file:///"))
+                || resumed
+                    .startup_input
+                    .as_deref()
+                    .is_some_and(|s| s.contains("file:///"))
+                || resumed
+                    .session_context
+                    .as_deref()
+                    .is_some_and(|s| s.contains("file:///"));
+            assert!(
+                !resumed_has_link,
+                "{} resumed session must not re-inject file-link instruction",
+                preset.name
+            );
+        }
     }
 
     #[test]
@@ -8014,6 +8061,7 @@ struct EditorSnapshot {
     show_rendered: bool,
     remote_pending: bool,
     on_host: bool,
+    remote_image: Option<crate::editor::RemoteImage>,
     unreadable: Option<Unreadable>,
     known_text: Arc<Mutex<Option<String>>>,
     /// Set when the snapshot is of a diff pane (rebuilds via `EditorView::diff`).
@@ -8035,6 +8083,7 @@ impl EditorSnapshot {
             show_rendered: e.show_rendered(),
             remote_pending: e.remote_pending(),
             on_host: e.on_host(),
+            remote_image: e.remote_image(),
             unreadable: e.unreadable().cloned(),
             known_text: e.known_text(),
             diff_dir: e.diff_dir().map(|p| p.to_path_buf()),
@@ -8058,6 +8107,7 @@ impl EditorSnapshot {
                 self.show_rendered,
                 self.remote_pending,
                 self.on_host,
+                self.remote_image,
                 self.unreadable,
                 self.known_text,
                 config,
@@ -9790,6 +9840,28 @@ enum OpenFocus {
     /// only comes to the front of its group, unless one of that group's tabs
     /// holds a window's focus, which then stays in front.
     Background,
+}
+
+/// A remote file linked from an SSH terminal pane, ready for async SSH fetch.
+struct RemoteLinkedFile {
+    pid: Uuid,
+    origin: ResourceOrigin,
+    path: String,
+    line: Option<u32>,
+    column: Option<u32>,
+    fragment: Option<String>,
+    focus: OpenFocus,
+}
+
+/// What the remote host answered for a clicked remote terminal file link.
+enum RemoteLinkedAnswer {
+    /// Text file (code, Markdown, SVG, or HTML when no embedded browser).
+    Text(Result<Option<String>, Unreadable>),
+    /// Binary raster image bytes (PNG, JPEG, GIF, WebP, BMP, ICO).
+    Image(Result<Option<Vec<u8>>, Unreadable>),
+    /// Browser-previewable file copied locally (PDF, or HTML when embedded
+    /// browser is enabled).
+    Page(Result<Option<PathBuf>, Unreadable>),
 }
 
 /// The page shown while remote file `copy` is fetched.
@@ -11821,7 +11893,15 @@ impl MuxelApp {
             });
             let (program, args, env) =
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
-            let mut spec = CommandSpec::program(program, args);
+            let mut spec =
+                CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
+                && let Some(loc) = self.repo_loc(pid)
+            {
+                spec = spec.with_remote_file_probe(muxel_terminal::RemoteFileProbe::new(
+                    move |path| integrations::remote_file_exists(&loc, path),
+                ));
+            }
             // The same gate and session `remote_program_args` launched the
             // client with. Its ctl input runs tmux on that host over the host's
             // commands master, as the shared claim does.
@@ -20267,11 +20347,27 @@ impl MuxelApp {
             return;
         };
         Self::update_in_window(&app, target, cx, |app, window, cx| {
+            let remote_file = app.is_remote_file_link(url, Some(pane));
             app.open_link_from(url, Some(pane), focus, window, cx);
-            if focus == OpenFocus::Focus {
+            // Remote file links finish asynchronously over SSH and activate the
+            // target window once the file arrives (only if the user didn't move
+            // elsewhere meanwhile). Activating eagerly here would change the
+            // active window before `Whereabouts` settles.
+            if focus == OpenFocus::Focus && !remote_file {
                 window.activate_window();
             }
         });
+    }
+
+    /// Whether `url` from `source` will be routed as a remote SSH `file://` link.
+    fn is_remote_file_link(&self, url: &str, source: Option<Uuid>) -> bool {
+        let Some(pid) = link_source_project(&self.workspace, source) else {
+            return false;
+        };
+        self.workspace.project(pid).is_some_and(|p| p.is_remote())
+            && url
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
     }
 
     /// Route a link relative to `source`, the pane it came from (a terminal, or
@@ -20339,6 +20435,39 @@ impl MuxelApp {
     ) {
         let source_project = link_source_project(&self.workspace, source);
         let origin = source.map_or(ResourceOrigin::Chrome { near: None }, ResourceOrigin::Pane);
+        if let Some(pid) = source_project
+            && let Some(os) = self.workspace.project(pid).and_then(|p| self.host_os(p))
+            && url
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        {
+            match muxel_terminal::remote_file_target_from_uri(url, os) {
+                Some(target) => {
+                    self.open_remote_linked_file(
+                        RemoteLinkedFile {
+                            pid,
+                            origin,
+                            path: target.path,
+                            line: target.line,
+                            column: target.column,
+                            fragment: target.fragment,
+                            focus,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                None => {
+                    self.add_event(
+                        NotifKind::Error,
+                        t("Link not opened"),
+                        markdown_links::for_notice(url),
+                    );
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if let Some(mut target) = muxel_terminal::file_target_from_uri(url) {
             let mut canonical_url = muxel_terminal::file_uri(&target.path);
             if let Some((_, fragment)) = url.split_once('#')
@@ -20360,14 +20489,7 @@ impl MuxelApp {
             }
             let is_pdf = crate::editor::is_pdf_path(&target.path);
             #[cfg(not(target_os = "linux"))]
-            let is_page = is_pdf
-                || target
-                    .path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
-                    });
+            let is_page = is_pdf || crate::editor::is_html_path(&target.path);
             #[cfg(not(target_os = "linux"))]
             if is_page
                 && self.settings.browser_enabled
@@ -20429,6 +20551,229 @@ impl MuxelApp {
                 cx.open_url(url);
             }
         }
+    }
+
+    /// Open a remote file linked from an SSH terminal pane: PDFs and (when the
+    /// built-in browser is embedded) HTML files are copied locally and opened as
+    /// browser previews; raster images are fetched into an image editor pane;
+    /// text/Markdown/SVG/code files are read once over SSH and opened in the
+    /// editor at any `#L12C4` / `:12:4` position. Never touches the local
+    /// filesystem or opens a blank editor for a missing/unreadable remote path.
+    fn open_remote_linked_file(
+        &mut self,
+        link: RemoteLinkedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = link.pid;
+        let host = self.files_host(pid);
+        let file = Path::new(&link.path);
+        let is_pdf = crate::editor::is_pdf_path(file);
+        let is_html = crate::editor::is_html_path(file);
+        let is_raster = crate::editor::is_image_path(file) && !crate::editor::is_svg_path(file);
+        let is_page = is_pdf || (is_html && self.embeds_pages());
+
+        // Fast path: a dirty text/Markdown/SVG editor for this exact file on
+        // the same host must not be overwritten and needs no SSH round-trip.
+        if !is_page
+            && !is_raster
+            && let Some(iid) = self.find_open_editor(pid, file, cx)
+            && self
+                .open_editor_view(iid)
+                .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+        {
+            self.focus_resource(iid, link.focus, window, cx);
+            self.goto_editor_source_position(iid, link.line, link.column, window, cx);
+            if link.focus == OpenFocus::Focus {
+                window.activate_window();
+            }
+            return;
+        }
+
+        let Some(loc) = self.repo_loc(pid) else {
+            return self.remote_file_unread(&link.path, cx);
+        };
+        let path = link.path.clone();
+        let from = self.whereabouts(window, cx);
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move {
+                    if is_page {
+                        RemoteLinkedAnswer::Page(integrations::copy_remote_file_checked(
+                            &loc, pid, &path,
+                        ))
+                    } else if is_raster {
+                        RemoteLinkedAnswer::Image(integrations::read_remote_bytes_checked(
+                            &loc,
+                            &path,
+                            integrations::MAX_REMOTE_COPY_BYTES,
+                        ))
+                    } else {
+                        RemoteLinkedAnswer::Text(integrations::read_remote_text(
+                            &loc,
+                            &path,
+                            crate::editor::MAX_EDITOR_BYTES,
+                        ))
+                    }
+                })
+                .await;
+            let shown = this.read_with(cx, |this, _| {
+                let same = this.files_host(pid) == host;
+                this.project_window(pid).filter(|_| same)
+            });
+            if let Ok(Some(window)) = shown {
+                Self::update_in_window(&this, window, cx, |this, window, cx| {
+                    this.finish_remote_linked_file(link, answer, from, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Apply the SSH result for a clicked remote terminal file link. `from` is
+    /// where the user was at the click; if they moved elsewhere meanwhile, the
+    /// file opens in the background without stealing focus.
+    fn finish_remote_linked_file(
+        &mut self,
+        mut link: RemoteLinkedFile,
+        answer: RemoteLinkedAnswer,
+        from: markdown_links::Whereabouts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &answer {
+            RemoteLinkedAnswer::Text(Ok(None))
+            | RemoteLinkedAnswer::Image(Ok(None))
+            | RemoteLinkedAnswer::Page(Ok(None)) => {
+                return self.remote_file_missing(&link.path, cx);
+            }
+            RemoteLinkedAnswer::Text(Err(Unreadable::Failed(_)))
+            | RemoteLinkedAnswer::Image(Err(Unreadable::Failed(_)))
+            | RemoteLinkedAnswer::Page(Err(Unreadable::Failed(_))) => {
+                return self.remote_file_unread(&link.path, cx);
+            }
+            RemoteLinkedAnswer::Image(Err(Unreadable::TooLarge))
+            | RemoteLinkedAnswer::Page(Err(Unreadable::TooLarge)) => {
+                let name = markdown_links::for_notice(&link.path);
+                let max = (integrations::MAX_REMOTE_COPY_BYTES / (1024 * 1024)).to_string();
+                let why = tf(
+                    "{path} is larger than {max} MB.",
+                    &[("path", &name), ("max", &max)],
+                );
+                self.add_event(NotifKind::Error, t("Couldn't open file"), why);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+
+        if self.whereabouts(window, cx) != from {
+            link.focus = OpenFocus::Background;
+        }
+        let focus = link.focus;
+        self.open_with_focus(focus, window, cx, |this, window, cx| match answer {
+            RemoteLinkedAnswer::Page(Ok(Some(local))) => {
+                let mut url = muxel_terminal::file_uri(&local);
+                if !crate::editor::is_pdf_path(Path::new(&link.path))
+                    && let Some(frag) = &link.fragment
+                {
+                    url.push('#');
+                    url.push_str(frag);
+                }
+                if this.embeds_pages() {
+                    if let Some(page) = this.project_file_page(link.pid, &link.path) {
+                        this.navigate_or_reload_browser(page, url, cx);
+                        this.focus_resource(page, focus, window, cx);
+                    } else {
+                        let page = this.browser_page(link.pid, url, link.origin, focus, window, cx);
+                        this.set_project_file(page, link.path.clone());
+                    }
+                } else {
+                    cx.open_url(&url);
+                }
+            }
+            RemoteLinkedAnswer::Image(Ok(Some(bytes))) => {
+                if let Some(iid) = this.open_remote_editor_pane(
+                    link.pid,
+                    PathBuf::from(&link.path),
+                    link.origin,
+                    focus,
+                    window,
+                    cx,
+                ) && let Some(editor) = this.open_editor_view(iid)
+                {
+                    editor.update(cx, |editor, cx| editor.set_remote_image(bytes, cx));
+                }
+            }
+            RemoteLinkedAnswer::Text(content) => {
+                if let Some(iid) = this.open_remote_editor_pane(
+                    link.pid,
+                    PathBuf::from(&link.path),
+                    link.origin,
+                    focus,
+                    window,
+                    cx,
+                ) {
+                    let editor_path = this
+                        .open_editor_view(iid)
+                        .and_then(|ed| ed.read(cx).path().map(|p| p.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| link.path.clone());
+                    this.apply_remote_editor_content(iid, &editor_path, content, window, cx);
+                    this.warn_if_too_large(iid, cx);
+                    this.goto_editor_source_position(iid, link.line, link.column, window, cx);
+                }
+            }
+            _ => {}
+        });
+        if focus == OpenFocus::Focus {
+            window.activate_window();
+        }
+    }
+
+    fn remote_file_missing(&mut self, path: &str, cx: &mut Context<Self>) {
+        let name = markdown_links::for_notice(path);
+        let missing = tf("There is no file at {path}.", &[("path", &name)]);
+        self.add_event(NotifKind::Error, t("Couldn't open file"), missing);
+        cx.notify();
+    }
+
+    fn remote_file_unread(&mut self, path: &str, cx: &mut Context<Self>) {
+        let name = markdown_links::for_notice(path);
+        let unread = tf(
+            "{path} couldn't be read from the remote host.",
+            &[("path", &name)],
+        );
+        self.add_event(NotifKind::Error, t("Couldn't open file"), unread);
+        cx.notify();
+    }
+
+    /// Move editor `iid`'s cursor to a 1-based `(line, column)` position when
+    /// it is showing editable text (not rendered Markdown or an error state).
+    fn goto_editor_source_position(
+        &self,
+        iid: Uuid,
+        line: Option<u32>,
+        column: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(line) = line else {
+            return;
+        };
+        let Some(editor) = self.open_editor_view(iid) else {
+            return;
+        };
+        if editor.read(cx).show_rendered() || editor.read(cx).unreadable().is_some() {
+            return;
+        }
+        let col = column.unwrap_or(1).saturating_sub(1);
+        let owner = self.editor_secondary_window(iid).or(self.main_window);
+        in_window(owner, window, cx, |window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.goto_position(line.saturating_sub(1), col, window, cx);
+            });
+        });
     }
 
     /// Open the embedded browser pane on `url` in `pid`, placed as `placement`
@@ -20509,6 +20854,32 @@ impl MuxelApp {
         Some(iid)
     }
 
+    /// Preview an HTML file from an editor's **Preview** button. Local HTML
+    /// opens directly; remote HTML copies over SSH into the local cache first
+    /// (reusing the same `project_file` sync/refresh path as [`Self::open_pdf`]).
+    #[cfg(not(target_os = "linux"))]
+    fn open_html_preview(
+        &mut self,
+        pid: Uuid,
+        path: PathBuf,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        if !self.embeds_pages() {
+            return None;
+        }
+        let file = path.to_string_lossy().into_owned();
+        if !self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
+            let url = muxel_terminal::file_uri(&path);
+            let page = self.open_browser_in_project(pid, url, origin, None, focus, window, cx);
+            self.set_project_file(page, file);
+            return page;
+        }
+        self.open_remote_project_page(pid, file, origin, focus, window, cx)
+    }
+
     /// Show the PDF at `path` in `pid` with [`Self::show_pdf`]. A remote
     /// project's PDF is copied to this machine first, off the UI thread. Where
     /// the built-in browser shows PDFs, its page answers the click at once: on
@@ -20531,6 +20902,18 @@ impl MuxelApp {
             self.set_project_file(page, file);
             return page;
         }
+        self.open_remote_project_page(pid, file, origin, focus, window, cx)
+    }
+
+    fn open_remote_project_page(
+        &mut self,
+        pid: Uuid,
+        file: String,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
         self.repo_loc(pid)?;
         // `None` only without a data dir (no home dir), where nothing can be copied.
         let copy = integrations::remote_copy_dest(pid, &file)?;
@@ -20597,6 +20980,8 @@ impl MuxelApp {
         if !self.embeds_pages() {
             return None;
         }
+        let os = self.workspace.project(pid).and_then(|p| self.host_os(p));
+        let requested = Path::new(file);
         self.workspace
             .project(pid)?
             .instances()
@@ -20605,7 +20990,10 @@ impl MuxelApp {
             .find(|iid| {
                 self.browser_view(*iid).is_some()
                     && self.workspace.instance(*iid).is_some_and(|instance| {
-                        instance.project_id == pid && instance.project_file.as_deref() == Some(file)
+                        instance.project_id == pid
+                            && instance.project_file.as_deref().is_some_and(|existing| {
+                                crate::filetree::same_file(Path::new(existing), requested, os)
+                            })
                     })
             })
     }
@@ -20757,6 +21145,27 @@ impl MuxelApp {
                 instance.browser_url = Some(url.clone());
             }
             view.update(cx, |view, cx| view.navigate(&url, cx));
+            self.persist();
+        }
+    }
+
+    /// Navigate browser pane `iid` to `url`, reloading in place when it is
+    /// already showing that exact URL (e.g. a refreshed remote HTML/PDF copy).
+    fn navigate_or_reload_browser(&mut self, iid: Uuid, url: String, cx: &mut Context<Self>) {
+        if let Some(view) = self.browser_view(iid).cloned() {
+            if let Some(instance) = self.workspace.instance_mut(iid) {
+                instance.browser_url = Some(url.clone());
+            }
+            view.update(cx, |view, cx| {
+                #[cfg(not(target_os = "linux"))]
+                if view.url() == url {
+                    view.reload(cx);
+                } else {
+                    view.navigate(&url, cx);
+                }
+                #[cfg(target_os = "linux")]
+                view.navigate(&url, cx);
+            });
             self.persist();
         }
     }
@@ -21037,6 +21446,46 @@ impl MuxelApp {
     /// Open `path` (None = a new Untitled buffer) as an editor pane in `pid`,
     /// placed by where `origin` is (or seeding if the project is empty), or
     /// reuse the pane that already has the file open, in whichever project.
+    /// Find an already-open editor pane showing `path` on the same host as `pid`.
+    fn find_open_editor(&self, pid: Uuid, path: &Path, cx: &App) -> Option<Uuid> {
+        let host = self.files_host(pid);
+        let os = self.workspace.project(pid).and_then(|p| self.host_os(p));
+        self.editor_views().find_map(|(iid, ed)| {
+            let shown = ed.read(cx).path()?;
+            (crate::filetree::same_file(shown, path, os) && self.shows_files_of(iid, host))
+                .then_some(iid)
+        })
+    }
+
+    /// Open or reuse a remote editor pane for `path` without starting a fresh
+    /// SSH read (used when the caller already fetched the remote content).
+    fn open_remote_editor_pane(
+        &mut self,
+        pid: Uuid,
+        path: PathBuf,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            self.focus_resource(iid, focus, window, cx);
+            return Some(iid);
+        }
+        let instance = Instance::editor(pid, Some(path.clone()));
+        let iid = instance.id;
+        if !self.place_resource_instance(pid, instance, origin, None) {
+            return None;
+        }
+        let config = self.editor_config();
+        let ed = cx.new(|cx| EditorView::open_remote(Some(path), config, window, cx));
+        self.editors.insert(iid, ed);
+        self.focus_resource(iid, focus, window, cx);
+        self.persist();
+        cx.notify();
+        Some(iid)
+    }
+
     /// Either is then focused or brought forward as `focus` says. Returns the
     /// instance id. A PDF isn't text and opens as a page instead: see
     /// [`Self::open_pdf`].
@@ -21061,14 +21510,9 @@ impl MuxelApp {
         // Reuse an already-open editor for this exact path on the same machine,
         // docked or popped out.
         let host = self.files_host(pid);
-        let os = self.workspace.project(pid).and_then(|p| self.host_os(p));
-        let open = path.as_ref().and_then(|p| {
-            self.editor_views().find_map(|(iid, ed)| {
-                let shown = ed.read(cx).path()?;
-                (crate::filetree::same_file(shown, p, os) && self.shows_files_of(iid, host))
-                    .then_some(iid)
-            })
-        });
+        let open = path
+            .as_deref()
+            .and_then(|p| self.find_open_editor(pid, p, cx));
         if let Some(iid) = open {
             if let Some(editor) = self.open_editor_view(iid) {
                 if self.workspace.project(pid).is_some_and(|p| p.is_remote()) {
@@ -21140,6 +21584,26 @@ impl MuxelApp {
         let Some(loc) = self.repo_loc(pid) else {
             return;
         };
+        if ed.read(cx).is_raster_image() {
+            cx.spawn_in(window, async move |this, cx| {
+                let abs = path.clone();
+                let content = cx
+                    .background_executor()
+                    .spawn(async move {
+                        integrations::read_remote_bytes_checked(
+                            &loc,
+                            &abs,
+                            integrations::MAX_REMOTE_COPY_BYTES,
+                        )
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.apply_remote_image_content(iid, &path, content, opened, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
         let known = ed.read(cx).known_text();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
@@ -21162,6 +21626,57 @@ impl MuxelApp {
             });
         })
         .detach();
+    }
+
+    fn apply_remote_image_content(
+        &mut self,
+        iid: Uuid,
+        path: &str,
+        content: Result<Option<Vec<u8>>, Unreadable>,
+        opened: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.open_editor_view(iid) else {
+            return;
+        };
+        if ed
+            .read(cx)
+            .path()
+            .is_none_or(|current| current.to_string_lossy() != path)
+        {
+            return;
+        }
+        let owner = self.editor_secondary_window(iid).or(self.main_window);
+        match content {
+            Ok(Some(bytes)) => {
+                ed.update(cx, |editor, cx| editor.set_remote_image(bytes, cx));
+            }
+            Ok(None) => {
+                if opened {
+                    self.remote_file_missing(path, cx);
+                }
+                in_window(owner, window, cx, |window, cx| {
+                    ed.update(cx, |editor, cx| {
+                        editor.set_remote_image_failed(
+                            Unreadable::Failed("file not found".into()),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+            Err(reason) => {
+                if opened {
+                    self.remote_file_unread(path, cx);
+                }
+                in_window(owner, window, cx, |window, cx| {
+                    ed.update(cx, |editor, cx| {
+                        editor.set_remote_image_failed(reason, window, cx);
+                    });
+                });
+            }
+        }
     }
 
     fn apply_remote_editor_content(
@@ -33213,12 +33728,10 @@ impl MuxelApp {
                                             && let Some(pid) =
                                                 this.workspace.instance(iid).map(|i| i.project_id)
                                         {
-                                            let url = muxel_terminal::file_uri(&path);
-                                            let _ = this.open_browser_in_project(
+                                            let _ = this.open_html_preview(
                                                 pid,
-                                                url,
+                                                path,
                                                 ResourceOrigin::Pane(iid),
-                                                None,
                                                 OpenFocus::Focus,
                                                 window,
                                                 cx,

@@ -18,6 +18,36 @@ pub struct FileLinkTarget {
     pub column: Option<u32>,
 }
 
+/// A decoded remote `file://` link target, normalized with `/` separators using
+/// the remote host's OS rules rather than this machine's `Path` semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFileLinkTarget {
+    /// Path on the remote host: absolute (`/srv/app/a.rs`, `C:/app/a.rs`) or
+    /// home-relative (`notes.md`, `projects/app/a.rs`).
+    pub path: String,
+    /// One-based source line from `#L12`, `#L12C4`, `#L12-L20`, or `:12`.
+    pub line: Option<u32>,
+    /// One-based source column from `#L12C4` or `:12:4`.
+    pub column: Option<u32>,
+    /// Raw non-empty `#fragment` (without the leading `#`), preserved for HTML
+    /// anchors such as `#section`.
+    pub fragment: Option<String>,
+}
+
+impl RemoteFileLinkTarget {
+    /// Fragment to carry in a normalized `file:///` URI: preserves any explicit
+    /// `#fragment`, or encodes `:line[:col]` as `L<line>[C<col>]`.
+    pub(crate) fn effective_fragment(&self) -> Option<String> {
+        self.fragment
+            .clone()
+            .or_else(|| match (self.line, self.column) {
+                (Some(line), Some(col)) => Some(format!("L{line}C{col}")),
+                (Some(line), None) => Some(format!("L{line}")),
+                _ => None,
+            })
+    }
+}
+
 /// A logical line reconstructed from terminal rows, plus the clicked row's
 /// location inside it so a match can be painted back onto that row.
 pub struct StitchedRows {
@@ -706,6 +736,7 @@ pub fn file_target_from_uri(uri: &str) -> Option<FileLinkTarget> {
 
 fn parse_source_fragment(fragment: &str) -> Option<(u32, Option<u32>)> {
     let source = fragment.strip_prefix('L')?;
+    let source = source.split_once('-').map_or(source, |(start, _)| start);
     let (line, column) = source
         .split_once('C')
         .map(|(line, column)| (line, Some(column)))
@@ -713,6 +744,330 @@ fn parse_source_fragment(fragment: &str) -> Option<(u32, Option<u32>)> {
     let line = line.parse().ok()?;
     let column = column.and_then(|column| column.parse().ok());
     Some((line, column))
+}
+
+/// Split an optional trailing `:line` or `:line:column` suffix off a path token,
+/// only when the prefix looks like a path or filename (so schemes like
+/// `tel:5551234` or bare `C:42` are left alone).
+fn split_trailing_line_col(path: &str) -> (&str, Option<u32>, Option<u32>) {
+    fn split_num(s: &str) -> Option<(&str, u32)> {
+        let (head, tail) = s.rsplit_once(':')?;
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((head, tail.parse::<u32>().ok()?))
+    }
+    let Some((head, last)) = split_num(path) else {
+        return (path, None, None);
+    };
+    if let Some((file, line)) = split_num(head)
+        && file.contains(['.', '/', '\\'])
+    {
+        return (file, Some(line), Some(last));
+    }
+    if head.contains(['.', '/', '\\']) {
+        return (head, Some(last), None);
+    }
+    (path, None, None)
+}
+
+/// Strip a trailing `#L...` source fragment from a plain path token while
+/// leaving literal `#` inside filenames (like `c#d.rs`) untouched.
+pub(crate) fn split_path_source_fragment(raw: &str) -> (&str, Option<&str>) {
+    if let Some((path, fragment)) = raw.rsplit_once('#')
+        && !path.is_empty()
+        && parse_source_fragment(fragment).is_some()
+    {
+        return (path, Some(fragment));
+    }
+    (raw, None)
+}
+
+/// Percent-decode `%XX` sequences while leaving bare `%` without two hex digits
+/// literal (e.g. `100%.md`). Returns `None` if decoded bytes aren't valid UTF-8.
+fn percent_decode_lenient(text: &str) -> Option<String> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        let escaped = match after {
+            [high, low, ..] if *byte == b'%' => hex(*high).zip(hex(*low)),
+            _ => None,
+        };
+        if let Some((high, low)) = escaped {
+            out.push((high * 16 + low) as u8);
+            rest = &after[2..];
+        } else {
+            out.push(*byte);
+            rest = after;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Collapse `.` and `..` segments in a `/`-separated path. When `clamp_root` is
+/// false (home-relative paths), climbing above the starting root via `..`
+/// returns `None`.
+fn normalize_slash_segments(path: &str, clamp_root: bool) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() && !clamp_root {
+                    return None;
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Resolve a raw path token from a remote SSH terminal against the pane's
+/// `remote_cwd` and remote OS. Returns a normalized `/`-separated path: either
+/// absolute (`/srv/app/a.rs`, `C:/app/a.rs`) or home-relative (`notes.md`,
+/// `projects/app/a.rs`). Never touches the local filesystem and refuses UNC /
+/// network shares, alternate data streams, control characters, and schemes.
+pub fn resolve_remote_path(
+    raw: &str,
+    remote_cwd: &str,
+    os: muxel_core::RemoteOs,
+) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(char::is_control) || has_network_prefix(raw) {
+        return None;
+    }
+    let windows = os == muxel_core::RemoteOs::Windows;
+    let raw_owned;
+    let raw_norm = if windows {
+        raw_owned = raw.replace('\\', "/");
+        raw_owned.as_str()
+    } else {
+        raw
+    };
+    if has_network_prefix(raw_norm) {
+        return None;
+    }
+    let from_drive = is_windows_drive_abs(raw_norm);
+    if from_drive && !windows {
+        return None;
+    }
+    let after_drive = if from_drive { &raw_norm[2..] } else { raw_norm };
+    if after_drive.contains(':') || after_drive.starts_with("//") {
+        return None;
+    }
+
+    // Home-relative input (`~/notes.md`).
+    if raw_norm == "~" {
+        return None;
+    }
+    if let Some(rest) = raw_norm.strip_prefix("~/") {
+        let parts = normalize_slash_segments(rest, false)?;
+        return Some(parts.join("/"));
+    }
+
+    // Windows drive-absolute input (`C:/dev/a.rs`).
+    if from_drive {
+        let drive = &raw_norm[..2];
+        let parts = normalize_slash_segments(after_drive, true)?;
+        return Some(format!("{drive}/{}", parts.join("/")));
+    }
+
+    // Normalize the remote working directory. A configured `~/proj` or `~`
+    // resolves relative to the remote home directory (where SSH commands start).
+    let mut cwd = if windows {
+        remote_cwd.replace('\\', "/")
+    } else {
+        remote_cwd.to_string()
+    };
+    if cwd == "~" {
+        cwd.clear();
+    } else if let Some(rest) = cwd.strip_prefix("~/") {
+        cwd = rest.to_string();
+    }
+
+    // Leading `/` input.
+    if raw_norm.starts_with('/') {
+        let parts = normalize_slash_segments(raw_norm, true)?;
+        return if windows {
+            let drive = is_windows_drive_abs(&cwd).then(|| &cwd[..2])?;
+            Some(format!("{drive}/{}", parts.join("/")))
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        };
+    }
+
+    // Relative input: resolve against `cwd`.
+    if windows {
+        if is_windows_drive_abs(&cwd) {
+            let drive = &cwd[..2];
+            let joined = format!("{}/{raw_norm}", &cwd[2..]);
+            let parts = normalize_slash_segments(&joined, true)?;
+            Some(format!("{drive}/{}", parts.join("/")))
+        } else {
+            let joined = if cwd.is_empty() {
+                raw_norm.to_string()
+            } else {
+                format!("{cwd}/{raw_norm}")
+            };
+            let parts = normalize_slash_segments(&joined, false)?;
+            Some(parts.join("/"))
+        }
+    } else if cwd.starts_with('/') {
+        let joined = format!("{cwd}/{raw_norm}");
+        let parts = normalize_slash_segments(&joined, true)?;
+        Some(format!("/{}", parts.join("/")))
+    } else {
+        let joined = if cwd.is_empty() {
+            raw_norm.to_string()
+        } else {
+            format!("{cwd}/{raw_norm}")
+        };
+        let parts = normalize_slash_segments(&joined, false)?;
+        Some(parts.join("/"))
+    }
+}
+
+/// Encode a resolved remote path (from [`resolve_remote_path`] or
+/// [`remote_file_target_from_uri`]) as a `file:///` URI with an optional
+/// `#fragment` (without leading `#`). Home-relative remote paths encode as
+/// `file:///~/<rel>` so they round-trip unambiguously without colliding with
+/// root-anchored paths.
+pub fn remote_file_uri(
+    remote_path: &str,
+    os: muxel_core::RemoteOs,
+    fragment: Option<&str>,
+) -> String {
+    let owned;
+    let s = if os == muxel_core::RemoteOs::Windows {
+        owned = remote_path.replace('\\', "/");
+        owned.as_str()
+    } else {
+        remote_path
+    };
+    let mut uri = String::from("file://");
+    if s.starts_with('/') {
+        // `/srv/app/a.rs` -> `file:///srv/app/a.rs`
+    } else if is_windows_drive_abs(s) {
+        // `C:/dev/a.rs` -> `file:///C:/dev/a.rs`
+        uri.push('/');
+    } else {
+        // Home-relative `notes.md` -> `file:///~/notes.md`
+        uri.push_str("/~/");
+    }
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                uri.push(b as char);
+            }
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    if let Some(frag) = fragment.filter(|f| !f.is_empty()) {
+        uri.push('#');
+        uri.push_str(frag);
+    }
+    uri
+}
+
+/// Decode a `file://` URI for a remote SSH host running `os`. Unlike
+/// [`file_target_from_uri`], this uses the remote host's OS rules (so a Linux
+/// client decodes `file:///C:/repo/a.rs` to `C:/repo/a.rs` for a Windows host
+/// and a Windows client keeps `/srv/app/a.rs` Unix-slashed for a Linux host).
+pub fn remote_file_target_from_uri(
+    uri: &str,
+    os: muxel_core::RemoteOs,
+) -> Option<RemoteFileLinkTarget> {
+    let prefix = uri.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let (rest, raw_fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let path_part = if rest
+        .get(.."localhost/".len())
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest["localhost".len()..]
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_lenient(path_part)?;
+    if decoded.is_empty() || decoded.chars().any(char::is_control) || has_network_prefix(&decoded) {
+        return None;
+    }
+    let fragment = (!raw_fragment.is_empty()).then(|| raw_fragment.to_string());
+    let frag_pos = parse_source_fragment(raw_fragment);
+
+    let (path, path_line, path_col) = if let Some(rel) = decoded.strip_prefix("/~/") {
+        let (clean, l, c) = split_trailing_line_col(rel);
+        let resolved = resolve_remote_path(&format!("~/{clean}"), "", os)?;
+        (resolved, l, c)
+    } else if os == muxel_core::RemoteOs::Windows {
+        let trimmed = decoded
+            .strip_prefix('/')
+            .filter(|s| {
+                let b = s.as_bytes();
+                b.len() >= 2 && b[0].is_ascii_alphabetic() && (b[1] == b':' || b[1] == b'|')
+            })
+            .map(|s| {
+                if s.as_bytes()[1] == b'|' {
+                    format!("{}:{}", &s[..1], &s[2..])
+                } else {
+                    s.to_string()
+                }
+            })?;
+        let trimmed = trimmed.replace('\\', "/");
+        if !is_windows_drive_abs(&trimmed) {
+            return None;
+        }
+        let (clean, l, c) = split_trailing_line_col(&trimmed);
+        let resolved = resolve_remote_path(clean, "", os)?;
+        (resolved, l, c)
+    } else {
+        if decoded.strip_prefix('/').is_some_and(is_windows_drive_abs) {
+            return None;
+        }
+        let (clean, l, c) = split_trailing_line_col(&decoded);
+        let resolved = resolve_remote_path(clean, "", os)?;
+        (resolved, l, c)
+    };
+
+    let (line, column) = match frag_pos {
+        Some((l, c)) => (Some(l), c),
+        None => (path_line, path_col),
+    };
+    Some(RemoteFileLinkTarget {
+        path,
+        line,
+        column,
+        fragment,
+    })
+}
+
+/// Resolve a bare (non-URI) link target from an OSC 8 hyperlink or Markdown
+/// inline link on a remote SSH session, preserving any `#fragment` or `:line:col`.
+pub(crate) fn parse_remote_link_target(
+    target: &str,
+    remote_cwd: &str,
+    os: muxel_core::RemoteOs,
+) -> Option<(String, Option<String>)> {
+    let (raw_path, raw_fragment) = target.split_once('#').unwrap_or((target, ""));
+    let decoded = percent_decode_lenient(raw_path)?;
+    let (clean, line, col) = split_trailing_line_col(&decoded);
+    let path = resolve_remote_path(clean, remote_cwd, os)?;
+    let fragment = if !raw_fragment.is_empty() {
+        Some(raw_fragment.to_string())
+    } else {
+        match (line, col) {
+            (Some(l), Some(c)) => Some(format!("L{l}C{c}")),
+            (Some(l), None) => Some(format!("L{l}")),
+            _ => None,
+        }
+    };
+    Some((path, fragment))
 }
 
 #[cfg(test)]
@@ -1286,5 +1641,195 @@ mod tests {
         for query in ["#12 parser", "parser #12", "#12#13", "#fff", "#", "12", ""] {
             assert_eq!(issue_query(query, &sources), None, "{query:?}");
         }
+    }
+
+    // ---- remote SSH paths & file:// URIs ----
+
+    #[test]
+    fn resolve_remote_path_handles_unix_windows_home_and_relative() {
+        use super::resolve_remote_path;
+        use muxel_core::RemoteOs;
+
+        // Unix remote host
+        for (raw, cwd, expected) in [
+            ("src/app.rs", "/srv/app", Some("/srv/app/src/app.rs")),
+            ("./docs/a.md", "/srv/app/", Some("/srv/app/docs/a.md")),
+            ("../other/b.rs", "/srv/app", Some("/srv/other/b.rs")),
+            ("/etc/hosts", "/srv/app", Some("/etc/hosts")),
+            ("~/notes.md", "/srv/app", Some("notes.md")),
+            ("~/docs/../a.md", "/srv/app", Some("a.md")),
+            ("src/a.rs", "projects/app", Some("projects/app/src/a.rs")),
+            ("../b.rs", "projects/app", Some("projects/b.rs")),
+            ("src/a.rs", "~/projects/app", Some("projects/app/src/a.rs")),
+            ("notes.md", "~", Some("notes.md")),
+            ("/etc/hosts", "projects/app", Some("/etc/hosts")),
+            // Escaping above home on a home-relative cwd is refused.
+            ("../../../etc/hosts", "projects/app", None),
+            ("~/../etc/hosts", "/srv/app", None),
+            // Directories / roots / empty are not file targets.
+            ("", "/srv/app", None),
+            ("/", "/srv/app", None),
+            ("~", "/srv/app", None),
+            ("~/", "/srv/app", None),
+            // Windows drive on Unix host is refused.
+            ("C:/dev/a.rs", "/srv/app", None),
+        ] {
+            assert_eq!(
+                resolve_remote_path(raw, cwd, RemoteOs::Unix).as_deref(),
+                expected,
+                "unix: raw={raw:?} cwd={cwd:?}"
+            );
+        }
+
+        // Windows remote host (must work regardless of local client OS)
+        for (raw, cwd, expected) in [
+            (r"src\app.rs", "C:/dev/app", Some("C:/dev/app/src/app.rs")),
+            (r"..\other\a.rs", r"C:\dev\app", Some("C:/dev/other/a.rs")),
+            (r"D:\notes\a.md", "C:/dev/app", Some("D:/notes/a.md")),
+            ("/top.md", "C:/dev/app", Some("C:/top.md")),
+            ("~/notes.md", "C:/dev/app", Some("notes.md")),
+            (r"~\notes.md", "C:/dev/app", Some("notes.md")),
+            ("C:/", "C:/dev/app", None),
+        ] {
+            assert_eq!(
+                resolve_remote_path(raw, cwd, RemoteOs::Windows).as_deref(),
+                expected,
+                "windows: raw={raw:?} cwd={cwd:?}"
+            );
+        }
+
+        // Security refusals on both remote OS families.
+        for bad in [
+            r"\\evil\share\a.rs",
+            "//evil/share/a.rs",
+            r"/\evil\share\a.rs",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+            "vscode://file/a",
+            "C:relative.txt",
+            "a.txt:stream",
+            "C:/a.txt:stream",
+            "bad\npath.rs",
+        ] {
+            for os in [RemoteOs::Unix, RemoteOs::Windows] {
+                assert_eq!(
+                    resolve_remote_path(bad, "/srv/app", os),
+                    None,
+                    "refuse {bad:?} on {os:?}"
+                );
+                assert_eq!(
+                    resolve_remote_path(bad, "C:/dev/app", os),
+                    None,
+                    "refuse {bad:?} on {os:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_file_uri_round_trips_unix_windows_and_home_paths() {
+        use super::{RemoteFileLinkTarget, remote_file_target_from_uri, remote_file_uri};
+        use muxel_core::RemoteOs;
+
+        let unix = remote_file_uri("/srv/my app/c#d.rs", RemoteOs::Unix, Some("L12C4"));
+        assert_eq!(unix, "file:///srv/my%20app/c%23d.rs#L12C4");
+        assert_eq!(
+            remote_file_target_from_uri(&unix, RemoteOs::Unix),
+            Some(RemoteFileLinkTarget {
+                path: "/srv/my app/c#d.rs".into(),
+                line: Some(12),
+                column: Some(4),
+                fragment: Some("L12C4".into()),
+            })
+        );
+
+        let win = remote_file_uri("C:/dev/my app/report.html", RemoteOs::Windows, Some("top"));
+        assert_eq!(win, "file:///C:/dev/my%20app/report.html#top");
+        assert_eq!(
+            remote_file_target_from_uri(&win, RemoteOs::Windows),
+            Some(RemoteFileLinkTarget {
+                path: "C:/dev/my app/report.html".into(),
+                line: None,
+                column: None,
+                fragment: Some("top".into()),
+            })
+        );
+
+        let home = remote_file_uri("projects/app/a.rs", RemoteOs::Unix, Some("L7"));
+        assert_eq!(home, "file:///~/projects/app/a.rs#L7");
+        assert_eq!(
+            remote_file_target_from_uri(&home, RemoteOs::Unix),
+            Some(RemoteFileLinkTarget {
+                path: "projects/app/a.rs".into(),
+                line: Some(7),
+                column: None,
+                fragment: Some("L7".into()),
+            })
+        );
+
+        // Ranges, :line:col suffixes, accents, literal `%`, localhost, drive pipe.
+        assert_eq!(
+            remote_file_target_from_uri("file:///srv/app/a.rs#L10-L20", RemoteOs::Unix),
+            Some(RemoteFileLinkTarget {
+                path: "/srv/app/a.rs".into(),
+                line: Some(10),
+                column: None,
+                fragment: Some("L10-L20".into()),
+            })
+        );
+        assert_eq!(
+            remote_file_target_from_uri("file:///srv/app/a.rs:42:7", RemoteOs::Unix),
+            Some(RemoteFileLinkTarget {
+                path: "/srv/app/a.rs".into(),
+                line: Some(42),
+                column: Some(7),
+                fragment: None,
+            })
+        );
+        assert_eq!(
+            remote_file_target_from_uri("FILE://LOCALHOST/home/joão/100%.md", RemoteOs::Unix)
+                .map(|t| t.path),
+            Some("/home/joão/100%.md".into())
+        );
+        assert_eq!(
+            remote_file_target_from_uri("file:///D|/dev/a.rs:9", RemoteOs::Windows),
+            Some(RemoteFileLinkTarget {
+                path: "D:/dev/a.rs".into(),
+                line: Some(9),
+                column: None,
+                fragment: None,
+            })
+        );
+
+        // Security refusals and OS mismatches.
+        for bad in [
+            "file://server/share/a.rs",
+            "file://localhost.evil/tmp/a.rs",
+            "file:////server/share/a.rs",
+            "file:///%2F%2Fserver/share/a.rs",
+            "file:///%5Cserver/share/a.rs",
+            "file:///~/../../etc/passwd",
+            "file:///srv/app/%FF.rs",
+            "https://example.com/a.rs",
+        ] {
+            assert_eq!(
+                remote_file_target_from_uri(bad, RemoteOs::Unix),
+                None,
+                "unix refuse {bad}"
+            );
+            assert_eq!(
+                remote_file_target_from_uri(bad, RemoteOs::Windows),
+                None,
+                "windows refuse {bad}"
+            );
+        }
+        assert_eq!(
+            remote_file_target_from_uri("file:///C:/dev/a.rs", RemoteOs::Unix),
+            None
+        );
+        assert_eq!(
+            remote_file_target_from_uri("file:///srv/app/a.rs", RemoteOs::Windows),
+            None
+        );
     }
 }

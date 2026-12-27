@@ -2185,12 +2185,18 @@ feature is added or changed, update the matching entry here in the same change**
   `http(s)` URL, an OSC 8 hyperlink (e.g. `ls --hyperlink` or agent markdown
   links), a literal Markdown inline link, a `file://` URI, or a **file path**
   (Windows/Unix absolute, `~/`, or relative to the pane's working directory).
-  Local files open in a muxel editor pane, HTML and PDF in the built-in browser if
-  it's on. A folder opens in the system's file manager, but on a Mac Finder only shows
-  it, because an app is a folder there and opening it would start it. Only paths that
-  exist are clickable, and a trailing `:line:col` is understood. `Ctrl`/`Cmd`+hover
-  underlines the link and shows a pointing-hand cursor (Ctrl/Cmd down re-hit-tests
-  without requiring a mouse move).
+  Local and remote SSH files open in a muxel editor pane (code, Markdown, and
+  images), while HTML and PDF open in the built-in browser if it's on (remote
+  HTML and PDF files copy over SSH into muxel's data folder first, reusing their
+  preview tab). Remote agents receive the same file-link citation guidance as
+  local ones, plain remote paths verify existence on the host in the background
+  without blocking hover or probing the local disk, and a late SSH reply opens
+  in the background if you moved elsewhere meanwhile. A local folder opens in
+  the system's file manager, but on a Mac Finder only shows it, because an app
+  is a folder there and opening it would start it. Only paths that exist are
+  clickable, and a trailing `:line:col` or `#L12C4` is understood.
+  `Ctrl`/`Cmd`+hover underlines the link and shows a pointing-hand cursor
+  (Ctrl/Cmd down re-hit-tests without requiring a mouse move).
 - **Issue numbers are links** — when the folder the pane started in is a local
   git checkout whose chosen remote is on GitHub, `Ctrl`/`Cmd`+hover and
   `Ctrl`/`Cmd`+click on `#12` or `acme/widgets#12` in its output open that issue
@@ -2322,9 +2328,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **Markdown & image rendering** — `.md`/`.markdown` files render as formatted
   markdown and image files (`png`, `jpg`, `gif`, `webp`, `bmp`, `svg`, …) render as
   images, both by default, with a header **Raw / Rendered** toggle to view the
-  source (e.g. an SVG's XML or the markdown text). A photo has no source text, so
-  it is view-only and has no toggle. Paragraphs combining inline
-  images and line breaks render without crashing, including linked HTML images.
+  source (e.g. an SVG's XML or the markdown text). Remote SSH images (up to 64 MB,
+  plus editable remote SVGs) are fetched over SSH into memory and rendered without
+  reading the local disk. A photo has no source text, so it is view-only and has no
+  toggle. Paragraphs combining inline images and line breaks render without
+  crashing, including linked HTML images.
 - **Links in rendered Markdown** — a click on a link to a file (`docs/setup.md`,
   `../src/main.rs#L10`, `main.rs:10:5`) opens it in the editor, starting from the folder
   of the Markdown file and going to the line. A middle-click opens it without taking
@@ -2333,8 +2341,7 @@ feature is added or changed, update the matching entry here in the same change**
   host answered. Web and mail links go to the system. muxel doesn't
   open anything else, such as a network share or another app's address: a
   notification names it. The same goes for a file that isn't there or that its host
-  can't read, a folder, a picture on a remote host, and a PDF that would need another
-  program. A heading in a link is
+  can't read, a folder, and a PDF that would need another program. A heading in a link is
   left out, and so is a line in another Markdown file, which opens rendered: both
   open at the top. This holds wherever muxel renders Markdown.
   A chat, the release notes and a diff have no folder to start from, so only their
@@ -2361,10 +2368,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **Rendered-text copy parity** — Ctrl+C and Ctrl+Insert copy the exact selected
   text in rendered Markdown, images, and settings fields without intercepting Ctrl+C
   from a focused terminal.
-- **Resource reuse** — opening a local file that already has an editor tab focuses
-  that tab and reloads it from disk when its buffer is clean; dirty buffers are
-  never overwritten. File links can jump to `#L12C4`, and local HTML links open in
-  the browser preview while HTML source panes offer a **Preview** action.
+- **Resource reuse** — opening a file that already has an editor tab focuses
+  that tab and reloads it from disk (or over SSH) when its buffer is clean; dirty
+  buffers are never overwritten. File links can jump to `#L12C4`, and HTML links
+  (local or remote over SSH) open in the browser preview while HTML source panes
+  offer a **Preview** action.
 - **External file freshness** — open local text files, including rendered Markdown,
   update within 500 ms when another tool writes them. Refresh keeps cursor and scroll
   position and leaves keyboard focus where it was, so an agent rewriting an open file

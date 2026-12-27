@@ -998,6 +998,105 @@ impl std::fmt::Debug for TitleSource {
     }
 }
 
+/// Working directory and OS on a remote SSH host, used to resolve remote file
+/// links in terminal output without touching the local filesystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCwd {
+    pub path: String,
+    pub os: muxel_core::RemoteOs,
+}
+
+/// Background check for whether a resolved remote path exists as a regular file
+/// on the pane's SSH host (`Some(true)` = file exists, `Some(false)` = missing
+/// or non-file, `None` = SSH unreachable). Injected by the app crate so
+/// `muxel-terminal` stays free of SSH I/O.
+type RemoteFileProbeFn = dyn Fn(&str) -> Option<bool> + Send + Sync;
+
+#[derive(Clone)]
+pub struct RemoteFileProbe {
+    check: Arc<RemoteFileProbeFn>,
+}
+
+impl RemoteFileProbe {
+    pub fn new(check: impl Fn(&str) -> Option<bool> + Send + Sync + 'static) -> Self {
+        Self {
+            check: Arc::new(check),
+        }
+    }
+}
+
+impl std::fmt::Debug for RemoteFileProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteFileProbe(..)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteFileCheck {
+    Exists,
+    Absent,
+    Pending,
+}
+
+pub(crate) enum RemoteProbeWaiter {
+    Ready,
+    Pending(async_channel::Receiver<()>),
+}
+
+impl RemoteProbeWaiter {
+    pub(crate) async fn wait(self) {
+        if let Self::Pending(rx) = self {
+            let _ = rx.recv().await;
+        }
+    }
+}
+
+const REMOTE_PROBE_HIT_TTL: Duration = Duration::from_secs(30);
+const REMOTE_PROBE_MISS_TTL: Duration = Duration::from_secs(10);
+const REMOTE_PROBE_ERR_TTL: Duration = Duration::from_secs(3);
+const REMOTE_PROBE_MAX_IN_FLIGHT: usize = 4;
+const REMOTE_PROBE_MAX_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct RemoteProbeCache {
+    entries: std::collections::HashMap<String, (Option<bool>, Instant)>,
+    in_flight: std::collections::HashSet<String>,
+    waiter: Option<async_channel::Sender<()>>,
+    pending_refresh: bool,
+}
+
+impl RemoteProbeCache {
+    fn entry_fresh(result: Option<bool>, checked_at: Instant, now: Instant) -> bool {
+        let ttl = match result {
+            Some(true) => REMOTE_PROBE_HIT_TTL,
+            Some(false) => REMOTE_PROBE_MISS_TTL,
+            None => REMOTE_PROBE_ERR_TTL,
+        };
+        now.saturating_duration_since(checked_at) < ttl
+    }
+
+    fn record(&mut self, path: String, result: Option<bool>, now: Instant) {
+        self.in_flight.remove(&path);
+        if self.entries.len() >= REMOTE_PROBE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, (res, at)| Self::entry_fresh(*res, *at, now));
+            if self.entries.len() >= REMOTE_PROBE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(path, (result, now));
+        if let Some(tx) = self.waiter.take() {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
 /// What to run in a terminal.
 #[derive(Clone, Debug)]
 pub struct CommandSpec {
@@ -1018,6 +1117,10 @@ pub struct CommandSpec {
     pub status_program: Option<String>,
     pub args: Vec<String>,
     pub cwd: Option<String>,
+    /// Remote working directory and OS for SSH panes (never used as a local PTY cwd).
+    pub remote_cwd: Option<RemoteCwd>,
+    /// Background existence probe for remote file paths in SSH panes.
+    pub remote_file_probe: Option<RemoteFileProbe>,
     pub env: Vec<(String, String)>,
     /// Credential for the initial direct program. Muxel drops it from the
     /// launch spec after spawning and never copies it to a fallback.
@@ -1093,6 +1196,8 @@ impl CommandSpec {
             allow_shell_fallback: true,
             args: Vec::new(),
             cwd: None,
+            remote_cwd: None,
+            remote_file_probe: None,
             env: Vec::new(),
             task_launch_token: None,
             env_remove: Vec::new(),
@@ -1128,6 +1233,8 @@ impl CommandSpec {
             args,
             allow_shell_fallback: true,
             cwd: None,
+            remote_cwd: None,
+            remote_file_probe: None,
             env: Vec::new(),
             task_launch_token: None,
             env_remove: Vec::new(),
@@ -1204,6 +1311,19 @@ impl CommandSpec {
 
     pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn with_remote_cwd(mut self, path: impl Into<String>, os: muxel_core::RemoteOs) -> Self {
+        let path = path.into();
+        if !path.is_empty() {
+            self.remote_cwd = Some(RemoteCwd { path, os });
+        }
+        self
+    }
+
+    pub fn with_remote_file_probe(mut self, probe: RemoteFileProbe) -> Self {
+        self.remote_file_probe = Some(probe);
         self
     }
 
@@ -2125,8 +2245,14 @@ pub struct TerminalSession {
     control_paste: crate::control_paste::ControlPaste,
     /// The local working directory the child was spawned in — the base for
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
-    /// locally with no cwd set, so their relative paths stay unresolvable.
+    /// locally with no cwd set and resolve remote paths via `remote_cwd`.
     cwd: Option<std::path::PathBuf>,
+    /// For remote SSH panes: the working directory and OS on the remote host.
+    remote_cwd: Option<RemoteCwd>,
+    /// Background probe for verifying candidate remote file paths over SSH.
+    remote_file_probe: Option<RemoteFileProbe>,
+    /// Cached remote file-existence probe results and hover refresh state.
+    remote_probes: Arc<Mutex<RemoteProbeCache>>,
     /// The repository of `cwd` on a known code host, read on first use: what
     /// `#12` links to.
     issue_repo: std::sync::OnceLock<crate::git_remote::IssueRepoLookup>,
@@ -2824,6 +2950,9 @@ impl TerminalSession {
             paste_shell: spec.paste_shell,
             control_paste,
             cwd,
+            remote_cwd: spec.remote_cwd.clone(),
+            remote_file_probe: spec.remote_file_probe.clone(),
+            remote_probes: Arc::new(Mutex::new(RemoteProbeCache::default())),
             issue_repo: std::sync::OnceLock::new(),
             hover_modifiers_active: AtomicBool::new(false),
             issue_hover_wait_spawned: AtomicBool::new(false),
@@ -4182,6 +4311,102 @@ impl TerminalSession {
     /// The local working directory the child was spawned in, if any.
     pub fn cwd(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
+    }
+
+    /// The remote working directory and OS for an SSH pane, if any.
+    pub fn remote_cwd(&self) -> Option<&RemoteCwd> {
+        self.remote_cwd.as_ref()
+    }
+
+    /// Check whether `path` is known to exist as a regular file on the remote
+    /// host. Never blocks: returns `Exists`/`Absent` from the TTL cache, or
+    /// schedules a background probe (when `allow_probe` is true) and returns
+    /// `Pending`.
+    pub(crate) fn check_remote_file(
+        &self,
+        path: &str,
+        allow_probe: bool,
+        executor: &gpui::BackgroundExecutor,
+    ) -> RemoteFileCheck {
+        let now = Instant::now();
+        let mut cache = self.remote_probes.lock();
+        if let Some(&(result, checked_at)) = cache.entries.get(path)
+            && RemoteProbeCache::entry_fresh(result, checked_at, now)
+        {
+            return if result == Some(true) {
+                RemoteFileCheck::Exists
+            } else {
+                RemoteFileCheck::Absent
+            };
+        }
+        if !allow_probe {
+            return RemoteFileCheck::Absent;
+        }
+        let Some(probe) = self.remote_file_probe.clone() else {
+            return RemoteFileCheck::Absent;
+        };
+        if cache.in_flight.contains(path) {
+            cache.pending_refresh = true;
+            return RemoteFileCheck::Pending;
+        }
+        if cache.in_flight.len() >= REMOTE_PROBE_MAX_IN_FLIGHT {
+            cache.pending_refresh = true;
+            return RemoteFileCheck::Pending;
+        }
+        let target = path.to_string();
+        cache.in_flight.insert(target.clone());
+        cache.pending_refresh = true;
+        drop(cache);
+
+        let probes = self.remote_probes.clone();
+        executor
+            .spawn(async move {
+                let result = (probe.check)(&target);
+                probes.lock().record(target, result, Instant::now());
+            })
+            .detach();
+        RemoteFileCheck::Pending
+    }
+
+    /// Claim a single-shot waiter to refresh hover when a remote file probe
+    /// finishes (or immediately if it already finished before this call).
+    pub(crate) fn take_remote_probe_waiter(&self) -> Option<RemoteProbeWaiter> {
+        let mut cache = self.remote_probes.lock();
+        if !cache.pending_refresh {
+            return None;
+        }
+        cache.pending_refresh = false;
+        if cache.in_flight.is_empty() {
+            return Some(RemoteProbeWaiter::Ready);
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        cache.waiter = Some(tx);
+        Some(RemoteProbeWaiter::Pending(rx))
+    }
+
+    /// Run (or read from cache) a background existence check for a fast
+    /// `Ctrl`/`Cmd`+click on an uncached remote file path candidate.
+    pub(crate) fn probe_remote_file_for_click(
+        &self,
+        path: String,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Option<gpui::Task<bool>> {
+        let now = Instant::now();
+        {
+            let cache = self.remote_probes.lock();
+            if let Some(&(result, checked_at)) = cache.entries.get(&path)
+                && RemoteProbeCache::entry_fresh(result, checked_at, now)
+            {
+                return (result == Some(true)).then(|| executor.spawn(async { true }));
+            }
+        }
+        let probe = self.remote_file_probe.clone()?;
+        let probes = self.remote_probes.clone();
+        Some(executor.spawn(async move {
+            let result = (probe.check)(&path);
+            probes.lock().record(path, result, Instant::now());
+            result == Some(true)
+        }))
     }
 
     /// Start discovery once, on the background executor. Both successful and

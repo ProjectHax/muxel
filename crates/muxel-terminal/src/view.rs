@@ -5482,6 +5482,15 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
+                crate::element::handle_modifiers_changed(
+                    &this.session,
+                    cx.entity_id(),
+                    e,
+                    window,
+                    cx,
+                );
+            }))
             // OS file drops (Explorer → pane) arrive as an internal gpui drag of
             // ExternalPaths, not as FileDropEvent listeners. Same path Zed uses.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {

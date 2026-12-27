@@ -74,7 +74,7 @@ fn follow_link(href: &str, editor: Option<EntityId>, focus: OpenFocus, cx: &mut 
 
 /// What a notification shows of an address or a path from a link. Anybody can have
 /// written it, and a `data:` address can hold a whole picture.
-fn for_notice(link: &str) -> String {
+pub(super) fn for_notice(link: &str) -> String {
     let text = link.chars().filter(|c| !c.is_control());
     text.take(300).collect()
 }
@@ -115,14 +115,8 @@ impl MuxelApp {
         let name = for_notice(&link.path);
         let named = [("path", name.as_str())];
         let host = self.files_host(pid);
-        // Without the built-in browser a PDF would go to the system's viewer. And a
-        // picture is always loaded from this computer.
-        let elsewhere = if crate::editor::is_pdf_path(file) {
-            !self.embeds_pages()
-        } else {
-            host.is_some() && crate::editor::is_image_path(file)
-        };
-        if elsewhere {
+        // Without the built-in browser a PDF would go to the system's viewer.
+        if crate::editor::is_pdf_path(file) && !self.embeds_pages() {
             return self.linked_file_trouble(tf("muxel can't show {path}.", &named), cx);
         }
         if host.is_none() {
