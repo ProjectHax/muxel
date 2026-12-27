@@ -19,13 +19,14 @@ pub const AUTO_CONTINUE_MESSAGE: &str = "continue";
 
 /// The auto-continue message to save for what the user typed into the setting.
 /// It is typed into the agent's prompt and followed by Enter, so a line break
-/// inside it would submit half of it: lines are joined with spaces. Blank restores
-/// the default, since an empty message would only press Enter on an empty prompt.
+/// inside it would submit half of it, and any other control character is a key
+/// there: what they part is joined with spaces. Blank restores the default, since
+/// an empty message would only press Enter on an empty prompt.
 pub fn auto_continue_message(typed: &str) -> String {
     let joined = typed
-        .lines()
+        .split(char::is_control)
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     if joined.is_empty() {
@@ -80,6 +81,10 @@ pub const COOLDOWN_TICKS: u32 = 5;
 /// an otherwise idle screen doesn't masquerade as work.)
 pub const STABLE_TICKS_REQUIRED: u32 = 3;
 
+/// How many ticks Auto waits for an input box that it can type into before it tells the
+/// user what it waits for.
+pub const WAITING_TICKS: u32 = 60;
+
 /// What an agent pane is doing, coarsened from its lifecycle status: the two
 /// paused states (idle / finished-a-turn) collapse to one, since auto-continue
 /// treats them alike.
@@ -90,8 +95,28 @@ pub enum PaneActivity {
     /// Waiting on a permission/approval prompt. Never auto-continued: it needs a
     /// real yes/no, and `continue` isn't an answer to it.
     Blocked,
-    /// Idle or finished a turn — the state a nudge acts on.
+    /// Idle or finished a turn, with nothing in the way of the message — the state a
+    /// nudge acts on.
     Paused,
+    /// Paused, with text in the input box that hasn't been sent, or muxel can't tell yet
+    /// that there's none. The message would go out with it.
+    Drafted,
+    /// Paused, and muxel can't read an input box here. The agent may be asking something,
+    /// have ended or still be starting.
+    Boxless,
+}
+
+/// What an agent's input box holds, as far as muxel can read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxSeen<'a> {
+    /// Nothing but the agent's own suggestion.
+    Empty,
+    /// It looks empty, but something that went in may not be drawn yet.
+    Settling,
+    /// Text that hasn't been sent.
+    Text(&'a str),
+    /// There's no box that muxel can read. That's no empty one.
+    Unread,
 }
 
 /// What the app should do with a pane this tick.
@@ -101,6 +126,11 @@ pub enum AutoAction {
     None,
     /// Type [`AUTO_CONTINUE_MESSAGE`] and press Enter.
     Continue,
+    /// It has waited for a while on text in the input box. Still on. The app tells the
+    /// user, once until the agent works again.
+    WaitsForText,
+    /// The same, while muxel can't read an input box.
+    WaitsForBox,
     /// Auto-continue disarmed itself: `continue` fired repeatedly against a screen
     /// that never changed — a dead loop. The app tells the user and clears the toggle.
     StopStalled,
@@ -131,6 +161,17 @@ pub struct AutoContinue {
     last_nudge_screen: Option<u64>,
     /// Consecutive nudges fired against an unchanged screen.
     no_progress: u32,
+    /// What hasn't been sent: the text in the input box, or how much was typed where muxel
+    /// can't read one. Blank while it can't tell yet that there's nothing.
+    unsent: Option<String>,
+    /// Whether muxel has read an input box here. Then it's Claude or Codex, whatever the
+    /// pane was started with.
+    box_read: bool,
+    /// For how many ticks there has been no box to read, with work left.
+    boxless_ticks: u32,
+    /// What the user was told that it waits for: this `unsent`, or `None` for a box that
+    /// muxel can read.
+    told: Option<Option<String>>,
 }
 
 impl AutoContinue {
@@ -162,8 +203,62 @@ impl AutoContinue {
         }
     }
 
+    /// What a paused agent's input box makes of its state. `typed` is for an agent whose box
+    /// muxel can't read: the input revision if text was typed there since the last Enter.
+    /// `None` for Claude, Codex, and a shell or host that they can be started from.
+    pub fn paused(&mut self, seen: BoxSeen<'_>, typed: Option<Option<u64>>) -> PaneActivity {
+        self.box_read |= seen != BoxSeen::Unread;
+        let typed = typed.filter(|_| !self.box_read);
+        let unsent = match (seen, typed) {
+            (BoxSeen::Text(text), _) => Some(text.to_owned()),
+            (BoxSeen::Settling, _) => Some(String::new()),
+            (BoxSeen::Unread, Some(Some(revision))) => Some(revision.to_string()),
+            (BoxSeen::Empty | BoxSeen::Unread, _) => None,
+        };
+        if self.unsent != unsent {
+            // [`Self::step`] isn't shown what's in the box, but nobody is still there.
+            self.unsent = unsent;
+            self.stable_ticks = 0;
+        }
+        match (seen, typed) {
+            _ if self.unsent.is_some() => PaneActivity::Drafted,
+            (BoxSeen::Unread, None) => PaneActivity::Boxless,
+            _ => PaneActivity::Paused,
+        }
+    }
+
+    /// The same while the agent works. In a shell any output looks like work, such as a clock
+    /// on the screen, and that ends no wait. What does is a box that can be read again, with
+    /// something else in it: the next wait is told again.
+    pub fn working(&mut self, seen: BoxSeen<'_>, typed: Option<Option<u64>>) -> PaneActivity {
+        match self.paused(seen, typed) {
+            PaneActivity::Boxless => {}
+            PaneActivity::Drafted if self.told.as_ref() == Some(&self.unsent) => {}
+            _ => {
+                self.boxless_ticks = 0;
+                self.told = None;
+            }
+        }
+        PaneActivity::Working
+    }
+
+    /// Whether muxel has read an input box here.
+    pub fn box_read(&self) -> bool {
+        self.box_read
+    }
+
+    /// `action` once it has waited long enough, and only once.
+    fn tell(&mut self, waited: u32, action: AutoAction) -> AutoAction {
+        if self.told.is_some() || waited < WAITING_TICKS {
+            return AutoAction::None;
+        }
+        self.told = Some(self.unsent.clone());
+        action
+    }
+
     /// Decide what to do with the pane this tick, given what it's doing and the
-    /// text on its screen. Advances the internal state (stability, cooldown, stall).
+    /// text on its `screen`, without what's in an input box that muxel can read: nobody
+    /// has said that yet. Advances the internal state (stability, cooldown, stall).
     ///
     /// Two ideas do the work, neither leaning on a status marker being recognized:
     ///
@@ -191,10 +286,32 @@ impl AutoContinue {
             self.last_screen = Some(digest);
         }
 
+        match activity {
+            PaneActivity::Working | PaneActivity::Blocked => return AutoAction::None,
+            PaneActivity::Boxless => {
+                // Something else can move on the screen all the while, such as a clock.
+                if has_work(screen) {
+                    self.boxless_ticks = self.boxless_ticks.saturating_add(1);
+                }
+                return self.tell(self.boxless_ticks, AutoAction::WaitsForBox);
+            }
+            PaneActivity::Drafted => {
+                self.boxless_ticks = 0;
+                // Somebody who's still writing isn't told.
+                if !has_work(screen) {
+                    return AutoAction::None;
+                }
+                return self.tell(self.stable_ticks, AutoAction::WaitsForText);
+            }
+            PaneActivity::Paused => {
+                self.boxless_ticks = 0;
+                self.told = None;
+            }
+        }
         // Act only on a pane that is both reported paused (not Working, and never a
         // Blocked permission prompt) AND has stopped repainting — a working agent
         // fails the stillness test even if its status was misclassified.
-        if activity != PaneActivity::Paused || self.stable_ticks < STABLE_TICKS_REQUIRED {
+        if self.stable_ticks < STABLE_TICKS_REQUIRED {
             return AutoAction::None;
         }
         // The agent explicitly says it's out of work it can do — stop, rather than
@@ -328,6 +445,11 @@ fn should_continue(screen: &str) -> bool {
     has_pending_tasks(screen) || is_checkpoint_pause(screen)
 }
 
+/// Whether there's something that waiting holds up.
+fn has_work(screen: &str) -> bool {
+    !looks_finished(screen) && should_continue(screen)
+}
+
 /// Empty (unchecked) todo-box glyphs an agent might render.
 fn is_empty_checkbox(c: char) -> bool {
     matches!(c, '☐' | '⬜' | '▢' | '◻' | '◽' | '□')
@@ -352,9 +474,9 @@ fn count_before(hay: &str, word: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, PaneActivity, auto_continue_message,
-        has_own_auto_continue_message, has_pending_tasks, is_checkpoint_pause, looks_finished,
-        pane_auto_continue_message,
+        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, BoxSeen, PaneActivity,
+        STABLE_TICKS_REQUIRED, WAITING_TICKS, auto_continue_message, has_own_auto_continue_message,
+        has_pending_tasks, is_checkpoint_pause, looks_finished, pane_auto_continue_message,
     };
 
     #[test]
@@ -402,6 +524,11 @@ mod tests {
         // A line break would press Enter mid-message.
         assert_eq!(
             auto_continue_message("continue\n  with phase 2\r\n"),
+            "continue with phase 2"
+        );
+        // So would a lone return, and Escape is a key of its own.
+        assert_eq!(
+            auto_continue_message("continue\rwith\tphase 2\u{1b}"),
             "continue with phase 2"
         );
         for blank in ["", "   ", "\n\n"] {
@@ -669,7 +796,7 @@ Wrapped up.
                     break;
                 }
                 AutoAction::None => {} // settling or cooling down
-                AutoAction::StopDone => panic!("MID_PLAN isn't a finished screen"),
+                other => panic!("{other:?} at an empty box and an unfinished plan"),
             }
         }
         assert!(stopped, "auto-continue never gave up on a frozen list");
@@ -689,5 +816,144 @@ Wrapped up.
             assert_eq!(nudge_after_settling(&mut a, screen), AutoAction::Continue);
         }
         assert!(a.enabled);
+    }
+
+    #[test]
+    fn only_an_empty_box_takes_the_message() {
+        use PaneActivity::{Boxless, Drafted, Paused};
+        // The box, what was typed since Enter for an agent without one, and what that makes.
+        let cases = [
+            (BoxSeen::Empty, None, Paused),
+            (BoxSeen::Settling, None, Drafted),
+            (BoxSeen::Text("half a prompt"), None, Drafted),
+            (BoxSeen::Unread, None, Boxless),
+            (BoxSeen::Unread, Some(None), Paused),
+            (BoxSeen::Unread, Some(Some(7)), Drafted),
+        ];
+        for (seen, typed, activity) in cases {
+            let mut a = AutoContinue::default();
+            assert_eq!(a.paused(seen, typed), activity, "{seen:?} {typed:?}");
+        }
+        // Claude in a program of the user's own. A question takes the place of its box.
+        let mut a = AutoContinue::default();
+        assert_eq!(a.paused(BoxSeen::Empty, Some(None)), Paused);
+        assert_eq!(a.paused(BoxSeen::Unread, Some(None)), Boxless);
+    }
+
+    #[test]
+    fn a_wait_is_told_once_and_ends_by_itself() {
+        let waits = [
+            (PaneActivity::Drafted, AutoAction::WaitsForText),
+            (PaneActivity::Boxless, AutoAction::WaitsForBox),
+        ];
+        for (activity, told) in waits {
+            let mut a = AutoContinue::default();
+            a.enable();
+            for _ in 0..2 {
+                let did: Vec<_> = (0..5 * WAITING_TICKS)
+                    .map(|_| a.step(activity, MID_PLAN))
+                    .filter(|action| *action != AutoAction::None)
+                    .collect();
+                assert_eq!(did, [told]);
+                assert!(a.enabled);
+                assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
+            }
+            // Nobody needs to know while there's nothing left to do.
+            let mut a = AutoContinue::default();
+            a.enable();
+            for _ in 0..5 * WAITING_TICKS {
+                assert_eq!(a.step(activity, ALL_DONE), AutoAction::None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_is_told_once_a_turn_whatever_moves_on_the_screen() {
+        const UNREAD: BoxSeen = BoxSeen::Unread;
+        const DRAFT: BoxSeen = BoxSeen::Text("half a prompt");
+        const NEXT: BoxSeen = BoxSeen::Text("and then");
+        // A clock on the screen looks like work for 2 of 15 seconds, as in a shell.
+        let told = |a: &mut AutoContinue, (seen, typed)| {
+            (0..5 * WAITING_TICKS)
+                .filter(|tick| {
+                    let activity = match tick % 15 {
+                        0 | 1 => a.working(seen, typed),
+                        _ => a.paused(seen, typed),
+                    };
+                    a.step(activity, MID_PLAN) != AutoAction::None
+                })
+                .count()
+        };
+        // What it waits for, what's there while the agent works, and what it waits for then.
+        // The next text can be there before Auto has seen an empty box.
+        for (first, works, then) in [
+            ((DRAFT, None), (BoxSeen::Empty, None), (DRAFT, None)),
+            ((DRAFT, None), (NEXT, None), (NEXT, None)),
+            ((UNREAD, None), (BoxSeen::Empty, None), (UNREAD, None)),
+            ((UNREAD, None), (DRAFT, None), (DRAFT, None)),
+            (
+                (UNREAD, Some(Some(7))),
+                (UNREAD, Some(None)),
+                (UNREAD, Some(Some(9))),
+            ),
+            (
+                (UNREAD, Some(Some(7))),
+                (UNREAD, Some(Some(9))),
+                (UNREAD, Some(Some(9))),
+            ),
+        ] {
+            let mut a = AutoContinue::default();
+            a.enable();
+            assert_eq!(told(&mut a, first), 1, "{first:?}");
+            let activity = a.working(works.0, works.1);
+            a.step(activity, MID_PLAN);
+            assert_eq!(told(&mut a, then), 1, "{then:?} after {first:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_after_a_long_rest_is_not_told_at_once() {
+        for unsent in ["", "half a prompt"] {
+            let mut a = AutoContinue::default();
+            a.enable();
+            a.paused(BoxSeen::Empty, None);
+            for _ in 0..2 * WAITING_TICKS {
+                a.step(PaneActivity::Blocked, MID_PLAN);
+            }
+            let seen = match unsent {
+                "" => BoxSeen::Settling,
+                text => BoxSeen::Text(text),
+            };
+            for _ in 0..WAITING_TICKS / 2 {
+                let activity = a.paused(seen, None);
+                assert_eq!(a.step(activity, MID_PLAN), AutoAction::None, "{seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_is_no_progress() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let mut continues = 0;
+        while a.enabled {
+            assert!(continues < 10, "it goes on forever");
+            for _ in 0..super::COOLDOWN_TICKS + STABLE_TICKS_REQUIRED + 1 {
+                match a.step(PaneActivity::Paused, MID_PLAN) {
+                    AutoAction::Continue => {
+                        continues += 1;
+                        break;
+                    }
+                    AutoAction::StopStalled => break,
+                    other => assert_eq!(other, AutoAction::None),
+                }
+            }
+            for activity in [PaneActivity::Drafted, PaneActivity::Boxless] {
+                for _ in 0..2 * STABLE_TICKS_REQUIRED {
+                    a.step(activity, MID_PLAN);
+                }
+            }
+        }
+        assert_eq!(continues, 1 + super::MAX_NO_PROGRESS_CONTINUES);
     }
 }

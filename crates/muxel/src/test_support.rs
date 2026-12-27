@@ -9,6 +9,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Let an unfocused pane show what its program has written, which it does up to 250 ms
+/// late, and let go on what waited for that.
+#[cfg(all(test, not(target_os = "macos")))]
+pub fn show_output(cx: &mut gpui::TestAppContext, session: &muxel_terminal::TerminalSession) {
+    cx.run_until_parked();
+    for _ in 0..20 {
+        if !session.output_unparsed() {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    cx.executor().advance_clock(Duration::from_millis(25));
+    cx.run_until_parked();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitStopReason {
     Deadline,

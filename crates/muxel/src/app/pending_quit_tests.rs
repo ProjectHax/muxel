@@ -1,8 +1,10 @@
 use super::popout_lifecycle_tests::{with_app_drawing, with_visual_app};
 use super::{
-    ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
+    AUTO_ENTER_LOOK, AUTO_ENTER_WITHIN, ConfirmAction, MuxelApp, Quit, WorkspaceMeta,
+    pending_input::PendingKind, register_actions,
 };
-use gpui::{AppContext as _, Context, Entity, VisualTestContext};
+use crate::test_support::show_output;
+use gpui::{AppContext as _, Context, Entity, TestAppContext, VisualTestContext};
 use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
@@ -255,8 +257,8 @@ fn quitting_twice_never_answers_a_covered_question() {
     });
 }
 
-/// Arm Auto on a fresh idle pane showing pending todos, so its next tick
-/// continues. Returns its session.
+/// Arm Auto on a fresh idle pane showing pending todos over Claude's empty input box, so
+/// its next tick continues. Returns its session.
 fn armed_auto_pane(
     cx: &mut gpui::TestAppContext,
     window: gpui::WindowHandle<super::MuxelApp>,
@@ -265,9 +267,11 @@ fn armed_auto_pane(
         .update(cx, |app, window, cx| {
             app._status_timer = gpui::Task::ready(());
             let pane = Uuid::new_v4();
+            // It echoes nothing, so only the test draws.
+            let line = "echo ready& ping -n 600 127.0.0.1 >nul";
             let spec = CommandSpec::program(
                 "cmd.exe",
-                ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+                ["/D", "/Q", "/C", line].map(String::from).to_vec(),
             )
             .with_status_program(Some("claude".into()));
             let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
@@ -277,8 +281,17 @@ fn armed_auto_pane(
             (pane, view, session)
         })
         .unwrap();
-    session
-        .process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !view.read_with(cx, |view, _| view.visible_text().contains("ready")) {
+        assert!(Instant::now() < deadline, "the program never started");
+        std::thread::sleep(Duration::from_millis(20));
+        show_output(cx, &session);
+    }
+    let edge = "─".repeat(20);
+    let screen = format!("3 pending, 1 completed\r\n{edge}\r\n❯ \r\n{edge}\x1b[3;3H");
+    session.process_probe_output(
+        format!("\x1b]7501;state=idle\x07\x1b[?2004h\x1b[2J\x1b[H{screen}").as_bytes(),
+    );
     // Reconcile the injected report with the view before running Auto.
     session.clear_bell();
     cx.run_until_parked();
@@ -289,7 +302,7 @@ fn armed_auto_pane(
                 view.status(),
                 AgentStatus::Idle | AgentStatus::Done
             ));
-            let screen = view.visible_text();
+            let (_, screen) = view.input_box_and_rest();
             assert!(screen.contains("3 pending, 1 completed"));
             let mut auto = AutoContinue::default();
             auto.enable();
@@ -309,6 +322,19 @@ fn armed_auto_pane(
     session
 }
 
+/// Give an Enter as long as Auto looks for its message. It looks again while there's output that
+/// the pane doesn't show yet, and a shell can write some at any time.
+pub(super) fn wait_for_enter(cx: &mut TestAppContext, session: &TerminalSession) {
+    let mut waited = Duration::from_millis(super::control_api::SUBMIT_DELAY_MS);
+    cx.executor().advance_clock(waited);
+    cx.run_until_parked();
+    while !session.has_submitted_turn() && waited < AUTO_ENTER_WITHIN {
+        cx.executor().advance_clock(AUTO_ENTER_LOOK);
+        cx.run_until_parked();
+        waited += AUTO_ENTER_LOOK;
+    }
+}
+
 #[test]
 fn auto_continue_presses_enter_only_after_the_submit_delay() {
     with_app_drawing(false, |cx, window| {
@@ -319,13 +345,12 @@ fn auto_continue_presses_enter_only_after_the_submit_delay() {
             .unwrap();
         let typed = session.input_rev();
         assert_ne!(typed, before, "the message was not typed");
+        session.process_probe_output(b"continue");
         assert!(
             !session.has_submitted_turn(),
             "Enter went with the text in one write"
         );
-        cx.executor()
-            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        wait_for_enter(cx, &session);
         assert_ne!(session.input_rev(), typed, "Enter was never pressed");
         assert!(session.has_submitted_turn());
     });
@@ -338,6 +363,8 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
         window
             .update(cx, |app, _, cx| app.tick_auto_continue(cx))
             .unwrap();
+        // The key isn't drawn yet.
+        session.process_probe_output(b"continue");
         session.write_input(b"x");
         let typed = session.input_rev();
         cx.executor()
@@ -379,6 +406,7 @@ fn auto_continue_withholds_enter_once_departure_starts() {
                 session.input_rev()
             })
             .unwrap();
+        session.process_probe_output(b"continue");
         cx.executor()
             .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
         cx.run_until_parked();
