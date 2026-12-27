@@ -2221,16 +2221,41 @@ impl RepoPlace {
     }
 }
 
+/// No option of git's, so `rev-parse` prints it as it is, in front of its answers. A host's shell
+/// can print something of its own before that, as from its startup files.
+const PLACE_MARK: &str = "--muxel-place";
+const PLACE_ARGS: [&str; 4] = ["rev-parse", PLACE_MARK, "--show-toplevel", "--show-prefix"];
+
 /// Where `loc`'s folder sits in its repository, or `None` outside one.
 pub fn git_place(loc: &RepoLoc) -> Option<RepoPlace> {
-    let out = git_output(loc, &["rev-parse", "--show-toplevel", "--show-prefix"])
+    let out = git_output(loc, &PLACE_ARGS)
         .ok()
         .filter(|o| o.status.success())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
+    place_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The place in what [`PLACE_ARGS`] printed.
+fn place_in(said: &str) -> Option<RepoPlace> {
+    let mut lines = said
+        .lines()
+        .skip_while(|line| !line.ends_with(PLACE_MARK))
+        .skip(1);
     let top = lines.next().filter(|top| !top.is_empty())?.to_string();
-    let prefix = lines.next().unwrap_or_default().to_string();
+    // At the root this line is there too, and empty.
+    let prefix = lines.next()?.to_string();
     Some(RepoPlace { top, prefix })
+}
+
+/// Fail unless `loc`'s folder is still where it was when its files were listed.
+pub fn check_place(loc: &RepoLoc, listed_in: Option<&RepoPlace>) -> Result<()> {
+    same_place(git_place(loc).as_ref(), listed_in)
+}
+
+fn same_place(now: Option<&RepoPlace>, listed_in: Option<&RepoPlace>) -> Result<()> {
+    if listed_in.is_none() || now != listed_in {
+        bail!(t("Nothing was discarded: this folder may be in another git repository than when the list was read.").to_string());
+    }
+    Ok(())
 }
 
 /// A path from the repository's root, as [`git_status_files`] lists it, as a
@@ -10272,6 +10297,51 @@ chmod +x .git/hooks/reference-transaction";
         assert_eq!(discard_outside.ok().as_deref(), Some("one\n"), "discard");
         assert_eq!(discard_new.ok(), Some(false), "discard an untracked file");
         assert_eq!(commit.ok(), Some(None), "commit");
+    }
+
+    /// As a host answers whose shell prints something first, see
+    /// `a_host_says_which_refs_have_a_commit`.
+    #[test]
+    fn a_host_names_a_folders_repository_after_what_its_shell_prints() {
+        let mut seen = Vec::new();
+        for greeting in [
+            "echo",
+            "echo Welcome; echo 'Disk: 81% used'",
+            "printf 'Welcome '",
+        ] {
+            let repo = crate::test_support::TestRepo::init();
+            repo.commit(&[("project/file.txt", "hello\n")], "init");
+            let folder = repo.path().join("project");
+            let loc = RepoLoc::remote(
+                RemoteHost::new("test", "test.example"),
+                folder.to_string_lossy().replace('\\', "/"),
+                "/control".into(),
+                None,
+            );
+            let ssh = git_command_at(&loc, &PLACE_ARGS, true);
+            let ask = ssh.get_args().last().unwrap().to_str().unwrap();
+            let ask = format!("{greeting}; {ask}");
+            let place = || {
+                let out = host_sh()
+                    .arg("-c")
+                    .arg(&ask)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                place_in(&String::from_utf8_lossy(&out.stdout))
+            };
+            // What Discard would do: go on, and refuse once the folder is a repository.
+            let listed = place();
+            let goes_on = same_place(place().as_ref(), listed.as_ref()).is_ok();
+            repo.git(&["init", "-q", "project"]);
+            let now = place();
+            let refuses = same_place(now.as_ref(), listed.as_ref()).is_err();
+            let prefixes = [listed, now].map(|place| place.map(|place| place.prefix));
+            seen.push((prefixes, goes_on, refuses));
+        }
+        let right = (["project/", ""].map(|at| Some(at.to_string())), true, true);
+        assert_eq!(seen, [right.clone(), right.clone(), right]);
     }
 
     /// Where a folder sits in its repository: the root, and the folder's path
