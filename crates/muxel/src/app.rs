@@ -122,6 +122,8 @@ mod pending_input;
 mod pending_quit;
 #[cfg(all(test, windows))]
 mod pending_quit_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod picked_pane_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
@@ -7639,6 +7641,10 @@ pub struct MuxelApp {
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
+    /// The pane that the last press in each window picked from outside the panes, until the
+    /// window is drawn, or a key or another press comes first: see
+    /// [`Self::keep_keyboard_in`].
+    picked: HashMap<WindowId, Uuid>,
     /// Periodically refreshes status indicators + fires notifications.
     _status_timer: Task<()>,
     /// Periodically checks scheduled Loops (fire when due + post-run cleanup).
@@ -10089,11 +10095,14 @@ impl MuxelApp {
         .detach();
 
         // Intercept key-down events before GPUI matches bindings. Let a dialog
-        // handle the key before Settings' shortcut recorder sees it.
+        // handle the key before Settings' shortcut recorder sees it. A pane that
+        // was picked and hasn't been drawn yet gets nothing after this key: see
+        // `keep_keyboard_in`.
         let app = cx.entity().downgrade();
         cx.intercept_keystrokes(move |event, window, cx| {
             if app
                 .update(cx, |app, cx| {
+                    app.picked.remove(&window.window_handle().window_id());
                     app.dialog_keystroke(event, window, cx)
                         || app.record_keystroke(&event.keystroke, cx)
                 })
@@ -10765,6 +10774,7 @@ impl MuxelApp {
             safe_focus: HashMap::new(),
             hidden_fields: HashMap::new(),
             keyboard_waits: HashSet::new(),
+            picked: HashMap::new(),
             settings,
             _status_timer: status_timer,
             _loop_timer: loop_timer,
@@ -19664,6 +19674,7 @@ impl MuxelApp {
             } else if self.workspace.instance(iid).is_some() {
                 // Switches project if needed, activates the tab, focuses, clears bell.
                 self.show_agent(iid, window, cx);
+                self.keep_keyboard_in(Some(iid), window, cx);
             }
         }
         cx.notify();
@@ -21298,7 +21309,9 @@ impl MuxelApp {
     }
 
     /// Any overlay that draws above the pane area. The native browser webviews
-    /// float above ALL gpui content, so they must hide beneath these.
+    /// float above ALL gpui content, so they must hide beneath these. And a pane
+    /// that is picked while one is open doesn't get the keyboard behind it: see
+    /// [`Self::type_in_picked`].
     /// NOTE: every new modal/palette/menu flag MUST be added here (see CLAUDE.md),
     /// or to [`Self::overlay_holds_keyboard`].
     fn any_overlay_open(&self, cx: &App) -> bool {
@@ -27426,6 +27439,9 @@ impl MuxelApp {
         if let Some(iid) = self.pane_with_keyboard(window, cx) {
             self.note_typing_in(iid, window, cx);
         }
+        if let Some(iid) = self.picked.get(&here) {
+            self.type_in_picked(*iid, window, cx);
+        }
         if !self.keyboard_waits.contains(&here) {
             self.go_on_in_hidden_field(window, cx);
             return;
@@ -27490,7 +27506,10 @@ impl MuxelApp {
                     // Before whatever is under it takes the press.
                     if phase == DispatchPhase::Capture {
                         let here = window.window_handle().window_id();
-                        let _ = app.update(cx, |app, _| app.end_cut_off(here));
+                        let _ = app.update(cx, |app, _| {
+                            app.picked.remove(&here);
+                            app.end_cut_off(here);
+                        });
                     }
                 });
             },
@@ -27507,6 +27526,44 @@ impl MuxelApp {
             self.safe_focus.insert(here, focus);
         }
         self.note_pane(iid, focus, here);
+    }
+
+    /// Pane `iid` was picked by a mouse press outside it, and has the keyboard. The window
+    /// takes that on any press outside a pane, so the pane gets it back as it's drawn next:
+    /// see [`Self::type_in_picked`]. A key before that goes nowhere, and calls it off. With
+    /// the first one missing, the rest could be another command.
+    fn keep_keyboard_in(&mut self, iid: Option<Uuid>, window: &Window, cx: &App) {
+        if let Some(iid) = iid
+            && self.pane_with_keyboard(window, cx) == Some(iid)
+        {
+            self.picked.insert(window.window_handle().window_id(), iid);
+        }
+    }
+
+    /// Give the keyboard to pane `iid`, just picked in `window`, if all of it is in sight in
+    /// the frame being drawn. The panes can need more room than the window has, or a bar can be
+    /// open over them, and nobody should type in a shell they can't see.
+    fn type_in_picked(&self, iid: Uuid, window: &Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let this = cx.weak_entity();
+        // Where the pane is shows only once it's drawn.
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, handle, cx, |this, window, cx| {
+                let here = handle.window_id();
+                if this.picked.get(&here) != Some(&iid) {
+                    return;
+                }
+                this.picked.remove(&here);
+                if this.window_root(window).is_focused(window)
+                    && this.pane_to_type_in(here) == Some(iid)
+                    && this.can_have_keyboard(iid, window)
+                    && this.pane_grids.borrow().in_sight(iid)
+                    && !this.any_overlay_open(cx)
+                {
+                    this.give_keyboard(iid, window, cx);
+                }
+            });
+        });
     }
 
     /// The pane that has the keyboard in `window`. Only the tabs on screen are
@@ -27741,6 +27798,7 @@ impl MuxelApp {
         let sec = self.secondary_windows.remove(ix);
         self.keyboard_panes.remove(&window_id);
         self.keyboard_waits.remove(&window_id);
+        self.picked.remove(&window_id);
         self.drawn_focus.remove(&window_id);
         self.safe_focus.remove(&window_id);
         self.hidden_fields.remove(&window_id);
@@ -34916,10 +34974,12 @@ impl MuxelApp {
                         .pl(px(10.0))
                         .py_1()
                         .cursor_pointer()
+                        .debug_selector(move || format!("dashboard {}", iid.simple()))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, window, cx| {
                                 this.show_agent(iid, window, cx);
+                                this.keep_keyboard_in(Some(iid), window, cx);
                             }),
                         )
                         .child(instance_icon(kind, program.as_deref(), px(15.0), color))
@@ -35902,6 +35962,7 @@ impl MuxelApp {
             };
             let base = div()
                 .id(SharedString::from(format!("proj-row-{ix}")))
+                .debug_selector(move || format!("proj-row-{ix}"))
                 .mx_1()
                 .px_1()
                 .py_1()
@@ -35955,6 +36016,11 @@ impl MuxelApp {
                                 this.start_rename_project(pid, window, cx);
                             } else {
                                 this.select_project(pid, window, cx);
+                                let here = this.active_instance.filter(|iid| {
+                                    let pane = this.workspace.instance(*iid);
+                                    pane.is_some_and(|pane| pane.project_id == pid)
+                                });
+                                this.keep_keyboard_in(here, window, cx);
                             }
                         }),
                     )
