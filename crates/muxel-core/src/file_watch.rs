@@ -76,6 +76,54 @@ pub struct TrackedFiles {
     /// HEAD and the index. A change there re-runs the diff and re-lists the
     /// tracked files: an add, a removal, a branch switch.
     pub relist: Vec<DirNames>,
+    /// Set for a list from `git status`, which names untracked files too.
+    pub untracked: Option<Untracked>,
+}
+
+/// What `git status` said of the files git doesn't track, relative to the root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Untracked {
+    /// What git ignores, as `--ignored=matching` lists it: a folder an ignore
+    /// rule names stands for everything in it.
+    pub ignored: HashSet<PathBuf>,
+    /// The folders it shows as one row (`?? notes/`).
+    pub dirs: HashSet<PathBuf>,
+}
+
+impl Untracked {
+    /// Whether `git status` lists neither `rel` nor anything in it.
+    pub fn hides(&self, rel: &Path) -> bool {
+        rel.iter().any(|part| part == ".git")
+            || rel.ancestors().any(|path| self.ignored.contains(path))
+    }
+
+    /// Whether an event at `rel`, which git doesn't track, can change the list.
+    /// A file coming or going can; its contents can't. In a folder shown as one
+    /// row only going can: it may have been the last file. What git ignores is
+    /// known from the last status, so a fresh `target/` counts until the next
+    /// one names it. A `.gitignore` counts whatever happens to it, because it
+    /// decides which files are listed.
+    fn counts(&self, rel: &Path, kind: EventKind) -> bool {
+        // A repository that comes or goes can be the listed folder's from now on, in
+        // a folder git ignores as well.
+        if rel.file_name().is_some_and(|name| name == ".git") {
+            return matches!(
+                kind,
+                EventKind::Create | EventKind::Rename | EventKind::Remove
+            );
+        }
+        if rel.as_os_str().is_empty() || self.hides(rel) {
+            return false;
+        }
+        if rel.file_name().is_some_and(|name| name == ".gitignore") {
+            return true;
+        }
+        match kind {
+            EventKind::Access | EventKind::Modify => false,
+            EventKind::Create => !rel.ancestors().skip(1).any(|dir| self.dirs.contains(dir)),
+            EventKind::Rename | EventKind::Remove | EventKind::Other => true,
+        }
+    }
 }
 
 impl TrackedFiles {
@@ -100,6 +148,7 @@ impl TrackedFiles {
             dirs,
             refs,
             relist,
+            untracked: None,
         }
     }
 
@@ -107,7 +156,7 @@ impl TrackedFiles {
     /// tracked directory counts when it's created, removed or renamed, and
     /// re-lists too, so a watch per directory follows it; its write time
     /// moving only means an entry inside changed, which a tracked file's own
-    /// event reports.
+    /// event reports. For the rest, see [`Untracked::counts`].
     fn route(&self, event: &WatchEvent, change: &mut Change) {
         let moved = matches!(
             event.kind,
@@ -125,6 +174,8 @@ impl TrackedFiles {
                 } else if moved && self.dirs.contains(rel) {
                     change.touched = true;
                     change.relist = true;
+                } else if let Some(untracked) = &self.untracked {
+                    change.touched |= untracked.counts(rel, event.kind);
                 }
             }
         }
@@ -552,8 +603,8 @@ impl WatchRouter {
 #[cfg(test)]
 mod tests {
     use super::{
-        Change, DirNames, EventKind, OsWatch, Recursion, TrackedFiles, WatchEvent, WatchFilter,
-        WatchId, WatchRouter, WatchSpec, respec_depths,
+        Change, DirNames, EventKind, OsWatch, Recursion, TrackedFiles, Untracked, WatchEvent,
+        WatchFilter, WatchId, WatchRouter, WatchSpec, respec_depths,
     };
     use std::cell::Cell;
     use std::collections::HashSet;
@@ -678,6 +729,71 @@ mod tests {
         for kind in [EventKind::Rename, EventKind::Remove, EventKind::Create] {
             router.event(&event(kind, &[root.join("src")]));
             assert_eq!(change(&mut router), relist, "{kind:?}");
+        }
+    }
+
+    /// A list from `git status` wakes for what git could list as well, and stays
+    /// quiet while a build writes where git ignores it.
+    #[test]
+    fn a_status_also_wakes_for_untracked_files_git_doesnt_ignore() {
+        let root = PathBuf::from("repo");
+        let git = root.join(".git");
+        let mut tracked = TrackedFiles::new(
+            names(&root),
+            ["src/main.rs", "target/kept.txt"].map(PathBuf::from),
+            Vec::new(),
+            vec![names(&git.join("index"))],
+        );
+        tracked.untracked = Some(Untracked {
+            ignored: ["target", "src/run.log"].map(PathBuf::from).into(),
+            dirs: [PathBuf::from("notes")].into(),
+        });
+        let mut router = WatchRouter::new(false);
+        router.register(WatchSpec {
+            paths: vec![(root.clone(), Recursion::Tree)],
+            filter: WatchFilter::Tracked(Arc::new(tracked)),
+            lose_on: Vec::new(),
+        });
+        let mut wakes = |kind, path: &str| {
+            router.event(&event(kind, &[root.join(path)]));
+            change(&mut router).touched
+        };
+        for (kind, path) in [
+            (EventKind::Create, "target/debug/muxel.exe"),
+            (EventKind::Remove, "target/debug"),
+            (EventKind::Create, "src/run.log"),
+            // Written to, not new.
+            (EventKind::Modify, "scratch.txt"),
+            (EventKind::Modify, "src"),
+            // Its folder is one row already.
+            (EventKind::Create, "notes/two.md"),
+            // git's own, here and in a repository inside this one.
+            (EventKind::Modify, ".git"),
+            (EventKind::Remove, ".git/index.lock"),
+            (EventKind::Create, "vendor/.git/objects/ab"),
+        ] {
+            assert!(!wakes(kind, path), "{kind:?} {path}");
+        }
+        for (kind, path) in [
+            (EventKind::Create, "scratch.txt"),
+            (EventKind::Remove, "scratch.txt"),
+            (EventKind::Rename, "src/moved.rs"),
+            // git hasn't said yet whether it ignores this one.
+            (EventKind::Create, "build"),
+            // It may have been the folder's last file.
+            (EventKind::Remove, "notes/one.md"),
+            // Tracked, though its folder is ignored: `git add --force`.
+            (EventKind::Modify, "target/kept.txt"),
+            // Another repository: `git init` in a folder, and its end.
+            (EventKind::Create, "src/.git"),
+            (EventKind::Create, "notes/.git"),
+            (EventKind::Create, "target/.git"),
+            (EventKind::Remove, "src/.git"),
+            // What git ignores is about to change.
+            (EventKind::Modify, ".gitignore"),
+            (EventKind::Modify, "notes/.gitignore"),
+        ] {
+            assert!(wakes(kind, path), "{kind:?} {path}");
         }
     }
 

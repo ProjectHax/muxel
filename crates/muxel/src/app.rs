@@ -16111,21 +16111,20 @@ impl MuxelApp {
         };
         let source = self.changes_source();
         let showing = self.diff_panes.showing;
+        let job = self.status_job(CHANGES_FILES, loc);
         cx.spawn(async move |this, cx| {
-            let (files, place) = cx
+            let read = cx
                 .background_executor()
                 .spawn(async move {
                     let _git = ui_profile::git_caller("git-panel");
-                    // First, so that a list never comes with a later repository's place.
-                    let place = integrations::git_place(&loc);
-                    (integrations::git_status(&loc), place)
+                    job.run()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    let (files, error) = match files {
+                    let (files, error) = match read.files {
                         Ok(files) => (Some(files), None),
                         Err(e) => (None, Some(git_read_error(&e))),
                     };
@@ -16138,14 +16137,15 @@ impl MuxelApp {
                         || this.git_diff_files != files
                         || this.git_diff_error != error
                         || this.git_diff_files_from != source
-                        || this.git_diff_files_place != place
+                        || this.git_diff_files_place != read.place
                     {
                         cx.notify();
                     }
                     this.git_diff_files = files;
                     this.git_diff_error = error;
                     this.git_diff_files_from = source;
-                    this.git_diff_files_place = place;
+                    this.watch_status(CHANGES_FILES, read.replan, read.watch, cx);
+                    this.git_diff_files_place = read.place;
                 }
                 this.changes_landed(CHANGES_FILES, cx);
             });

@@ -11,12 +11,13 @@
 //!
 //! So are diff panes' sources ([`diff_sources`]): a visible diff pane runs
 //! `git diff` when a tracked file or HEAD's branch changes, instead of every
-//! 1.5 s (see [`muxel_core::diff_schedule`]).
+//! 1.5 s (see [`muxel_core::diff_schedule`]). The Changes panel's list of files
+//! adds the untracked ones git doesn't ignore ([`status_sources`]).
 
 use crate::integrations::DiffPlan;
 use muxel_core::file_watch::{
-    DirNames, Drained, EventKind, OsWatch, Recursion, TrackedFiles, WatchEvent, WatchFilter,
-    WatchId, WatchRouter, WatchSpec,
+    DirNames, Drained, EventKind, OsWatch, Recursion, TrackedFiles, Untracked, WatchEvent,
+    WatchFilter, WatchId, WatchRouter, WatchSpec,
 };
 use notify::event::ModifyKind;
 use notify::{RecursiveMode, Watcher};
@@ -61,11 +62,71 @@ pub(crate) const DIFF_WATCH_DIRS: usize = 4096;
 /// a `dir` that can't be resolved, or more directories than
 /// [`DIFF_WATCH_DIRS`]. It reads the disk, so it runs off the UI thread.
 pub(crate) fn diff_sources(dir: &Path, plan: &DiffPlan) -> Option<WatchSpec> {
-    // Windows and macOS watch a tree with one handle or stream.
+    diff_sources_with(dir, plan, per_dir(), DIFF_WATCH_DIRS)
+}
+
+/// Whether each directory is a watch of its own. Windows and macOS watch a tree
+/// with one handle or stream.
+fn per_dir() -> bool {
     let per_dir = !cfg!(any(windows, target_os = "macos"));
     #[cfg(test)]
     let per_dir = PER_DIR.get().unwrap_or(per_dir);
-    diff_sources_with(dir, plan, per_dir, DIFF_WATCH_DIRS)
+    per_dir
+}
+
+/// What a list from `git status` watches at its repository's `root`: a diff's
+/// sources there, and the files git neither tracks nor ignores, by what the
+/// status itself said of them. `None` where a diff pane would poll too.
+pub(crate) fn status_sources(
+    root: &Path,
+    plan: &DiffPlan,
+    untracked: Untracked,
+) -> Option<WatchSpec> {
+    let mut spec = diff_sources(root, plan)?;
+    let WatchFilter::Tracked(tracked) = &mut spec.filter else {
+        return None;
+    };
+    let tracked = Arc::get_mut(tracked)?;
+    if per_dir() && !watch_untracked_dirs(root, &tracked.dirs, &untracked, &mut spec.paths) {
+        return None;
+    }
+    tracked.untracked = Some(untracked);
+    Some(spec)
+}
+
+/// Watch each directory under `root` that holds no tracked file and isn't
+/// ignored, because git lists the first file in it. Symlinks aren't followed.
+/// False past [`DIFF_WATCH_DIRS`].
+fn watch_untracked_dirs(
+    root: &Path,
+    tracked: &HashSet<PathBuf>,
+    untracked: &Untracked,
+    paths: &mut Vec<(PathBuf, Recursion)>,
+) -> bool {
+    let mut below = vec![PathBuf::new()];
+    while let Some(rel) = below.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| rel.join(entry.file_name()))
+            .filter(|dir| !untracked.hides(dir))
+            .collect();
+        // In one order, so an unchanged tree asks for the same watches.
+        dirs.sort_unstable();
+        for dir in dirs {
+            if !tracked.contains(&dir) {
+                if paths.len() >= DIFF_WATCH_DIRS {
+                    return false;
+                }
+                paths.push((root.join(&dir), Recursion::Dir));
+            }
+            below.push(dir);
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -496,8 +557,10 @@ pub(crate) mod test_backend {
 #[cfg(test)]
 mod tests {
     use super::test_backend::TestBackend;
-    use super::{FileWatch, claude_records, diff_sources, diff_sources_with};
-    use crate::integrations::diff_plan;
+    use super::{
+        FileWatch, PER_DIR, claude_records, diff_sources, diff_sources_with, status_sources,
+    };
+    use crate::integrations::{RepoLoc, diff_plan, git_status_to_watch};
     use crate::test_support::{TestRepo, git_out, short_temp_path};
     use muxel_core::file_watch::{Change, DirNames, Recursion, WatchFilter, WatchId, WatchSpec};
     use std::collections::HashSet;
@@ -752,6 +815,80 @@ mod tests {
         }
         repo.git(&["worktree", "remove", "--force", &linked.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&linked);
+    }
+
+    /// What the Changes panel watches for its list of files under `root`.
+    fn status_spec(root: &Path) -> WatchSpec {
+        let plan = diff_plan(root, None).expect("a work tree");
+        let loc = RepoLoc::Local(root.to_path_buf());
+        let (_, untracked) = git_status_to_watch(&loc).expect("a status");
+        status_sources(root, &plan, untracked).expect("watchable")
+    }
+
+    /// Where each directory is a watch of its own, a new file in one that holds
+    /// no tracked file would go unseen without it. What git ignores isn't
+    /// watched, nor its own object folders.
+    #[test]
+    fn a_status_watches_each_directory_git_could_list_a_file_in() {
+        let repo = TestRepo::init();
+        repo.commit(&[(".gitignore", "target/\n"), ("src/lib.rs", "")], "seed");
+        let root = repo.path();
+        for dir in ["target/debug", "src/empty", "notes/deep"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("target/debug/out.o"), "").unwrap();
+        std::fs::write(root.join("notes/deep/a.md"), "").unwrap();
+        PER_DIR.set(Some(true));
+        let spec = status_spec(root);
+        PER_DIR.set(None);
+        let git = Path::new(".git");
+        let expected = [
+            PathBuf::new(),
+            "src".into(),
+            "src/empty".into(),
+            "notes".into(),
+            "notes/deep".into(),
+            git.to_path_buf(),
+            git.join("refs/heads"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|dir| (root.join(dir), Recursion::Dir))
+            .collect();
+        assert_eq!(resolved(&spec.paths), resolved(&expected));
+    }
+
+    /// Real writes reach the Changes panel's watch through the platform's
+    /// backend: a new file does, a build git ignores doesn't, and neither does
+    /// the panel's own look at the repository.
+    #[test]
+    fn a_status_wakes_for_a_real_new_file_and_not_for_a_build_or_itself() {
+        let repo = TestRepo::init();
+        repo.commit(&[(".gitignore", "target/\n"), ("src/lib.rs", "")], "seed");
+        let root = repo.path();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/first.o"), "").unwrap();
+        let (mut watch, signal) = FileWatch::start().unwrap();
+        let id = watch.register(status_spec(root)).unwrap();
+        // Each step first lets the last one's trailing events pass.
+        let settle = || gather_for(&watch, &signal, id, Duration::from_millis(500), |_| false);
+        settle();
+
+        std::fs::write(root.join("target/second.o"), "").unwrap();
+        assert!(!settle().touched, "a build");
+        status_spec(root);
+        assert!(!settle().touched, "its own look");
+        std::fs::write(root.join("src/new.rs"), "").unwrap();
+        assert!(
+            gather(&watch, &signal, id, |seen| seen.touched).touched,
+            "a new file"
+        );
+        settle();
+        std::fs::remove_file(root.join("src/new.rs")).unwrap();
+        assert!(
+            gather(&watch, &signal, id, |seen| seen.touched).touched,
+            "a file that went"
+        );
     }
 
     /// Take all the news so far, and any still on its way: write a record
