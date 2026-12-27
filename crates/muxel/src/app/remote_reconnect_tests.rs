@@ -1153,6 +1153,46 @@ fn a_program_that_ends_is_dealt_with_in_whichever_window_its_pane_is() {
     }
 }
 
+/// The words can be in a draft.
+#[test]
+fn a_running_agent_in_its_own_window_isnt_replaced_for_words_on_its_screen() {
+    for ended in [false, true] {
+        with_app(|cx, window, _| {
+            let iid = exited_local_pane(cx, window, 0);
+            window
+                .update(cx, |app, _, _| app.terminals.remove(&iid))
+                .unwrap();
+            let then = if ended { "/c" } else { "/k" };
+            let args = format!("{then} echo No conversation found");
+            run_until(cx, window, iid, &args, false, |view| {
+                view.recent_text(40).contains("No conversation found")
+            });
+            if ended {
+                wait_until(cx, window, "it to end", |app, cx| {
+                    app.terminals[&iid].read(cx).exited()
+                });
+            }
+            pop_out(cx, window, iid);
+            window
+                .update(cx, |app, _, _| {
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    instance.program = Some("no-such-agent".into());
+                    instance.session_id = Some("saved".into());
+                    app.terminal_launches.insert(iid, (Instant::now(), true));
+                })
+                .unwrap();
+            tick(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    let id = app.workspace.instance(iid).unwrap().session_id.as_deref();
+                    let kept = id == Some("saved");
+                    assert_eq!(kept, !ended, "ended: {ended}");
+                })
+                .unwrap();
+        });
+    }
+}
+
 /// A project's restore lists its panes first and starts them later.
 #[test]
 fn a_restore_leaves_a_pane_alone_that_was_popped_out_meanwhile() {

@@ -18594,18 +18594,20 @@ impl MuxelApp {
                 let inst = self.workspace.instance(*iid);
                 // Some providers hang after reporting a missing conversation.
                 // The Codex message names the exact saved ID; a generic failure
-                // or unrelated screen text cannot erase its binding.
-                let resume_error =
-                    self.terminal_launches
+                // or unrelated screen text cannot erase its binding. In its own window
+                // the program has to have ended too: a draft can have the same words.
+                let resume_error = (v.exited() || self.terminals.contains_key(iid))
+                    && self
+                        .terminal_launches
                         .get(iid)
                         .is_some_and(|&(at, was_resume)| {
                             was_resume && at.elapsed().as_secs() < RECOVER_WITHIN_SECS
                         })
-                        && resume_missing_message(
-                            self.resume_program(*iid),
-                            inst.and_then(|instance| instance.session_id.as_deref()),
-                            &v.recent_text(40),
-                        );
+                    && resume_missing_message(
+                        self.resume_program(*iid),
+                        inst.and_then(|instance| instance.session_id.as_deref()),
+                        &v.recent_text(40),
+                    );
                 let (title, project) = self.pane_and_project_name(*iid);
                 Program {
                     iid: *iid,
