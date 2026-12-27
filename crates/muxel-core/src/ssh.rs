@@ -1746,6 +1746,13 @@ mod tests {
         );
     }
 
+    /// How an agent's titles are passed on, as it goes into a command for a host's shell.
+    fn title_options(session: &str) -> String {
+        let args = crate::tmux::agent_title_args(session, Some("claude"));
+        let args: Vec<String> = args.iter().map(|arg| sh_quote(arg)).collect();
+        args.join(" ")
+    }
+
     #[test]
     fn ssh_args_tmux_wraps_in_new_session() {
         let h = host();
@@ -1775,9 +1782,10 @@ mod tests {
                  exec tmux \"$@\" -u set -g mouse on ';' {profile_cleanup}set-environment -g -u MUXEL_INSTANCE_ID ';' \
                  new-session -A -s muxel-abc123 -c /srv/app \
                  -- sh -c 'tmux set-option -t \"$TMUX_PANE\" @muxel_control_pane \"$TMUX_PANE\" 2>/dev/null; exec \"$@\"' \
-                 muxel-agent sh -c {agent}",
+                 muxel-agent sh -c {agent} {titles}",
                 tmux_path_prelude(),
                 refuse_without_tmux(),
+                titles = title_options("muxel-abc123"),
                 profile_cleanup = test_profile_cleanup(),
                 agent = sh_quote(&crate::pane_scope::remote_exec(
                     "\"${SHELL:-/bin/sh}\" -ilc 'exec claude'"
@@ -2480,10 +2488,11 @@ mod tests {
                  exec tmux \"$@\" -u set -g mouse on ';' {profile_cleanup}set-environment -g -u MUXEL_INSTANCE_ID ';' \
                  new-session -A -s s -c /srv/app \
                  -f ignore-size -- {program} ';' set-option -Fq -t '=s:' \
-                 @muxel_client_ab12 '#{{client_name}}'; fi; \
+                 @muxel_client_ab12 '#{{client_name}}' {titles}; fi; \
                  exec tmux \"$@\" -u set -g mouse on ';' {profile_cleanup}set-environment -g -u MUXEL_INSTANCE_ID ';' \
-                 new-session -A -s s -c /srv/app -- {program}",
-                profile_cleanup = test_profile_cleanup()
+                 new-session -A -s s -c /srv/app -- {program} {titles}",
+                profile_cleanup = test_profile_cleanup(),
+                titles = title_options("s"),
             )
         );
         // Older tmux, or a session nobody else is in, falls through to exactly the
@@ -2495,13 +2504,14 @@ mod tests {
     /// Last in the command, after the client's record: whatever a host's tmux makes of
     /// them, nothing behind them is lost.
     #[test]
-    fn a_codex_on_a_host_has_its_titles_passed_on_however_it_attaches() {
+    fn an_agent_on_a_host_has_its_titles_passed_on_however_it_attaches() {
         let h = host();
         // A tagged client has two ways to attach.
         for (program, tag, attaches, expected) in [
             ("codex", None, 1, true),
             ("codex", Some("ab12"), 2, true),
-            ("claude", Some("ab12"), 2, false),
+            ("claude", Some("ab12"), 2, true),
+            ("bash", Some("ab12"), 2, false),
         ] {
             let args = ssh_args(&SshSpec {
                 host: &h,

@@ -142,9 +142,8 @@ impl SendScreen {
     }
 
     /// Whether a send goes on though the agent's input box can't be read. Only in tmux:
-    /// muxel sees the whole window there, so in one that is split, or that shows another
-    /// window, the agent can be ready all the same. The questions muxel knows still count.
-    /// It can go once muxel reads the agent's own pane.
+    /// a split can have the cursor there, or another window can be in front of the agent,
+    /// which can be ready all the same. The questions muxel knows still count.
     fn goes_on_unread(&self, agent: Agent, through_tmux: bool, pasted: bool) -> bool {
         let rows: Vec<&str> = self.screen.text.lines().map(str::trim_end).collect();
         let above_status = &rows[..rows.len().saturating_sub(1)];

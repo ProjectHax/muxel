@@ -18,7 +18,8 @@ use crate::program_status::{
 };
 use crate::pty_spawn::spawn_on_pty;
 use crate::replies::{GridSize, ImmediateReplies, Replies, ReplyPeer};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{
     ClipboardType, Config as TermConfig, Osc52, Term, TermDamage, TermMode,
@@ -28,12 +29,14 @@ use anyhow::{Context as _, Result};
 use muxel_core::pane_work::{LaunchWork, ShellFacts};
 use muxel_core::path_paste::{PastePathError, PasteShell};
 use muxel_core::recoverable_close::{PromptLine, ShellReading};
+use muxel_core::tmux::{PaneArea, PanePlace};
 use parking_lot::{Condvar, Mutex};
 #[cfg(unix)]
 use portable_pty::Child;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -975,8 +978,8 @@ pub enum LaunchBinding {
 }
 
 /// Reads a pane's title from outside its PTY. A tmux client forwards none of
-/// the titles its pane's program sets unless `set-titles` is on, which muxel turns
-/// on for Codex alone, so a tmux-wrapped pane's title is read through tmux.
+/// the titles its pane's program sets unless `set-titles` is on, and one that muxel
+/// has it forward proves nothing, so a tmux-wrapped pane's title is read through tmux.
 #[derive(Clone)]
 pub struct TitleSource(Arc<dyn Fn() -> Option<String> + Send + Sync>);
 
@@ -1958,6 +1961,56 @@ struct ResizeState {
     cut: Option<CutScreen>,
 }
 
+/// The part of `whole`, the screen's rows and columns, that `area` covers. muxel's screen is
+/// smaller for a moment while it shrinks.
+fn cut(area: PaneArea, (rows, cols): (Range<usize>, Range<usize>)) -> (Range<usize>, Range<usize>) {
+    let within =
+        |start: usize, len: usize, end: usize| start.min(end)..start.saturating_add(len).min(end);
+    (
+        within(area.top, area.height, rows.end),
+        within(area.left, area.width, cols.end),
+    )
+}
+
+fn last_rows_text(grid: &Grid<Cell>, max_lines: usize) -> String {
+    let screen = grid.screen_lines() as i32;
+    let first = (screen - max_lines as i32).max(-(grid.history_size() as i32));
+    rows_text(grid, first..screen, 0..grid.columns())
+}
+
+fn rows_text(grid: &Grid<Cell>, lines: Range<i32>, cols: Range<usize>) -> String {
+    use alacritty_terminal::index::{Column, Line};
+    let mut out = String::new();
+    for line in lines {
+        let row = &grid[Line(line)];
+        let mut text = String::with_capacity(cols.len());
+        for col in cols.clone() {
+            let cell = &row[Column(col)];
+            // The second half of a wide glyph is a placeholder, not a space.
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            if let Some(combining) = cell.zerowidth() {
+                text.extend(combining);
+            }
+        }
+        let wrapped = !cols.is_empty()
+            && cols.end == grid.columns()
+            && row[Column(cols.end - 1)].flags.contains(Flags::WRAPLINE);
+        if wrapped {
+            out.push_str(&text);
+        } else {
+            out.push_str(text.trim_end());
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn draft_after_input(previous: bool, submission_pending: bool, has_bytes: bool) -> bool {
     if !has_bytes {
         previous
@@ -2276,8 +2329,8 @@ pub struct TerminalSession {
     output_seen: AtomicBool,
     /// Whether the view holds a batch back before parsing it.
     output_held: AtomicBool,
-    /// The question startup automation gave its task up at, until the app reports it.
-    pub(crate) task_not_started: Mutex<Option<crate::startup::StartupQuestion>>,
+    /// Why startup automation gave its task up, until the app reports it.
+    pub(crate) task_not_started: Mutex<Option<crate::startup::TaskNotStarted>>,
     /// Whether this terminal currently has keyboard focus (UI thread + drain).
     focused: AtomicBool,
     /// Set once Muxel deliberately submits a turn with Enter, for this whole
@@ -3665,8 +3718,8 @@ impl TerminalSession {
         self.pending_startup.interrupt();
     }
 
-    /// The question startup gave its task up at, once.
-    pub fn take_task_not_started(&self) -> Option<crate::startup::StartupQuestion> {
+    /// Why startup gave its task up, once.
+    pub fn take_task_not_started(&self) -> Option<crate::startup::TaskNotStarted> {
         self.task_not_started.lock().take()
     }
 
@@ -3702,6 +3755,33 @@ impl TerminalSession {
     /// tmux ends, so does this client, and the next one learns its number anew.
     pub fn tmux_session_id(&self) -> Option<&str> {
         self.tmux_titles.as_ref()?.id()
+    }
+
+    /// Where this screen shows the agent, when it is a client of tmux and tmux has told it.
+    pub(crate) fn agent_place(&self) -> PanePlace {
+        self.tmux_titles
+            .as_ref()
+            .map(|titles| titles.place())
+            .unwrap_or_default()
+    }
+
+    /// Whether what muxel types by itself reaches the agent. In tmux another window, a split
+    /// or copy mode can have the keyboard, and nothing is typed then. Where tmux hasn't told,
+    /// it is.
+    pub fn keys_reach_agent(&self) -> bool {
+        match self.agent_place() {
+            PanePlace::Here(area) => area.focused,
+            PanePlace::Away | PanePlace::Gone => false,
+            PanePlace::Unknown => true,
+        }
+    }
+
+    /// Whether tmux told that the agent's session has a pane that isn't the agent's. Closing
+    /// this terminal can end the session, and with it whatever runs there.
+    pub fn has_other_tmux_panes(&self) -> bool {
+        self.tmux_titles
+            .as_ref()
+            .is_some_and(|titles| titles.other_panes())
     }
 
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {
@@ -4641,7 +4721,8 @@ impl TerminalSession {
         self.startup_screen().text
     }
 
-    /// Capture input geometry and modes with the same grid generation.
+    /// Capture input geometry and modes with the same grid generation. In tmux that's the
+    /// agent's own pane, and nothing while tmux shows something else there.
     pub(crate) fn startup_screen(&self) -> crate::startup::Screen {
         self.capture_screen(|_| ())
     }
@@ -4686,11 +4767,15 @@ impl TerminalSession {
         use alacritty_terminal::index::{Column, Line, Point as GridPoint};
         self.with_term(|term| {
             let grid = term.grid();
-            let rows = grid.screen_lines();
-            let cols = grid.columns();
-            let mut s = String::with_capacity(rows * (cols + 1));
-            for row in 0..rows {
-                for col in 0..cols {
+            let whole = (0..grid.screen_lines(), 0..grid.columns());
+            let (rows, cols) = match self.agent_place() {
+                PanePlace::Here(area) => cut(area, whole),
+                PanePlace::Away | PanePlace::Gone => (0..0, 0..0),
+                PanePlace::Unknown => whole,
+            };
+            let mut s = String::with_capacity(rows.len() * (cols.len() + 1));
+            for row in rows.clone() {
+                for col in cols.clone() {
                     let cell = &grid[GridPoint {
                         line: Line(row as i32),
                         column: Column(col),
@@ -4701,13 +4786,20 @@ impl TerminalSession {
                 s.push('\n');
                 each(None);
             }
-            let cursor = grid.cursor.point;
+            // A split has the cursor while it has the focus.
+            let cursor = usize::try_from(grid.cursor.point.line.0)
+                .ok()
+                .map(|row| (row, grid.cursor.point.column.0))
+                .filter(|(row, col)| rows.contains(row) && cols.contains(col))
+                .map(|(row, col)| (row - rows.start, col - cols.start));
             crate::startup::Screen {
                 text: s,
-                cursor_column: cursor.column.0,
-                cursor_row: cursor.line.0,
-                cursor_visible: term.mode().contains(TermMode::SHOW_CURSOR),
-                bracketed_paste: term.mode().contains(TermMode::BRACKETED_PASTE),
+                cursor_column: cursor.map_or(0, |(_, col)| col),
+                cursor_row: cursor.map_or(-1, |(row, _)| row as i32),
+                cursor_visible: cursor.is_some() && term.mode().contains(TermMode::SHOW_CURSOR),
+                // tmux has the mode of the pane with the focus here.
+                bracketed_paste: cursor.is_none()
+                    || term.mode().contains(TermMode::BRACKETED_PASTE),
             }
         })
     }
@@ -4715,41 +4807,32 @@ impl TerminalSession {
     /// The last `max_lines` rows of the buffer — scrollback as well as screen — as
     /// text, with soft-wrapped rows rejoined into the lines they were written as.
     /// Used by read-aloud, whose reply has often scrolled off the top of the screen.
+    /// In tmux, which keeps the scrollback to itself, those of the agent's own pane.
     pub(crate) fn recent_text(&self, max_lines: usize) -> String {
-        use alacritty_terminal::index::{Column, Line};
-        use alacritty_terminal::term::cell::Flags;
         self.with_term(|term| {
             let grid = term.grid();
-            let cols = grid.columns();
-            let screen = grid.screen_lines() as i32;
-            let first = (screen - max_lines as i32).max(-(grid.history_size() as i32));
-            let mut out = String::new();
-            for line in first..screen {
-                let row = &grid[Line(line)];
-                let mut text = String::with_capacity(cols);
-                for col in 0..cols {
-                    let cell = &row[Column(col)];
-                    // The second half of a wide glyph is a placeholder, not a space.
-                    if cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                    {
-                        continue;
-                    }
-                    text.push(cell.c);
-                    if let Some(combining) = cell.zerowidth() {
-                        text.extend(combining);
-                    }
+            match self.agent_place() {
+                PanePlace::Here(area) => {
+                    let (rows, cols) = cut(area, (0..grid.screen_lines(), 0..grid.columns()));
+                    let first = rows.start.max(rows.end.saturating_sub(max_lines));
+                    rows_text(grid, first as i32..rows.end as i32, cols)
                 }
-                let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-                if wrapped {
-                    out.push_str(&text);
-                } else {
-                    out.push_str(text.trim_end());
-                    out.push('\n');
-                }
+                PanePlace::Away | PanePlace::Gone => String::new(),
+                PanePlace::Unknown => last_rows_text(grid, max_lines),
             }
-            out
+        })
+    }
+
+    /// The same as the user sees it: in tmux also what is beside the agent or in front of it.
+    pub(crate) fn client_text(&self, max_lines: usize) -> String {
+        self.with_term(|term| last_rows_text(term.grid(), max_lines))
+    }
+
+    /// Whether the user sees nothing at all here, also no other tmux window.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.with_term(|term| {
+            let grid = term.grid();
+            last_rows_text(grid, grid.screen_lines()).trim().is_empty()
         })
     }
 

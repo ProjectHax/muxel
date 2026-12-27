@@ -1115,20 +1115,102 @@ pub fn launch_session_args_with_command(
 
 /// The title of the pane the agent was started in, wherever the focus is: a split would
 /// pass on its own. Empty once that pane has ended, also while `remain-on-exit` keeps it,
-/// and in a session from before muxel noted the pane. tmux expands a format once and puts
-/// the title in as plain text, so nothing that looks like a format or a command in it is
-/// expanded or run.
-const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
+/// and in a session from before muxel noted the pane. Empty, too, while it's the host's name:
+/// that's what tmux gives a pane until its program sets a title, and no agent is called that.
+/// tmux expands a format once and puts the title in as plain text, so nothing that looks like
+/// a format or a command in it is expanded or run.
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{host}},#{==:#{pane_title},#{host_short}}},,#{pane_title}},}}}";
 
 /// Not empty in a session that muxel made for an agent: a pane there was started with the
 /// command that notes it ([`control_pane_program`]). The note itself comes a moment later.
 const MADE_FOR_AGENT: &str = "#{W:#{P:#{?#{m:*@muxel_control_pane*,#{pane_start_command}},1,}}}";
 
-/// Whether muxel has tmux pass on the titles of `program`. Only of Codex, which tells in its
-/// title and nowhere else that it works or asks. A shell's tab would get the host's name,
-/// which is what a tmux pane has for a title until a program sets one.
+/// Where the client shows that pane, as [`PanePlace`] reads it: the rows and side of the status
+/// line, whether the window is larger than the client, whether muxel noted a pane, and how many
+/// windows the session and panes this one has. Behind the slash the pane itself, and nothing
+/// once it has ended.
+const AGENT_PANE_PLACE: &str = "#{status}.#{status-position}.#{window_bigger}.#{?#{@muxel_control_pane},1,}.#{session_windows}.#{window_panes}/#{W:#{P:#{?#{==:#{pane_id},#{@muxel_control_pane}},#{pane_left}.#{pane_top}.#{pane_width}.#{pane_height}.#{window_active}.#{window_zoomed_flag}.#{pane_active}.#{pane_in_mode}.#{pane_dead},}}}";
+
+/// Where a tmux client shows the agent's pane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PanePlace {
+    Here(PaneArea),
+    /// Another window or a zoomed split is in front, or copy mode covers it.
+    Away,
+    /// The agent has ended and other panes keep the session, or it was moved to another one.
+    Gone,
+    /// tmux didn't say, or the window is larger than the client, which shows only a part.
+    #[default]
+    Unknown,
+}
+
+/// Rows and columns on the client's screen, from 0.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaneArea {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    /// Whether the client types into this pane, and not into a split beside it.
+    pub focused: bool,
+}
+
+impl PanePlace {
+    /// `None` when this says nothing about the pane.
+    fn parse(sent: &str) -> Option<Self> {
+        let (client, pane) = sent.split_once('/')?;
+        let [status, side, bigger, noted, _, _] = fields(client)?;
+        if pane.is_empty() {
+            return (noted == "1").then_some(Self::Gone);
+        }
+        let [left, top, width, height, shown, zoomed, active, mode, dead] = fields(pane)?;
+        if dead == "1" {
+            return Some(Self::Gone);
+        }
+        let covered = zoomed == "1" && active != "1";
+        if shown != "1" || covered || !matches!(mode, "" | "0") {
+            return Some(Self::Away);
+        }
+        if bigger == "1" {
+            return Some(Self::Unknown);
+        }
+        let above = match (side, status) {
+            ("top", "on") => 1,
+            ("top", "off") => 0,
+            ("top", rows) => rows.parse().ok()?,
+            _ => 0,
+        };
+        Some(Self::Here(PaneArea {
+            left: left.parse().ok()?,
+            top: top.parse::<usize>().ok()? + above,
+            width: width.parse().ok()?,
+            height: height.parse().ok()?,
+            focused: active == "1",
+        }))
+    }
+}
+
+/// Whether the session has a pane that isn't the agent's, as far as tmux told.
+fn has_other_panes(sent: &str) -> bool {
+    let Some((client, pane)) = sent.split_once('/') else {
+        return false;
+    };
+    let Some([_, _, _, noted, windows, panes]) = fields(client) else {
+        return false;
+    };
+    // The agent's can be the one that isn't there any more.
+    (windows, panes) != ("1", "1") || (noted == "1" && pane.is_empty())
+}
+
+fn fields<const N: usize>(sent: &str) -> Option<[&str; N]> {
+    sent.split('.').collect::<Vec<_>>().try_into().ok()
+}
+
+/// Whether muxel has tmux pass on the titles of `program`: of every agent it knows, whose
+/// screen it reads. A shell's tab would get the host's name, which is what a tmux pane has for
+/// a title until a program sets one.
 pub fn passes_titles(program: Option<&str>) -> bool {
-    program.is_some_and(crate::agent::is_codex_program)
+    crate::agent::is_known_agent_program(program)
 }
 
 /// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
@@ -1144,8 +1226,9 @@ pub fn agent_title_args(session: &str, program: Option<&str>) -> Vec<String> {
     }
     // A client can be switched to another session and sends that one's titles then, so the
     // session's number and name go in front. tmux fills them in each time, so they stay
-    // right when somebody renames it.
-    let title = format!("#{{session_id}}:#{{session_name}}:{AGENT_PANE_TITLE}");
+    // right when somebody renames it. Then the place, so that muxel reads the agent's pane
+    // and not a split beside it.
+    let title = format!("#{{session_id}}:#{{session_name}}:{AGENT_PANE_PLACE}:{AGENT_PANE_TITLE}");
     let target = format!("={session}:");
     let set = format!(
         "set -q -t '{target}' set-titles on ; set -q -t '{target}' set-titles-string '{title}'"
@@ -1161,21 +1244,36 @@ pub struct AgentTitle<'a> {
     /// tmux's number for the session. It keeps that for good, and no other gets it.
     pub session_id: &'a str,
     pub session: &'a str,
+    /// `None` when tmux said nothing about the agent's pane.
+    pub place: Option<PanePlace>,
+    /// Whether the session has a pane that isn't the agent's. `false` when tmux didn't tell.
+    pub other_panes: bool,
     /// The title of the agent's pane.
     pub title: &'a str,
 }
 
-/// No session name has a `:`, so the title begins behind the second one.
+/// Neither a session's name nor the place has a `:`, so the title begins behind the third one.
+/// Without a place it begins behind the second: a muxel on another computer that doesn't know
+/// places yet can have set its own format in the session.
 pub fn parse_agent_title(sent: &str) -> Option<AgentTitle<'_>> {
     let (session_id, rest) = sent.split_once(':')?;
     let digits = session_id.strip_prefix('$')?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let (session, title) = rest.split_once(':')?;
+    let (session, rest) = rest.split_once(':')?;
+    let (place, title) = rest
+        .split_once(':')
+        .filter(|(place, _)| {
+            let client = place.split_once('/').map(|(client, _)| client);
+            client.and_then(fields::<6>).is_some()
+        })
+        .unwrap_or(("", rest));
     Some(AgentTitle {
         session_id,
         session,
+        place: PanePlace::parse(place),
+        other_panes: has_other_panes(place),
         title,
     })
 }
@@ -2223,15 +2321,25 @@ mod tests {
 
     #[test]
     fn a_title_tells_which_session_and_pane_it_is_from() {
+        // Without a place, as a muxel that doesn't know places has tmux send it.
         let own = AgentTitle {
             session_id: "$12",
             session: "muxel_app-1",
-            title: "a: b | Working",
+            place: None,
+            other_panes: false,
+            title: "a/b.c: d | Working",
         };
         assert_eq!(
-            parse_agent_title("$12:muxel_app-1:a: b | Working"),
+            parse_agent_title("$12:muxel_app-1:a/b.c: d | Working"),
             Some(own)
         );
+        let away = AgentTitle {
+            place: Some(PanePlace::Away),
+            other_panes: true,
+            ..own
+        };
+        let sent = "$12:muxel_app-1:on.bottom.0.1.2.1/0.0.80.23.0.0.1.0.0:a/b.c: d | Working";
+        assert_eq!(parse_agent_title(sent), Some(away));
         // The agent's pane has ended.
         assert_eq!(parse_agent_title("$1:x:").map(|sent| sent.title), Some(""));
         for other in ["", "id | Ready", "$:x:y", "$1", "$1:x", "$a:x:y", "1:x:y"] {
@@ -2239,12 +2347,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_place_tells_whether_the_agent_is_alone_in_its_session() {
+        for (sent, others) in [
+            ("on.bottom.0.1.1.1/0.0.80.23.1.0.1.0.0", false),
+            ("on.bottom.0.1.1.2/0.0.80.11.1.0.1.0.0", true),
+            ("on.bottom.0.1.2.1/0.0.80.23.1.0.1.0.0", true),
+            // It has closed, and the one pane there is somebody else's.
+            ("on.bottom.0.1.1.1/", true),
+            // Kept after its end, and nobody else there.
+            ("on.bottom.0.1.1.1/0.0.80.23.1.0.1.0.1", false),
+            // Not noted yet, and nothing told.
+            ("on.bottom.0..1.1/", false),
+            ("", false),
+        ] {
+            assert_eq!(has_other_panes(sent), others, "{sent}");
+        }
+    }
+
+    /// As tmux 3.4 sent them for a client of 100 columns.
+    #[test]
+    fn the_place_tells_where_the_agents_pane_is_on_the_screen() {
+        let here = |left, top, width, height, focused| {
+            Some(PanePlace::Here(PaneArea {
+                left,
+                top,
+                width,
+                height,
+                focused,
+            }))
+        };
+        for (sent, place) in [
+            (
+                "on.bottom.0.1.1.1/0.0.100.29.1.0.1.0.0",
+                here(0, 0, 100, 29, true),
+            ),
+            // A split on the left and above, with the focus.
+            (
+                "on.bottom.0.1.1.3/51.8.49.21.1.0.0.0.0",
+                here(51, 8, 49, 21, false),
+            ),
+            (
+                "on.top.0.1.1.1/0.0.100.29.1.0.1.0.0",
+                here(0, 1, 100, 29, true),
+            ),
+            (
+                "2.top.0.1.1.1/0.4.100.24.1.0.1.0.0",
+                here(0, 6, 100, 24, true),
+            ),
+            (
+                "off.top.0.1.1.1/0.0.100.30.1.0.1.0.0",
+                here(0, 0, 100, 30, true),
+            ),
+            // Zoomed itself, and behind a zoomed split.
+            (
+                "on.bottom.0.1.1.2/0.0.100.29.1.1.1.0.0",
+                here(0, 0, 100, 29, true),
+            ),
+            (
+                "on.bottom.0.1.1.2/0.0.100.14.1.1.0.0.0",
+                Some(PanePlace::Away),
+            ),
+            // Another window, and copy mode.
+            (
+                "on.bottom.0.1.2.1/0.0.100.29.0.0.1.0.0",
+                Some(PanePlace::Away),
+            ),
+            (
+                "on.bottom.0.1.1.1/0.0.100.29.1.0.1.1.0",
+                Some(PanePlace::Away),
+            ),
+            // Kept after its end, also in another window, and closed.
+            (
+                "on.bottom.0.1.1.1/0.0.100.29.1.0.1.0.1",
+                Some(PanePlace::Gone),
+            ),
+            (
+                "on.bottom.0.1.2.1/0.0.100.29.0.0.1.0.1",
+                Some(PanePlace::Gone),
+            ),
+            ("on.bottom.0.1.1.1/", Some(PanePlace::Gone)),
+            // A window that doesn't fit: the pane is there, but not where it says.
+            (
+                "on.bottom.1.1.1.1/0.0.200.60.1.0.1.0.0",
+                Some(PanePlace::Unknown),
+            ),
+            // Not noted yet, and none of ours.
+            ("on.bottom.0..1.1/", None),
+            ("", None),
+            ("on.bottom.0.1.1.1/0.0.100", None),
+        ] {
+            assert_eq!(PanePlace::parse(sent), place, "{sent}");
+        }
+    }
+
+    /// tmux 3.2 expands no more than ten formats in each other, and leaves the rest empty.
+    #[test]
+    fn no_format_goes_deeper_than_tmux_3_2_expands() {
+        let depth = |format: &str| {
+            let (mut depth, mut deepest) = (1, 1);
+            for (i, c) in format.char_indices() {
+                match c {
+                    '{' if format[..i].ends_with('#') => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            deepest
+        };
+        let titles = agent_title_args("s", Some("codex"));
+        for format in [&titles[5], &titles[6]] {
+            assert!(depth(format) <= 10, "{}: {format}", depth(format));
+        }
+    }
+
     /// The name goes into a command that tmux parses.
     #[test]
-    fn titles_are_passed_on_only_for_codex_and_a_name_that_can_be_quoted() {
+    fn titles_are_passed_on_only_for_agents_and_a_name_that_can_be_quoted() {
         for (session, program, passed) in [
             ("muxel_app-1", Some("codex"), true),
-            ("muxel_app-1", Some("claude"), false),
+            ("muxel_app-1", Some("claude"), true),
+            ("muxel_app-1", Some("bash"), false),
             ("muxel_app-1", None, false),
             ("a' ; kill-server ; '", Some("codex"), false),
         ] {
