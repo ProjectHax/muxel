@@ -198,6 +198,8 @@ mod workflows_labels;
 mod workflows_settings;
 mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
+mod worktree_discard_tests;
+#[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
@@ -8615,6 +8617,9 @@ enum ConfirmAction {
     DiscardWorktreeChanges(Uuid),
     /// Remove a worktree entirely (close its panes, delete worktree + branch).
     DiscardWorktree(Uuid),
+    /// Answer the question about this worktree's work with Discard, which was pressed
+    /// with the keyboard.
+    DiscardAskedWorktree(Uuid),
     /// Remove a worktree whose branch was merged into `target`, unless it holds
     /// anything `target` doesn't.
     RemoveMergedWorktree {
@@ -8910,6 +8915,32 @@ struct WorktreeDispose {
     unmerged: usize,
     /// Base branch name for display (e.g. `main`), or "base" when detached.
     base_label: String,
+}
+
+impl WorktreeDispose {
+    /// The work that only this worktree has.
+    fn work(&self) -> String {
+        let (n, m) = (self.changed, self.unmerged);
+        // There is no question without at least one part.
+        let mut parts: Vec<String> = Vec::new();
+        if n > 0 {
+            parts.push(tn(
+                "{n} uncommitted file",
+                "{n} uncommitted files",
+                n,
+                &[("n", &n.to_string())],
+            ));
+        }
+        if m > 0 {
+            parts.push(tn(
+                "{m} unmerged commit (not in {base_label})",
+                "{m} unmerged commits (not in {base_label})",
+                m,
+                &[("m", &m.to_string()), ("base_label", &self.base_label)],
+            ));
+        }
+        parts.join(&t(" and "))
+    }
 }
 
 enum WorktreeDisposeAction {
@@ -24841,6 +24872,36 @@ impl MuxelApp {
         self.choose_worktree_dispose(d, WorktreeDisposeAction::Discard, cx);
     }
 
+    /// Discard was pressed with the keyboard. That key can have been meant for what had the
+    /// keyboard before the question came up, and the work is gone for good, so ask once
+    /// more. No key says yes there: see [`Self::dialog_keystroke`].
+    fn ask_before_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.pending_worktree_dispose.front() else {
+            return;
+        };
+        // It can be in another window, about something you are to save there. This one would
+        // take its place.
+        if self.confirm.is_some() {
+            let (name, why) = (
+                d.name.clone(),
+                t("Another question is open. Answer that one first."),
+            );
+            return self.say_worktree_not_deleted(&name, why, cx);
+        }
+        let action = ConfirmAction::DiscardAskedWorktree(d.wid);
+        let message = tf(
+            "{name} is deleted with {work}. This can't be undone.",
+            &[("name", &d.name), ("work", &d.work())],
+        );
+        self.request_confirm(
+            t("Discard worktree?"),
+            message,
+            t("Discard worktree"),
+            action,
+            cx,
+        );
+    }
+
     /// Merge the front pending worktree's branch into the base, then remove the
     /// worktree + its (now-merged) branch. Commits any uncommitted changes first.
     /// On merge failure (e.g. conflicts) keep the worktree and toast the error.
@@ -28925,6 +28986,12 @@ impl MuxelApp {
             ConfirmAction::StashDrop(pid) => self.do_stash_drop(pid, window, cx),
             ConfirmAction::DiscardWorktreeChanges(wid) => self.discard_worktree_changes(wid, cx),
             ConfirmAction::DiscardWorktree(wid) => self.discard_worktree(wid, cx),
+            ConfirmAction::DiscardAskedWorktree(wid) => {
+                let asked = self.pending_worktree_dispose.front();
+                if asked.is_some_and(|d| d.wid == wid) {
+                    self.dispose_worktree_discard(cx)
+                }
+            }
             ConfirmAction::RemoveMergedWorktree { wid, target } => {
                 self.remove_merged_worktree(wid, &target, cx)
             }
@@ -40536,6 +40603,7 @@ impl MuxelApp {
                             }))
                             .child(
                                 Button::new("confirm-ok")
+                                    .debug_selector(|| "confirm-ok".into())
                                     .map(|ok| if notice { ok.primary() } else { ok.danger() })
                                     .label(confirm_label)
                                     .on_click(cx.listener(|this, _e, window, cx| {
@@ -40560,27 +40628,9 @@ impl MuxelApp {
         let show_commit = n > 0;
         // Merge only makes sense when there are commits to land.
         let show_merge = m > 0;
-        // The queue condition guarantees at least one part.
-        let mut parts: Vec<String> = Vec::new();
-        if n > 0 {
-            parts.push(tn(
-                "{n} uncommitted file",
-                "{n} uncommitted files",
-                n,
-                &[("n", &n.to_string())],
-            ));
-        }
-        if m > 0 {
-            parts.push(tn(
-                "{m} unmerged commit (not in {base_label})",
-                "{m} unmerged commits (not in {base_label})",
-                m,
-                &[("m", &m.to_string()), ("base_label", &base_label)],
-            ));
-        }
         let body = format!(
             "{}. {}",
-            parts.join(&t(" and ")),
+            d.work(),
             t("Files git ignores go with the worktree, unless you keep it.")
         );
         let merge_tip = tf(
@@ -40649,8 +40699,13 @@ impl MuxelApp {
                                     .danger()
                                     .label(t("Discard"))
                                     .tooltip(t("Delete the worktree and its branch (lose the work)"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.dispose_worktree_discard(cx)
+                                    .debug_selector(|| "wt-discard".into())
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _w, cx| {
+                                        if event.is_keyboard() {
+                                            this.ask_before_discard(cx)
+                                        } else {
+                                            this.dispose_worktree_discard(cx)
+                                        }
                                     })),
                             )
                             .children(show_commit.then(|| {

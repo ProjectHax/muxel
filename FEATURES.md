@@ -934,7 +934,9 @@ feature is added or changed, update the matching entry here in the same change**
   undoing it would lose any of that, the merge stays open and the feed names the
   files. Git before 2.33 can't tell the two apart, so there a copy of all that was
   staged goes into the stash. A worktree with submodules is kept, since they can hold
-  commits of their own, and so is one whose drive is away.
+  commits of their own, and so is one whose drive is away. A click on Discard acts
+  at once. Pressed with the keyboard it asks once more, since that key can have been
+  meant for something else.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
