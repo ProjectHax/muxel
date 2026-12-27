@@ -171,42 +171,71 @@ fn search_missing(
         }
         Err(error) => return Err(error),
     };
+    // A project's folder can be a link, such as to another disk. Those come last, so that a
+    // drive which doesn't answer holds up no conversation that is in a real folder.
+    let mut links = Vec::new();
     for project in projects {
         let project = project?;
-        if !project.file_type()?.is_dir() {
-            continue;
-        }
-        let entries = match list(&project.path()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
-                continue;
-            };
-            let Ok(id) = Uuid::parse_str(stem) else {
-                continue;
-            };
-            if !pending.contains_key(&id) {
-                continue;
-            }
-            let path = entry.path();
-            let metadata = match stat(&path) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let session = found(path, metadata);
-            for index in pending.remove(&id).unwrap() {
-                complete(index, Ok(Some(session.clone())));
-            }
+        let kind = project.file_type()?;
+        if kind.is_symlink() {
+            links.push(project.path());
+        } else if kind.is_dir() {
+            search_project(&project.path(), pending, complete)?;
             if pending.is_empty() {
                 return Ok(());
             }
+        }
+    }
+    for link in links {
+        use io::ErrorKind::{NotADirectory, PermissionDenied};
+        match search_project(&link, pending, complete) {
+            // It leads to a file, or to where muxel may not look.
+            Err(error) if matches!(error.kind(), NotADirectory | PermissionDenied) => {}
+            result => result?,
+        }
+        if pending.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Complete the requests whose transcript is in this project's folder.
+fn search_project(
+    folder: &Path,
+    pending: &mut HashMap<Uuid, Vec<usize>>,
+    complete: &mut impl FnMut(usize, io::Result<Option<ClaudeSession>>),
+) -> io::Result<()> {
+    let entries = match list(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        let Ok(id) = Uuid::parse_str(stem) else {
+            continue;
+        };
+        if !pending.contains_key(&id) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match stat(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let session = found(path, metadata);
+        for index in pending.remove(&id).unwrap() {
+            complete(index, Ok(Some(session.clone())));
+        }
+        if pending.is_empty() {
+            break;
         }
     }
     Ok(())
@@ -275,6 +304,49 @@ mod tests {
                 .with_borrow(|ops| ops.iter().filter(|(kind, _)| *kind == "directory").count()),
             2
         );
+    }
+
+    /// Point the folder link `at` at `to`: a junction on Windows, which needs no rights as a
+    /// symlink does there.
+    fn link_folder(at: &std::path::Path, to: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        {
+            let mklink = ["/d", "/c", "mklink", "/J"];
+            let mut command = std::process::Command::new("cmd");
+            let made = command.args(mklink).args([at, to]).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Somebody keeps a project's conversations on another disk, and a `/cd` took one there.
+    /// A link that leads nowhere is no reason to give up on it, or to keep looking for one
+    /// that is gone.
+    #[test]
+    fn a_claude_conversation_is_found_in_a_project_folder_that_is_a_link() {
+        let home = std::env::temp_dir().join(format!("muxel-claude-link-{}", Uuid::new_v4()));
+        let projects = home.join(".claude").join("projects");
+        let (disk, removed) = (home.join("disk"), home.join("removed"));
+        for folder in [&projects, &disk, &removed] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (moved, link) = (Uuid::new_v4().to_string(), projects.join("linked"));
+        std::fs::write(disk.join(format!("{moved}.jsonl")), "{}\n").unwrap();
+        link_folder(&link, &disk);
+        link_folder(&projects.join("a dead link"), &removed);
+        std::fs::remove_dir(&removed).unwrap();
+        let requests = [&moved, &Uuid::new_v4().to_string()].map(|id| ClaudeSessionRequest {
+            id: id.clone(),
+            path: None,
+            cwd: None,
+        });
+        let mut results = [None, None];
+        discover_claude_sessions(&home, &requests, |index, result| {
+            results[index] = Some(result.unwrap().map(|session| session.path));
+        });
+        let found = link.join(format!("{moved}.jsonl"));
+        assert_eq!(results, [Some(Some(found)), Some(None)]);
     }
 
     #[test]
