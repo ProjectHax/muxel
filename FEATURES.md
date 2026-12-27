@@ -535,6 +535,10 @@ feature is added or changed, update the matching entry here in the same change**
   would need another round trip to the host. An invalid path, unreadable or
   missing store, unfinished walk, or other early failure keeps the id and
   attempts resume.
+  A conversation of any other agent that muxel can't look up is given up once the
+  agent has ended soon after launch, with an error or with "No conversation found".
+  While it runs, the words on its screen don't count: they can be from the
+  conversation.
   Remote Codex panes never check the local session store. Archived Codex sessions
   require unarchiving in Codex before they can resume.
   Before a local Claude relaunch, pending hook records are handled through the
