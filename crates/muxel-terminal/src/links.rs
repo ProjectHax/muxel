@@ -178,10 +178,17 @@ fn starts_scheme(line: &[char], i: usize) -> bool {
     SCHEMES.iter().any(|s| line[i..].starts_with(s))
 }
 
-/// Characters that can appear inside a URL (everything but whitespace and a few
+/// Whether `c` is one that lines and boxes are drawn with, such as the one between two panes in
+/// tmux. No address has one, and what stands behind it is somebody else's text.
+pub fn is_drawn_line(c: char) -> bool {
+    matches!(c, '\u{2500}'..='\u{257f}')
+}
+
+/// Characters that can appear inside a URL (everything but whitespace, drawn lines and a few
 /// delimiters that usually bracket a URL rather than belong to it).
 fn is_url_char(c: char) -> bool {
     !c.is_whitespace()
+        && !is_drawn_line(c)
         && !matches!(
             c,
             '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '\0'
@@ -262,7 +269,7 @@ pub fn markdown_link_at(line: &[char], col: usize) -> Option<(usize, usize, Stri
         };
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace());
+            .any(|c| c.is_whitespace() || is_drawn_line(*c));
         if col > i && col < label_end && target_end > target_start && valid_target {
             let target: String = line[target_start..target_end].iter().collect();
             return Some((i + 1, label_end, target));
@@ -307,7 +314,7 @@ pub fn markdown_target_at(line: &[char], col: usize) -> Option<(usize, usize, St
         };
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace());
+            .any(|c| c.is_whitespace() || is_drawn_line(*c));
         if col >= target_start && col < target_end && target_end > target_start && valid_target {
             let target: String = line[target_start..target_end].iter().collect();
             return Some((target_start, target_end, target));
@@ -346,7 +353,7 @@ pub fn rendered_markdown_link_at(line: &[char], col: usize) -> Option<(usize, us
             .map_or(0, |index| index + 1);
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace());
+            .any(|c| c.is_whitespace() || is_drawn_line(*c));
         if col >= label_start && col < label_end && valid_target {
             return Some((
                 label_start,

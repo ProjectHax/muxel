@@ -2194,7 +2194,8 @@ feature is added or changed, update the matching entry here in the same change**
   in the background if you moved elsewhere meanwhile. A local folder opens in
   the system's file manager, but on a Mac Finder only shows it, because an app
   is a folder there and opening it would start it. Only paths that exist are
-  clickable, and a trailing `:line:col` or `#L12C4` is understood.
+  clickable, and a trailing `:line:col` or `#L12C4` is understood. A web address
+  ends at the line that tmux draws between two panes.
   `Ctrl`/`Cmd`+hover underlines the link and shows a pointing-hand cursor
   (Ctrl/Cmd down re-hit-tests without requiring a mouse move).
 - **Issue numbers are links** — when the folder the pane started in is a local
