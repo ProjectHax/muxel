@@ -1679,11 +1679,13 @@ impl MuxelApp {
             let Some(picked) = self.file_dialog(|| cx.prompt_for_new_path(&dir, None)) else {
                 return;
             };
+            let since = self.kept_panes.len();
             cx.spawn(async move |this, cx| {
                 let Ok(Ok(Some(path))) = picked.await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
+                    let (iid, rest) = this.close_now(iid, rest, since);
                     if this
                         .close_editor(iid)
                         .is_some_and(|current| current == &editor)
@@ -1751,6 +1753,7 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        let since = self.kept_panes.len();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1778,6 +1781,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let (iid, rest) = this.close_now(iid, rest, since);
                 if this
                     .close_editor(iid)
                     .is_none_or(|current| current != &editor)
