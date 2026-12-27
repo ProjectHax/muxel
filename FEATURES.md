@@ -2276,6 +2276,9 @@ feature is added or changed, update the matching entry here in the same change**
   `Ctrl+W` (delete word) and `Cmd+Backspace` (macOS) sends `Ctrl+U` (delete to
   line start), matching iTerm2's natural text editing and Warp. Unhandled macOS
   `Cmd` chords do not fall through as literal text.
+- **Tab stays in a dialog** — with the command palette, Find in project or a dialog open,
+  `Tab` / `Shift+Tab` go round inside the one in front, and not on to the buttons it covers.
+  With one that has nothing to go to, such as the list of shortcuts, they still go on.
 - **Agent draft shortcuts (macOS)** — enable **Forward agent editing shortcuts**
   in Settings → Agents and launch a pane from that preset. `Cmd+A` sends
   Shift+F1 (xterm F13) and `Cmd+C` sends Ctrl+Insert. Enable this only for agents

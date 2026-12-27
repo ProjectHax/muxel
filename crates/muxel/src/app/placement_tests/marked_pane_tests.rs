@@ -2,21 +2,30 @@
 //! closes it, also after a pane beside it closed.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
+use super::super::reminders_ui::Ringing;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    WorktreeDispose, libraries_ui::LibraryDialog, steps_into,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
     to_front,
 };
+use crate::integrations::edit_reminders;
+use crate::settings_view::SettingsSection;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
     VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
+use muxel_core::library::hub::{JobKind, JobOutcome};
+use muxel_core::library::{LibItemKey, LibKind, LibLoop, LoopContent, ParsedLibrary};
+use muxel_core::reminders::{LocalZone, Reminder};
+use muxel_core::workflow::Workflow;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+    LoopSchedule, PaneNode, PostRunAction, Runner, SplitDirection, StartupAgent,
+    TerminalLaunchReason, Worktree, add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -525,14 +534,31 @@ fn a_text_field_that_was_hidden_isnt_typed_in_behind_a_question() {
 
 /// Enter on the button that has the keyboard. That's pressed once the key goes up.
 fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    press_key(cx, window, "enter");
+}
+
+fn press_key(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
     let mut visual = VisualTestContext::from_window(window, cx);
-    let keystroke = Keystroke::parse("enter").unwrap();
+    let keystroke = Keystroke::parse(key).unwrap();
     visual.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
         prefer_character_input: false,
     });
     visual.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// Everything `key`, Tab or Shift+Tab, goes to until it comes round again.
+fn stops(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) -> Vec<FocusHandle> {
+    let mut stops = Vec::new();
+    loop {
+        cx.simulate_keystrokes(window, key);
+        let stop = focused(cx, window).unwrap();
+        if stops.contains(&stop) {
+            return stops;
+        }
+        stops.push(stop);
+    }
 }
 
 /// The toolbar's button that is off while `file` is the active one: Restart agent. Tab goes
@@ -554,15 +580,7 @@ fn restart_button(
         click_beside_the_panes(cx, main, panes);
     };
     pick(cx, agent);
-    let mut stops = Vec::new();
-    loop {
-        cx.simulate_keystrokes(main, "tab");
-        let stop = focused(cx, main).unwrap();
-        if stops.contains(&stop) {
-            break;
-        }
-        stops.push(stop);
-    }
+    let stops = stops(cx, main, "tab");
     pick(cx, file);
     let root = app.read_with(cx, |app, _| app.focus_handle.clone());
     let off = cx.update_window(main, |_, window, _| {
@@ -638,6 +656,422 @@ fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<Muxel
     }];
     app.open_run_dialog(0, window, cx);
     assert!(app.show_run_dialog);
+}
+
+/// The buttons of the window are still drawn behind it. The next Enter would press one that
+/// you don't see.
+#[test]
+fn tab_in_an_open_dialog_reaches_none_of_the_buttons_behind_it() {
+    type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+    let new_branch: Open = |app, window, cx| {
+        let pid = app.workspace.active_project.unwrap();
+        app.open_git_modal(pid, GitModalKind::NewBranch, window, cx);
+    };
+    let auto_message: Open = |app, window, cx| {
+        let iid = app.active_instance.unwrap();
+        app.open_auto_message_popup(iid, window, cx);
+    };
+    let reached = |cx: &mut TestAppContext, panes: &Panes, on: &str, open: Open| {
+        let window = panes.get(on).window;
+        click_beside_the_panes(cx, window, panes);
+        let behind = stops(cx, window, "tab");
+        pick(cx, panes, on);
+        cx.update_window(window, |_, window, cx| {
+            panes.app.update(cx, |app, cx| open(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let field = focused(cx, window).unwrap();
+        ["tab", "shift-tab"].map(|key| {
+            let inside = stops(cx, window, key);
+            let covered = inside.iter().filter(|stop| behind.contains(stop)).count();
+            (covered, inside.contains(&field), inside.len() > 1)
+        })
+    };
+    for (name, open, has_buttons) in [
+        ("palette", MuxelApp::open_search_palette as Open, false),
+        ("find", MuxelApp::open_find_panel, false),
+        ("run task", open_run_task, true),
+        ("new branch", new_branch, true),
+        ("auto message", auto_message, true),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, _, panes| {
+            let expected = [(0, true, has_buttons); 2];
+            assert_eq!(reached(cx, panes, "two", open), expected, "{name}");
+        });
+    }
+    in_its_own_window(|cx, _, panes| {
+        let expected = [(0, true, true); 2];
+        assert_eq!(reached(cx, panes, "four", auto_message), expected);
+    });
+}
+
+/// Show Settings in the main window, on the page `section`, with the keyboard in its search.
+fn open_docked_settings(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    app: &Entity<MuxelApp>,
+    section: SettingsSection,
+) {
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.settings.settings_floating = false;
+            app.settings_ui.section = section;
+            app.toggle_settings(window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    go_to(cx, main, app, |app| &app.settings_ui.search);
+}
+
+fn show_the_list_of_shortcuts(cx: &mut TestAppContext, app: &Entity<MuxelApp>) {
+    app.update(cx, |app, cx| {
+        app.show_keys = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Go to a text field that is drawn in `window`.
+fn go_to(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<MuxelApp>,
+    field: fn(&MuxelApp) -> &Entity<InputState>,
+) {
+    let field = app.read_with(cx, |app, cx| field(app).read(cx).focus_handle(cx));
+    cx.update_window(window, |_, window, cx| window.focus(&field, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(focused(cx, window), Some(field));
+}
+
+/// The reminder leaves the keyboard on Commit & close. Discard is underneath as well, and
+/// deletes the work.
+#[test]
+fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("two").pid);
+        // The file keeps the time to the minute.
+        let due = chrono::Local::now().timestamp() / 60 * 60;
+        let saved = app.update(cx, |app, cx| {
+            let root = app.workspace.project(pid).unwrap().root_path.clone();
+            let place = app.repo_loc(pid).unwrap();
+            let saved = edit_reminders(&place, &LocalZone, |list| {
+                list.push(Reminder::new(due, "Stand up", None));
+            })
+            .unwrap();
+            app.pending_worktree_dispose.push_back(WorktreeDispose {
+                project_id: pid,
+                close_after: Vec::new(),
+                close_rest: Vec::new(),
+                wid: Uuid::new_v4(),
+                name: "kept".into(),
+                color: 0,
+                path: root.join("kept"),
+                root,
+                branch: "muxel/kept-keyboard-test".into(),
+                changed: 1,
+                unmerged: 0,
+                base_label: "main".into(),
+            });
+            cx.notify();
+            saved
+        });
+        cx.run_until_parked();
+        go_to(cx, main, &app, |app| &app.dispose_commit_input);
+        // Past Keep and Discard.
+        cx.simulate_keystrokes(main, "tab tab tab");
+        app.update(cx, |app, cx| {
+            app.reminders.ringing.push(Ringing {
+                pid,
+                id: saved[0].id(),
+                due,
+                message: "Stand up".into(),
+                agent: None,
+            });
+            app.open_reminder_popup(cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "tab tab tab");
+        press_enter(cx, main);
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.pending_worktree_dispose.len(), 1);
+            assert!(app.reminders.ringing.is_empty());
+            // It comes back later. Dismissed, it would be off the list.
+            let list = &app.reminders.lists[&pid].entries;
+            let later: Vec<_> = list.iter().map(|r| r.due > Some(due)).collect();
+            assert_eq!(later, [true]);
+        });
+    });
+}
+
+/// Pressed with Enter, Switch on… keeps the keyboard, and the question covers it.
+#[test]
+fn tab_goes_into_a_question_that_opened_over_the_settings() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        let shown = LoopContent {
+            prompt: "Review".into(),
+            preset: None,
+            auto_mode_presses: 0,
+            schedule: LoopSchedule::default(),
+            post_run: PostRunAction::Leave,
+        };
+        let library = app.update(cx, |app, _| {
+            let hub = &mut app.library_hub;
+            let id = hub.add("file:///a", "", "team").unwrap();
+            let kind = JobKind::Update;
+            hub.begin(id, kind, 1).unwrap();
+            let read = ParsedLibrary {
+                loops: vec![LibLoop {
+                    name: "Review".into(),
+                    content: shown.clone(),
+                }],
+                ..ParsedLibrary::default()
+            };
+            let done = JobOutcome {
+                id,
+                kind,
+                git: Ok(()),
+                read: Ok(read),
+            };
+            hub.finish(done, 1);
+            id
+        });
+        open_docked_settings(cx, main, &app, SettingsSection::Loops);
+        let covered = stops(cx, main, "tab");
+        app.update(cx, |app, cx| {
+            app.library_dialog = Some(LibraryDialog::LoopSwitchOn {
+                key: LibItemKey {
+                    library,
+                    kind: LibKind::Loop,
+                    name: "Review".into(),
+                },
+                shown,
+                project: Some(panes.get("two").pid),
+                agent: Some(app.presets[0].id),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Cancel and Turn on.
+        for key in ["shift-tab", "tab"] {
+            let inside = stops(cx, main, key);
+            assert_eq!(inside.len(), 2, "{key}");
+            assert!(!inside.iter().any(|stop| covered.contains(stop)), "{key}");
+        }
+        press_enter(cx, main);
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.show_settings && app.library_dialog.is_none());
+            let on = &app.library_hub.shared_loops;
+            assert!(on.is_empty(), "Turn on was pressed");
+        });
+    });
+}
+
+/// The list of shortcuts is drawn over a dialog and has nothing to go to. Shift+Tab goes on to
+/// the toolbar then, and the next Enter presses nothing of what the list covers.
+#[test]
+fn shift_tab_in_the_list_of_shortcuts_reaches_nothing_in_the_dialog_under_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        open_docked_settings(cx, main, &app, SettingsSection::Snippets);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_snippet_editor(app.snippets[0].id, window, cx);
+                let text = app.settings_ui.sn_text.clone();
+                text.update(cx, |text, cx| text.set_value("not saved yet", window, cx));
+            })
+        })
+        .unwrap();
+        show_the_list_of_shortcuts(cx, &app);
+        // Discard changes is the last but one of the Settings.
+        cx.simulate_keystrokes(main, "shift-tab shift-tab");
+        press_enter(cx, main);
+        cx.run_until_parked();
+        let text = app.read_with(cx, |app, cx| app.settings_ui.sn_text.read(cx).value());
+        assert_eq!(text, "not saved yet");
+    });
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        cx.simulate_keystrokes(main, PALETTE);
+        cx.simulate_input(main, "restart agent");
+        show_the_list_of_shortcuts(cx, &app);
+        cx.simulate_keystrokes(main, "shift-tab");
+        press_enter(cx, main);
+        cx.run_until_parked();
+        let still_runs = app.read_with(cx, |app, cx| {
+            app.terminal_view(two.iid)
+                .is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &two.session))
+        });
+        assert!(still_runs, "the agent was restarted");
+    });
+}
+
+/// The stops of a window in the order of the key, each by its number, and 0 is in the dialog in
+/// front. One that is drawn twice is gone on from as gpui does: from the place that Shift+Tab gets
+/// to first, whichever it came to.
+#[test]
+fn the_look_for_the_dialog_in_front_comes_to_an_end() {
+    let rows: [(&str, &[u32], u32, Option<usize>); 6] = [
+        ("next to it", &[7, 0, 1, 2], 7, Some(1)),
+        ("behind what it covers", &[7, 1, 2, 0], 7, Some(3)),
+        ("back to the only one there", &[0, 1, 2], 0, Some(3)),
+        ("nothing there", &[1, 2, 3], 1, None),
+        ("nothing at all to go to", &[1], 1, None),
+        (
+            "two draw 5, and never back at 0",
+            &[0, 9, 5, 4, 3, 5, 2],
+            0,
+            None,
+        ),
+    ];
+    for (name, order, from, expected) in rows {
+        let (mut at, mut taken) = (from, 0);
+        let steps = steps_into(|| {
+            taken += 1;
+            assert!(taken <= order.len() + 1, "{name}: it goes round");
+            let place = order.iter().position(|stop| *stop == at).unwrap();
+            at = order[(place + 1) % order.len()];
+            (at, at == 0)
+        });
+        assert_eq!(steps, expected, "{name}");
+    }
+}
+
+/// The Workflows view and the Settings over it both show the workflow you edit, in the same
+/// text fields. gpui goes on from the last place a field is drawn in, so Tab can go round without
+/// coming back to where it was.
+#[test]
+fn tab_comes_to_an_end_when_two_places_show_the_same_text_field() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let workflow = Workflow::new("Nightly", panes.get("two").pid);
+                let id = workflow.id;
+                app.workflows = vec![workflow];
+                app.edit_workflow_in_view(id, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        open_docked_settings(cx, main, &app, SettingsSection::Workflows);
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.workflows_editing().is_some(),
+                "the view shows its cards"
+            );
+        });
+
+        // Nothing to go to in the list. gpui's own next stop is right behind the search.
+        let search = focused(cx, main);
+        let next = cx.update_window(main, |_, window, cx| {
+            window.focus_next(cx);
+            window.focused(cx)
+        });
+        go_to(cx, main, &app, |app| &app.settings_ui.search);
+        show_the_list_of_shortcuts(cx, &app);
+        cx.simulate_keystrokes(main, "tab");
+        assert_ne!(focused(cx, main), search);
+        assert_eq!(focused(cx, main), next.unwrap());
+        app.update(cx, |app, cx| {
+            app.show_keys = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes(main, PALETTE);
+        let field = focused(cx, main);
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        for key in ["shift-tab", "tab"] {
+            cx.simulate_keystrokes(main, key);
+            assert_eq!(focused(cx, main), field, "{key}");
+        }
+    });
+}
+
+/// Clicked, the picker has the keyboard itself, and nothing in it does yet.
+#[test]
+fn tab_goes_into_the_color_picker_that_was_clicked_in_the_settings() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        open_docked_settings(cx, main, &app, SettingsSection::Projects);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project_editor(two.pid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let row = drawn_in(cx, main, "project-text-color".into());
+        let swatch = point(row.left() + px(8.0), row.center().y);
+        press(cx, two, swatch, MouseButton::Left);
+        assert!(app.read_with(cx, |app, cx| app.settings_ui.proj_color.read(cx).is_open()));
+        cx.simulate_keystrokes(main, "tab secondary-a");
+        cx.simulate_input(main, "#38bdf8");
+        cx.simulate_keystrokes(main, "enter");
+        let color = app.read_with(cx, |app, _| {
+            app.workspace.project(two.pid).unwrap().text_color.clone()
+        });
+        assert_eq!(color.as_deref(), Some("#38BDF8"));
+    });
+}
+
+/// The picker has a text field that is drawn over everything, but it's part of the Settings.
+#[test]
+fn tab_in_the_palette_doesnt_go_to_the_color_picker_of_the_settings_under_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        open_docked_settings(cx, main, &app, SettingsSection::Projects);
+        let [without, with] = [false, true].map(|open| {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.open_project_editor(panes.get("two").pid, window, cx);
+                    let picker = app.settings_ui.proj_color.clone();
+                    picker.update(cx, |picker, cx| picker.set_open(open, cx));
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            stops(cx, main, "tab").len()
+        });
+        assert!(with > without, "the picker isn't drawn");
+        cx.simulate_keystrokes(main, PALETTE);
+        let field = focused(cx, main);
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+        for key in ["tab", "shift-tab"] {
+            cx.simulate_keystrokes(main, key);
+            assert_eq!(focused(cx, main), field, "{key}");
+        }
+    });
+}
+
+#[test]
+fn tab_and_space_in_the_palette_dont_restart_the_agent_behind_it() {
+    in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        open_a_file(cx, &app, two);
+        let file = app.read_with(cx, |app, _| app.active_instance).unwrap();
+        let restart = restart_button(cx, main, panes, file, two.iid);
+        let all = stops(cx, main, "tab").len();
+        pick(cx, panes, "two");
+        cx.simulate_keystrokes(main, PALETTE);
+        for _ in 0..=all {
+            if focused(cx, main).as_ref() == Some(&restart) {
+                break;
+            }
+            cx.simulate_keystrokes(main, "tab");
+        }
+        press_key(cx, main, "space");
+        let still_runs = app.read_with(cx, |app, cx| {
+            let view = app.terminals.get(&two.iid);
+            view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &two.session))
+        });
+        assert!(still_runs, "the agent was restarted");
+    });
 }
 
 /// Closing the palette, Find in project, Run task or the terminal search gives the
