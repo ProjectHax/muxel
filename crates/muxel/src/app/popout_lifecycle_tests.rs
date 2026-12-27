@@ -2336,6 +2336,17 @@ fn open_in_its_own_window(cx: &mut TestAppContext, main: &InRoot, project: Uuid)
     cx.run_until_parked();
 }
 
+fn settings_in_their_own_window(cx: &mut TestAppContext, main: &InRoot) -> gpui::AnyWindowHandle {
+    main.update_app(cx, |app, _, cx| {
+        app.settings.settings_floating = true;
+        app.show_settings = true;
+        app.float_settings(cx);
+    });
+    cx.run_until_parked();
+    let settings = main.read_app(cx, |app, _| app.settings_window);
+    settings.expect("Settings has its own window").into()
+}
+
 #[test]
 fn a_password_goes_to_the_prompt_when_another_window_asked() {
     with_app_in_root(|cx, main| {
@@ -2350,21 +2361,57 @@ fn a_password_goes_to_the_prompt_when_another_window_asked() {
 fn a_password_goes_to_the_prompt_when_settings_asked_from_their_own_window() {
     with_app_in_root(|cx, main| {
         let (_, agent, _, host) = beside_a_password_host(cx, &main);
-        main.update_app(cx, |app, _, cx| {
-            app.settings.settings_floating = true;
-            app.show_settings = true;
-            app.float_settings(cx);
-        });
-        cx.run_until_parked();
-        let settings = main.read_app(cx, |app, _| app.settings_window);
-        let settings = settings.expect("Settings has its own window");
-        cx.update_window(settings.into(), |_, window, cx| {
+        let settings = settings_in_their_own_window(cx, &main);
+        cx.update_window(settings, |_, window, cx| {
             main.app
                 .update(cx, |app, cx| app.test_remote_connection(host, window, cx));
         })
         .unwrap();
         cx.run_until_parked();
         the_prompt_gets_the_password(cx, &main, &agent);
+    });
+}
+
+/// You're in Settings, so the main window can be behind it.
+#[test]
+fn the_window_with_the_password_prompt_comes_to_the_front() {
+    with_app_in_root(|cx, main| {
+        let (_, agent, _, host) = beside_a_password_host(cx, &main);
+        let settings = settings_in_their_own_window(cx, &main);
+        cx.update_window(settings, |_, window, cx| {
+            window.activate_window();
+            let search = main.app.read(cx).settings_ui.search.clone();
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let in_front = |cx: &mut TestAppContext| {
+            [settings, main.handle()].map(|window| {
+                cx.update_window(window, |_, window, _| window.is_window_active())
+                    .unwrap()
+            })
+        };
+        assert_eq!(in_front(cx), [true, false], "Settings, main");
+        cx.update_window(settings, |_, window, cx| {
+            main.app
+                .update(cx, |app, cx| app.test_remote_connection(host, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(in_front(cx), [false, true], "Settings, main");
+        the_prompt_gets_the_password(cx, &main, &agent);
+
+        // Cancelled, and back to what you did in Settings.
+        main.update_app(cx, |app, window, cx| app.close_password_prompt(window, cx));
+        cx.update_window(settings, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(settings, "o k");
+        cx.run_until_parked();
+        let search = main.read_app(cx, |app, cx| {
+            app.settings_ui.search.read(cx).value().to_string()
+        });
+        assert_eq!(search, "ok", "Settings doesn't take what is typed any more");
     });
 }
 
