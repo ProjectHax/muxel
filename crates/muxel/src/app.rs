@@ -19137,13 +19137,35 @@ impl MuxelApp {
             |view, run| {
                 let view = view.read(cx);
                 let session = view.session();
-                run.cleanup(
+                let elapsed = run.started.elapsed();
+                let cleanup = run.cleanup(
                     view.runtime_snapshot(),
                     session.binding_revision(),
                     session.first_submission_binding(),
                     view.working_after_submission(),
-                    run.started.elapsed(),
-                )
+                    elapsed,
+                );
+                // What somebody has typed there and not sent would go with the pane. Only an
+                // input box that muxel can read shows that: elsewhere a key can just as well
+                // have answered a question. Where nobody has touched the pane, there is no
+                // such thing, whatever its box looks like.
+                let drafted = || {
+                    !view.exited()
+                        && session.last_user_input().is_some()
+                        && view
+                            .input_box()
+                            .is_some_and(|input_box| input_box != muxel_terminal::InputBox::Empty)
+                };
+                match cleanup {
+                    LoopCleanup::Finish if run.post_run == PostRunAction::Exit && drafted() => {
+                        if elapsed < MAX_LOOP_RUNTIME {
+                            LoopCleanup::Continue
+                        } else {
+                            LoopCleanup::Abandon
+                        }
+                    }
+                    _ => cleanup,
+                }
             },
         );
         runs.extend(
