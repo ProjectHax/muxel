@@ -154,8 +154,7 @@ fn installed(
     pane: Uuid,
 ) -> Arc<TerminalSession> {
     wait_for(cx, window, "the deferred launch to install", |app, cx| {
-        app.terminals
-            .get(&pane)
+        app.terminal_view(pane)
             .map(|view| view.read(cx).session().clone())
     })
 }
@@ -519,7 +518,7 @@ fn a_run_goes_on_once_its_connection_is_back() {
     let _tmux = TmuxClients::install();
     with_app(|cx, window| {
         let (pid, idx, pane) = fire_cmd_loop(cx, window);
-        // Nothing has recorded that yet. In a window of its own a pane never gets that far.
+        // Nothing has recorded that yet.
         lose_connection(cx, window, pane);
         next_due_tick(cx, window, idx);
         assert!(tracked(cx, window, pane), "the run ended with its client");
@@ -614,13 +613,15 @@ fn a_run_goes_on_when_its_pane_pops_out_while_it_reconnects() {
         assert!(counted, "the feed says its host is back");
         gets_through(cx, window, idx, pane);
 
-        // Nobody tries again there once that one has ended, too.
+        // That one ends in its own window, and the next one starts there.
         window
             .update(cx, |app, _, _| app.reconnecting.insert(pane, 1))
             .unwrap();
         kill(cx, window, pane, &client.0);
         status_tick(cx, window);
-        assert!(!reconnecting(cx, window, pane), "it says so for good");
+        assert!(reconnecting(cx, window, pane), "nobody tries again");
+        let _again = reconnect(cx, window, pane);
+        gets_through(cx, window, idx, pane);
     });
 }
 

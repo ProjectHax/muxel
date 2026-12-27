@@ -472,12 +472,13 @@ impl MuxelApp {
             _ => key.record.as_ref().err().cloned(),
         };
         if let Some(error) = refused {
-            self.failed_launches.insert(
+            self.show_failed_launch(
                 key.pane,
                 crate::i18n::tf(
                     "Could not recover this conversation before launch: {error}",
                     &[("error", &error)],
                 ),
+                cx,
             );
             cx.notify();
             return None;
@@ -561,9 +562,10 @@ impl MuxelApp {
             if !self.try_persist() {
                 *self.workspace.instance_mut(key.pane)? = previous;
                 self.bump_session_binding_generation(key.pane);
-                self.failed_launches.insert(
+                self.show_failed_launch(
                     key.pane,
                     crate::i18n::t("Could not save this conversation before launch.").to_string(),
+                    cx,
                 );
                 cx.notify();
                 return None;

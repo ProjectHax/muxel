@@ -1,6 +1,6 @@
+use super::MuxelApp;
 use super::control_api::ControlTurn;
 use super::pending_input::PendingKind;
-use super::{MuxelApp, PopOut, popout_terminal_views};
 use crate::i18n::{t, tf};
 use gpui::{App, Context};
 use muxel_terminal::TerminalSession;
@@ -12,11 +12,7 @@ impl MuxelApp {
         &self,
         cx: &App,
     ) -> impl Iterator<Item = (Uuid, Arc<TerminalSession>)> {
-        let popped = popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
-            .map(|(iid, _, view)| (iid, view));
-        self.terminals
-            .iter()
-            .chain(popped)
+        self.terminal_views()
             .map(|(iid, view)| (*iid, view.read(cx).session().clone()))
     }
 
