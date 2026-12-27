@@ -2805,7 +2805,10 @@ feature is added or changed, update the matching entry here in the same change**
   seconds, attached to the peer's tmux session (found by the pane id at the end of
   the session name when the peer didn't record one). Opening a folder that another
   machine already has as a remote project (or the iOS app works in) brings up its
-  saved panes, attached to their running agents, instead of a fresh pane.
+  saved panes, attached to their running agents, instead of a fresh pane. If none were
+  left open there, it starts with a fresh one, and the panes you open are saved from
+  then on. A folder like that which was already open when muxel was updated to do this
+  still loses its panes once, on your next visit or at the next start.
 - **iOS companion** — the iOS app (`ios/`) peers with a desktop over SSH/tmux;
   its features are listed under **iOS companion** below.
 - **Reconnect on failure** — when a remote project's SSH connection fails (or
