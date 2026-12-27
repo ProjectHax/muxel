@@ -173,6 +173,8 @@ mod settings_pages;
 mod settings_shell;
 #[cfg(test)]
 mod shifted_shortcut_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod sidebar_rows_tests;
 mod skills_ui;
 mod sound_alerts;
 mod strip_button;
@@ -9114,6 +9116,71 @@ struct Notification {
     title: String,
     /// Secondary line: for agents "{label} · {project}"; for events, a detail.
     subtitle: String,
+}
+
+/// What usually decides where each row of the sidebar sits. [`fill_sidebar_gaps`]
+/// catches the rest.
+#[derive(PartialEq)]
+struct SidebarRows {
+    window: gpui::Size<Pixels>,
+    scale: f32,
+    rem: Pixels,
+    /// The sidebar's own, as last drawn.
+    width: Pixels,
+    /// How many notifications are listed, and in how many lines: an error's
+    /// can be long.
+    notifications: (usize, usize),
+    projects: Vec<SidebarProject>,
+}
+
+/// The rows below a project's own, none while it is collapsed.
+#[derive(Default, PartialEq)]
+struct SidebarProject {
+    id: Uuid,
+    /// Each pane with its worktree: those without one first, then worktree by
+    /// worktree.
+    panes: Vec<(Option<Uuid>, Uuid)>,
+    /// Kept worktrees, those with none of its panes in them.
+    kept: Vec<Uuid>,
+}
+
+/// A window's sidebar as it was last drawn.
+#[derive(Default)]
+struct SidebarDrawn {
+    scroll: ScrollHandle,
+    /// `None` when every row had to be built.
+    rows: Option<std::rc::Rc<SidebarRows>>,
+    /// The pane whose menu was opened last. The menu is part of the pane's row
+    /// and would close if that weren't built.
+    menu: Option<Uuid>,
+}
+
+/// Look, once the sidebar is laid out, whether a row left empty came into view.
+/// Then something moved the rows that [`SidebarRows`] doesn't hold, and the next
+/// draw builds them all. `empty` is their places among the sidebar's children.
+fn fill_sidebar_gaps(
+    empty: Vec<usize>,
+    drawn: Entity<SidebarDrawn>,
+    app: gpui::EntityId,
+    cx: &App,
+) -> impl IntoElement {
+    let scroll = drawn.read(cx).scroll.clone();
+    canvas(
+        move |_, _, cx| {
+            let (view, offset) = (scroll.bounds(), scroll.offset());
+            let in_view = |ix: &usize| {
+                let row = scroll.bounds_for_item(*ix);
+                row.is_some_and(|row| (row + offset).intersects(&view))
+            };
+            if empty.iter().any(in_view) {
+                drawn.update(cx, |drawn, _| drawn.rows = None);
+                // A notify during a draw is lost.
+                cx.defer(move |cx| cx.notify(app));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
 }
 
 /// Drop a pane's stale attention card once authoritative work resumes. The
@@ -28095,7 +28162,7 @@ impl MuxelApp {
                         .fixed_size(px(saved))
                         .size_range(px(160.0)..px(half))
                         .child(ui_profile::region(ui_profile::Region::Sidebar, || {
-                            self.render_sidebar(cx)
+                            self.render_sidebar(window, cx)
                         })),
                 )
                 .child(resizable_panel().child(main_column))
@@ -35848,31 +35915,103 @@ impl MuxelApp {
         col.into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar_rows(&self, width: Pixels, window: &Window) -> SidebarRows {
+        let notifications = if self.workspace.notifications_collapsed {
+            (0, 0)
+        } else {
+            let lines = |n: &Notification| n.title.lines().count() + n.subtitle.lines().count();
+            let lines = self.notifications.iter().map(lines).sum();
+            (self.notifications.len(), lines)
+        };
+        let projects = self.workspace.projects.iter().map(|project| {
+            let id = project.id;
+            if self.collapsed.contains(&id) {
+                return SidebarProject {
+                    id,
+                    ..Default::default()
+                };
+            }
+            // Group instances by worktree: plain (no-worktree) panes first,
+            // then a subcategory per worktree (a colored subheader followed by
+            // its instances).
+            let mut panes: Vec<(Option<Uuid>, Uuid)> = Vec::new();
+            let mut groups: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+            for iid in project.instances() {
+                match self.workspace.instance(iid).and_then(|i| i.worktree_id) {
+                    Some(wid) => match groups.iter_mut().find(|(w, _)| *w == wid) {
+                        Some(g) => g.1.push(iid),
+                        None => groups.push((wid, vec![iid])),
+                    },
+                    None => panes.push((None, iid)),
+                }
+            }
+            for (wid, members) in groups {
+                panes.extend(members.into_iter().map(|iid| (Some(wid), iid)));
+            }
+            SidebarProject {
+                id,
+                panes,
+                kept: self.kept_without_panes(project),
+            }
+        });
+        SidebarRows {
+            window: window.viewport_size(),
+            scale: window.scale_factor(),
+            rem: window.rem_size(),
+            width,
+            notifications,
+            projects: projects.collect(),
+        }
+    }
+
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pid = self.workspace.active_project;
         let project_count = self.workspace.projects.len();
         let entity = cx.entity();
-        let mut list = div()
-            .id("sidebar-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().sidebar)
-            // NOTIFICATIONS sits above PROJECTS.
-            .child(self.render_notifications_section(cx))
-            .child(
-                div()
-                    .px_3()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t("PROJECTS")),
-            );
 
-        for (ix, project) in self.workspace.projects.iter().enumerate() {
+        // A pane's row far out of view is left as an empty space. Where it sits
+        // is known from the last draw, as long as no row has moved since.
+        let drawn = window.use_keyed_state("sidebar-drawn", cx, |_, _| SidebarDrawn::default());
+        let scroll = drawn.read(cx).scroll.clone();
+        let rows = std::rc::Rc::new(self.sidebar_rows(scroll.bounds().size.width, window));
+        // A screen reader is told every row, and a name being edited has to stay
+        // in the window, or what is typed goes nowhere.
+        let usual = !window.is_a11y_active() && self.rename.is_none();
+        let (unmoved, menu_row) = drawn.update(cx, |drawn, _| {
+            let unmoved = usual && drawn.rows.as_ref() == Some(&rows);
+            drawn.rows = usual.then(|| rows.clone());
+            (unmoved, drawn.menu)
+        });
+        // Scrolling past an end is only taken back while drawing.
+        let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0));
+        // Rows can grow or shrink a little without any having moved.
+        let margin = window.rem_size() * 4.0;
+        let built_from = scroll.bounds().top() - offset - margin;
+        let built_to = scroll.bounds().bottom() - offset + margin;
+
+        // The scroll handle knows each child's place by its index here.
+        let mut empty: Vec<usize> = Vec::new();
+        let mut list: Vec<AnyElement> = vec![
+            // NOTIFICATIONS sits above PROJECTS.
+            self.render_notifications_section(cx).into_any_element(),
+            div()
+                .px_3()
+                .pt_3()
+                .pb_1()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("PROJECTS"))
+                .into_any_element(),
+        ];
+
+        for (ix, (project, shown)) in self
+            .workspace
+            .projects
+            .iter()
+            .zip(&rows.projects)
+            .enumerate()
+        {
             let pid = project.id;
             let active = Some(pid) == active_pid;
             let is_first = ix == 0;
@@ -36513,42 +36652,31 @@ impl MuxelApp {
                     })
                     .into_any_element()
             };
-            list = list.child(row);
+            list.push(row);
 
             if !collapsed {
                 // A slight gap between the project header and its panes, so the
                 // rows read as a group rather than one flush block.
-                if !project.instances().is_empty() {
-                    list = list.child(div().h(px(4.0)).flex_none());
-                }
-                // Group instances by worktree: plain (no-worktree) panes first,
-                // then a subcategory per worktree (a colored subheader followed by
-                // its instances).
-                let mut ungrouped: Vec<Uuid> = Vec::new();
-                let mut groups: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
-                for iid in project.instances() {
-                    match self.workspace.instance(iid).and_then(|i| i.worktree_id) {
-                        Some(wid) => match groups.iter_mut().find(|(w, _)| *w == wid) {
-                            Some(g) => g.1.push(iid),
-                            None => groups.push((wid, vec![iid])),
-                        },
-                        None => ungrouped.push(iid),
-                    }
-                }
-                let mut ordered: Vec<(Option<Uuid>, Uuid)> =
-                    ungrouped.into_iter().map(|i| (None, i)).collect();
-                for (wid, members) in groups {
-                    for iid in members {
-                        ordered.push((Some(wid), iid));
-                    }
+                if !shown.panes.is_empty() {
+                    list.push(div().h(px(4.0)).flex_none().into_any_element());
                 }
                 let mut shown_wt: HashSet<Uuid> = HashSet::new();
-                for (wid_opt, iid) in ordered {
+                for &(wid_opt, iid) in &shown.panes {
                     // Emit the worktree subheader before its first instance.
                     if let Some(wid) = wid_opt
                         && shown_wt.insert(wid)
                     {
-                        list = list.child(self.sidebar_worktree_subheader(wid, &entity, cx));
+                        list.push(self.sidebar_worktree_subheader(wid, &entity, cx));
+                    }
+                    if unmoved
+                        && menu_row != Some(iid)
+                        && let Some(place) = scroll.bounds_for_item(list.len())
+                        && (place.bottom() < built_from || place.top() > built_to)
+                    {
+                        empty.push(list.len());
+                        let space = div().flex_none().h(place.size.height);
+                        list.push(space.into_any_element());
+                        continue;
                     }
                     let inst = self.workspace.instance(iid);
                     let program = inst.and_then(|i| i.program.clone());
@@ -36731,7 +36859,9 @@ impl MuxelApp {
                             .drag_over::<DragInstance>(move |s, _, _, _| s.bg(drop_hl))
                             .context_menu({
                                 let entity = entity.clone();
-                                move |menu, window, _cx| {
+                                let drawn = drawn.clone();
+                                move |menu, window, cx| {
+                                    drawn.update(cx, |drawn, _| drawn.menu = Some(iid));
                                     menu.item(
                                         PopupMenuItem::new(t("Rename"))
                                             .icon(Icon::empty().path("icons/pencil.svg"))
@@ -36772,17 +36902,30 @@ impl MuxelApp {
                             })
                             .into_any_element()
                     };
-                    list = list.child(row);
+                    list.push(row);
                 }
 
                 // Kept (detached) worktrees: a subheader with no instances.
-                for wid in self.kept_without_panes(project) {
-                    list = list.child(self.sidebar_worktree_subheader(wid, &entity, cx));
+                for &wid in &shown.kept {
+                    list.push(self.sidebar_worktree_subheader(wid, &entity, cx));
                 }
             }
         }
 
-        list.child(div().flex_1()).child(
+        let gaps = (!empty.is_empty())
+            .then(|| fill_sidebar_gaps(empty, drawn.clone(), entity.entity_id(), cx));
+        let sidebar = div()
+            .id("sidebar-scroll")
+            .debug_selector(|| "sidebar".into())
+            .track_scroll(&scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().sidebar)
+            .children(list)
+            .children(gaps);
+        sidebar.child(div().flex_1()).child(
             div()
                 .p_2()
                 .flex()
@@ -42114,7 +42257,7 @@ impl Render for MuxelApp {
                         .fixed_size(px(saved))
                         .size_range(px(160.0)..px(half))
                         .child(ui_profile::region(ui_profile::Region::Sidebar, || {
-                            self.render_sidebar(cx)
+                            self.render_sidebar(window, cx)
                         })),
                 )
                 .child(
