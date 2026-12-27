@@ -18798,7 +18798,16 @@ impl MuxelApp {
                 let dictated_to = self.stt_state == SttState::Recording
                     && self.active_instance == Some(iid)
                     && self.popouts.contains_key(&iid);
-                if !dictated_to {
+                // Without tmux, only this computer's own terminal has ended. With a place in
+                // the layout as well, the pane is open on another computer, and closing it
+                // would end the terminal there.
+                let pane = self.workspace.instance(iid);
+                let open_elsewhere = !in_tmux
+                    && self.popouts.contains_key(&iid)
+                    && pane
+                        .and_then(|pane| self.workspace.project(pane.project_id))
+                        .is_some_and(|project| project.instances().contains(&iid));
+                if !dictated_to && !open_elsewhere {
                     to_close.push((iid, title));
                 }
             } else if newly_exited

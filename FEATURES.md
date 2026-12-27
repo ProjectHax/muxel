@@ -176,7 +176,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **When its program ends** — a popped-out terminal is treated like a docked one,
   in its own window. A dropped connection reconnects there, a crash leaves the
   final screen under a "process exited" strip, and a clean exit closes the window
-  when close-on-exit is on, but not while you are dictating for it. A terminal
+  when close-on-exit is on, but not while you are dictating for it. Without tmux it
+  also stays while another computer has the pane docked: that one has a terminal of
+  its own there, which would close too. With close-on-exit on, docking the ended pane
+  can still close that one. A terminal
   that comes back has the old one's size, and the keyboard only if the old one had
   it. You can pop a pane out or dock it while it reconnects: it comes back
   wherever it is by then. One that can't be started at all docks, because the

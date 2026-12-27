@@ -1630,6 +1630,94 @@ fn a_popped_out_pane_goes_on_when_its_docked_place_goes() {
     }
 }
 
+/// Without tmux each computer has a terminal of its own in the pane.
+#[test]
+fn a_shell_that_ends_in_its_own_window_leaves_the_one_on_another_computer_alone() {
+    let mut written = None;
+    with_app(|cx, window, _| {
+        let iid = ended(cx, window, 0, false);
+        let (pid, [docked, gone]) = window
+            .update(cx, |app, _, _| {
+                app.settings.close_on_exit = true;
+                let instance = app.workspace.instance_mut(iid).unwrap();
+                instance.use_tmux = false;
+                instance.tmux_session = None;
+                let pid = instance.project_id;
+                (pid, docked_then_gone(app, pid, iid))
+            })
+            .unwrap();
+        pop_out(cx, window, iid);
+        window
+            .update(cx, |app, window, cx| {
+                take_over(app, pid, docked, false, window, cx);
+            })
+            .unwrap();
+        tick(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                written = Some((iid, app.sync_capture(pid, 4).unwrap()));
+                take_over(app, pid, gone, false, window, cx);
+            })
+            .unwrap();
+        tick(cx, window);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.workspace.instance(iid).is_none(), "it stays open");
+            })
+            .unwrap();
+    });
+
+    // On the other computer, where somebody is typing in it.
+    let (iid, written) = written.unwrap();
+    with_app(|cx, window, _| {
+        let own = exited_local_pane(cx, window, 0);
+        let pid = window
+            .update(cx, |app, _, _| {
+                let mut instance = app.workspace.instance(own).unwrap().clone();
+                let pid = instance.project_id;
+                instance.id = iid;
+                app.terminals.remove(&own);
+                app.workspace.remove_instance_meta(own);
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                pid
+            })
+            .unwrap();
+        run_until(cx, window, iid, "/k", false, |view| {
+            view.recent_text(40).contains('>')
+        });
+        window
+            .update(cx, |app, _, cx| {
+                let host_id = app.remotes.last().unwrap().id;
+                app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+                    host_id,
+                    remote_root: "/fixture".into(),
+                });
+                session(app, iid, cx).write_input(b"half a command");
+            })
+            .unwrap();
+        wait_until(cx, window, "what is typed", |app, cx| {
+            let view = app.terminals[&iid].read(cx);
+            view.recent_text(40).contains("half a command")
+        });
+        window
+            .update(cx, |app, window, cx| {
+                let launch = session(app, iid, cx).id;
+                take_over(app, pid, written, false, window, cx);
+                let view = app.terminals.get(&iid).expect("its terminal is gone");
+                assert!(!view.read(cx).exited());
+                let session = session(app, iid, cx);
+                assert_eq!(session.id, launch, "it's another one");
+                session.write_input(b"!");
+            })
+            .unwrap();
+        wait_until(cx, window, "the next key", |app, cx| {
+            let view = app.terminals[&iid].read(cx);
+            view.recent_text(40).contains("half a command!")
+        });
+    });
+}
+
 /// The same with unsaved text for a file on a host. It's still saved there.
 #[test]
 fn an_editor_in_its_own_window_goes_on_when_its_docked_place_goes() {
