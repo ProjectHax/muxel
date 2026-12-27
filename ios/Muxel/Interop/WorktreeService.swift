@@ -12,10 +12,10 @@ enum WorktreeError: Error, Equatable {
     }
 }
 
-/// Creates git worktrees on the remote over the SSH exec channel. Desktop has no
-/// remote-creation path today, so iOS *defines* the convention (base dir + `muxel/<id8>`
-/// branch); desktop then adopts the `Worktree` record from `workspace.json` and can
-/// delete it by its stored path. Naming comes from `WorktreeNaming` (the interop port).
+/// Creates git worktrees on the remote over the SSH exec channel. Desktop makes them in the
+/// same place with the same names (`remote_ops::create_worktree`): keep the base dir and the
+/// `muxel/<id8>` branch in step. It also adopts the `Worktree` record from `workspace.json`
+/// and can delete the worktree by its stored path. Naming comes from `WorktreeNaming` (the interop port).
 enum WorktreeService {
     /// One shell script that creates the worktree and **always exits 0**, printing a
     /// parseable `MUXEL_WT_OK <path>` / `MUXEL_WT_ERR <msg>` line — because

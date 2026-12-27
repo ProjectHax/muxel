@@ -13,6 +13,7 @@ use muxel_core::memory::{self, MemoryEntry};
 use muxel_core::reminders::{self, Reminder};
 use muxel_core::remote_ops::TextReply;
 use muxel_core::tmux::{ClaimWrite, ServerOrigin, SessionTarget, Socket};
+use muxel_core::worktree::{NewWorktree, NoWorktree};
 use muxel_core::{
     ACCOMPLISHMENTS_FILE, MEMORY_DIR, MEMORY_FILE, REMINDERS_FILE, RemoteHost, RemoteOs, SshAuth,
     accomplishments_header, memory_header, reminders_header, remote_ops, ssh,
@@ -38,6 +39,8 @@ pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         // CREATE_NO_WINDOW — don't allocate/attach a console for the child.
         cmd.creation_flags(0x0800_0000);
     }
+    #[cfg(test)]
+    crate::test_support::keep_git_here(&mut cmd);
     cmd
 }
 
@@ -1497,15 +1500,70 @@ pub fn stored_host_key_fingerprints(entry: &str, file: Option<&str>) -> Vec<(Str
         .unwrap_or_default()
 }
 
-/// Whether `path` is inside a git working tree.
-pub fn is_git_repo(path: &Path) -> bool {
-    git_read_command()
+/// [`create_worktree`] for a new pane. `Ok(None)`: `repo` is in no repository, or there
+/// is no git to say so.
+pub fn new_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+) -> std::result::Result<Option<NewWorktree>, NoWorktree> {
+    let looked = git_read_command()
+        .env("LC_ALL", "C")
         .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .profiled_output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .arg(repo)
+        .args(["rev-parse", "--git-dir"])
+        .profiled_output();
+    let Ok(looked) = looked else {
+        return Ok(None);
+    };
+    if !looked.status.success() {
+        let why = String::from_utf8_lossy(&looked.stderr);
+        if !repo.is_dir() || why.contains(remote_ops::NOT_A_REPOSITORY) {
+            return Ok(None);
+        }
+        return Err(NoWorktree::Failed(why.trim().into()));
+    }
+    if git_line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).is_none() {
+        return Err(NoWorktree::NoCommit);
+    }
+    let base = create_worktree(repo, path, branch)
+        .map_err(|error| NoWorktree::Failed(format!("{error:#}")))?;
+    Ok(Some(NewWorktree {
+        path: path.into(),
+        branch: branch.into(),
+        base,
+    }))
+}
+
+/// Make the worktree `dir` on a new `branch` of the repository at `c`, on its host: see
+/// [`remote_ops::create_worktree`]. `Ok(None)`: there is no repository.
+pub fn create_worktree_on_host(
+    c: &RemoteConn,
+    dir: &str,
+    branch: &str,
+) -> std::result::Result<Option<NewWorktree>, NoWorktree> {
+    let (os, auth) = (c.host.os, c.host.auth);
+    let ask = if os.is_windows() {
+        remote_ops::find_repository(&c.remote_path)
+    } else {
+        remote_ops::create_worktree(&c.remote_path, dir, branch)
+    };
+    let out = ssh_output(auth, &mut remote_ssh_command(c, ask))
+        .map_err(|e| NoWorktree::Failed(format!("{:#}", ssh_spawn_error(auth, e))))?;
+    let (said, error) = (
+        String::from_utf8_lossy(&out.stdout),
+        ssh_error_message(&out),
+    );
+    if !os.is_windows() {
+        return remote_ops::worktree_reply(&said, branch, error);
+    }
+    if remote_ops::no_repository(&said) || remote_ops::no_repository(&error) {
+        Ok(None)
+    } else if out.status.success() {
+        Err(NoWorktree::WindowsHost)
+    } else {
+        Err(NoWorktree::Failed(error))
+    }
 }
 
 /// Create a worktree at `worktree_path` on a new `branch`, based on `repo`'s
@@ -5304,7 +5362,10 @@ mod session_name_tests {
 #[cfg(all(test, unix))]
 mod reattach_tests {
     use muxel_core::RemoteHost;
-    use muxel_core::ssh::{PANE_UNLISTED_EXIT, PaneListing, SshSpec, ssh_reattach_args};
+    use muxel_core::ssh::{
+        PANE_UNLISTED_EXIT, PANE_WORKTREE_GONE_EXIT, PaneListing, SshSpec, ssh_reattach_args,
+        ssh_worktree_args,
+    };
     use muxel_core::tmux::Socket;
     use muxel_terminal::{CommandSpec, PtyChunk, TerminalSession};
     use std::path::PathBuf;
@@ -5365,28 +5426,31 @@ mod reattach_tests {
             self.root.join(".muxel").join("workspace.json")
         }
 
-        /// Run `pane`'s reattach until its client attaches or gives up, then hang
-        /// the client up, as a dropped connection does.
         fn reattach(&self, pane: Uuid) -> Reattached {
+            let layout = super::remote_layout_abs(self.root.to_str().unwrap());
+            let listing = PaneListing {
+                layout: &layout,
+                pane,
+            };
+            self.attach(|spec| ssh_reattach_args(spec, &listing))
+        }
+
+        /// Run a pane's command until its client attaches or gives up, then hang the
+        /// client up, as a dropped connection does.
+        fn attach(&self, args: impl Fn(&SshSpec) -> Vec<String>) -> Reattached {
             let remote = RemoteHost::new("fixture", "unused.invalid");
             let root = self.root.to_str().unwrap();
-            let args = ssh_reattach_args(
-                &SshSpec {
-                    host: &remote,
-                    control_path: "/unused",
-                    remote_cwd: Some(root),
-                    program: None,
-                    args: &[],
-                    use_tmux: true,
-                    tmux_session: Some(SESSION),
-                    tmux_socket: Some(Socket::Named(self.socket.clone())),
-                    tmux_client_tag: Some("ab12"),
-                },
-                &PaneListing {
-                    layout: &super::remote_layout_abs(root),
-                    pane,
-                },
-            );
+            let args = args(&SshSpec {
+                host: &remote,
+                control_path: "/unused",
+                remote_cwd: Some(root),
+                program: None,
+                args: &[],
+                use_tmux: true,
+                tmux_session: Some(SESSION),
+                tmux_socket: Some(Socket::Named(self.socket.clone())),
+                tmux_client_tag: Some("ab12"),
+            });
             let command = args.last().unwrap().clone();
             let mut spec = CommandSpec::program("sh", vec!["-c".into(), command]);
             spec.env_remove.push("TMUX".into());
@@ -5464,6 +5528,15 @@ mod reattach_tests {
         // With no layout to go by, the session is all there is.
         std::fs::remove_file(host.layout()).unwrap();
         assert_eq!(host.reattach(pane), Reattached::Attached);
+
+        // An agent that still runs is reached, though its worktree is gone. Then it ends,
+        // and isn't started again in an empty folder.
+        let attach = || host.attach(|spec| ssh_worktree_args(spec, None));
+        assert_eq!(attach(), Reattached::Attached);
+        host.tmux(&["kill-session", "-t", &format!("={SESSION}")]);
+        let gone = Reattached::Exited(Some(PANE_WORKTREE_GONE_EXIT));
+        assert_eq!(attach(), gone);
+        assert!(!host.has_session());
     }
 }
 
@@ -7392,6 +7465,7 @@ fn clear_read_only(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{git_stays_in, made_by_a_test, stays_in, with_plain_git};
 
     /// Made here, and by the script a Unix host runs: what's there is never replaced.
     #[test]
@@ -7663,7 +7737,8 @@ mod tests {
     /// its stdin and `tmp` for its temporary files.
     fn run_on_host(script: &str, input: &[u8], tmp: &Path) -> std::process::Output {
         use std::io::Write;
-        let mut child = host_sh()
+        made_by_a_test(tmp);
+        let mut child = with_plain_git(&mut host_sh())
             .arg("-c")
             .arg(script)
             .env("TMPDIR", tmp.to_string_lossy().replace('\\', "/"))
@@ -7778,6 +7853,174 @@ mod tests {
         assert_eq!(said, Err("Connection timed out".into()));
         let said = end(&format!("exit {}", ssh::TMUX_STILL_ALIVE));
         assert!(said.unwrap_err().contains("still running on fixture"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ask for a worktree of `repo` as its host would run it, with `home` for the home
+    /// folder there.
+    fn worktree_on_host(
+        home: &Path,
+        repo: &Path,
+        id: &str,
+    ) -> std::result::Result<Option<NewWorktree>, NoWorktree> {
+        let dir = format!("shop_{id}");
+        let made = home.join(".local/share/muxel/worktrees").join(&dir);
+        let check = || {
+            stays_in(home, &made);
+            git_stays_in(repo);
+        };
+        check();
+        let unix = |path: &Path| ssh::sh_quote(&path.to_string_lossy().replace('\\', "/"));
+        let branch = format!("muxel/{id}");
+        let repo = repo.to_string_lossy().replace('\\', "/");
+        let script = format!(
+            "unset XDG_DATA_HOME; export HOME={} GIT_CEILING_DIRECTORIES={}; {}",
+            unix(home),
+            unix(&std::env::temp_dir()),
+            remote_ops::create_worktree(&repo, &dir, &branch)
+        );
+        let out = run_on_host(&script, b"", home);
+        // Also when it says that it made none.
+        check();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let reply = remote_ops::worktree_reply(&said, &branch, ssh_error_message(&out));
+        if let Ok(Some(there)) = &reply {
+            assert_eq!(there.path, made);
+        }
+        reply
+    }
+
+    #[test]
+    fn a_host_makes_a_worktree_on_a_branch_of_its_own() {
+        let (home, _, _) = host_folder("");
+        let repo = crate::test_support::TestRepo::init();
+        let first = repo.commit(&[("a.txt", "one\n")], "one");
+        let make = |id: &str| worktree_on_host(&home, repo.path(), id);
+        let made = make("0001").unwrap().expect("a worktree");
+        assert_eq!(made.base.as_deref(), Some("main"));
+        assert!(
+            made.path
+                .ends_with(".local/share/muxel/worktrees/shop_0001")
+        );
+        let on = crate::test_support::git_out(&made.path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(
+            (on.trim(), made.branch.as_str()),
+            ("muxel/0001", "muxel/0001")
+        );
+
+        // Never one on another's name, and that one stays.
+        std::fs::write(made.path.join("work.txt"), "work").unwrap();
+        assert!(matches!(make("0001"), Err(NoWorktree::Failed(_))));
+        assert!(made.path.join("work.txt").exists());
+
+        repo.git(&["checkout", "-q", "--detach"]);
+        let made = make("0002").unwrap().expect("a worktree");
+        assert_eq!(made.base.as_deref(), Some(first.trim()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_host_that_makes_no_worktree_says_why() {
+        let (home, plain, _) = host_folder("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let make = |repo: &Path| worktree_on_host(&home, repo, "0003");
+        // The toggle may stay on for these: the agent starts as it always did.
+        assert_eq!(make(&plain), Ok(None));
+        assert_eq!(make(&home.join("missing")), Ok(None));
+
+        let repo = crate::test_support::TestRepo::init();
+        assert_eq!(make(repo.path()), Err(NoWorktree::NoCommit));
+
+        // git fails with its hook, after it has made the worktree.
+        repo.commit(&[("a.txt", "one\n")], "one");
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = "echo hers > notes.txt; echo no large files here >&2; exit 2";
+        std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let failed = make(repo.path());
+        let says = "no large files here\nIts folder is still there: ";
+        assert!(
+            matches!(&failed, Err(NoWorktree::Failed(why)) if why.contains(says)),
+            "{failed:?}"
+        );
+        let made = home.join(".local/share/muxel/worktrees/shop_0003");
+        assert!(made.join("notes.txt").exists(), "work in it is lost");
+        assert!(
+            repo.git(&["branch", "--list", "muxel/*"])
+                .contains("muxel/0003")
+        );
+
+        // A repository that git can't use is one all the same.
+        std::fs::write(plain.join(".git"), "gitdir: nowhere\n").unwrap();
+        assert!(matches!(make(&plain), Err(NoWorktree::Failed(_))));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// git refuses a repository that belongs to somebody else.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_host_tells_no_repository_from_one_that_git_refuses() {
+        let none = |path: &Path, somebody_elses: bool| {
+            made_by_a_test(path);
+            let ask = remote_ops::find_repository(&path.to_string_lossy());
+            let mut words = ask.split(' ');
+            let mut host = Command::new(words.next().unwrap());
+            with_plain_git(&mut host).args(words);
+            if somebody_elses {
+                host.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+            }
+            let out = host.output().unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            remote_ops::no_repository(&String::from_utf8_lossy(&said))
+        };
+        let (root, plain, _) = host_folder("it's plain");
+        assert!(none(&plain, false), "a folder that isn't there");
+        std::fs::create_dir(&plain).unwrap();
+        assert!(none(&plain, false));
+        let repo = crate::test_support::TestRepo::init();
+        assert!(!none(repo.path(), false));
+        assert!(!none(repo.path(), true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pane_starts_nothing_when_its_worktree_is_gone_from_its_host() {
+        let (root, folder, spelled) = host_folder("it's a worktree");
+        let host = RemoteHost::new("fixture", "unused.invalid");
+        let args = ["the-agent".to_string()];
+        let command = ssh::ssh_worktree_args(
+            &ssh::SshSpec {
+                host: &host,
+                control_path: "/unused",
+                remote_cwd: Some(&spelled),
+                program: Some("echo"),
+                args: &args,
+                use_tmux: false,
+                tmux_session: None,
+                tmux_socket: None,
+                tmux_client_tag: None,
+            },
+            None,
+        );
+        let command = format!("export SHELL=/bin/sh; {}", command.last().unwrap());
+        let run = || {
+            let out = run_on_host(&command, b"", &root.join("tmp"));
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), said)
+        };
+        let (code, said) = run();
+        assert_eq!(code, Some(ssh::PANE_WORKTREE_GONE_EXIT), "{said}");
+        assert!(!said.contains("the-agent"), "{said}");
+        assert!(!folder.exists());
+
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(".git"), "").unwrap();
+        assert!(run().1.contains("the-agent"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8814,9 +9057,6 @@ mod tests {
         std::fs::write(repo.join("file.txt"), "hello").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
-
-        assert!(is_git_repo(&repo));
-        assert!(!is_git_repo(&std::env::temp_dir()));
 
         create_worktree(&repo, &worktree, "muxel/test").expect("create worktree");
         assert!(

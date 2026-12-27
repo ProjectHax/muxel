@@ -75,7 +75,8 @@ feature is added or changed, update the matching entry here in the same change**
   starting its program — locally and on a remote host. Before, the program started
   in the home folder instead. A local folder that can't be created stops the
   launch with the reason. A remote Windows pane using cmd still needs its folder
-  to exist.
+  to exist. A worktree that is gone from a Unix host isn't replaced by an empty folder:
+  nothing starts, and Restart looks again.
 - **Responsive cold project restore** — opening a project whose agents have not
   started yet paints the selected pane first and admits the remaining terminal
   processes in bounded waves. On Windows the next pair starts only after every
@@ -913,7 +914,14 @@ feature is added or changed, update the matching entry here in the same change**
 ## Git worktrees
 
 - **First-class worktrees** — named, color-coded git worktrees shared by one or
-  more panes; toggle "create a git worktree" when spawning.
+  more panes; toggle "create a git worktree" when spawning. In a remote (SSH) project
+  the worktree is made on the host, in `~/.local/share/muxel/worktrees`, where the iOS
+  app makes its own. The pane opens once it is there, and leaves you the keyboard if you
+  type on meanwhile. When git can't make one, here or on a host, no agent starts and the
+  feed says why: a repository without a commit has nothing to start one from, and a
+  Windows host can't have one yet. What git has made by then stays, as when its
+  `post-checkout` hook fails. In a folder that isn't a git repository, or without git
+  on this computer, the agent starts without a worktree.
 - **Read-only git displays** — background polling, change counts, branch labels,
   and diffs disable optional git locks locally and over SSH. Reading a pane's
   repository does not refresh its index or contend with an agent staging files.
@@ -964,7 +972,9 @@ feature is added or changed, update the matching entry here in the same change**
   lists them; click to run, or the pencil to edit one in Settings → Runners. The
   dialog's details field has the keyboard: Enter runs the task, and Esc closes the
   dialog and gives the keyboard back to the pane you were in. Details you cancelled
-  are still there when you open the same task again.
+  are still there when you open the same task again. Those for an agent that couldn't
+  start, because git made no worktree for it, are there when you open that task in the
+  same project.
 - **Built-in reviews that don't edit unasked** — the built-in Review and Security
   Review prompts tell the agent not to edit, stage, or commit; cover staged,
   unstaged, and untracked work (or the branch's own commits when the tree is

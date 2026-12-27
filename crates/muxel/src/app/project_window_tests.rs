@@ -6,7 +6,7 @@ use muxel_core::{Instance, Project};
 use uuid::Uuid;
 
 /// Show project `pid` in a window of its own, with the main window on another.
-fn own_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> AnyWindowHandle {
+pub(super) fn own_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> AnyWindowHandle {
     let app = main.app.clone();
     let display = Uuid::new_v4();
     let handle = cx.add_window(|window, cx| {

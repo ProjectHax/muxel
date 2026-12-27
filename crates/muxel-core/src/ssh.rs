@@ -1002,6 +1002,10 @@ pub struct PaneListing<'a> {
 /// the pane keeps retrying until this machine has read the layout for itself.
 pub const PANE_UNLISTED_EXIT: i32 = 75;
 
+/// How a pane ends when its worktree isn't on the host any more. No program is known to
+/// end with it, since without tmux the agent's own code comes through as well.
+pub const PANE_WORKTREE_GONE_EXIT: i32 = 97;
+
 /// The part of a reattach that refuses to start a closed pane's session again.
 /// Must follow [`select_session_socket`].
 ///
@@ -1027,8 +1031,24 @@ fn refuse_unlisted(listing: &PaneListing, session: &str) -> String {
     )
 }
 
+/// The part of a pane's command that starts nothing if its worktree isn't on the host any
+/// more: with an empty folder in its place the agent would find none of its work. A
+/// `session` that still runs is attached, whatever became of its folder; for one, this
+/// must follow [`select_session_socket`].
+fn refuse_missing_worktree(cwd: &str, session: Option<&str>) -> String {
+    let there = sh_quote(&format!("{cwd}/.git"));
+    let running = session.map_or(String::new(), |session| {
+        let target = sh_quote(&format!("={session}"));
+        format!(" && ! {SELECTED_TMUX} has-session -t {target} 2>/dev/null")
+    });
+    let say = sh_quote(&format!(
+        "muxel: nothing was started, because this worktree isn't on the host any more: {cwd}"
+    ));
+    format!("if ! [ -e {there} ]{running}; then echo {say}; exit {PANE_WORKTREE_GONE_EXIT}; fi")
+}
+
 /// The remote command string a pane runs (the single argument after `--`).
-fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
+fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>, in_worktree: bool) -> String {
     if spec.host.os == RemoteOs::Windows {
         return windows_remote_command(spec);
     }
@@ -1102,7 +1122,12 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
         // command line must not name the project. Best effort: a failure must not
         // keep a running session from being reattached.
         if let Some(cwd) = spec.remote_cwd {
-            cmd.push_str(&format!("mkdir -p -- {}; ", sh_quote(cwd)));
+            if in_worktree {
+                cmd.push_str(&refuse_missing_worktree(cwd, Some(session)));
+                cmd.push_str("; ");
+            } else {
+                cmd.push_str(&format!("mkdir -p -- {}; ", sh_quote(cwd)));
+            }
         }
         // Attaching makes a client the window's latest, and under tmux's default
         // `window-size latest` the window takes its size — so a pane reconnecting
@@ -1147,9 +1172,13 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
     } else {
         let mut cmd = String::new();
         if let Some(cwd) = spec.remote_cwd {
-            // Create a missing folder rather than fail the `cd`.
-            let cwd = sh_quote(cwd);
-            cmd.push_str(&format!("mkdir -p -- {cwd} && cd {cwd} && "));
+            // Create a missing folder rather than fail the `cd`, but not a worktree.
+            let ready = if in_worktree {
+                format!("sh -c {}", sh_quote(&refuse_missing_worktree(cwd, None)))
+            } else {
+                format!("mkdir -p -- {}", sh_quote(cwd))
+            };
+            cmd.push_str(&format!("{ready} && cd {} && ", sh_quote(cwd)));
         }
         let program = match spec.program {
             // Same PATH problem without tmux: ssh runs this via a *non-interactive*
@@ -1171,23 +1200,30 @@ fn pane_command(spec: &SshSpec, listing: Option<&PaneListing>) -> String {
 /// The full argv after `ssh` for a remote pane: `-t`, connection opts, the
 /// target, `--`, and the single remote command string.
 pub fn ssh_args(spec: &SshSpec) -> Vec<String> {
-    pane_args(spec, None)
+    pane_args(spec, None, false)
 }
 
 /// [`ssh_args`] for a pane whose connection dropped: its tmux session is reattached,
 /// but one that is gone is only started again if `listing` still has the pane. See
 /// [`PANE_UNLISTED_EXIT`].
 pub fn ssh_reattach_args(spec: &SshSpec, listing: &PaneListing) -> Vec<String> {
-    pane_args(spec, Some(listing))
+    pane_args(spec, Some(listing), false)
 }
 
-fn pane_args(spec: &SshSpec, listing: Option<&PaneListing>) -> Vec<String> {
+/// [`ssh_args`], or [`ssh_reattach_args`] with a `listing`, for a pane that runs in a
+/// worktree. The others create a folder that is missing. Without its worktree, a pane on
+/// a Unix host ends with [`PANE_WORKTREE_GONE_EXIT`] instead.
+pub fn ssh_worktree_args(spec: &SshSpec, listing: Option<&PaneListing>) -> Vec<String> {
+    pane_args(spec, listing, true)
+}
+
+fn pane_args(spec: &SshSpec, listing: Option<&PaneListing>, in_worktree: bool) -> Vec<String> {
     // `-t` forces a remote PTY so the shell/agent is fully interactive.
     let mut v = vec!["-t".to_string()];
     v.extend(connection_args(spec.host, spec.control_path));
     v.push(target(spec.host));
     v.push("--".into());
-    v.push(pane_command(spec, listing));
+    v.push(pane_command(spec, listing, in_worktree));
     v
 }
 
@@ -1211,7 +1247,7 @@ mod tests {
     }
 
     fn remote_command(spec: &SshSpec) -> String {
-        pane_command(spec, None)
+        pane_command(spec, None, false)
     }
 
     fn win_host() -> RemoteHost {

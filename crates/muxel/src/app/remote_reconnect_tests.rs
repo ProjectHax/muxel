@@ -4,7 +4,7 @@ use super::{
 use crate::theme;
 use gpui::{Context, TestAppContext, Window, WindowHandle};
 use muxel_core::control::AgentState;
-use muxel_core::ssh::PANE_NO_TMUX_EXIT;
+use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_WORKTREE_GONE_EXIT};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{
     AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteRef, SshAuth,
@@ -296,7 +296,7 @@ fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
 fn a_conversation_that_never_started_isnt_resumed() {
     with_app(|cx, window, _| {
         let iid = remote_pane_ended_with(cx, window, PANE_NO_TMUX_EXIT, true);
-        let mut started_after = |started: bool| {
+        let mut started_after = |code: i32, started: bool| {
             window
                 .update(cx, |app, _, _| {
                     let preset = AgentPreset::claude();
@@ -304,6 +304,7 @@ fn a_conversation_that_never_started_isnt_resumed() {
                     *instance = Instance {
                         id: iid,
                         session_started: started,
+                        worktree_path: Some("/home/fixture/gone".into()),
                         tmux_session: Some("fixture".into()),
                         tmux_socket: Some(crate::integrations::profile_tmux_socket()),
                         ..Instance::from_preset(instance.project_id, &preset)
@@ -311,23 +312,29 @@ fn a_conversation_that_never_started_isnt_resumed() {
                     app.presets.push(preset);
                     app.terminals.remove(&iid);
                     app.failed_launches.remove(&iid);
+                    app.attaching.clear();
                 })
                 .unwrap();
-            run_to_its_end(cx, window, iid, PANE_NO_TMUX_EXIT, true);
+            run_to_its_end(cx, window, iid, code, true);
             window
                 .update(cx, |app, window, cx| {
                     assert!(app.workspace.instance(iid).unwrap().session_started);
                     app.tick(window, cx);
                     assert!(app.failed_launches.contains_key(&iid));
+                    // Without a worktree, tmux may only be away for an upgrade.
+                    let goes_back = code == PANE_WORKTREE_GONE_EXIT;
+                    assert_eq!(app.may_be_detached(iid, cx), goes_back, "{code}");
                     app.workspace.instance(iid).unwrap().session_started
                 })
                 .unwrap()
         };
-        assert!(
-            !started_after(false),
-            "Restart resumes one that isn't there"
-        );
-        assert!(started_after(true), "Restart starts over");
+        for code in [PANE_NO_TMUX_EXIT, PANE_WORKTREE_GONE_EXIT] {
+            assert!(
+                !started_after(code, false),
+                "Restart resumes one that isn't there: {code}"
+            );
+            assert!(started_after(code, true), "Restart starts over: {code}");
+        }
     });
 }
 

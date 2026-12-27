@@ -450,9 +450,6 @@ impl MuxelApp {
         let instance = runner.build_instance(pid, &preset, "");
         let iid = instance.id;
         self.workspace.task_links.insert(iid, id);
-        if task.status == TaskStatus::Todo || task.assignee.is_none() {
-            self.task_take(id, cx);
-        }
         let target = self.active_instance;
         self.place_and_spawn(
             pid,
@@ -463,10 +460,22 @@ impl MuxelApp {
             window,
             cx,
         );
+        self.take_started_task(iid, cx);
         // With outside control off, this pane's link is what starts the
         // control server; start it now rather than on the next tick.
         self.sync_control(cx);
         self.persist();
+    }
+
+    /// Take the task that pane `iid` was asked for, once the pane is there.
+    pub(super) fn take_started_task(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        if self.workspace.instance(iid).is_some()
+            && let Some(id) = self.workspace.task_links.get(&iid).copied()
+            && let Some((_, task)) = self.find_task(id)
+            && (task.status == TaskStatus::Todo || task.assignee.is_none())
+        {
+            self.task_take(id, cx);
+        }
     }
 
     fn member_name(&self, team: Option<Uuid>, user: Uuid) -> String {
@@ -496,7 +505,8 @@ impl MuxelApp {
         if self.workspace.task_links.is_empty() || !self.tasks_available() {
             return;
         }
-        let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
+        let open = self.workspace.instances.iter().map(|i| i.id);
+        let live: HashSet<Uuid> = open.chain(self.waiting_panes.keys().copied()).collect();
         if self
             .workspace
             .retain_task_links(|iid, _| live.contains(&iid))

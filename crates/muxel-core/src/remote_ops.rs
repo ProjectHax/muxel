@@ -25,6 +25,7 @@
 use crate::RemoteOs;
 use crate::ssh::sh_quote;
 use crate::winshell::{ps_quote, script_command, strict_script};
+use crate::worktree::{NewWorktree, NoWorktree};
 
 /// Wrap a PowerShell body in the strict prelude and the encoded-command envelope.
 fn ps(body: &str) -> String {
@@ -372,6 +373,118 @@ pub fn create_item(os: RemoteOs, abs_path: &str, folder: bool) -> String {
     }
 }
 
+const NO_REPOSITORY: &str = "MUXEL_WT_NO_REPOSITORY";
+const NO_COMMIT: &str = "MUXEL_WT_NO_COMMIT";
+const STARTED: &str = "MUXEL_WT_STARTED";
+const MADE: &str = "MUXEL_WT_OK ";
+const FAILED: &str = "MUXEL_WT_ERR ";
+
+/// Make the worktree `dir` of the repository at `repo`, on a new `branch`, on a Unix
+/// host. Read what it prints with [`worktree_reply`].
+///
+/// The folder is the one the iOS app uses (`WorktreeService.swift`). It is under the
+/// host's own home, which only the host can name. What a failure leaves behind stays, as
+/// on this computer: git also fails with its `post-checkout` hook, which can have worked
+/// in the new worktree by then.
+pub fn create_worktree(repo: &str, dir: &str, branch: &str) -> String {
+    let script = [
+        format!(
+            "repo={}; branch={};",
+            sh_quote(root_of(repo)),
+            sh_quote(branch)
+        ),
+        "path=\"${XDG_DATA_HOME:-$HOME/.local/share}/muxel/worktrees\";".into(),
+        format!("folder=$path; path=$path/{};", sh_quote(dir)),
+        "say() { printf '%s%s\\n' \"$1\" \"$2\"; exit 0; };".into(),
+        "at() { git -C \"$repo\" \"$@\"; };".into(),
+        // No folder, or no git and no sign of a repository.
+        format!("[ -d \"$repo\" ] || say {NO_REPOSITORY};"),
+        format!("command -v git >/dev/null 2>&1 || [ -e \"$repo/.git\" ] || say {NO_REPOSITORY};"),
+        "if ! why=$(LC_ALL=C git -C \"$repo\" rev-parse --git-dir 2>&1); then".into(),
+        format!("case $why in *\"{NOT_A_REPOSITORY}\"*) say {NO_REPOSITORY};; esac;"),
+        format!("say '{FAILED}' \"$why\"; fi;"),
+        format!(
+            "at rev-parse --verify --quiet 'HEAD^{{commit}}' >/dev/null 2>&1 || say {NO_COMMIT};"
+        ),
+        "base=$(at rev-parse --abbrev-ref HEAD);".into(),
+        "[ \"$base\" != HEAD ] || base=$(at rev-parse HEAD);".into(),
+        // Then a folder that's there after a failure is this one's.
+        "if at show-ref --verify --quiet \"refs/heads/$branch\" || [ -e \"$path\" ]; then".into(),
+        format!("say '{FAILED}' \"$path is already there\"; fi;"),
+        format!("echo {STARTED};"),
+        "if why=$({ mkdir -p \"$folder\" && at worktree add -b \"$branch\" \"$path\"; }".into(),
+        format!("</dev/null 2>&1); then say '{MADE}' \"$base $path\"; fi;"),
+        "[ ! -e \"$path\" ] || why=$(printf '%s\\nIts folder is still there: %s'".into(),
+        "\"$why\" \"$path\");".into(),
+        format!("say '{FAILED}' \"$why\""),
+    ]
+    .join(" ");
+    // Under `sh -c`, since the login shell may not be POSIX (fish).
+    format!("sh -c {}", sh_quote(&script))
+}
+
+/// Ask a Windows host whether there is a repository at `repo`. If not, it says so with
+/// [`NOT_A_REPOSITORY`], or with [`NO_REPOSITORY`] where git can't be asked: for no
+/// folder, or no git and no sign of a repository.
+pub fn find_repository(repo: &str) -> String {
+    let path = ps_quote(repo);
+    let git = ps_git(repo, &["rev-parse", "--git-dir"], true);
+    ps(&format!(
+        "$ProgressPreference='SilentlyContinue'; \
+         $git = Get-Command git -ErrorAction SilentlyContinue; \
+         if (-not (Test-Path -LiteralPath {path} -PathType Container) -or \
+         -not ($git -or (Test-Path -LiteralPath (Join-Path {path} '.git')))) \
+         {{ '{NO_REPOSITORY}'; exit 0 }}; \
+         $env:LC_ALL='C'; {git}; exit $LASTEXITCODE"
+    ))
+}
+
+/// Whether `said`, the answer to [`find_repository`], is that there is none.
+pub fn no_repository(said: &str) -> bool {
+    said.contains(NO_REPOSITORY) || said.contains(NOT_A_REPOSITORY)
+}
+
+/// What git says, in English, of a folder outside any repository. A worktree whose
+/// link is broken gets the first words too, and then the path that is missing.
+pub const NOT_A_REPOSITORY: &str = "not a git repository (or any";
+
+/// What [`create_worktree`] came to: `said` is what the host printed, and `error` the
+/// one to show if it never got to an answer. `Ok(None)`: there is no repository.
+pub fn worktree_reply(
+    said: &str,
+    branch: &str,
+    error: String,
+) -> Result<Option<NewWorktree>, NoWorktree> {
+    let after = |mark: &str| said.split_once(mark).map(|(_, rest)| rest);
+    // First, since it repeats what a hook has printed.
+    if let Some(why) = after(FAILED) {
+        return Err(NoWorktree::Failed(why.trim().into()));
+    }
+    // The whole line, or the connection went in the middle of it.
+    if let Some((line, _)) = after(MADE).and_then(|rest| rest.split_once('\n')) {
+        // No name of a branch has a space in it.
+        let (base, path) = line.split_once(' ').unwrap_or(("", line));
+        return Ok(Some(NewWorktree {
+            path: path.into(),
+            branch: branch.into(),
+            base: Some(base.to_string()).filter(|base| !base.is_empty()),
+        }));
+    }
+    if after(NO_REPOSITORY).is_some() {
+        return Ok(None);
+    }
+    Err(if after(NO_COMMIT).is_some() {
+        NoWorktree::NoCommit
+    } else if after(STARTED).is_some() {
+        NoWorktree::Unanswered {
+            branch: branch.into(),
+            error,
+        }
+    } else {
+        NoWorktree::Failed(error)
+    })
+}
+
 /// A shell no-op that exits 0 on the remote host, used by the SSH login and
 /// connection checks.
 ///
@@ -702,10 +815,10 @@ pub fn parse_found_programs(out: &str) -> Option<Vec<String>> {
 mod tests {
     use super::create_item;
     use super::{
-        BRANCHES_FAILED, TextReply, branches, ensure_seeded_file, find_programs, git,
-        git_read_only, git_unattended, list_files, parse_found_programs, parse_text_reply,
-        paste_file_name, push_prep, read_file, read_text, scan_projects, test_dir, test_file,
-        upload_paste, write_file,
+        BRANCHES_FAILED, FAILED, MADE, NewWorktree, NoWorktree, STARTED, TextReply, branches,
+        ensure_seeded_file, find_programs, git, git_read_only, git_unattended, list_files,
+        parse_found_programs, parse_text_reply, paste_file_name, push_prep, read_file, read_text,
+        scan_projects, test_dir, test_file, upload_paste, worktree_reply, write_file,
     };
     use crate::RemoteOs;
     use base64::Engine as _;
@@ -779,6 +892,33 @@ mod tests {
         assert_opaque(&find_programs(WIN, &programs));
         assert!(script.contains("@('pi','my agent')"), "{script}");
         assert!(script.contains("Write-Output 'MUXEL_DONE'"), "{script}");
+    }
+
+    /// The connection can go at any point, and then nobody may say what happened.
+    #[test]
+    fn a_worktree_counts_only_with_the_hosts_whole_answer() {
+        let reply = |said: &str| worktree_reply(said, "muxel/1", "timed out".into());
+        let started = format!("welcome\n{STARTED}\n");
+        let made = format!("{started}{MADE}main /srv/my worktrees/x\n");
+        assert_eq!(
+            reply(&made),
+            Ok(Some(NewWorktree {
+                path: "/srv/my worktrees/x".into(),
+                branch: "muxel/1".into(),
+                base: Some("main".into()),
+            }))
+        );
+        let unanswered = Err(NoWorktree::Unanswered {
+            branch: "muxel/1".into(),
+            error: "timed out".into(),
+        });
+        assert_eq!(reply(&started), unanswered);
+        assert_eq!(reply(&made[..made.len() - 4]), unanswered);
+        let failed = Err(NoWorktree::Failed("timed out".into()));
+        assert_eq!(reply("welcome\n"), failed);
+        // A hook can print anything before it fails.
+        let hooked = format!("{started}{FAILED}{MADE}main /srv/x\nno\n");
+        assert!(matches!(reply(&hooked), Err(NoWorktree::Failed(_))));
     }
 
     #[test]
