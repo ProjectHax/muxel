@@ -12325,7 +12325,7 @@ impl MuxelApp {
     /// Pane `iid` couldn't be launched: it shows `error`, and Restart tries again.
     /// A popped-out pane docks for that, since both are in the app's window.
     fn show_failed_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
-        self.redock_for_restart(iid, cx);
+        self.redock_unstarted(iid, cx);
         self.terminals.remove(&iid);
         self.failed_launches.insert(iid, error);
     }
@@ -29444,6 +29444,30 @@ impl MuxelApp {
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         });
+    }
+
+    /// Dock a popped-out terminal whose launch came to nothing: the error and Restart
+    /// are in the app's window. Nobody asked for that, so it goes behind the tab in
+    /// front there, unless the window that goes is the one in front.
+    fn redock_unstarted(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        if !self.popouts.contains_key(&iid) {
+            return;
+        }
+        let in_front = self.popout_in_front(iid, cx);
+        let pid = self.workspace.instance(iid).map(|i| i.project_id);
+        let layout = pid.and_then(|pid| self.workspace.project(pid)?.layout.as_ref());
+        let fronts = layout.map(|layout| layout.shown_tabs(None, None));
+        self.redock_for_restart(iid, cx);
+        if in_front {
+            return;
+        }
+        if let Some(project) = pid.and_then(|pid| self.workspace.project_mut(pid))
+            && let Some(group) = project.layout.as_ref().and_then(|l| l.tab_group(iid))
+            && let Some(front) = fronts.into_iter().flatten().find(|tab| group.contains(tab))
+        {
+            set_active_tab(&mut project.layout, front);
+            self.persist();
+        }
     }
 
     /// Whether pane `iid` is in a window of its own, and that is in front.
