@@ -6,9 +6,11 @@ use super::{
     WorkspaceMeta,
 };
 use gpui::{
-    AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext, Window, WindowHandle,
+    AppContext, Context, Entity, Focusable, Modifiers, TestAppContext, VisualTestContext, Window,
+    WindowHandle,
 };
 use muxel_core::control::ErrorCode;
+use muxel_core::sound_alert::AlertSound;
 use muxel_core::{LeafData, PaneNode, SplitDirection, Worktree, add_tab};
 use muxel_terminal::{
     AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalStatusReason, TerminalView,
@@ -2357,6 +2359,157 @@ fn held_panes_skip_tick_attention_and_restart() {
                         .any(|notice| notice.title.contains("live abnormal fixture"))
                 );
                 assert!(app.exit_logged.contains(&live_bad));
+            })
+            .unwrap();
+    });
+}
+
+/// One program that crashed and one that was through, while you were at a third. The names are
+/// those of their panes.
+fn a_crash_and_a_finish(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Uuid, OwnedChild) {
+    let pid = project(cx, window);
+    let (crashed, crashed_view, crashed_child) = terminal(cx, window, pid);
+    let (through, through_view, through_child) = terminal(cx, window, pid);
+    let (_, _, beside) = terminal(cx, window, pid);
+    window
+        .update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app.settings.close_on_exit = false;
+            app.notifications_enabled = false;
+            app.show_terms = false;
+            app.show_workspace_selector = false;
+            for (pane, name) in [(crashed, "crashed"), (through, "through")] {
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                instance.custom_name = Some(name.into());
+                // Not a shell, so it chimes.
+                instance.program = Some("agent".into());
+            }
+            app.tick(window, cx);
+            app.add_notification(crashed, NotifKind::Blocked, "crashed", "close lifecycle");
+        })
+        .unwrap();
+    crashed_child.terminate(2);
+    through_child.terminate(0);
+    for view in [&crashed_view, &through_view] {
+        wait_for_view(cx, window, view, TerminalView::exited);
+    }
+    window
+        .update(cx, |app, window, cx| app.tick(window, cx))
+        .unwrap();
+    (crashed, through, beside)
+}
+
+#[test]
+fn a_crash_is_told_once_and_not_as_a_finish() {
+    with_app(|cx, window| {
+        let (crashed, through, _beside) = a_crash_and_a_finish(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                let later = Instant::now() + Duration::from_secs(1);
+                let chime = |pane| (pane == crashed).then_some(AlertSound::Done);
+                assert_eq!(app.alert_gate.due(chime, later), None, "it chimed");
+                let told = |name: &str| -> Vec<(NotifKind, Option<Uuid>)> {
+                    let entries = app.notifications.iter();
+                    entries
+                        .filter(|entry| entry.title.starts_with(name))
+                        .map(|entry| (entry.kind, entry.instance))
+                        .collect()
+                };
+                // With "needs input" gone as well: nobody waits for an answer.
+                assert_eq!(told("crashed"), [(NotifKind::Error, None)]);
+                assert_eq!(told("through"), [(NotifKind::Done, Some(through))]);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_click_on_a_crash_in_the_feed_goes_to_its_pane() {
+    with_app_drawing_in(in_order, true, |cx, window| {
+        let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
+        assert_ne!(active(cx, window), Some(crashed));
+        click_on_the_crash(cx, window);
+        assert_eq!(active(cx, window), Some(crashed));
+    });
+}
+
+/// Something else can have closed the pane, such as the loop that started its agent.
+#[test]
+fn a_crash_stays_in_the_feed_when_its_pane_is_gone() {
+    let mut opened = Vec::new();
+    // Closed after a restart, a pane can still be brought back for a while.
+    for pane_is in ["held for Undo", "closed", "in another workspace"] {
+        with_app_drawing_in(in_order, true, |cx, window| {
+            let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
+            window
+                .update(cx, |app, _, cx| match pane_is {
+                    "held for Undo" => {
+                        app.hold_closes(vec![(crashed, false)], None, cx);
+                        assert!(app.is_closing(crashed));
+                    }
+                    "closed" => app.close_pane(crashed, "test", true, cx),
+                    _ => app.current_workspace = Some(Uuid::new_v4()),
+                })
+                .unwrap();
+            assert_ne!(active(cx, window), Some(crashed));
+            click_on_the_crash(cx, window);
+            if active(cx, window) == Some(crashed) {
+                opened.push(pane_is);
+            } else {
+                // It's still there to be clicked.
+                click_on_the_crash(cx, window);
+            }
+        });
+    }
+    assert!(opened.is_empty(), "a click opened the pane {opened:?}");
+}
+
+fn active(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Option<Uuid> {
+    window.read_with(cx, |app, _| app.active_instance).unwrap()
+}
+
+/// Click the crash's entry in the sidebar.
+fn click_on_the_crash(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    let entry = window
+        .update(cx, |app, window, _| {
+            window.refresh();
+            let mut entries = app.notifications.iter();
+            let entry = entries.find(|entry| entry.kind == NotifKind::Error);
+            entry.expect("nothing tells of the crash").id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let row = visual
+        .debug_bounds(format!("notification {}", entry.simple()).leak())
+        .expect("the entry is not on the screen");
+    visual.simulate_click(row.center(), Modifiers::default());
+}
+
+#[test]
+fn a_crashed_pane_says_that_it_ended_and_not_that_it_is_done() {
+    with_app(|cx, window| {
+        let (crashed, through, _beside) = a_crash_and_a_finish(cx, window);
+        window
+            .update(cx, |app, _, cx| {
+                let says = |app: &MuxelApp, pane: Uuid| {
+                    let status = app.terminal_view(pane).unwrap().read(cx).status();
+                    let activity = &app.workspace.instance(pane).unwrap().activity;
+                    let row = app.pane_status_label(pane, status, activity, cx);
+                    let mut tray = app.build_tray_model(cx).agents.into_iter();
+                    let tray = tray.find(|agent| agent.iid == pane).unwrap().label;
+                    let row = row.split(" · ").next().unwrap();
+                    let tray = tray.rsplit(" — ").next().unwrap();
+                    format!("{row}, in the tray {tray}")
+                };
+                assert_eq!(says(app, crashed), "ended, in the tray ended");
+                assert_eq!(says(app, through), "done, in the tray finished");
+                // Only the connection has ended while muxel gets it back.
+                app.reconnecting.insert(crashed, 1);
+                assert_eq!(says(app, crashed), "done, in the tray finished");
             })
             .unwrap();
     });

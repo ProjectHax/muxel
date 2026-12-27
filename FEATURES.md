@@ -786,7 +786,10 @@ feature is added or changed, update the matching entry here in the same change**
   or **done**, color-coded (blue / gray / amber / green) on the tab pill, sidebar
   icon, dashboard, and notification dots. A **done** you haven't looked at stays
   bright green; once you focus its pane, its sidebar and dashboard icons dim and
-  its sidebar pill turns to a green outline, so unread finishes stand out. Screen checks, markers included, skip
+  its sidebar pill turns to a green outline, so unread finishes stand out. A pane
+  whose program crashed, was killed or gave no exit code shows an amber **ended**
+  there instead, and the tray menu says the same. While muxel reconnects a pane it
+  stays **done**. Screen checks, markers included, skip
   Claude's input box, so a typed or pasted draft doesn't set a Claude pane's
   status, while permission forms and hints outside the box still do. The box is
   still found when Claude draws its usage notice into the box's top rule, and
@@ -2253,7 +2256,10 @@ feature is added or changed, update the matching entry here in the same change**
   the PTY failing outright) is never auto-closed: it keeps its final screen under
   a "process exited — code N" banner, fires an error in the NOTIFICATIONS feed
   (plus a desktop notification when unattended), and Restart relaunches in place
-  (resuming a resume-capable agent's conversation).
+  (resuming a resume-capable agent's conversation). It isn't told as a finish as
+  well: no "finished" entry, no chime, and its last reply isn't read aloud. A
+  question the agent was still asking leaves the feed. A click on the error goes to
+  the pane. The error stays until you click or dismiss it, even if the pane closes.
   Only a clean exit (code 0) qualifies for auto-close. A tmux client ends that way
   too when somebody presses tmux's detach key, or takes the session over with
   `attach -d`. So a pane in tmux closes only once tmux has said that its session
