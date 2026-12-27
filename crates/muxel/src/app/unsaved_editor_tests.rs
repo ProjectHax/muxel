@@ -2,8 +2,8 @@
 
 use super::{
     ConfirmAction, DropZone, EditorSnapshot, EditorView, ExternalChange, MuxelApp, NotifKind,
-    Notification, PlacementMode, RedockAnchor, RenameTarget, SecondaryWindow, SnippetTarget,
-    WorkspaceWindow, remote_editor_tests::with_app,
+    Notification, PlacementMode, RedockAnchor, RenameTarget, SnippetTarget,
+    moved_editor_tests::give_window, remote_editor_tests::with_app,
 };
 use gpui::{
     AppContext as _, Context, EntityInputHandler, Point, TestAppContext, Window, WindowHandle,
@@ -511,24 +511,47 @@ fn unsaved_text_stays_while_it_moves_to_the_main_window() {
         shared.save_elsewhere(first, &[notes], 2);
         window
             .update(cx, |app, window, cx| {
-                let (this, display) = (cx.weak_entity(), Uuid::new_v4());
-                let view = cx.new(|cx| WorkspaceWindow::new(this, pid, display, window, cx));
-                let handle = window.window_handle();
-                app.secondary_windows.push(SecondaryWindow {
-                    pid,
-                    display_uuid: display,
-                    handle,
-                    window_id: handle.window_id(),
-                    focus_handle: view.read(cx).focus_handle.clone(),
-                    view,
-                    active: false,
-                });
-                app.handle_secondary_closed(handle.window_id(), cx);
+                give_window(app, pid, window, cx);
+                app.handle_secondary_closed(window.window_handle().window_id(), cx);
                 assert!(!app.editors.contains_key(&notes), "it's on its way");
                 shared.comes_in(app, window, cx);
                 app.drain_editor_redocks(window, cx);
                 let kept = shared.kept(app).expect("it stays open");
                 let text = shared.text(app, kept, cx);
+                assert_eq!(text.as_deref(), Some("typed, saved"));
+            })
+            .unwrap();
+    });
+}
+
+/// Its window has gone on to another project, the main window is still minimized, and another
+/// computer closed the pane beside it.
+#[test]
+fn unsaved_text_stays_when_its_project_connects_again_after_leaving_its_window() {
+    with_app(|cx, window| {
+        let shared = Shared::open(cx, window);
+        let (pid, notes, todo) = (shared.pid, shared.notes, shared.todo);
+        shared.type_in(cx, window, notes);
+        let first = window.read_with(cx, |app, _| shared.layout(app)).unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                let other = Project::new("other", shared.root.join("other"));
+                let other = app.workspace.add_project(other);
+                give_window(app, pid, window, cx);
+                let id = window.window_handle().window_id();
+                app.repoint_secondary_window(id, other, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shared.save_elsewhere(first, &[todo], 2);
+        window
+            .update(cx, |app, window, cx| app.reconnect_project(pid, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, cx| {
+                assert!(app.workspace.instance(todo).is_none(), "it went on");
+                let text = shared.text(app, notes, cx);
                 assert_eq!(text.as_deref(), Some("typed, saved"));
             })
             .unwrap();
