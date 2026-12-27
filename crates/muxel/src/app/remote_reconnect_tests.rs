@@ -1329,7 +1329,7 @@ fn a_pane_docked_while_reconnecting_comes_back_docked() {
 #[test]
 fn a_pane_that_comes_back_has_the_keyboard_only_if_it_had_it() {
     for had_it in [true, false] {
-        with_app(|cx, window, _| {
+        with_app_drawing(true, |cx, window, _| {
             let iid = exited_pane(cx, window, 37);
             pop_out(cx, window, iid);
             let own = window
@@ -1340,15 +1340,11 @@ fn a_pane_that_comes_back_has_the_keyboard_only_if_it_had_it() {
             }
             tick(cx, window);
             land(cx, window, iid, Ok("more"));
-            let keyboard = window
-                .read_with(cx, |app, cx| {
-                    app.terminal_view(iid).unwrap().read(cx).focus_handle(cx)
-                })
+            cx.simulate_input(own.into(), "a");
+            let typed = window
+                .read_with(cx, |app, cx| session(app, iid, cx).last_user_input())
                 .unwrap();
-            let has_it = own
-                .update(cx, |_, window, _| keyboard.is_focused(window))
-                .unwrap();
-            assert_eq!(has_it, had_it);
+            assert_eq!(typed.is_some(), had_it);
         });
     }
 }
