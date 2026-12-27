@@ -2116,17 +2116,29 @@ impl TerminalElement {
                         if let Some(task) =
                             session.probe_remote_file_for_click(path, cx.background_executor())
                         {
-                            let window_handle = window.window_handle();
                             let focus = focus.clone();
-                            cx.spawn(async move |cx| {
-                                if task.await {
-                                    let _ = window_handle.update(cx, |_, window, cx| {
-                                        let open = crate::view::OpenLink { url, pane };
-                                        focus.dispatch_action(&open, window, cx);
-                                    });
-                                }
-                            })
-                            .detach();
+                            // This press may still give the pane the keyboard, so see where
+                            // you are once it's through.
+                            window.defer(cx, move |window, cx| {
+                                let from = (cx.active_window(), window.focused(cx));
+                                let window_handle = window.window_handle();
+                                cx.spawn(async move |cx| {
+                                    if task.await {
+                                        let _ = window_handle.update(cx, |_, window, cx| {
+                                            // You went on somewhere else meanwhile, so the
+                                            // file opens behind.
+                                            if (cx.active_window(), window.focused(cx)) != from {
+                                                let open =
+                                                    crate::view::OpenLinkBackground { url, pane };
+                                                return focus.dispatch_action(&open, window, cx);
+                                            }
+                                            let open = crate::view::OpenLink { url, pane };
+                                            focus.dispatch_action(&open, window, cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            });
                         }
                     }
                     LinkHit::None => {}
