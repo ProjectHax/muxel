@@ -189,9 +189,13 @@ impl MuxelApp {
         self.closing.values().any(|held| held.project == pid)
     }
 
-    fn close_tmux_site(&self, iid: Uuid) -> Option<(integrations::RepoLoc, SessionTarget)> {
+    fn close_tmux_site(
+        &self,
+        iid: Uuid,
+        cx: &App,
+    ) -> Option<(integrations::RepoLoc, SessionTarget)> {
         let inst = self.workspace.instance(iid)?;
-        if inst.literal_argv {
+        if inst.literal_argv || !self.close_ends_session(iid, cx) {
             return None;
         }
         let name = inst.tmux_session.as_ref()?;
@@ -206,7 +210,10 @@ impl MuxelApp {
     /// Whether closing this pane kills a tmux session, here or on its host,
     /// which may still be running the agent whatever the local client shows.
     /// The same panes `teardown_closed_instance` kills or ledgers a session for.
-    pub(super) fn close_session_may_outlive(&self, inst: &Instance) -> bool {
+    pub(super) fn close_session_may_outlive(&self, inst: &Instance, cx: &App) -> bool {
+        if !self.close_ends_session(inst.id, cx) {
+            return false;
+        }
         let remote_unix = match self.workspace.project(inst.project_id) {
             Some(project) if project.is_remote() => Some(
                 self.remote_host_for_instance(inst.id)
@@ -241,7 +248,7 @@ impl MuxelApp {
                 )
             })
         });
-        let another_tmux_client = self.close_tmux_site(iid).is_some_and(|(_, target)| {
+        let another_tmux_client = self.close_tmux_site(iid, cx).is_some_and(|(_, target)| {
             self.close_client_counts
                 .get(&iid)
                 .filter(|count| count.target == target)
@@ -254,7 +261,7 @@ impl MuxelApp {
             attributable: work.attributable,
             awaiting_reply,
             another_tmux_client,
-            session_may_outlive: inst.is_some_and(|inst| self.close_session_may_outlive(inst)),
+            session_may_outlive: inst.is_some_and(|inst| self.close_session_may_outlive(inst, cx)),
             launch_id: view.map(|view| view.session().id),
             binding_rev: view.map_or(0, |view| view.session().binding_revision()),
             input_rev: view.map_or(0, |view| view.session().input_rev()),
@@ -284,7 +291,7 @@ impl MuxelApp {
         let jobs: Vec<_> = ids
             .iter()
             .filter_map(|&id| {
-                self.close_tmux_site(id)
+                self.close_tmux_site(id, cx)
                     .map(|(loc, target)| (id, loc, target))
             })
             .collect();
@@ -1110,10 +1117,10 @@ impl MuxelApp {
                 .flat_map(|g| g.members.iter())
                 .filter_map(|&iid| {
                     self.closing.get(&iid).filter(|held| !held.forced)?;
-                    let (loc, target) = self.close_tmux_site(iid)?;
+                    let (loc, target) = self.close_tmux_site(iid, cx)?;
                     let inst = self.workspace.instance(iid)?;
                     if self.control_state(inst, cx) == Some(AgentState::Exited)
-                        && !self.close_session_may_outlive(inst)
+                        && !self.close_session_may_outlive(inst, cx)
                     {
                         return None;
                     }

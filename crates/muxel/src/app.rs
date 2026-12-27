@@ -11341,6 +11341,21 @@ impl MuxelApp {
             .is_some_and(|view| view.read(cx).session().delivers_through_tmux())
     }
 
+    /// Whether closing `iid` ends the tmux session on record for it: only if its terminal
+    /// here was started in tmux. Otherwise that can be another computer's, which runs the
+    /// pane in tmux. Without a terminal here muxel can't tell.
+    fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
+        self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx)
+    }
+
+    /// Whether an agent can still be at work in the session on record for `iid` after a
+    /// close that leaves it alone. One that ran without tmux can have one all the same.
+    fn leaves_session_in_use(&self, iid: Uuid) -> bool {
+        let pane = self.workspace.instance(iid);
+        self.session_left.get(&iid) != Some(&SessionLeft::Ended)
+            && pane.is_some_and(|pane| pane.tmux_session.is_some())
+    }
+
     /// Program/args (+ extra env) to run an instance's command on a remote host
     /// over SSH: `ssh [opts] host -- '…'`, or `sshpass -e ssh …` for password
     /// auth (the password — keychain or this session — is passed via `$SSHPASS`).
@@ -13997,7 +14012,7 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Every tmux session muxel has launched, `(project, session, is_remote)` —
+    /// Every tmux session muxel has launched, `(pane, session, is_remote)` —
     /// they survive a quit by design, so the quit dialog offers to kill them. A pane can
     /// still be in one, or on its way back, after tmux was turned off for its host.
     fn tmux_sessions(&self, cx: &App) -> Vec<(Uuid, SessionTarget, bool)> {
@@ -14019,11 +14034,11 @@ impl MuxelApp {
                     // name the pane was launched with rather than skipping it, which
                     // would leave the session alive on the host forever.
                     Some(host) if self.starts_in_tmux(i, host) || self.runs_in_tmux(i.id, cx) => {
-                        Some((i.project_id, tmux.on_host(&host.name), true))
+                        Some((i.id, tmux.on_host(&host.name), true))
                     }
                     Some(_) => None,
                     None => Some((
-                        i.project_id,
+                        i.id,
                         SessionTarget::new(tmux.recorded_session?, tmux.socket),
                         false,
                     )),
@@ -14032,13 +14047,20 @@ impl MuxelApp {
             .collect()
     }
 
+    /// Those of [`Self::tmux_sessions`] that Quit can end: see [`Self::close_ends_session`].
+    fn sessions_quit_ends(&self, cx: &App) -> Vec<(Uuid, SessionTarget, bool)> {
+        let mut sessions = self.tmux_sessions(cx);
+        sessions.retain(|(pane, ..)| self.close_ends_session(*pane, cx));
+        sessions
+    }
+
     /// Kill muxel's tmux sessions in the chosen scopes, fire-and-forget: the
     /// kill children outlive the app (remote ones ride the still-warm
     /// ControlMaster), so quitting is never blocked on a slow host.
     fn kill_tmux_sessions(&self, local: bool, remote: bool, cx: &App) {
-        for (pid, session, is_remote) in self.tmux_sessions(cx) {
+        for (pane, session, is_remote) in self.sessions_quit_ends(cx) {
             if is_remote && remote {
-                if let Some(host) = self.remote_host_for_project(pid) {
+                if let Some(host) = self.remote_host_for_instance(pane) {
                     let control_path = Self::commands_control_path(host.id);
                     let password = self.remote_password(&host);
                     integrations::kill_remote_tmux_detached(
@@ -24176,6 +24198,7 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        let ends_session = ends_session && self.close_ends_session(iid, cx);
         self.forget_close(iid);
         self.terminal_restarts.cancel(iid);
         ui_profile::unregister_focus_pane(iid);
@@ -24239,14 +24262,7 @@ impl MuxelApp {
                 i.project_id,
             )
         });
-        // One that ran without tmux can have a session on record all the same. An agent may
-        // be at work in there.
-        let in_use = !ends_session
-            && self.session_left.get(&iid) != Some(&SessionLeft::Ended)
-            && self
-                .workspace
-                .instance(iid)
-                .is_some_and(|i| i.tmux_session.is_some());
+        let in_use = !ends_session && self.leaves_session_in_use(iid);
         self.workspace.remove_instance_meta(iid);
         if let Some((tmux, mut worktree_cleanup, closed_worktree, project_id)) = info {
             if in_use {
@@ -28719,6 +28735,7 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
+        let ends_session = self.close_ends_session(iid, cx);
         let Some(popout) = self.popouts.remove(&iid) else {
             return;
         };
@@ -28733,15 +28750,20 @@ impl MuxelApp {
         // Tear down tmux (local or remote) + worktree, then drop the orphan meta.
         let info = self.workspace.instance(iid).map(|i| {
             (
-                InstanceTmux::capture(i),
+                InstanceTmux::capture(i).filter(|_| ends_session),
                 i.worktree_cleanup(),
                 self.workspace.closed_worktree_of(i),
                 i.project_id,
             )
         });
+        let in_use = !ends_session && self.leaves_session_in_use(iid);
         self.workspace.remove_instance_meta(iid);
-        if let Some((tmux, worktree_cleanup, closed_worktree, project_id)) = info {
-            // Popout window closed deliberately → kill the remote session too.
+        if let Some((tmux, mut worktree_cleanup, closed_worktree, project_id)) = info {
+            if in_use {
+                self.keep_closed_worktree(iid, &worktree_cleanup);
+                worktree_cleanup = muxel_core::WorktreeCleanup::None;
+            }
+            // Popout window closed deliberately → kill its remote session too.
             self.teardown_closed_instance(
                 iid,
                 project_id,
@@ -40938,7 +40960,7 @@ impl MuxelApp {
                     .children(
                         (!restart)
                             .then(|| {
-                                let sessions = self.tmux_sessions(cx);
+                                let sessions = self.sessions_quit_ends(cx);
                                 let has_local = sessions.iter().any(|(_, _, remote)| !remote);
                                 let has_remote = sessions.iter().any(|(_, _, remote)| *remote);
                                 [
