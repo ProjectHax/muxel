@@ -1521,18 +1521,16 @@ fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
                 stderr: Vec::new(),
             })
         });
-        let spec = CommandSpec::program(
-            "cmd.exe",
-            ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
-        )
-        .with_status_program(Some("claude".into()))
-        .with_tmux_input(route);
-        let (pane, session) = add_terminal(cx, window, spec);
-        cx.run_until_parked();
-        // A reporting provider supplies both its status and the visible choices.
-        session.process_probe_output(
-            b"\x1b[2J\x1b[HContinue?\r\n  1. Yes\r\n  2. No\r\n\x1b]7501;state=blocked:kind=question\x07",
-        );
+        // The program asks, once the pane has its final size. Windows' console clears the screen
+        // as it starts, and that can come after what a test puts there itself.
+        let (spec, folder) =
+            agent_that_writes("claude", "", "Continue?\r\n  1. Yes\r\n  2. No\r\n");
+        let (pane, session) = add_terminal(cx, window, spec.with_tmux_input(route));
+        settle_size(cx, window, &session);
+        std::fs::write(folder.join("ask"), "").unwrap();
+        poll_drawn(cx, window, pane, "2. No");
+        // A reporting provider supplies its status as well. The console can keep that to itself.
+        session.process_probe_output(b"\x1b]7501;state=blocked:kind=question\x07");
         session.clear_bell();
         cx.run_until_parked();
         window
