@@ -11353,7 +11353,10 @@ impl MuxelApp {
         Some((host.secret_owner(&self.identities), connection))
     }
 
-    /// Open the password prompt for a host without a saved password.
+    /// Open the password prompt for a host without a saved password. Only the
+    /// main window draws it, so its box gets the keyboard there, whichever
+    /// window asked. Focused in another window the box would get no keys, and
+    /// the password would go to the main window's pane.
     fn prompt_password(
         &mut self,
         host_id: Uuid,
@@ -11361,6 +11364,27 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_main_window(window)
+            && let Some(main) = self.main_window
+        {
+            // A project window also asks as it opens by itself. The main window
+            // comes forward only when the one asking is in front.
+            let raise = window.is_window_active();
+            if raise {
+                self.give_up_keyboard(window, cx);
+            }
+            // Deferred: it needs the app there, which this update holds.
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, main, cx, |this, window, cx| {
+                    if raise {
+                        window.activate_window();
+                    }
+                    this.prompt_password(host_id, action, window, cx);
+                });
+            });
+            return;
+        }
         self.password_prompt = Some(PasswordPrompt {
             host_id,
             asked_for: self.password_goes_to(host_id),
@@ -15838,6 +15862,12 @@ impl MuxelApp {
             return;
         }
         self.active_instance = Some(iid);
+        // The password prompt covers the panes, so its box keeps the keyboard
+        // whichever is picked.
+        if self.password_prompt.is_some() && self.is_main_window(window) {
+            cx.notify();
+            return;
+        }
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
