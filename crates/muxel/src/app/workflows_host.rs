@@ -1208,7 +1208,7 @@ impl MuxelApp {
         {
             // With submodules it stays, and so does what somebody opened in it.
             if !work.submodules {
-                self.close_worktree_panes(wid, cx);
+                self.close_worktree_panes(wid, true, cx);
                 // An answer waiting on these panes has nothing left to act on.
                 self.take_deferred_worktree_dispose(made.project_id, wid);
             }

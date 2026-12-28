@@ -8229,7 +8229,8 @@ fn compute_redock_anchor(layout: &Option<PaneNode>, iid: Uuid) -> RedockAnchor {
 struct PopoutView {
     view: PaneView,
     iid: Uuid,
-    resume_on_return: bool,
+    /// Keep window shortcuts available while the pane must not take input.
+    waiting: FocusHandle,
     close_confirm: Option<PendingConfirm>,
     app_state: Option<PopoutAppState>,
     /// Profiler-only correlation state. Keeping it on the root that owns the
@@ -8379,7 +8380,7 @@ impl PopoutView {
         Self {
             view,
             iid,
-            resume_on_return: false,
+            waiting: cx.focus_handle(),
             close_confirm: None,
             app_state: None,
             profile_status,
@@ -8398,10 +8399,9 @@ impl PopoutView {
         if handoff.is_some() {
             // Address and find fields have their own focus. Leave them alone.
             if pane.is_focused(window) {
-                window.blur();
-                self.resume_on_return = true;
+                window.focus(&self.waiting, cx);
             }
-        } else if std::mem::take(&mut self.resume_on_return) && window.focused(cx).is_none() {
+        } else if self.waiting.is_focused(window) {
             window.focus(&pane, cx);
         }
     }
@@ -9203,7 +9203,7 @@ impl DevLogEntry {
 }
 
 impl Render for PopoutView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         POPOUT_TEST_RENDERS.with(|counts| *counts.borrow_mut().entry(self.iid).or_default() += 1);
         self.shown.advance();
@@ -9221,6 +9221,10 @@ impl Render for PopoutView {
             });
         }
         let root = div()
+            .track_focus(&self.waiting)
+            .when(self.waiting.is_focused(window), |root| {
+                root.key_context("Launching")
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -9250,13 +9254,17 @@ impl Render for PopoutView {
                     _ => cx.propagate(),
                 }),
             )
-            .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
-                if let PaneView::Terminal(v) = &this.view {
+            .on_action(cx.listener(|this, _: &SendTab, window, cx| {
+                if !this.waiting.is_focused(window)
+                    && let PaneView::Terminal(v) = &this.view
+                {
                     v.read(cx).session().write_user_input(b"\t");
                 }
             }))
-            .on_action(cx.listener(|this, _: &SendBackTab, _w, cx| {
-                if let PaneView::Terminal(v) = &this.view {
+            .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
+                if !this.waiting.is_focused(window)
+                    && let PaneView::Terminal(v) = &this.view
+                {
                     v.read(cx).session().write_user_input(b"\x1b[Z");
                 }
             }))
@@ -24618,7 +24626,7 @@ impl MuxelApp {
         let root = integrations::RepoLoc::Local(project.root_path.clone());
         let left = integrations::left_behind(&root, &w.path, &w.branch, target);
         if self.worktree_has_landed(&w.name, target, left) {
-            self.close_worktree_panes(wid, cx);
+            self.close_worktree_panes(wid, false, cx);
             self.take_deferred_worktree_dispose(w.project_id, wid);
             self.remove_landed_worktree(wid, target, cx);
         }
@@ -27000,11 +27008,15 @@ impl MuxelApp {
     /// still exists, so each kill's ledger entry records this worktree; one saved
     /// after it went would count as any worktree. Preserving skips the dispose
     /// prompt.
-    fn close_worktree_panes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+    fn close_worktree_panes(&mut self, wid: Uuid, by_workflow: bool, cx: &mut Context<Self>) {
         let preserving = self.preserve_close_worktrees;
         self.preserve_close_worktrees = true;
         for iid in self.workspace.instances_using(wid) {
-            self.close_instance_inner(iid, "worktree discard", cx);
+            if by_workflow {
+                self.close_finished_pane(iid, "worktree discard", true, cx);
+            } else {
+                self.close_instance_inner(iid, "worktree discard", cx);
+            }
         }
         self.preserve_close_worktrees = preserving;
     }
@@ -27017,7 +27029,7 @@ impl MuxelApp {
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        self.close_worktree_panes(wid, cx);
+        self.close_worktree_panes(wid, false, cx);
         // An answer waiting on these panes has nothing left to act on.
         self.take_deferred_worktree_dispose(w.project_id, wid);
         self.discard_worktree_and_branch(wid, &root, &w.path, &w.branch, cx);

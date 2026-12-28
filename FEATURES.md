@@ -31,8 +31,9 @@ feature is added or changed, update the matching entry here in the same change**
   it (or after it, if it was first). After you close a pane, you go on typing in its next
   tab, or in another pane of that window. If a pane goes by itself, as when its program
   ends or a workflow step finishes in a pop-out, the window that comes forward waits
-  for you to pick a pane. If a text field or a button outside the panes goes
-  while you're in it, no pane
+  for you to pick a pane. This includes a workflow discarding an unchanged worktree.
+  You can still save a popped-out file with Ctrl+S. If a text field or a button
+  outside the panes goes while you're in it, no pane
   gets what you type until you click somewhere or pick one. Shortcuts keep working. The
   same pane keeps the keyboard when its program is started again after a lost connection.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
