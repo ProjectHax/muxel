@@ -113,6 +113,8 @@ mod markdown_links_tests;
 mod merge_into_tests;
 #[cfg(test)]
 mod new_item_tests;
+#[cfg(test)]
+mod new_pane_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
 mod pane_grid;
@@ -17517,9 +17519,33 @@ impl MuxelApp {
             muxel_core::PeerLayoutAction::InSync => {
                 self.remember_layout_synced(pid, remote_key);
             }
-            muxel_core::PeerLayoutAction::Adopt => self.adopt_peer_layout(pid, remote, window, cx),
+            muxel_core::PeerLayoutAction::Adopt => {
+                let remote = self.with_panes_opened_here(pid, &local, remote);
+                self.adopt_peer_layout(pid, remote, window, cx);
+                // The file doesn't have those yet.
+                self.seed_adopted_layout(pid, remote_key);
+            }
         }
         true
+    }
+
+    /// A peer's layout, with the panes opened here since the last sync. The peer never had
+    /// those, so it hasn't closed them. They go where they are in `local`.
+    fn with_panes_opened_here(
+        &self,
+        pid: Uuid,
+        local: &RemoteLayout,
+        mut remote: RemoteLayout,
+    ) -> RemoteLayout {
+        let synced = self.layout_synced_keys.get(&pid).map(String::as_str);
+        let opened: HashSet<Uuid> = muxel_core::unseen_peer_panes(local, synced, &remote)
+            .into_iter()
+            .collect();
+        let instances = local.instances.iter();
+        let instances = instances.filter(|instance| opened.contains(&instance.id));
+        remote.instances.extend(instances.cloned());
+        recoverable_layout::restore_layout(&mut remote.layout, &local.layout, &opened, &[]);
+        remote
     }
 
     /// Apply a peer's layout live, in place: panes it added appear (attached to their
@@ -25443,6 +25469,8 @@ impl MuxelApp {
         let Some(peer_layout) = file.layout.as_ref().filter(|_| !unseen.is_empty()) else {
             return;
         };
+        // From now on, a pane that is missing there was closed there.
+        self.remember_layout_synced(pid, file.content_key());
         let peer_instances = file
             .instances
             .iter()
@@ -25565,7 +25593,11 @@ impl MuxelApp {
             // A peer wrote it since this machine last synced, and either nothing
             // changed here or the peer's change is newer → adopt it.
             (Some(r), Some(muxel_core::PeerLayoutAction::Adopt)) => {
+                let remote_key = r.content_key();
+                let r = self.with_panes_opened_here(pid, &local, r);
                 self.pull_remote_layout(pid, local, r, window, cx);
+                // The file doesn't have those yet.
+                self.seed_adopted_layout(pid, remote_key);
             }
             // Already in sync → just arm change detection.
             (Some(_), Some(muxel_core::PeerLayoutAction::InSync)) => {
