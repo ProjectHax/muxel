@@ -2,16 +2,19 @@
 
 use super::super::{
     LoopLaunch, LoopRun, MuxelApp, Quit, SessionLeft,
+    auto_tests::{PROMPT, drawn, holding},
+    pending_quit_tests::wait_for_enter,
     popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
     register_actions,
     session_discovery::inject_codex_tmux_title_reader,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
+use muxel_core::autopilot::WAITING_TICKS;
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, PostRunAction, Project};
 use muxel_terminal::{
-    AgentStatus, CommandSpec, ControlInput, LaunchBinding, TerminalLaunch, TerminalSession,
-    TerminalView, TmuxInputRoute,
+    AgentStatus, CommandSpec, ControlInput, InputBox, LaunchBinding, TerminalLaunch,
+    TerminalSession, TerminalView, TmuxInputRoute,
 };
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -312,7 +315,10 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
         let (pane, session) = if workflow {
             add_idle_workflow_author(cx, window)
         } else {
-            add_shell(cx, window)
+            // An agent whose input box muxel can't read.
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let spec = CommandSpec::program("cmd.exe", args);
+            add_terminal(cx, window, spec.with_status_program(Some("pi".into())))
         };
         let before = session.input_rev();
         let ticket = Ticket {
@@ -327,6 +333,7 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
                     })
                     .unwrap();
                 } else {
+                    app.toggle_auto_continue(pane, cx);
                     app.send_continue(pane, cx);
                 }
             })
@@ -401,9 +408,7 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
             );
         }
 
-        cx.executor()
-            .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        wait_for_enter(cx, &session);
         let submitted = session.has_submitted_turn();
         let wrote_enter = session.input_rev() != typed;
         let should_submit = !confirm;
@@ -1470,19 +1475,44 @@ fn claude_in_tmux() -> [String; 4] {
     .map(|place| format!("$1:own:on.bottom.0.1.1.1/{place}:✳ Note"))
 }
 
+/// Claude in tmux at its prompt, with `text` in its input box and Auto on.
+fn auto_in_tmux(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    text: Option<&str>,
+) -> (Uuid, Arc<TerminalSession>) {
+    let (pane, session) = add_agent_in_tmux(cx, window, "claude", Some("own"), &[]);
+    pass_console_start(cx, window, pane, &session);
+    let [agent, ..] = claude_in_tmux();
+    show_title(cx, &session, &agent);
+    let screen = match text {
+        Some(text) => drawn(&holding(PROMPT, text)),
+        None => drawn(PROMPT),
+    };
+    session.process_probe_output(screen.as_bytes());
+    let view = window
+        .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
+        .unwrap();
+    // The console's start was typed, and can be on its way into the box for 3 seconds.
+    let settled = text.map_or(InputBox::Empty, |text| InputBox::Text(text.into()));
+    poll_app(cx, |cx| {
+        view.read_with(cx, |view, _| view.input_box()) == Some(settled.clone())
+    });
+    window
+        .update(cx, |app, _, _| app.auto.entry(pane).or_default().enable())
+        .unwrap();
+    (pane, session)
+}
+
 /// What Auto types goes to the pane with the focus, and that can be a split. Its Enter comes
-/// later, and the focus can have moved by then.
+/// later, and the focus can have moved by then. It can come back while Auto still looks for its
+/// message.
 #[test]
 fn auto_types_only_while_the_agent_has_the_keyboard_in_tmux() {
     let [agent, split, other, gone] = claude_in_tmux();
-    for keeps_it in [true, false] {
+    for (away_for, enters) in [(0, true), (1, true), (4, false)] {
         with_app_drawing(true, |cx, window| {
-            let (pane, session) = add_agent_in_tmux(cx, window, "claude", Some("own"), &[]);
-            pass_console_start(cx, window, pane, &session);
-            session.process_probe_output(b"\x1b[5;1H3 pending, 1 completed");
-            window
-                .update(cx, |app, _, _| app.auto.entry(pane).or_default().enable())
-                .unwrap();
+            let (pane, session) = auto_in_tmux(cx, window, None);
             let before = session.prompt_input_rev();
             let types = |cx: &mut TestAppContext| {
                 for _ in 0..8 {
@@ -1501,17 +1531,19 @@ fn auto_types_only_while_the_agent_has_the_keyboard_in_tmux() {
             }
             show_title(cx, &session, &agent);
             assert!(types(cx));
-            if !keeps_it {
-                show_title(cx, &session, &split);
-            }
-            let delay = Duration::from_millis(super::SUBMIT_DELAY_MS);
-            cx.executor().advance_clock(delay);
+            show_title(cx, &session, &split);
+            // The console echoes it into the box, in its own time. Drawn before that, the box
+            // would hold it twice.
+            poll_drawn(cx, window, pane, "continue");
+            let message = drawn(&holding(PROMPT, "continue"));
+            session.process_probe_output(message.as_bytes());
+            cx.executor().advance_clock(Duration::from_secs(away_for));
             cx.run_until_parked();
-            // It isn't pressed later either.
+            assert!(!session.has_submitted_turn(), "the split got the Enter");
             show_title(cx, &session, &agent);
-            cx.executor().advance_clock(delay * 4);
+            cx.executor().advance_clock(Duration::from_secs(4));
             cx.run_until_parked();
-            assert_eq!(session.has_submitted_turn(), keeps_it);
+            assert_eq!(session.has_submitted_turn(), enters, "after {away_for} s");
         });
     }
 }
@@ -1548,6 +1580,30 @@ fn auto_says_once_that_the_agent_has_lost_the_keyboard_in_tmux() {
                     let waits = titles.filter(|title| title.contains("Auto-continue is waiting"));
                     assert_eq!(waits.count(), told, "{title}");
                     assert!(app.auto_continue_on(pane));
+                })
+                .unwrap();
+        }
+        assert_eq!(session.prompt_input_rev(), before);
+    });
+}
+
+/// Somebody who goes back and forth between the agent and a split isn't told again each time.
+#[test]
+fn auto_tells_once_what_it_waits_for_while_the_keyboard_moves_in_tmux() {
+    let [agent, split, other, _] = claude_in_tmux();
+    with_app_drawing(true, |cx, window| {
+        let (_, session) = auto_in_tmux(cx, window, Some("half a prompt"));
+        let before = session.prompt_input_rev();
+        for title in [&agent, &split, &agent, &other, &agent] {
+            show_title(cx, &session, title);
+            window
+                .update(cx, |app, _, cx| {
+                    for _ in 0..2 * WAITING_TICKS {
+                        app.tick_auto_continue(cx);
+                    }
+                    let titles = app.notifications.iter().map(|n| &n.title);
+                    let told = titles.filter(|title| title.starts_with("Auto-continue is waiting"));
+                    assert_eq!(told.count(), 1, "{title}");
                 })
                 .unwrap();
         }

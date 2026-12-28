@@ -2037,6 +2037,17 @@ fn next_input_state(state: u64, submitted: Option<bool>) -> u64 {
 struct InputSinceEnter {
     typed: Option<Instant>,
     pasted: Option<Instant>,
+    /// See [`TerminalSession::unsent_text`].
+    text: bool,
+}
+
+/// Whether keys written to a program put text in its input box, as characters and pastes
+/// do. Tab, the arrows and shortcuts don't.
+fn puts_in_text(data: &[u8]) -> bool {
+    data.starts_with(b"\x1b[200~")
+        || data
+            .first()
+            .is_some_and(|byte| *byte >= b' ' && *byte != 0x7f)
 }
 
 /// A clickable link the pointer is ctrl-hovering: a span of columns on one
@@ -3491,7 +3502,11 @@ impl TerminalSession {
         self.check_input_gate()?;
         // A local edit withholds ctl's delayed Enter even if the PTY refuses
         // it. The departure fence separately tracks bytes the writer accepted.
+        let text = puts_in_text(data) && !self.submission_pending.load(Ordering::Acquire);
         self.admit_input(!data.is_empty(), data != b"\x1b");
+        if text {
+            self.since_enter.lock().text = true;
+        }
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
@@ -3668,7 +3683,21 @@ impl TerminalSession {
         *self.since_enter.lock() = InputSinceEnter {
             typed: now,
             pasted: now,
+            text: true,
         };
+    }
+
+    /// Whether text went in since the last Enter, for an agent whose input box muxel can't
+    /// read. Text that was deleted again still counts. An answer to the agent's question
+    /// doesn't, once the question is gone.
+    pub fn unsent_text(&self) -> bool {
+        self.since_enter.lock().text
+    }
+
+    /// The agent's question is gone. What was typed at it was the answer, Enter included,
+    /// and a `draft` from before is still there.
+    pub(crate) fn question_over(&self, draft: bool) {
+        self.since_enter.lock().text = draft;
     }
 
     /// Keys ctl pressed went to the program, or may have.
@@ -9009,6 +9038,25 @@ mod runtime_fact_tests {
         assert!(session.try_write_input(b"y").is_err());
         session.report_mouse_button(1, 0, 0, false, false, false, false);
         assert_eq!(revisions(), (3, 2), "Restart holds both input routes");
+        session.kill();
+    }
+
+    #[test]
+    fn only_text_that_was_not_sent_is_unsent() {
+        let session = fixture();
+        let shortcuts = ["\t", "\x1b", "\x1b[A", "\x1b[Z", "\x7f", "\x1bv", "\x03"];
+        for keys in shortcuts {
+            session.write_input(keys.as_bytes());
+            assert!(!session.unsent_text(), "{keys:?}");
+        }
+        for text in ["a", " ", "ü", "\x1b[200~pasted\x1b[201~"] {
+            session.write_input(text.as_bytes());
+            session.write_input(b"\x7f");
+            assert!(session.unsent_text(), "{text:?}");
+            session.mark_turn_submitted();
+            session.write_input(b"\r");
+            assert!(!session.unsent_text(), "{text:?} was sent");
+        }
         session.kill();
     }
 

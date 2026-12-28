@@ -26,7 +26,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::tag::Tag;
 use gpui_component::{button::*, *};
 use muxel_core::accomplishments::{self, Accomplishment};
-use muxel_core::autopilot::{self, AutoAction, AutoContinue, PaneActivity};
+use muxel_core::autopilot::{self, AutoAction, AutoContinue, BoxSeen, PaneActivity};
 use muxel_core::library::menu::menu_list_max_height;
 use muxel_core::library::resolve::{SnippetStep, snippet_send_action};
 use muxel_core::library::{LibKind, MENU_WINDOW_MARGIN};
@@ -52,9 +52,9 @@ use muxel_core::{
     sync_codex_approval_args,
 };
 use muxel_terminal::{
-    AgentStatus, CommandSpec, DisplayEpoch, LaunchBinding, StartupQuestion, TaskNotStarted,
-    TerminalCursorShape, TerminalLaunch, TerminalMouseMode, TerminalSession, TerminalView,
-    clean_agent_title,
+    AgentStatus, CommandSpec, DisplayEpoch, InputBox, LaunchBinding, StartupQuestion,
+    TaskNotStarted, TerminalCursorShape, TerminalLaunch, TerminalMouseMode, TerminalSession,
+    TerminalView, clean_agent_title, is_message,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,8 @@ use uuid::Uuid;
 mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
+#[cfg(all(test, not(target_os = "macos")))]
+mod auto_tests;
 mod chat_ui;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
@@ -803,6 +805,10 @@ const UNSEEN_TMUX: Duration = Duration::from_secs(60);
 /// How long a new client must stay before it counts as attached (rather than one
 /// that's about to fail again on a still-down host).
 const RECONNECT_SETTLE_SECS: u64 = 4;
+/// How long Auto looks for its message in an agent's input box, and how often. After that the
+/// message stays there without its Enter.
+const AUTO_ENTER_WITHIN: Duration = Duration::from_secs(3);
+const AUTO_ENTER_LOOK: Duration = Duration::from_millis(100);
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -19498,7 +19504,7 @@ impl MuxelApp {
     /// not in the same instant: text and Enter written back to back can reach
     /// the agent as one input chunk (Windows ConPTY does this readily), which
     /// some TUIs (pi, for one) take as a paste and so never submit.
-    fn send_continue(&self, iid: Uuid, cx: &mut Context<Self>) {
+    fn send_continue(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if self.is_closing(iid) {
             return;
         }
@@ -19515,53 +19521,90 @@ impl MuxelApp {
         else {
             return;
         };
-        if session
-            .try_write_input(self.continue_message_for(iid).as_bytes())
-            .is_err()
-        {
+        let message = self.continue_message_for(iid);
+        if session.try_write_input(message.as_bytes()).is_err() {
             return;
         }
         let typed = session.prompt_input_rev();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if !pending.interrupted() {
-                    app.press_continue_enter(iid, &session, typed, cx);
+            let mut wait = Duration::from_millis(control_api::SUBMIT_DELAY_MS);
+            let mut left = AUTO_ENTER_WITHIN;
+            // `pending` is there until the last look, so that a Quit or Restart knows of it.
+            while let Some(rest) = left.checked_sub(wait) {
+                cx.background_executor().timer(wait).await;
+                (left, wait) = (rest, AUTO_ENTER_LOOK);
+                if pending.interrupted() {
+                    return;
                 }
-            });
+                let look = this.update(cx, |app, cx| {
+                    app.press_continue_enter(iid, &session, typed, &message, cx)
+                });
+                if !look.is_ok_and(|again| again) {
+                    return;
+                }
+            }
         })
         .detach();
     }
 
-    /// Press Enter on the auto-continue message typed into `session` — unless
-    /// the pane was replaced, exited or is closing, muxel is quitting, another
-    /// tmux pane has the keyboard by now, or anything else was typed into it
-    /// since (its input revision moved past `typed`). Withholding leaves the text
-    /// in the agent's input box rather than submitting something the user is in
-    /// the middle of.
+    /// Press Enter on the auto-continue `message` typed into `session`, once the input box
+    /// shows it and nothing else. Returns whether to look again: the agent can be slow to
+    /// draw it, or ask something first, and in tmux another pane can have the keyboard. Not
+    /// once Auto was switched off, the pane was replaced, exited or is closing, or anything
+    /// else was typed (the input revision moved past `typed`). Then the text is for the
+    /// person, as is any other in the box. Nothing presses Enter on it later.
     fn press_continue_enter(
         &self,
         iid: Uuid,
         session: &Arc<TerminalSession>,
         typed: u64,
+        message: &str,
         cx: &App,
-    ) {
-        if self.is_closing(iid)
-            || session.prompt_input_rev() != typed
-            || !session.keys_reach_agent()
-        {
-            return;
+    ) -> bool {
+        if self.is_closing(iid) || session.prompt_input_rev() != typed {
+            return false;
         }
+        let Some(auto) = self.auto.get(&iid).filter(|auto| auto.enabled) else {
+            return false;
+        };
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
-            return;
+            return false;
         };
         if !Arc::ptr_eq(view.session(), session) || view.exited() {
-            return;
+            return false;
         }
-        session.mark_prompt_submitted();
-        session.write_input(b"\r");
+        // What the screen doesn't show yet can be a question.
+        if !session.keys_reach_agent()
+            || view.status() == AgentStatus::Blocked
+            || session.output_unparsed()
+        {
+            return true;
+        }
+        let alone = match view.input_box() {
+            Some(InputBox::Text(text)) => is_message(&text, message),
+            Some(_) => false,
+            // The menu of commands takes away what muxel knows Codex's box by. In one before
+            // 0.179 any text can.
+            None if view.codex_holds(message) => true,
+            // There's nothing to read in this agent's pane.
+            None => !auto.box_read() && Self::auto_goes_by_keys(view),
+        };
+        if alone {
+            session.mark_prompt_submitted();
+            session.write_input(b"\r");
+        }
+        !alone
+    }
+
+    /// Whether `view` runs an agent whose input box muxel can't read. In a shell, or at a
+    /// host, Claude and Codex can be started, so a box is what Auto waits for there.
+    fn auto_goes_by_keys(view: &TerminalView) -> bool {
+        use muxel_core::pane_work::LaunchWork;
+        view.box_agent().is_none()
+            && matches!(
+                view.session().launch_work(),
+                LaunchWork::Agent | LaunchWork::Job
+            )
     }
 
     /// What auto-continue types into pane `iid`: the pane's own message if it has
@@ -19692,50 +19735,76 @@ impl MuxelApp {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
         }
-        // Snapshot (activity, screen) for the armed panes first, so the mutable
-        // pass over `self.auto` below doesn't also borrow `self.terminals`.
-        // `visible_text` builds a string, so only pay it for panes that opted in.
-        let inputs: Vec<(Uuid, Option<PaneActivity>, bool, String)> = self
+        // Both passes change `self.auto`, so the panes are listed first. Reading a screen
+        // builds strings, so only pay it for panes that opted in.
+        let armed: Vec<Uuid> = self
             .auto
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
-            .filter_map(|(iid, _)| {
-                let v = self.terminals.get(iid)?.read(cx);
-                let session = v.session();
-                let activity = match v.status() {
-                    AgentStatus::Working => PaneActivity::Working,
-                    AgentStatus::Blocked => PaneActivity::Blocked,
-                    AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
-                };
-                // One that has ended waits for nothing.
-                let waiting =
-                    activity == PaneActivity::Paused && !v.exited() && !session.agent_is_gone();
-                let activity = session.keys_reach_agent().then_some(activity);
-                Some((*iid, activity, waiting, v.visible_text()))
-            })
+            .map(|(iid, _)| *iid)
             .collect();
 
-        for (iid, activity, waiting, screen) in inputs {
-            let Some(auto) = self.auto.get_mut(&iid) else {
+        for iid in armed {
+            let (Some(v), Some(a)) = (self.terminals.get(&iid), self.auto.get_mut(&iid)) else {
                 continue;
             };
-            let action = match activity {
-                Some(activity) => auto.step(activity, &screen),
-                // In tmux another pane can have the keyboard.
-                None => {
-                    let in_sight = !screen.trim().is_empty();
-                    auto.without_keyboard(waiting, in_sight.then_some(screen.as_str()))
+            let v = v.read(cx);
+            let session = v.session().clone();
+            // In tmux another pane can have the keyboard.
+            if !session.keys_reach_agent() {
+                // One that has ended waits for nothing.
+                let waiting = matches!(v.status(), AgentStatus::Idle | AgentStatus::Done)
+                    && !v.exited()
+                    && !session.agent_is_gone();
+                let screen = v.visible_text();
+                let in_sight = !screen.trim().is_empty();
+                let action = a.without_keyboard(waiting, in_sight.then_some(screen.as_str()));
+                if action == AutoAction::WaitsForKeyboard {
+                    let why = t("In tmux the agent's pane doesn't have the keyboard: it's scrolled back, or another pane or window is in front. Auto-continue stays on, and goes on once the agent has the keyboard again.")
+                        .to_string();
+                    self.tell_auto_waits(iid, why, cx);
                 }
+                continue;
+            }
+            // What the screen doesn't show yet can be a question.
+            if v.exited() || session.output_unparsed() {
+                continue;
+            }
+            let (input_box, screen) = v.input_box_and_rest();
+            let seen = match &input_box {
+                Some(InputBox::Empty) => BoxSeen::Empty,
+                Some(InputBox::Settling) => BoxSeen::Settling,
+                Some(InputBox::Text(text)) => BoxSeen::Text(text),
+                None => BoxSeen::Unread,
             };
-            match action {
-                AutoAction::None => {}
+            let typed = Self::auto_goes_by_keys(v)
+                .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
+            let activity = match v.status() {
+                AgentStatus::Working => a.working(seen, typed),
+                AgentStatus::Blocked => PaneActivity::Blocked,
+                AgentStatus::Idle | AgentStatus::Done => a.paused(seen, typed),
+            };
+            let box_agent = v.box_agent();
+            match a.step(activity, &screen) {
+                AutoAction::None | AutoAction::WaitsForKeyboard => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
-                AutoAction::WaitsForKeyboard => self.tell_auto_waits(
+                AutoAction::WaitsForText => self.tell_auto_waits(
                     iid,
-                    t("In tmux the agent's pane doesn't have the keyboard: it's scrolled back, or another pane or window is in front. Auto-continue stays on, and goes on once the agent has the keyboard again.")
+                    t("There's text in its input box that hasn't been sent. Send it or delete it, and auto-continue goes on. If the box is empty, press Enter there.")
                         .to_string(),
                     cx,
                 ),
+                AutoAction::WaitsForBox => {
+                    let why = match box_agent {
+                        Some(agent) => tf(
+                            "muxel can't find {agent}'s input box. {agent} may be asking you something, or a new version draws the box in a way that muxel doesn't know yet. Auto-continue stays on, and goes on once it can read the box.",
+                            &[("agent", agent)],
+                        ),
+                        None => t("muxel can't find an input box of Claude or Codex. The agent may have ended or be asking you something. Auto-continue stays on, and goes on once it can read one.")
+                            .to_string(),
+                    };
+                    self.tell_auto_waits(iid, why, cx);
+                }
                 // Both stops already disabled the state machine; drop the entry so
                 // the toolbar button reflects "off".
                 AutoAction::StopStalled => {
@@ -34996,22 +35065,30 @@ impl MuxelApp {
                         } else {
                             t("Auto")
                         };
+                        let mut tip = if on {
+                            tf(
+                                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
+                                &[("message", &message)],
+                            )
+                        } else {
+                            tf(
+                                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
+                                &[("message", &message)],
+                            )
+                        };
+                        let by_keys = |view: &Entity<TerminalView>| {
+                            Self::auto_goes_by_keys(view.read(cx))
+                        };
+                        if self.terminals.get(&iid).is_some_and(by_keys) {
+                            let limit = t("muxel can't read this agent's input box. Auto-continue can't see its questions, and only waits for text that you typed here and haven't sent.");
+                            tip = format!("{tip} {limit}");
+                        }
                         Button::new(SharedString::from(format!("auto-{sid}")))
                             .ghost()
                             .xsmall()
                             .selected(on)
                             .label(label)
-                            .tooltip(if on {
-                                tf(
-                                    "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
-                                    &[("message", &message)],
-                                )
-                            } else {
-                                tf(
-                                    "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
-                                    &[("message", &message)],
-                                )
-                            })
+                            .tooltip(tip)
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.toggle_auto_continue(iid, cx)
                             }))

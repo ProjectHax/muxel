@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
     ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget, Workspace,
@@ -2829,30 +2830,45 @@ fn working_workflow_author_and_reviewer_use_the_normal_close_question() {
 
 #[test]
 fn auto_continue_withholds_delayed_enter_while_a_close_is_held() {
-    with_app(|cx, window| {
-        let pid = project(cx, window);
-        let (iid, child) = quiet_departure_terminal(cx, window, pid);
-        let before = child.session.prompt_input_rev();
-        window
-            .update(cx, |app, _, cx| {
-                app._status_timer = gpui::Task::ready(());
-                app.send_continue(iid, cx);
-                request_quiet_departure_close(app, iid, cx);
-            })
-            .unwrap();
-        let typed = child.session.prompt_input_rev();
-        assert_ne!(before, typed, "auto-continue must actually type the draft");
-        assert!(!child.session.has_submitted_turn());
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
-        assert_eq!(child.session.prompt_input_rev(), typed);
-        assert!(
-            !child.session.has_submitted_turn(),
-            "Enter ran during the hold"
-        );
-    });
+    // Without the close it comes, so nothing else here holds it back.
+    for held in [true, false] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let name = "quiet departure fixture";
+            // It shows nothing of what is typed. Once its own text is there, only the test draws.
+            let hold = ":hold\r\n@pause >nul\r\n@goto hold\r\n";
+            let output = format!("@echo \x1b]0;{name} ^| Ready\x07started\r\n{hold}");
+            let (iid, view, child) = agent_output_terminal(cx, window, pid, "codex", name, &output);
+            wait_for_view(cx, window, &view, |view| {
+                view.visible_text().contains("started")
+                    && view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                    && view.status() == AgentStatus::Idle
+            });
+            let before = child.session.prompt_input_rev();
+            window
+                .update(cx, |app, _, cx| {
+                    app._status_timer = gpui::Task::ready(());
+                    app.toggle_auto_continue(iid, cx);
+                    app.send_continue(iid, cx);
+                    if held {
+                        request_quiet_departure_close(app, iid, cx);
+                    }
+                })
+                .unwrap();
+            let typed = child.session.prompt_input_rev();
+            assert_ne!(before, typed, "auto-continue must actually type the draft");
+            assert!(!child.session.has_submitted_turn());
+            cx.run_until_parked();
+            // Codex's input box with the message in it, which would get its Enter now.
+            let input_box =
+                "\x1b[?2004h\x1b[2J\x1b[H› continue\r\n\r\n  gpt-5.4 high · demo\x1b[1;11H";
+            child.session.process_probe_output(input_box.as_bytes());
+            wait_for_enter(cx, &child.session);
+            let entered = child.session.prompt_input_rev() != typed;
+            assert_eq!(entered, !held, "held: {held}");
+            assert_eq!(child.session.has_submitted_turn(), !held, "held: {held}");
+        });
+    }
 }
 
 #[test]

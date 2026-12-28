@@ -312,6 +312,9 @@ struct RuntimeStatusState {
     /// turn was recorded. A spell already running at that submission (an
     /// agent still starting up) doesn't count until it leaves Working.
     working_after_submission: bool,
+    /// Whether there was unsent text before the agent's last question. That's still a
+    /// draft after the answer.
+    draft_before_question: bool,
     provider_settled: bool,
     completion_ready: bool,
     semantic_title_status: Option<AgentStatus>,
@@ -372,6 +375,7 @@ impl RuntimeStatusState {
             completion_armed: false,
             launch_completion_revision: 0,
             working_after_submission: false,
+            draft_before_question: false,
             provider_settled: false,
             completion_ready: false,
             semantic_title_status: None,
@@ -1143,6 +1147,12 @@ impl RuntimeStatusState {
             (AgentStatus::Working, _) => self.working_after_submission,
             _ => session.first_submission_at().is_some(),
         };
+        match (self.status, status) {
+            (AgentStatus::Blocked, AgentStatus::Blocked) => {}
+            (_, AgentStatus::Blocked) => self.draft_before_question = session.unsent_text(),
+            (AgentStatus::Blocked, _) => session.question_over(self.draft_before_question),
+            _ => {}
+        }
         self.status = status;
         self.background = background;
         self.reason = reason;
@@ -4991,6 +5001,21 @@ impl TerminalView {
         screen.input_box(self.send_agent()?, since)
     }
 
+    /// [`Self::input_box`], and the screen's text without what's in that box. All of it as
+    /// long as muxel can't tell what the box holds.
+    pub fn input_box_and_rest(&self) -> (Option<crate::InputBox>, String) {
+        use crate::send_check::Agent::{Claude, Codex};
+        let input_box = self.input_box();
+        let screen = self.session.send_screen();
+        let rest = match input_box {
+            Some(crate::InputBox::Empty | crate::InputBox::Text(_)) => [Claude, Codex]
+                .into_iter()
+                .find_map(|agent| screen.beside_input_box(agent)),
+            _ => None,
+        };
+        (input_box, rest.unwrap_or(screen.screen.text))
+    }
+
     /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.
     /// Never for another program.
     pub fn prompt_hidden(&self) -> bool {
@@ -5012,6 +5037,23 @@ impl TerminalView {
                 .send_screen()
                 .takes_enter(agent, through_tmux, prompt)
         })
+    }
+
+    /// The agent that muxel started here, if it's one whose input box it can read.
+    pub fn box_agent(&self) -> Option<&'static str> {
+        self.send_agent().map(|agent| match agent {
+            crate::send_check::Agent::Claude => "Claude",
+            crate::send_check::Agent::Codex => "Codex",
+        })
+    }
+
+    /// Whether `text` is all that's in Codex's prompt, also where [`Self::input_box`] can't
+    /// read the box: with the menu of commands below it, or in a Codex before 0.179.
+    pub fn codex_holds(&self, text: &str) -> bool {
+        matches!(
+            self.title_provider,
+            TitleProvider::Codex | TitleProvider::Other
+        ) && crate::send_check::codex_holds(&self.session.startup_screen(), text)
     }
 
     /// Whether the child has drawn anything a person can see. Agent TUIs often

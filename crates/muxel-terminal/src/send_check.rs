@@ -168,6 +168,14 @@ impl SendScreen {
         self.read(self.box_rows(agent).filter(|found| !found.open)?, since)
     }
 
+    /// The screen's text without the agent's input box, or `None` if that can't be read.
+    pub(crate) fn beside_input_box(&self, agent: Agent) -> Option<String> {
+        let BoxRows { rows, .. } = self.box_rows(agent)?;
+        let beside = |&(row, _): &(usize, &str)| !rows.contains(&row);
+        let lines = self.screen.text.lines().enumerate().filter(beside);
+        Some(lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n"))
+    }
+
     fn box_rows(&self, agent: Agent) -> Option<BoxRows> {
         let screen = &self.screen;
         let framed = match agent {
@@ -322,7 +330,7 @@ fn codex_open_rows(screen: &Screen) -> Option<Range<usize>> {
 
 /// Whether `prompt` is all there is from Codex's prompt mark to the row with the cursor,
 /// or the label Codex shows for a text of just that length.
-fn codex_holds(screen: &Screen, prompt: &str) -> bool {
+pub(crate) fn codex_holds(screen: &Screen, prompt: &str) -> bool {
     let rows: Vec<&str> = screen.text.lines().collect();
     let cursor = usize::try_from(screen.cursor_row).ok();
     let Some(above) = cursor.and_then(|cursor| rows.get(..=cursor)) else {
@@ -349,6 +357,13 @@ fn codex_holds(screen: &Screen, prompt: &str) -> bool {
 /// what an agent was given is compared with what it shows without them.
 pub fn without_zero_width(text: &str) -> String {
     text.chars().filter(|ch| ch.width() != Some(0)).collect()
+}
+
+/// Whether `text`, as an input box shows it, is `message` and nothing else. A box wraps its
+/// text, and a wide character takes two cells, so spaces and line breaks don't count.
+pub fn is_message(text: &str, message: &str) -> bool {
+    let bare = |text: &str| text.split_whitespace().collect::<String>();
+    bare(text) == bare(&without_zero_width(message))
 }
 
 /// Whether Claude is asking to approve its plan. It names no key there, so
@@ -438,7 +453,7 @@ fn highlighted(row: &str) -> Option<usize> {
 mod tests {
     use super::{
         Agent::{self, Claude, Codex},
-        InputBox, MENU_ROWS, SETTLE, SendRefusal, SendScreen, SinceEnter,
+        InputBox, MENU_ROWS, SETTLE, SendRefusal, SendScreen, SinceEnter, is_message,
     };
     use crate::session::{CommandSpec, PtyReceiver, TerminalSession};
     use crate::startup::Screen;
@@ -780,6 +795,68 @@ mod tests {
         for sample in MENUS.into_iter().chain([hidden.as_str()]) {
             for agent in [Claude, Codex] {
                 assert_eq!(read(agent, sample, NOTHING), None, "{sample}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_is_known_however_the_box_draws_it() {
+        for (text, message) in [
+            ("continue", "continue"),
+            // Wrapped, and with a blank cell after each wide character.
+            (
+                "weiter mit Phase\nzwei 続 け て",
+                "weiter mit Phase zwei 続けて",
+            ),
+            // An accent of its own, as in a file name from a Mac, and what joins two signs.
+            ("lies resume.md", "lies re\u{301}sume\u{301}.md"),
+            ("\u{1f469} \u{1f4bb} an", "\u{1f469}\u{200d}\u{1f4bb} an"),
+        ] {
+            assert!(is_message(text, message), "{text:?}");
+        }
+        for (text, message) in [
+            ("", "continue"),
+            ("contin", "continue"),
+            ("continue with phase 3", "continue"),
+            ("please continue", "continue"),
+            // "Delete" is what's left of "do not delete".
+            ("删 除", "不要删除"),
+            ("prfe alles", "prüfe alles"),
+        ] {
+            assert!(!is_message(text, message), "{text:?} for {message:?}");
+        }
+    }
+
+    /// Auto types into any box that reads as empty, and its Enter would pick the choice.
+    #[test]
+    fn a_question_is_no_input_box_wherever_its_cursor_is() {
+        // Claude's request before it creates a file, and its plan, as a pane shows them.
+        let rule = "────────────────────────────────────────";
+        let edge = "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌";
+        let create = format!(
+            "❯ write a note\n\n● Write(note.txt)\n\n{rule}\n Create file\n note.txt\n{edge}\n  1 hi\n{edge}\n Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   3. No\n\n Esc to cancel · Tab to amend"
+        );
+        let plan = format!(
+            "❯ plan it\n\n{rule}\n Ready to code?\n\n Would you like to proceed?\n\n   1. Yes, and auto-accept edits\n   2. Yes, and manually approve edits\n   3. No, keep planning"
+        );
+        let plans = ["1.", "2.", "3."].map(|choice| {
+            let marked = plan.replace(&format!("   {choice}"), &format!(" ❯ {choice}"));
+            assert_ne!(marked, plan);
+            marked
+        });
+        let shown = plans.iter().chain([&create]).map(String::as_str);
+        for question in MENUS.into_iter().chain(shown) {
+            for (row, text) in question.lines().enumerate() {
+                for column in [0, 2, 3, 4, text.chars().count()] {
+                    let mut screen = drawn(question);
+                    screen.screen.cursor_visible = true;
+                    screen.screen.cursor_row = i32::try_from(row).unwrap();
+                    screen.screen.cursor_column = column;
+                    for agent in [Claude, Codex] {
+                        let read = screen.input_box(agent, NOTHING);
+                        assert_eq!(read, None, "{agent:?} at {row}, {column}: {question}");
+                    }
+                }
             }
         }
     }
