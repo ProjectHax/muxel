@@ -1289,20 +1289,30 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
     })
 }
 
-/// Whether `keys`, as named below some choices, are those of a question that Claude asks: one of
-/// its lines, the whole of it. A menu that somebody opened has other keys, as `/model` has `Enter
-/// to set as default`, and a numbered draft can name a key, too. The lines are from recordings of
-/// 2.1.312 and 2.1.322. The last is for several questions at once, as reported.
+/// Whether `keys`, as named below some choices, are those of a question that Claude asks, and
+/// nothing else. Most menus that somebody opened have other keys, as `/model` has `enter to save`,
+/// and a numbered draft can name a key, too. The lines are from recordings of 2.1.312, 2.1.322 and
+/// 2.1.358, except the one with the tab key: that's for several questions at once, as reported.
 pub fn claude_question_keys(keys: &str) -> bool {
-    matches!(
-        keys,
-        "esc to cancel"
-            | "esc to cancel tab to amend"
-            | "esc to cancel tab to amend ctrl+e to explain"
-            | "enter to confirm esc to cancel"
-            | "enter to select ↑/↓ to navigate esc to cancel"
-            | "enter to select tab/arrow keys to navigate esc to cancel"
-    )
+    // A permission request names the ones that it takes, and versions differ in their order.
+    const PERMISSION: [&str; 4] = [
+        "esc to cancel",
+        "tab to amend",
+        "ctrl+e to explain",
+        "ctrl+x r to report unwanted prompt",
+    ];
+    let others = PERMISSION
+        .iter()
+        .fold(keys.to_owned(), |keys, key| keys.replacen(key, "", 1));
+    keys.contains(PERMISSION[0]) && others.trim().is_empty()
+        || matches!(
+            keys,
+            "enter to confirm esc to cancel"
+                | "enter to select ↑/↓ to navigate esc to cancel"
+                | "enter to select tab/arrow keys to navigate esc to cancel"
+                | "↑/↓ to navigate enter to select esc to cancel"
+                | "↑/↓ to navigate ←/→ to switch enter to select esc to cancel"
+        )
 }
 
 /// The same for Codex. These are the lines that `approval_overlay.rs` and
@@ -3945,6 +3955,15 @@ mod tests {
             // Several questions at once.
             "Which one?\n\n❯ 1. Alpha\n  2. Beta\n\nEnter to select · Tab/Arrow keys to navigate · \
              Esc to cancel\n",
+            // As 2.1.358 has them: the keys in another order, and one more.
+            " Do you want to create hello.txt?\n   1. Yes\n ❯ 2. Yes, and switch to accept edits\n   \
+             3. No\n\n ctrl+x r to report unwanted prompt · esc to cancel\n",
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · ctrl+x r to report \
+             unwanted prompt · esc to cancel\n",
+            "  Tea or coffee?\n    1. Tea\n       Tea\n  ❯ 2. Coffee\n       Coffee\n    3. Type \
+             something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n",
+            "  Tea or coffee?\n  ❯ 1. Tea\n       Tea\n    2. Coffee\n       Coffee\n\n  ↑/↓ to \
+             navigate · ←/→ to switch · enter to select · esc to cancel\n",
             "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently \
              (esc)\n\n  Press enter to confirm or esc to cancel\n",
             "  Which one?\n\n  › 1. Alpha  Do Alpha.\n    2. Beta   Do Beta.\n\n  tab to add notes | \
@@ -3978,6 +3997,10 @@ mod tests {
             "❯ 1. Build\n  2. Test\n\n● Both are done, as described.\n",
             "> 1. Build it\n\n✦ Done. The description is in README.md.\n",
             "● Done.\n\n  esc to interrupt\n",
+            // `/model` in 2.1.358, and a list with half of a request's keys.
+            "    4.  Sonnet      For simpler tasks\n  ❯ 5.  Haiku ✔     For quick answers\n\n  ↑/↓ to \
+             navigate · s to use this session only · enter to save · esc to cancel\n",
+            "❯ 1. Build\n  2. Test\n\n  tab to amend\n",
             // Codex after one Esc: what you sent, and no prompt until the next key.
             "› 1. Explain the failure\n\n• The file was missing.\n\n  esc again to edit previous \
              message\n",
