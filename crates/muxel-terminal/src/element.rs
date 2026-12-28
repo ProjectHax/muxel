@@ -1210,6 +1210,14 @@ fn link_at_inner(
             {
                 return true;
             }
+            // Two panes side by side in tmux have a line between them. The next row starts with
+            // the other one's text then.
+            let drawn = |line: Line, column: usize| {
+                crate::links::is_drawn_line(grid[GridPoint::new(line, Column(column))].c)
+            };
+            if (0..columns).any(|column| drawn(line, column) && drawn(line + 1, column)) {
+                return false;
+            }
             // Claude and other TUIs wrap inside a narrower content box, leaving a
             // right margin and a small hanging indent. These are real grid rows,
             // not WRAPLINE rows. Candidate parsing and file existence remain the
@@ -2589,8 +2597,8 @@ mod ime_focus_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        TerminalInputHandler, build_draw_list, cursor_paint_spec, preedit_prefix_cells,
-        utf16_offset_to_byte_index, utf16_slice,
+        LinkScope, TerminalInputHandler, build_draw_list, cursor_paint_spec, link_at,
+        preedit_prefix_cells, utf16_offset_to_byte_index, utf16_slice,
     };
     use crate::colors::TerminalPalette;
     use crate::session::{CommandSpec, PaintMetrics, TerminalSession};
@@ -2986,6 +2994,90 @@ mod tests {
 
         session2.kill();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The address that a click would open, at `column` of the first row of `screen`.
+    fn address_at(screen: &str, column: usize) -> Option<String> {
+        let cx = TestAppContext::single();
+        let executor = cx.background_executor.clone();
+        let spec = quiet_spec(&std::env::temp_dir());
+        let (session, _receiver) = TerminalSession::spawn(spec, 60, 6).expect("spawn");
+        let drawn = format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n"));
+        session.process_output(drawn.as_bytes());
+        let cell = px(10.0);
+        let pointer = point(cell * (column as f32 + 0.5), cell * 0.5);
+        let scope = LinkScope::WithIssues;
+        let hit = link_at(&session, pointer, cell, cell, 60, 6, scope, &executor);
+        session.kill();
+        hit.map(|hit| hit.url)
+    }
+
+    #[test]
+    fn an_address_ends_at_the_line_to_the_next_tmux_pane() {
+        let screen = "see https://example.com/page│secret notes\n\
+                      left                        │right";
+        assert_eq!(
+            address_at(screen, 6).as_deref(),
+            Some("https://example.com/page")
+        );
+    }
+
+    #[test]
+    fn a_markdown_address_ends_at_the_line_to_the_next_tmux_pane() {
+        let screen = "see [page](https://example.com/page│secret)\n\
+                      left                               │right";
+        assert_eq!(
+            address_at(screen, 14).as_deref(),
+            Some("https://example.com/page")
+        );
+    }
+
+    /// The bracket that ends the link can be the other pane's. Some agents print a label with its
+    /// brackets, and some without.
+    #[test]
+    fn a_links_label_opens_nothing_that_goes_on_in_the_next_tmux_pane() {
+        for label in ["[page]", "page "] {
+            let screen = format!(
+                "see {label}(https://example.com/page│secret)\n\
+                 left                              │right"
+            );
+            assert_eq!(address_at(&screen, 6), None, "{label}");
+        }
+    }
+
+    #[test]
+    fn an_address_near_the_right_edge_takes_in_no_row_of_the_left_tmux_pane() {
+        let screen = "left                          │ https://example.com/page\n\
+                      secret notes                  │ right";
+        assert_eq!(
+            address_at(screen, 35).as_deref(),
+            Some("https://example.com/page")
+        );
+    }
+
+    #[test]
+    fn an_address_ends_above_the_line_to_the_tmux_pane_below() {
+        let address = format!("https://example.com/{}", "a".repeat(36));
+        let screen = format!("{address}\n{}\nsecret notes", "─".repeat(60));
+        assert_eq!(address_at(&screen, 6), Some(address));
+    }
+
+    /// A frame's border is no line between two panes, and is taken off before the rows are joined.
+    #[test]
+    fn a_markdown_link_that_wraps_in_a_frame_stays_whole() {
+        let start = format!("https://example.com/{}", "a".repeat(29));
+        let screen = format!("│ [page]({start} │\n│ {:<56} │", "/tail)");
+        for column in [4, 20] {
+            assert_eq!(address_at(&screen, column), Some(format!("{start}/tail")));
+        }
+    }
+
+    /// Nothing is beside it, so the next row is its own.
+    #[test]
+    fn an_address_that_wraps_near_the_right_edge_stays_whole() {
+        let address = format!("https://example.com/{}", "a".repeat(36));
+        let screen = format!("{address}\n/tail");
+        assert_eq!(address_at(&screen, 6), Some(format!("{address}/tail")));
     }
 
     #[test]
