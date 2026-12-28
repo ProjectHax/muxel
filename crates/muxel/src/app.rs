@@ -129,6 +129,7 @@ mod popout_lifecycle;
 mod popout_lifecycle_tests;
 #[cfg(test)]
 mod project_color_tests;
+mod question_text;
 mod recoverable_close;
 #[cfg(all(test, windows))]
 mod recoverable_close_tests;
@@ -202,6 +203,7 @@ mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
+use question_text::question_backdrop;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
 use strip_button::StripIconButton;
@@ -40456,7 +40458,7 @@ impl MuxelApp {
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
         let mono = cx.theme().mono_font_family.clone();
-        modal_backdrop()
+        question_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.cancel_confirm(cx)),
@@ -40690,7 +40692,7 @@ impl MuxelApp {
         } else {
             t("Running terminals will be closed.")
         };
-        modal_backdrop()
+        question_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
