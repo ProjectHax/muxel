@@ -473,6 +473,9 @@ fn check_popout_field_after_workflow(editor: bool) {
         finish_workflow_pane(cx, main, panes, step.iid);
         to_front(cx, other);
         assert!(in_field(cx), "field lost the keyboard on handoff");
+        to_front(cx, main);
+        to_front(cx, other);
+        assert!(in_field(cx), "field lost the keyboard on return");
     });
 }
 
@@ -484,6 +487,62 @@ fn a_popped_out_address_bar_keeps_the_keyboard_when_a_workflow_closes() {
 #[test]
 fn a_popped_out_find_bar_keeps_the_keyboard_when_a_workflow_closes() {
     check_popout_field_after_workflow(true);
+}
+
+#[test]
+fn two_popouts_can_wait_for_the_keyboard_independently() {
+    in_the_main_window(
+        &[
+            &["one"],
+            &["two"],
+            &["first step"],
+            &["second step"],
+            &["main"],
+        ],
+        |cx, main, panes| {
+            let [one, two, first, second] = ["one", "two", "first step", "second step"]
+                .map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+            let typed = |cx: &mut TestAppContext, window, name| {
+                let session = &panes.get(name).session;
+                let before = session.input_rev();
+                cx.simulate_keystrokes(window, "enter");
+                session.input_rev() != before
+            };
+            to_front(cx, first);
+            finish_workflow_pane(cx, main, panes, panes.get("first step").iid);
+            to_front(cx, one);
+            assert!(!typed(cx, one, "one"));
+            to_front(cx, second);
+            finish_workflow_pane(cx, main, panes, panes.get("second step").iid);
+            to_front(cx, two);
+            assert!(!typed(cx, two, "two"), "second pop-out took Enter");
+            assert_ne!(focused(cx, one), Some(panes.get("one").keyboard.clone()));
+            to_front(cx, one);
+            assert!(typed(cx, one, "one"));
+            assert_ne!(focused(cx, two), Some(panes.get("two").keyboard.clone()));
+            to_front(cx, two);
+            assert!(typed(cx, two, "two"));
+        },
+    );
+}
+
+#[test]
+fn undo_close_works_while_a_popout_waits_for_the_keyboard() {
+    in_the_main_window(
+        &[&["main"], &["other"], &["step"], &["mine"]],
+        |cx, main, panes| {
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            assert_eq!(panes.closed(cx), "closed: mine");
+            let other = pop_out(cx, &panes.app, main, panes.get("other").iid);
+            let step = panes.get("step").iid;
+            pop_out(cx, &panes.app, main, step);
+            finish_workflow_pane(cx, main, panes, step);
+            to_front(cx, other);
+            cx.simulate_keystrokes(other, "ctrl-alt-z");
+            assert_eq!(panes.closed(cx), "closed: step");
+            assert_eq!(focused(cx, main), Some(panes.get("mine").keyboard.clone()));
+        },
+    );
 }
 
 /// A project window is already open behind the workflow. Only a close in
