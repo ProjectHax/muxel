@@ -27099,7 +27099,11 @@ impl MuxelApp {
         cx.defer(move |cx| {
             Self::update_in_window(&app, main, cx, |this, window, cx| {
                 window.activate_window();
-                open(this, window, cx);
+                // The prompt can appear before this callback runs. A shortcut
+                // must never redirect the rest of a password into another box.
+                if this.password_prompt.is_none() {
+                    open(this, window, cx);
+                }
             });
         });
         true
