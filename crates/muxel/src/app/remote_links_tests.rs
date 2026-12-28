@@ -447,13 +447,17 @@ fn remote_link_errors_and_unsafe_uris_open_nothing_and_never_touch_local_disk() 
                 };
                 app.on_open_link(&action, window, cx);
                 assert!(app.editors.is_empty());
-                assert!(
-                    app.notifications
-                        .last()
-                        .unwrap()
-                        .subtitle
-                        .contains("couldn't be read from the remote host")
-                );
+                let last = app.notifications.last().unwrap();
+                if cfg!(windows) {
+                    // A Windows path has a drive letter in its URI, and a Unix host
+                    // refuses that as a link before it reads anything.
+                    assert_eq!(last.title, "Link not opened");
+                } else {
+                    assert!(
+                        last.subtitle
+                            .contains("couldn't be read from the remote host")
+                    );
+                }
             });
         });
         assert_eq!(visual.opened_url(), None);

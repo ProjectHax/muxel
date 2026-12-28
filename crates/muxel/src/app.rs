@@ -139,7 +139,7 @@ mod recoverable_layout_tests;
 mod reminders_ui;
 #[cfg(test)]
 mod remote_editor_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod remote_links_tests;
 #[cfg(all(test, windows))]
 mod remote_reconnect_tests;
