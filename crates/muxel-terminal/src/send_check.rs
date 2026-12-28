@@ -1137,6 +1137,11 @@ mod tests {
 
     /// A terminal over a program that only echoes its input.
     fn terminal() -> (Arc<TerminalSession>, PtyReceiver) {
+        terminal_in(false)
+    }
+
+    /// [`terminal`], optionally delivering control input through tmux.
+    fn terminal_in(through_tmux: bool) -> (Arc<TerminalSession>, PtyReceiver) {
         #[cfg(windows)]
         let spec = CommandSpec::program(
             "cmd.exe",
@@ -1144,6 +1149,17 @@ mod tests {
         );
         #[cfg(unix)]
         let spec = CommandSpec::program("/bin/cat", vec![]);
+        let spec = if through_tmux {
+            spec.with_tmux_input(crate::TmuxInputRoute::new(
+                "codex",
+                true,
+                |_: &[String], _: Option<&[u8]>| {
+                    Err(std::io::Error::other("nothing is typed here"))
+                },
+            ))
+        } else {
+            spec
+        };
         TerminalSession::spawn(spec, 80, 24).unwrap()
     }
 
@@ -1212,6 +1228,40 @@ mod tests {
         session.process_output(b"\x1b[?2004l\x1b[?1004l\x1b[?25h");
         assert_eq!(refusal(), Some(SendRefusal::PromptHidden));
         session.kill();
+    }
+
+    /// Through tmux on Windows, a visible draft stays refused when an older tmux drops
+    /// bracketed paste while an editor is open, instead of falling through to tmux's
+    /// unread-screen fallback. Direct sends still refuse as prompt_hidden when the
+    /// console passes modes on.
+    #[test]
+    fn a_codex_draft_that_waits_for_an_editor_is_still_refused_through_tmux() {
+        let hint = "Save and close external editor to continue.";
+        let frame = |body: &str, col: usize| {
+            format!(
+                "\x1b[?2004h\x1b[2J\x1b[H{RULE}\r\n› {body}\r\n{RULE}\r\n  {hint}\x1b[2;{col}H\x1b[?25h"
+            )
+        };
+        let empty = frame("\x1b[2mAsk Codex to do anything\x1b[22m", 3);
+        let draft = frame("draft", 8);
+        let check = |through_tmux: bool, shown: &str| {
+            let (session, _output) = terminal_in(through_tmux);
+            assert_eq!(session.delivers_through_tmux(), through_tmux);
+            session.process_output(shown.as_bytes());
+            session.process_output(b"\x1b[?2004l\x1b[?1004l\x1b[?25h");
+            let refusal = session
+                .send_screen_in(false)
+                .refusal(Codex, through_tmux, NOTHING);
+            session.kill();
+            refusal
+        };
+        assert_eq!(check(false, &empty), Some(SendRefusal::PromptHidden));
+        assert_eq!(check(false, &draft), Some(SendRefusal::PromptHidden));
+        assert_eq!(check(true, &empty), None);
+        assert_eq!(
+            check(true, &draft),
+            cfg!(windows).then_some(SendRefusal::TypedText),
+        );
     }
 
     /// The screen muxel reads leaves out what takes up no cell.

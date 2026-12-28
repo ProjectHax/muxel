@@ -4674,9 +4674,11 @@ impl TerminalSession {
                 styled.push(row);
             }
         });
-        // A console that hid this mode would have every send refused. The box around the
-        // cursor has to be proof enough there.
-        screen.bracketed_paste |= may_hide_modes;
+        // A console that hid this mode would have every direct unforced send refused. The
+        // box around the cursor has to be proof enough there. Through tmux on Windows, keep
+        // the exception as well so a visible draft stays readable if an older tmux drops
+        // paste mode while an editor is open.
+        screen.bracketed_paste |= may_hide_modes || (cfg!(windows) && self.delivers_through_tmux());
         crate::send_check::SendScreen {
             screen,
             undimmed,
