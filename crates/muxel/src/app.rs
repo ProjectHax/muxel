@@ -8604,6 +8604,9 @@ enum ConfirmAction {
     DiscardFilePath {
         src: GitSource,
         path: String,
+        /// Where a project's list was read. After a `git init` in its folder, `path` is
+        /// another file.
+        listed_in: Option<integrations::RepoPlace>,
     },
     /// Delete a worktree from the panel (only when no instance is loaded in it).
     DeleteWorktreeFromPanel {
@@ -16115,10 +16118,9 @@ impl MuxelApp {
                 .background_executor()
                 .spawn(async move {
                     let _git = ui_profile::git_caller("git-panel");
-                    (
-                        integrations::git_status(&loc),
-                        integrations::git_place(&loc),
-                    )
+                    // First, so that a list never comes with a later repository's place.
+                    let place = integrations::git_place(&loc);
+                    (integrations::git_status(&loc), place)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -16138,6 +16140,7 @@ impl MuxelApp {
                         || this.git_diff_files != files
                         || this.git_diff_error != error
                         || this.git_diff_files_from != source
+                        || this.git_diff_files_place != place
                     {
                         cx.notify();
                     }
@@ -28973,13 +28976,22 @@ impl MuxelApp {
             ConfirmAction::RemoveMergedWorktree { wid, target } => {
                 self.remove_merged_worktree(wid, &target, cx)
             }
-            ConfirmAction::DiscardFilePath { src, path } => {
+            ConfirmAction::DiscardFilePath {
+                src,
+                path,
+                listed_in,
+            } => {
                 let p = path.clone();
                 self.run_git_source(
                     src,
                     tf("Discarded {path}", &[("path", &path)]),
                     t("Discard failed").into(),
-                    move |loc| integrations::git_discard_path(loc, &p),
+                    move |loc| {
+                        if matches!(src, GitSource::Project(_)) {
+                            integrations::check_place(loc, listed_in.as_ref())?;
+                        }
+                        integrations::git_discard_path(loc, &p)
+                    },
                     window,
                     cx,
                 );
@@ -35580,6 +35592,7 @@ impl MuxelApp {
         };
         let open_path = path.clone();
         let menu_path = path.clone();
+        let listed_in = self.git_diff_files_place.clone();
         let old = !self.changes_current();
         // A path can show in two lists, and in two worktrees. An open menu keeps the
         // items it was built with, so it closes once the list is current.
@@ -35636,6 +35649,7 @@ impl MuxelApp {
                     let stage_p = menu_path.clone();
                     let unstage_p = menu_path.clone();
                     let discard_p = menu_path.clone();
+                    let listed_in = listed_in.clone();
                     menu.item(
                         PopupMenuItem::new(t("Stage"))
                             .icon(IconName::Plus)
@@ -35689,6 +35703,7 @@ impl MuxelApp {
                                     ConfirmAction::DiscardFilePath {
                                         src,
                                         path: discard_p.clone(),
+                                        listed_in: listed_in.clone(),
                                     },
                                     cx,
                                 );

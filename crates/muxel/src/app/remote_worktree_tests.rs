@@ -54,8 +54,12 @@ const ACTIONS: [(&str, Action); 8] = [
         }
     }),
     ("Discard a file", |app, wid, window, cx| {
-        let (src, path) = (GitSource::Worktree(wid), "notes.txt".into());
-        app.request_confirm("", "", "", ConfirmAction::DiscardFilePath { src, path }, cx);
+        let discard = ConfirmAction::DiscardFilePath {
+            src: GitSource::Worktree(wid),
+            path: "notes.txt".into(),
+            listed_in: None,
+        };
+        app.request_confirm("", "", "", discard, cx);
         app.run_confirm(window, cx);
     }),
     ("View changes", MuxelApp::open_worktree_diff),
