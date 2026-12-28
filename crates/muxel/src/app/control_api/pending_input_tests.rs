@@ -1585,46 +1585,69 @@ fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
     });
 }
 
+/// Where tmux says that the client shows the agent's pane and nothing else.
+const AGENTS_PANE: &str = "on.bottom.0.1.1.1/0.0.500.200.1.0.1.0.0:";
+
+/// What `ctl show` answers.
+fn shown(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid) -> serde_json::Value {
+    let show = Command::Show {
+        agent: pane.to_string(),
+        full: false,
+    };
+    window
+        .update(cx, |app, _, cx| {
+            let answer = app.control_command(show, None, None, cx);
+            let super::Answer::Sessions(prepare) = answer else {
+                panic!("show took no screen");
+            };
+            app.answer_sessions(prepare(), cx)
+        })
+        .unwrap()
+}
+
 /// The client may show another window or a split, and only a title says then that the agent
-/// asks. That isn't enough to answer. A marker of the preset's counts as before, where tmux
-/// doesn't tell the place or shows the agent's pane there.
+/// asks, or a card that can be the split's. That isn't enough to answer. A card in the agent's
+/// own pane is. A marker of the preset's counts as before, where tmux doesn't tell the place or
+/// shows the agent's pane there.
 #[test]
 fn a_question_in_tmux_is_answered_only_when_it_is_the_agents() {
-    let here = "on.bottom.0.1.1.1/0.0.500.200.1.0.1.0.0:";
+    let here = AGENTS_PANE;
     let other_window = "on.bottom.0.1.2.1/0.0.500.200.0.0.1.0.0:";
-    for (place, marked, answers) in [
-        ("", false, false),
-        ("", true, true),
+    for (place, title, marked, card, answers) in [
+        ("", true, false, false, false),
+        ("", true, true, false, true),
+        ("", false, false, true, false),
         // A popup isn't in the title.
-        (here, false, false),
-        (here, true, true),
-        (other_window, true, false),
+        (here, true, false, false, false),
+        (here, true, true, false, true),
+        (here, false, false, true, true),
+        (here, true, false, true, true),
+        (other_window, true, true, false, false),
     ] {
         with_app_drawing(true, |cx, window| {
             let markers: &[&str] = if marked { &["1. No"] } else { &[] };
+            let keys = if card {
+                "\r\nPress enter to confirm or esc to cancel\r\n"
+            } else {
+                ""
+            };
+            let id = "00000000-0000-4000-8000-000000000001";
+            let title = if title {
+                format!("[ ! ] Action Required | {id}")
+            } else {
+                format!("{id} | Ready")
+            };
             let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), markers);
             pass_console_start(cx, window, pane, &session);
-            session.process_probe_output(b"\x1b[2J\x1b[HContinue?\r\n  1. No\r\n  2. Yes\r\n");
+            let card = format!("\x1b[2J\x1b[HContinue?\r\n› 1. No\r\n  2. Yes\r\n{keys}");
+            session.process_probe_output(card.as_bytes());
             // Muxel searches the screen for a marker every 50 ms at most.
             std::thread::sleep(Duration::from_millis(60));
             // What the agent's pane showed still holds while something covers it.
             for place in [here, place] {
-                let title = "[ ! ] Action Required | 00000000-0000-4000-8000-000000000001";
                 show_title(cx, &session, &format!("$1:own:{place}{title}"));
             }
-            let show = Command::Show {
-                agent: pane.to_string(),
-                full: false,
-            };
-            let shown = window
-                .update(cx, |app, _, cx| {
-                    let answer = app.control_command(show, None, None, cx);
-                    let super::Answer::Sessions(prepare) = answer else {
-                        panic!("show took no screen");
-                    };
-                    app.answer_sessions(prepare(), cx)
-                })
-                .unwrap();
+            let shown = shown(cx, window, pane);
             assert_eq!(shown["agent"]["status"], "blocked");
             let options = shown["question"]["options"].as_array().map_or(0, Vec::len);
             assert_eq!(options, if answers { 2 } else { 0 }, "{place}: {shown}");
@@ -1645,15 +1668,81 @@ fn a_question_in_tmux_is_answered_only_when_it_is_the_agents() {
             // Only an answer that is let through gets as far as tmux, which finds no pane here.
             let code = answers.then_some(ErrorCode::TmuxPaneUnresolved);
             let response = response.unwrap();
-            assert_eq!(
-                response.code, code,
-                "{place}, marker: {marked}: {response:?}"
-            );
+            assert_eq!(response.code, code, "{place}: {title}{keys}: {response:?}");
             let told = response.error.unwrap_or_default();
             let advice = told.contains("to the front in tmux");
-            assert_eq!(advice, !answers, "{place}, marker: {marked}: {told}");
+            assert_eq!(advice, !answers, "{place}: {title}{keys}: {told}");
         });
     }
+}
+
+/// A numbered list in Codex's input box looks like a question up to its last line, also while
+/// the keyboard is in a split beside it.
+#[test]
+fn a_numbered_draft_in_codex_takes_no_answer() {
+    let beside = AGENTS_PANE.replace(".1.0.1.0.0:", ".1.0.0.0.0:");
+    assert_ne!(beside, AGENTS_PANE);
+    for (place, last) in [
+        (AGENTS_PANE, "Use Enter to submit the form."),
+        (beside.as_str(), "Use Enter to submit the form."),
+        (AGENTS_PANE, "Keyboard shortcuts │ Enter to submit"),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), &[]);
+            pass_console_start(cx, window, pane, &session);
+            let draft = format!("› 1. Add a name field.\r\n  2. Add a button.\r\n  {last}");
+            session.process_probe_output(format!("\x1b[2J\x1b[H{draft}").as_bytes());
+            // Muxel searches the screen for a marker every 50 ms at most.
+            std::thread::sleep(Duration::from_millis(60));
+            let id = "00000000-0000-4000-8000-000000000001";
+            show_title(cx, &session, &format!("$1:own:{place}{id} | Ready"));
+            let shown = shown(cx, window, pane);
+            assert_ne!(shown["agent"]["status"], "blocked", "{place} {last}");
+            let answered = ask(
+                cx,
+                window,
+                Command::Answer {
+                    agent: pane.to_string(),
+                    option: "1".into(),
+                    force: false,
+                },
+            );
+            let mut response = None;
+            poll_app(cx, |_| {
+                response = answered.try_recv().ok();
+                response.is_some()
+            });
+            // An answer that is let through gets as far as tmux, which finds no pane here.
+            let response = response.unwrap();
+            assert_ne!(response.code, Some(ErrorCode::TmuxPaneUnresolved));
+            let told = response.error.unwrap_or_default();
+            assert!(told.contains("isn't waiting on a question"), "{told}");
+        });
+    }
+}
+
+/// Where a split can be beside the card, its rows could be taken for a choice's. So choices are
+/// read past a second row only in the agent's own pane.
+#[test]
+fn a_long_choice_in_tmux_is_read_in_the_agents_own_pane() {
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), &["Continue?"]);
+        pass_console_start(cx, window, pane, &session);
+        let choice = "› 1. Yes, and\r\n     do not\r\n     ask me\r\n     again\r\n";
+        let card = format!("\x1b[2J\x1b[HContinue?\r\n{choice}  2. No\r\n");
+        session.process_probe_output(card.as_bytes());
+        let title = "[ ! ] Action Required | 00000000-0000-4000-8000-000000000001";
+        let places: [(&str, &[&str]); 2] = [("", &["2"]), (AGENTS_PANE, &["1", "2"])];
+        for (place, read) in places {
+            // Muxel searches the screen for a marker every 50 ms at most.
+            std::thread::sleep(Duration::from_millis(60));
+            show_title(cx, &session, &format!("$1:own:{place}{title}"));
+            let shown = shown(cx, window, pane);
+            let options = shown["question"]["options"].as_array().unwrap();
+            let keys: Vec<_> = options.iter().map(|o| o["key"].as_str().unwrap()).collect();
+            assert_eq!(keys, read, "{place}: {shown}");
+        }
+    });
 }
 
 /// Closing its pane ends the tmux session, and somebody can have a split there. What the agent
@@ -1837,6 +1926,7 @@ fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
             };
             let stdout = match command {
                 "list-panes" => "muxel_fixture:%7:1::3.4\n",
+                "display-message" if args.last().unwrap().contains("session_id") => "$1 1\n",
                 "display-message" => "%7\n",
                 "send-keys" => {
                     started.send(()).unwrap();

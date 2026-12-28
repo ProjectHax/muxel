@@ -1743,6 +1743,15 @@ pub fn control_pane_mode_args(pane: &str) -> Vec<String> {
         .to_vec()
 }
 
+/// The session that `pane` is in now, and how many clients are in it: `$3 1`. A client can be
+/// switched to another session, and a pane moved to one.
+pub fn control_attached_args(pane: &str) -> Vec<String> {
+    let format = "#{session_id} #{session_attached}";
+    ["display-message", "-p", "-t", pane, format]
+        .map(String::from)
+        .to_vec()
+}
+
 /// Server capability carried by the existing pane lookup. Cache it with the
 /// pinned pane, avoiding another round trip or a cache that can outlive a server.
 pub fn control_pane_supports_mode_guard(session: &str, out: &str) -> bool {

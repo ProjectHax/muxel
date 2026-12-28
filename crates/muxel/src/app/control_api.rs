@@ -396,9 +396,11 @@ enum Input {
     /// Key presses, `KEY_GAP_MS` apart; `true` marks one that submits. The keys
     /// of one press are written together. `app_cursor` is the cursor-key mode
     /// when the request came in, which a directly written terminal's arrows use.
+    /// `answers` says that they pick a choice (see [`ControlInput::Answer`]).
     Keys {
         presses: Vec<(Vec<ctl::Key>, bool)>,
         app_cursor: bool,
+        answers: bool,
     },
 }
 
@@ -1838,13 +1840,13 @@ impl MuxelApp {
                 "question": null,
             })));
         };
-        let visible = self
+        let question = self
             .terminal_view(iid)
             .map(|view| view.read(cx))
+            .filter(|_| info.status == Some(AgentState::Blocked))
             // The question there could be another program's.
             .filter(|view| !view.asks_out_of_sight())
-            .map(|view| view.visible_text())
-            .unwrap_or_default();
+            .and_then(TerminalView::pending_question);
         let scope = if full {
             ReadAloudScope::WholeTurn
         } else {
@@ -1863,7 +1865,7 @@ impl MuxelApp {
         let sent_here =
             on_screen && prompt.and_then(SentPrompt::launch) == session.map(|session| session.id);
         Answer::Sessions(Box::new(move || {
-            let mut value = show_value(&agents[0], source, &visible, sent, scope);
+            let mut value = show_value(&agents[0], source, question, sent, scope);
             value["controller"] = match site.as_ref().map(read_claim) {
                 Some(Ok(Some(claim))) => controller_value(&claim, &value, &activity),
                 Some(Err(unanswered)) => json!({ "unknown": unanswered.to_string() }),
@@ -2234,8 +2236,9 @@ impl MuxelApp {
                     .into(),
             );
         }
-        let screen = view.map(|view| view.visible_text()).unwrap_or_default();
-        let question = ctl::pending_question(&screen).ok_or("couldn't read the question")?;
+        let question = view
+            .and_then(TerminalView::pending_question)
+            .ok_or("couldn't read the question")?;
         let key = option.trim().trim_end_matches(['.', ')']);
         let Some(picked) = question.options.iter().find(|o| o.key == key) else {
             return Err(if question.options.is_empty() {
@@ -2264,6 +2267,7 @@ impl MuxelApp {
         let input = Input::Keys {
             presses: vec![(key.chars().map(ctl::Key::Char).collect(), false)],
             app_cursor: false,
+            answers: true,
         };
         self.control_typing(iid, input, Some(turn), false, reply, cx)
     }
@@ -2317,6 +2321,7 @@ impl MuxelApp {
         let input = Input::Keys {
             presses,
             app_cursor,
+            answers: false,
         };
         self.control_typing(iid, input, turn, false, reply, cx)
     }
@@ -2579,6 +2584,7 @@ impl MuxelApp {
             Input::Keys {
                 presses,
                 app_cursor,
+                answers,
             } => {
                 debug_assert!(deferred.is_none(), "only forced prompts can defer a claim");
                 let total = presses.len();
@@ -2617,6 +2623,9 @@ impl MuxelApp {
                                 let input = if submit {
                                     debug_assert!(keys == [ctl::Key::Enter]);
                                     ControlInput::SubmitKey
+                                } else if answers {
+                                    let session = session.tmux_session_id().map(String::from);
+                                    ControlInput::Answer { keys, session }
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
@@ -3653,7 +3662,7 @@ fn controller_value(claim: &ctl::Claim, shown: &Value, activity: &AgentActivity)
 fn show_value(
     info: &AgentInfo,
     source: ReplySource,
-    visible: &str,
+    question: Option<ctl::Question>,
     sent: Option<String>,
     scope: ReadAloudScope,
 ) -> Value {
@@ -3680,9 +3689,6 @@ fn show_value(
         .map(|text| (text, "transcript"))
         .or_else(|| readaloud::prompt_from_screen(&screen).map(|text| (text, "screen")))
         .or_else(|| sent.map(|text| (text, "muxel")));
-    let question = (info.status == Some(AgentState::Blocked))
-        .then(|| ctl::pending_question(visible))
-        .flatten();
     json!({
         "agent": info,
         "last_prompt": prompt.map(|(text, from)| json!({ "text": text, "source": from })),
