@@ -588,6 +588,67 @@ fn an_enter_held_over_a_question_does_not_submit_a_draft_after_cancel() {
     });
 }
 
+/// Hold Escape in the terminal, release it, then hold it again to dismiss
+/// a question. Nothing else is typed between the two holds.
+fn two_escape_holds(
+    cx: &mut TestAppContext,
+    panes: &Panes,
+    terminal: &OnTerminal,
+    release_in: AnyWindowHandle,
+) {
+    let main = terminal.window;
+    to_front(cx, main);
+    let escape = |is_held| KeyDownEvent {
+        keystroke: Keystroke::parse("escape").unwrap(),
+        is_held,
+        prefer_character_input: false,
+    };
+    for is_held in [false, true] {
+        let before = terminal.session.input_rev();
+        VisualTestContext::from_window(main, cx).simulate_event(escape(is_held));
+        assert_ne!(terminal.session.input_rev(), before);
+    }
+    if release_in != main {
+        to_front(cx, release_in);
+    }
+    VisualTestContext::from_window(release_in, cx).simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("escape").unwrap(),
+    });
+    if release_in != main {
+        to_front(cx, main);
+    }
+    let before = terminal.session.input_rev();
+    panes.app.update(cx, |app, cx| {
+        let action = ConfirmAction::DeleteProject(terminal.pid);
+        app.request_confirm("Remove?", "", "Remove", action, cx);
+    });
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(main, cx);
+    visual.simulate_event(escape(false));
+    assert!(panes.app.read_with(&visual, |app, _| app.confirm.is_none()));
+    assert_eq!(terminal.session.input_rev(), before);
+    visual.simulate_event(escape(true));
+    assert_eq!(
+        terminal.session.input_rev(),
+        before,
+        "the second hold leaked"
+    );
+}
+
+#[test]
+fn a_released_escape_does_not_allow_the_next_hold_through_a_question() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        two_escape_holds(cx, panes, panes.get("one"), main);
+    });
+}
+
+#[test]
+fn releasing_escape_in_another_window_ends_the_terminals_hold() {
+    in_its_own_window(|cx, project, panes| {
+        two_escape_holds(cx, panes, panes.get("two"), project);
+    });
+}
+
 /// Enter on the button that has the keyboard. That's pressed once the key goes up.
 fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
     let mut visual = VisualTestContext::from_window(window, cx);
