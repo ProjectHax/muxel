@@ -2745,7 +2745,10 @@ feature is added or changed, update the matching entry here in the same change**
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
   which work everywhere. A password you type is only used for the address and login
   it was asked for. If those change while the prompt is open, muxel asks again when
-  the new ones need a password that isn't saved.
+  the new ones need a password that isn't saved. It always asks in its main window,
+  whichever of its windows needs the password. The prompt has the keyboard there, and
+  a pane whose restart on a host finishes meanwhile doesn't take it. The command
+  palette, Find in project and Broadcast won't open while the password prompt is up.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host without tmux starts nothing in that pane, which says so:

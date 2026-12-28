@@ -2264,3 +2264,209 @@ fn a_shortcut_row_records_the_quit_chord_when_the_selector_draws_no_question() {
         );
     });
 }
+
+/// The main window with an agent that has its keyboard, and a second project on a host
+/// that needs a password nobody has saved. Its pane hasn't started. Returns the agent's
+/// pane, the agent, the project and the host.
+fn beside_a_password_host(
+    cx: &mut TestAppContext,
+    main: &InRoot,
+) -> (Uuid, Entity<TerminalView>, Uuid, Uuid) {
+    let shown = showing_a_project(cx, main.clone());
+    let (pane, agent) = cx
+        .update_window(main.handle(), |_, window, cx| {
+            focused_pane(&main.app, shown, window, cx)
+        })
+        .unwrap();
+    let (project, host) = main.update_app(cx, |app, _, _| {
+        app.remote_branch_poll_inflight = true;
+        let mut host = muxel_core::RemoteHost::new("build box", "unused.invalid");
+        host.auth = muxel_core::SshAuth::Password;
+        let host_id = host.id;
+        app.remotes.push(host);
+        let root = muxel_store::data_dir().unwrap().join("on-a-host");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut project = Project::new("on a host", root);
+        project.remote = Some(muxel_core::RemoteRef {
+            host_id,
+            remote_root: "/srv".into(),
+        });
+        let project = app.workspace.add_project(project);
+        let waiting = Instance::shell(project);
+        app.workspace.project_mut(project).unwrap().layout =
+            Some(muxel_core::PaneNode::leaf(waiting.id));
+        app.workspace.add_instance(waiting);
+        (project, host_id)
+    });
+    cx.run_until_parked();
+    (pane, agent, project, host)
+}
+
+/// What is typed in the main window, which draws the question, once another window has
+/// asked for the password.
+fn the_prompt_gets_the_password(
+    cx: &mut TestAppContext,
+    main: &InRoot,
+    agent: &Entity<TerminalView>,
+) {
+    let session = agent.read_with(cx, |view, _| view.session().clone());
+    let before = session.input_rev();
+    cx.simulate_keystrokes(main.handle(), "p w");
+    cx.run_until_parked();
+    let typed = main.read_app(cx, |app, cx| {
+        assert!(
+            app.password_prompt.is_some(),
+            "nothing asks for the password"
+        );
+        app.password_prompt_input.read(cx).value().to_string()
+    });
+    assert_eq!(
+        (typed.as_str(), session.input_rev() - before),
+        ("pw", 0),
+        "what the prompt got, and how many keys the agent got"
+    );
+}
+
+/// The project on the host opens in its own window, as at startup.
+fn open_in_its_own_window(cx: &mut TestAppContext, main: &InRoot, project: Uuid) {
+    main.update_app(cx, |app, window, cx| {
+        let display = cx.displays().remove(0);
+        app.open_project_on_monitor(project, display.id(), display.uuid().unwrap(), window, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn settings_in_their_own_window(cx: &mut TestAppContext, main: &InRoot) -> gpui::AnyWindowHandle {
+    main.update_app(cx, |app, _, cx| {
+        app.settings.settings_floating = true;
+        app.show_settings = true;
+        app.float_settings(cx);
+    });
+    cx.run_until_parked();
+    let settings = main.read_app(cx, |app, _| app.settings_window);
+    settings.expect("Settings has its own window").into()
+}
+
+#[test]
+fn a_password_goes_to_the_prompt_when_another_window_asked() {
+    with_app_in_root(|cx, main| {
+        let (_, agent, project, _) = beside_a_password_host(cx, &main);
+        open_in_its_own_window(cx, &main, project);
+        the_prompt_gets_the_password(cx, &main, &agent);
+    });
+}
+
+/// Its Test connection button asks for one every time.
+#[test]
+fn a_password_goes_to_the_prompt_when_settings_asked_from_their_own_window() {
+    with_app_in_root(|cx, main| {
+        let (_, agent, _, host) = beside_a_password_host(cx, &main);
+        let settings = settings_in_their_own_window(cx, &main);
+        cx.update_window(settings, |_, window, cx| {
+            main.app
+                .update(cx, |app, cx| app.test_remote_connection(host, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        the_prompt_gets_the_password(cx, &main, &agent);
+    });
+}
+
+/// You're in Settings, so the main window can be behind it.
+#[test]
+fn the_window_with_the_password_prompt_comes_to_the_front() {
+    with_app_in_root(|cx, main| {
+        let (_, agent, _, host) = beside_a_password_host(cx, &main);
+        let settings = settings_in_their_own_window(cx, &main);
+        cx.update_window(settings, |_, window, cx| {
+            window.activate_window();
+            let search = main.app.read(cx).settings_ui.search.clone();
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let in_front = |cx: &mut TestAppContext| {
+            [settings, main.handle()].map(|window| {
+                cx.update_window(window, |_, window, _| window.is_window_active())
+                    .unwrap()
+            })
+        };
+        assert_eq!(in_front(cx), [true, false], "Settings, main");
+        cx.update_window(settings, |_, window, cx| {
+            main.app
+                .update(cx, |app, cx| app.test_remote_connection(host, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(in_front(cx), [false, true], "Settings, main");
+        the_prompt_gets_the_password(cx, &main, &agent);
+
+        // Cancelled, and back to what you did in Settings.
+        main.update_app(cx, |app, window, cx| app.close_password_prompt(window, cx));
+        cx.update_window(settings, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(settings, "o k");
+        cx.run_until_parked();
+        let search = main.read_app(cx, |app, cx| {
+            app.settings_ui.search.read(cx).value().to_string()
+        });
+        assert_eq!(search, "ok", "Settings doesn't take what is typed any more");
+    });
+}
+
+/// A restart on a host ends when the host answers, whatever is being typed then.
+#[test]
+fn a_restart_that_finishes_leaves_the_keyboard_in_the_password_prompt() {
+    with_app_in_root(|cx, main| {
+        let (pane, _, project, _) = beside_a_password_host(cx, &main);
+        main.update_app(cx, |app, window, cx| app.focus_instance(pane, window, cx));
+        open_in_its_own_window(cx, &main, project);
+        let completion = main.update_app(cx, |app, _, _| {
+            let instance = app.workspace.instance(pane).unwrap();
+            super::RemoteRestartCompletion {
+                instance: pane,
+                project: instance.project_id,
+                workspace: app.current_workspace,
+                token: app.terminal_restarts.begin(instance).unwrap(),
+                owner_generation: app.terminal_restarts.owner_generation(pane),
+                host: "build box".into(),
+                session: "session".into(),
+                killed: Ok(()),
+            }
+        });
+        MuxelApp::complete_remote_restart(&main.app.downgrade(), completion, cx);
+        cx.run_until_parked();
+        let agent = main.read_app(cx, |app, _| app.terminals[&pane].clone());
+        the_prompt_gets_the_password(cx, &main, &agent);
+    });
+}
+
+/// The palette, Find in Project and Broadcast have a box of their own in the main window,
+/// and Broadcast sends what is in it to the agents.
+#[test]
+fn no_shortcut_takes_the_keyboard_from_the_password_prompt() {
+    with_app_in_root(|cx, main| {
+        app_keymap(cx);
+        let (_, agent, project, _) = beside_a_password_host(cx, &main);
+        open_in_its_own_window(cx, &main, project);
+        let asked = main.read_app(cx, |app, _| app.secondary_windows[0].handle);
+        let session = agent.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        let mut password = String::new();
+        for shortcut in ["ctrl-shift-p", "ctrl-shift-f", "ctrl-shift-i"] {
+            for window in [main.handle(), asked] {
+                cx.simulate_keystrokes(window, shortcut);
+                cx.run_until_parked();
+                cx.simulate_keystrokes(main.handle(), "x");
+                cx.run_until_parked();
+                password.push('x');
+                let typed = main.read_app(cx, |app, cx| {
+                    app.password_prompt_input.read(cx).value().to_string()
+                });
+                assert_eq!(typed, password, "{shortcut}");
+            }
+        }
+        assert_eq!(session.input_rev(), before, "the agent got something");
+    });
+}
