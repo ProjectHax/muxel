@@ -2441,3 +2441,32 @@ fn a_restart_that_finishes_leaves_the_keyboard_in_the_password_prompt() {
         the_prompt_gets_the_password(cx, &main, &agent);
     });
 }
+
+/// The palette, Find in Project and Broadcast have a box of their own in the main window,
+/// and Broadcast sends what is in it to the agents.
+#[test]
+fn no_shortcut_takes_the_keyboard_from_the_password_prompt() {
+    with_app_in_root(|cx, main| {
+        app_keymap(cx);
+        let (_, agent, project, _) = beside_a_password_host(cx, &main);
+        open_in_its_own_window(cx, &main, project);
+        let asked = main.read_app(cx, |app, _| app.secondary_windows[0].handle);
+        let session = agent.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        let mut password = String::new();
+        for shortcut in ["ctrl-shift-p", "ctrl-shift-f", "ctrl-shift-i"] {
+            for window in [main.handle(), asked] {
+                cx.simulate_keystrokes(window, shortcut);
+                cx.run_until_parked();
+                cx.simulate_keystrokes(main.handle(), "x");
+                cx.run_until_parked();
+                password.push('x');
+                let typed = main.read_app(cx, |app, cx| {
+                    app.password_prompt_input.read(cx).value().to_string()
+                });
+                assert_eq!(typed, password, "{shortcut}");
+            }
+        }
+        assert_eq!(session.input_rev(), before, "the agent got something");
+    });
+}

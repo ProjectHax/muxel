@@ -27081,7 +27081,9 @@ impl MuxelApp {
     /// Raise the main window and run `open` there, unless `window` is the main
     /// one. Returns whether it did. For something with a text box that only the
     /// main window draws: focused in another window, the box gets no keys, and
-    /// what is typed goes to the main window's pane.
+    /// what is typed goes to the main window's pane. Under the SSH password
+    /// prompt it opens nowhere, and this is true: the rest of the password would
+    /// go into its box.
     fn hand_to_main_window(
         &mut self,
         open: fn(&mut Self, &mut Window, &mut Context<Self>),
@@ -27089,7 +27091,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(main) = self.main_window.filter(|_| !self.is_main_window(window)) else {
-            return false;
+            return self.password_prompt.is_some();
         };
         self.give_up_keyboard(window, cx);
         // Deferred: it needs the app there, which this update holds.
