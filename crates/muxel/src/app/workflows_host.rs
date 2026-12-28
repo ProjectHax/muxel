@@ -1000,7 +1000,7 @@ impl Host for AppHost<'_, '_> {
                     return Err("the run's worktree is being deleted".into());
                 }
                 let choice = WorktreeChoice::Resume(worktree.id);
-                self.app.apply_worktree_choice(pid, &mut instance, choice);
+                self.app.apply_worktree_choice(&mut instance, choice);
                 // Never the project's folder in its place.
                 if instance.worktree_id != Some(worktree.id) {
                     return Err("the run's worktree is gone".into());
@@ -1008,7 +1008,7 @@ impl Host for AppHost<'_, '_> {
             }
             None => {
                 self.app
-                    .apply_worktree_choice(pid, &mut instance, WorktreeChoice::None);
+                    .apply_worktree_choice(&mut instance, WorktreeChoice::None);
                 instance.launch_dir = Some(spawn.dir.clone());
             }
         }

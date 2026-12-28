@@ -393,10 +393,89 @@ fn empty_git_config() -> &'static std::path::Path {
     })
 }
 
+/// Keep git in `command` to the folder it's told. What a test run can inherit, as from a
+/// git hook, can lead it to another repository or configuration file, and a temporary
+/// folder inside a checkout to that one. All of muxel's own git gets this in tests: see
+/// [`crate::integrations::command`].
+pub fn keep_git_here(command: &mut std::process::Command) -> &mut std::process::Command {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command.env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+}
+
+/// The same, and let it see no settings but the repository's own.
+pub fn with_plain_git(command: &mut std::process::Command) -> &mut std::process::Command {
+    keep_git_here(command)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", empty_git_config())
+}
+
+/// Where `folder` really is, for a command that could do harm anywhere but in a temporary
+/// folder that a test made for itself. If it's missing, the one it would be in counts.
+#[track_caller]
+pub fn made_by_a_test(folder: &Path) -> PathBuf {
+    let there = folder.ancestors().find(|folder| folder.exists());
+    let there = there.unwrap().canonicalize().unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let own = there.strip_prefix(&temp).unwrap_or(Path::new(""));
+    let name = own.to_string_lossy();
+    let ours = name.starts_with("mxl-") || name.starts_with("muxel-host-");
+    assert!(ours, "no test made {}", folder.display());
+    there
+}
+
+/// The same for what a command is going to make at `path`, below `folder`: any link on the
+/// way would take it somewhere else.
+#[track_caller]
+pub fn stays_in(folder: &Path, path: &Path) {
+    let mut way = folder.to_path_buf();
+    for name in path.strip_prefix(folder).unwrap() {
+        way.push(name);
+        // A junction is one, too.
+        let link = way.symlink_metadata().is_ok_and(|at| at.is_symlink());
+        assert!(!link, "{} is a link", way.display());
+    }
+    assert!(made_by_a_test(path).starts_with(made_by_a_test(folder)));
+}
+
+/// The same for what git writes for `repo`, whose `.git` can be a file that names another
+/// folder.
+#[track_caller]
+pub fn git_stays_in(repo: &Path) {
+    made_by_a_test(repo);
+    let out = with_plain_git(&mut std::process::Command::new("git"))
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .expect("spawn git");
+    if out.status.success() {
+        let git = repo.join(String::from_utf8_lossy(&out.stdout).trim());
+        stays_in(&git, &git.join("worktrees"));
+        return;
+    }
+    // Then it has to be plain why: there is none, or its file names a missing folder.
+    match std::fs::read_to_string(repo.join(".git")) {
+        Ok(link) => {
+            let named = link.strip_prefix("gitdir:").expect("a file that git reads");
+            let named = repo.join(named.trim());
+            made_by_a_test(&named);
+            assert!(!named.exists(), "git can't use {}", named.display());
+        }
+        Err(why) => {
+            let none = why.kind() == std::io::ErrorKind::NotFound;
+            assert!(none, "git can't use {}: {why}", repo.display());
+        }
+    }
+}
+
 /// Run `git <args>` in `dir` with an isolated config and a fixed identity;
 /// panics if git fails. Returns stdout, trimmed.
 pub fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = with_plain_git(&mut std::process::Command::new("git"))
         .arg("-C")
         .arg(dir)
         .args([
@@ -412,8 +491,6 @@ pub fn git_out(dir: &Path, args: &[&str]) -> String {
             "gc.auto=0",
         ])
         .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", empty_git_config())
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .output()

@@ -33,6 +33,29 @@ pub struct Worktree {
     pub base: Option<String>,
 }
 
+/// A worktree git has just made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    /// See [`Worktree::base`].
+    pub base: Option<String>,
+}
+
+/// Why a worktree that was asked for isn't there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoWorktree {
+    /// The repository has no commit to start one from.
+    NoCommit,
+    /// muxel doesn't make them on a Windows host.
+    WindowsHost,
+    /// The connection was lost, with `error`, while git was making it. It can be on
+    /// the host now.
+    Unanswered { branch: String, error: String },
+    /// What git or ssh said.
+    Failed(String),
+}
+
 const ADJECTIVES: &[&str] = &[
     "amber", "azure", "bold", "brave", "bright", "calm", "crisp", "deft", "eager", "fleet",
     "fresh", "glad", "keen", "kind", "lush", "merry", "nimble", "proud", "quick", "quiet", "rapid",

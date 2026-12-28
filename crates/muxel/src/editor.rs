@@ -111,6 +111,8 @@ pub struct EditorView {
     dirty: bool,
     /// Last clean buffer, for detecting edits accepted without InputEvent::Change.
     clean_text: Rope,
+    /// How often the text field has said that its text changed.
+    edits: u64,
     config: EditorConfig,
     /// Set for read-only diff panes: the directory whose `git diff` is shown.
     diff_dir: Option<PathBuf>,
@@ -417,10 +419,11 @@ impl EditorView {
             &input,
             window,
             |this: &mut Self, input, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change)
-                    && !this.dirty
-                    && input.read(cx).text() != &this.clean_text
-                {
+                if !matches!(ev, InputEvent::Change) {
+                    return;
+                }
+                this.edits += 1;
+                if !this.dirty && input.read(cx).text() != &this.clean_text {
                     this.dirty = true;
                     cx.notify();
                 }
@@ -443,6 +446,7 @@ impl EditorView {
             path,
             dirty,
             clean_text,
+            edits: 0,
             config,
             diff_dir: None,
             is_image,
@@ -490,6 +494,7 @@ impl EditorView {
             dirty: false,
             // Read-only diffs never reload from a file or need a clean snapshot.
             clean_text: Rope::new(),
+            edits: 0,
             config,
             diff_dir: Some(dir),
             is_image: false,
@@ -919,6 +924,11 @@ impl EditorView {
     }
     pub fn cursor(&self, cx: &App) -> Position {
         self.input.read(cx).cursor_position()
+    }
+    /// Differs once something was typed. One letter in another's place leaves the cursor
+    /// where it was, and text that an input method still composes isn't an edit yet.
+    pub(crate) fn typed_so_far(&self, cx: &App) -> (u64, Position) {
+        (self.edits, self.cursor(cx))
     }
     /// Language name for the current path (for pop-out re-creation).
     pub fn language(&self) -> String {
