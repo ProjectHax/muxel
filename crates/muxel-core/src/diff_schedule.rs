@@ -5,7 +5,8 @@
 //! watched one refreshes after its files change and settle, and on a slow
 //! backstop for events the watcher loses.
 //!
-//! The Changes panel's lists are in it too, each as a pane without a watch.
+//! The Changes panel's lists are in it too: Files as a watched pane where it can
+//! be, Worktrees as one without a watch.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

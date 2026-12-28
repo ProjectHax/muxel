@@ -7,6 +7,7 @@ use crate::i18n::{t, tf};
 use crate::test_support::{GitStopReason, GitTimingReceipt, GitTimings};
 use anyhow::{Context, Result, bail};
 use muxel_core::accomplishments::{self, Accomplishment};
+use muxel_core::file_watch::Untracked;
 use muxel_core::library::GitFailure;
 use muxel_core::library::resync::LocalChanges;
 use muxel_core::memory::{self, MemoryEntry};
@@ -2198,6 +2199,27 @@ pub fn git_status(loc: &RepoLoc) -> Result<Vec<GitChange>> {
     Ok(parse_status_z(status.as_bytes()))
 }
 
+/// [`git_status`]'s files, and what it said of the untracked ones, for a list
+/// that is read again when a watch says so (see [`Untracked`]).
+pub fn git_status_to_watch(loc: &RepoLoc) -> Result<(Vec<GitChange>, Untracked)> {
+    let args = ["status", "--porcelain=v1", "-z", "--ignored=matching"];
+    let status = git_read(loc, &args)?;
+    let (ignored, files): (Vec<_>, Vec<_>) = parse_status_z(status.as_bytes())
+        .into_iter()
+        .partition(|entry| entry.status == "!!");
+    let dirs = files
+        .iter()
+        .filter(|entry| entry.status == "??" && entry.path.ends_with('/'));
+    let untracked = Untracked {
+        ignored: ignored
+            .iter()
+            .map(|entry| entry.path.clone().into())
+            .collect(),
+        dirs: dirs.map(|entry| entry.path.clone().into()).collect(),
+    };
+    Ok((files, untracked))
+}
+
 /// [`git_status`]'s files, or none when git failed: for a list that can't say so.
 pub fn git_status_files(loc: &RepoLoc) -> Vec<GitChange> {
     git_status(loc).unwrap_or_default()
@@ -2218,6 +2240,24 @@ impl RepoPlace {
     /// folder instead, or `None` when it lies outside the folder.
     pub fn in_folder<'a>(&self, path: &'a str) -> Option<&'a str> {
         path.strip_prefix(self.prefix.as_str())
+    }
+
+    /// The repository's root, for local `folder`: spelled as `folder` is when
+    /// it's the root itself.
+    pub fn root(&self, folder: &Path) -> PathBuf {
+        if self.prefix.is_empty() {
+            folder.to_path_buf()
+        } else {
+            PathBuf::from(&self.top)
+        }
+    }
+
+    /// Whether the local folder, or one between it and the root, has a `.git` that git
+    /// passes over: a repository that is still being made, or a broken one.
+    pub fn has_unread_git(&self) -> bool {
+        let below = Path::new(&self.prefix).ancestors();
+        let mut below = below.filter(|folder| !folder.as_os_str().is_empty());
+        below.any(|folder| Path::new(&self.top).join(folder).join(".git").exists())
     }
 }
 

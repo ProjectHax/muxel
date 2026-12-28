@@ -6,8 +6,8 @@
 use super::hotbar::MainView;
 use super::workflows_host::WorkflowResult;
 use super::{
-    ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    CHANGES_FILES, ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, Project,
+    ResourceOrigin, SecondaryWindow, WorkspaceWindow,
 };
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
@@ -860,6 +860,221 @@ fn a_changes_panel_on_screen_polls_and_redraws_only_for_news() {
         tick(cx);
         assert_eq!(changes_shown(cx, main), Some(vec!["notes.txt".to_string()]));
         assert!(main_renders() > before, "the new list wasn't drawn");
+    });
+}
+
+/// The Changes panel on A, watched through a test backend, past its first
+/// refresh and the check after the watch began, so nothing is due but the
+/// backstop.
+fn watched_changes(cx: &mut TestAppContext, main: &Main) -> TestBackend {
+    let backend = watch_with(cx, main);
+    main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
+    cx.run_until_parked();
+    wait(cx, 2 * MIN_GAP);
+    backend
+}
+
+/// Write `path` in A, a new file, and have the watcher report it.
+fn new_file(fx: &Fixture, backend: &TestBackend, path: &str) {
+    let path = fx.a.path().join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "new\n").unwrap();
+    send(
+        backend,
+        notify::EventKind::Create(CreateKind::File),
+        &[path],
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_watched_changes_panel_asks_git_only_twice_in_a_quiet_minute() {
+    with_app(|cx, main, _| {
+        let _backend = watched_changes(cx, main);
+        let launches = launches_while(|| {
+            for _ in 0..60 {
+                wait(cx, Duration::from_secs(1));
+            }
+        });
+        // Two runs each time, for the list and for the folder's place.
+        assert_eq!(launches, 4);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_new_file_is_listed_at_once_and_a_build_git_ignores_runs_no_git() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[(".gitignore", "target/\n")], "ignore builds");
+        let backend = watched_changes(cx, main);
+        // git hasn't said yet that it ignores this folder, so it's asked.
+        new_file(fx, &backend, "target/debug/first.o");
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        let launches = launches_while(|| {
+            for n in 0..20 {
+                new_file(fx, &backend, &format!("target/debug/{n}.o"));
+                wait(cx, Duration::from_millis(500));
+            }
+        });
+        assert_eq!(launches, 0, "git ran for a build");
+        new_file(fx, &backend, "new.txt");
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(vec!["new.txt".to_string()]));
+    });
+}
+/// The project moves into a folder of A's repository, with one file, through a folder
+/// link. The folder as the project has it, and as a watcher names it: it goes by the
+/// repository's root, which git gives without the link. On Windows a short name, such as
+/// a temp directory can have, differs from git's in the same way.
+fn project_in_a_folder_of_a(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+) -> (PathBuf, PathBuf) {
+    fx.a.commit(&[("app/one.txt", "one\n")], "layout");
+    let link = fx.b.path().join("to-a");
+    link_folder(&link, fx.a.path());
+    let folder = link.join("app");
+    main.update(cx, |app, _, _| {
+        app.workspace.project_mut(fx.pid).unwrap().root_path = folder.clone();
+    });
+    let root = git_out(&folder, &["rev-parse", "--show-toplevel"]);
+    let reported = Path::new(root.trim()).join("app");
+    assert_ne!(folder, reported);
+    (folder, reported)
+}
+/// The project's folder was one of a larger repository until then.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_repository_begun_in_the_projects_folder_is_listed_at_once() {
+    with_app(|cx, main, fx| {
+        let (folder, reported) = project_in_a_folder_of_a(cx, main, fx);
+        let backend = watched_changes(cx, main);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        git_out(&folder, &["init", "-q"]);
+        let kind = notify::EventKind::Create(CreateKind::Folder);
+        send(&backend, kind, &[reported.join(".git")]);
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(vec!["one.txt".to_string()]));
+    });
+}
+
+/// The same with the system's own watcher, and whatever it reports.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_real_git_init_is_noticed_under_another_name_of_the_folder() {
+    with_app(|cx, main, fx| {
+        let (folder, _) = project_in_a_folder_of_a(cx, main, fx);
+        let (watch, signal) = FileWatch::start().unwrap();
+        main.update(cx, |app, _, cx| {
+            app.follow_file_watch(watch, signal, cx);
+            app.toggle_git_diff(cx);
+        });
+        cx.run_until_parked();
+        wait(cx, 2 * MIN_GAP);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        assert!(watched(cx, main, CHANGES_FILES), "the list polls");
+        git_out(&folder, &["init", "-q"]);
+        // Real time for the watcher, and too little of the app's for the backstop.
+        let step = BACKSTOP / 1000;
+        for _ in 0..500 {
+            std::thread::sleep(Duration::from_millis(20));
+            wait(cx, step);
+            if changes_shown(cx, main) != Some(Vec::new()) {
+                break;
+            }
+        }
+        assert_eq!(changes_shown(cx, main), Some(vec!["one.txt".to_string()]));
+    });
+}
+
+/// A slow `git init`: the list is read while git is still at it, and what comes inside
+/// `.git` after that is not reported.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_repository_that_takes_git_a_while_is_listed_once_its_made() {
+    with_app(|cx, main, fx| {
+        let (folder, reported) = project_in_a_folder_of_a(cx, main, fx);
+        let backend = watched_changes(cx, main);
+        std::fs::create_dir(folder.join(".git")).unwrap();
+        let kind = notify::EventKind::Create(CreateKind::Folder);
+        send(&backend, kind, &[reported.join(".git")]);
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        git_out(&folder, &["init", "-q"]);
+        tick(cx);
+        assert_eq!(changes_shown(cx, main), Some(vec!["one.txt".to_string()]));
+        // From then on it's watched again.
+        wait(cx, 2 * MIN_GAP);
+        let launches = launches_while(|| wait(cx, 2 * POLL));
+        assert_eq!(launches, 0);
+    });
+}
+
+/// What git ignores can change under the panel: by an edit to `.gitignore`, or
+/// by a file that is added anyway.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_file_git_no_longer_ignores_is_listed_and_followed() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[(".gitignore", "*.log\ntarget/\n")], "ignore");
+        let root = fx.a.path();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        for path in ["run.log", "target/kept.txt"] {
+            std::fs::write(root.join(path), "ignored\n").unwrap();
+        }
+        let backend = watched_changes(cx, main);
+        let listed = |cx: &mut TestAppContext| {
+            wait(cx, SOON);
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list").iter();
+                files
+                    .map(|file| format!("{} {}", file.status, file.path))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(listed(cx).is_empty());
+
+        fx.a.git(&["add", "--force", "target/kept.txt"]);
+        let index = root.join(".git").join("index");
+        send(
+            &backend,
+            notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &[index.with_extension("lock"), index],
+        );
+        assert_eq!(listed(cx), ["A  target/kept.txt"]);
+        // Past the read that follows a new plan by itself.
+        wait(cx, 2 * MIN_GAP);
+        std::fs::write(root.join("target/kept.txt"), "edited\n").unwrap();
+        modified(&backend, root.join("target/kept.txt"));
+        assert_eq!(listed(cx), ["AM target/kept.txt"], "an edit to it");
+
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        modified(&backend, root.join(".gitignore"));
+        let mut expected = vec![" M .gitignore", "AM target/kept.txt", "?? run.log"];
+        assert_eq!(listed(cx), expected);
+        new_file(fx, &backend, "second.log");
+        expected.push("?? second.log");
+        assert_eq!(listed(cx), expected, "another one like it");
     });
 }
 
