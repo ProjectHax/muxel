@@ -129,6 +129,8 @@ mod pending_quit_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod picked_pane_tests;
 #[cfg(all(test, windows))]
+mod pending_quit_unsaved_tests;
+#[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
@@ -4172,6 +4174,34 @@ fn modal_backdrop() -> Div {
         .bg(rgba(0x0000_0099))
 }
 
+/// What a question lists, under a warning. A long list scrolls, so the buttons below it
+/// stay in reach.
+fn question_rows(
+    id: &'static str,
+    warning: Option<SharedString>,
+    rows: Vec<String>,
+) -> Vec<AnyElement> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let warning = warning.map(|warning| div().text_sm().child(warning).into_any_element());
+    let list = div()
+        .id(id)
+        .debug_selector(|| id.to_string())
+        .min_h(rems(1.5))
+        .max_h(px(160.0))
+        .overflow_y_scroll()
+        .text_sm()
+        .children(
+            rows.into_iter()
+                .map(|row| div().debug_selector(|| row.clone()).child(row)),
+        );
+    warning
+        .into_iter()
+        .chain([list.into_any_element()])
+        .collect()
+}
+
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
@@ -7928,6 +7958,8 @@ pub struct MuxelApp {
     pending_browser_redock: Vec<(Uuid, String, crate::browser::NewWindowQueues, RedockAnchor)>,
     /// Whether the "Quit?" confirmation modal is shown (close was intercepted).
     show_quit_confirm: bool,
+    quit_unsaved: pending_quit::UnsavedQuestion,
+    confirm_unsaved: pending_quit::UnsavedQuestion,
     pending_inputs: pending_input::PendingInputs,
     restart_question: Option<Vec<String>>,
     restart_preparing: bool,
@@ -8775,6 +8807,8 @@ impl Render for WorkspaceWindow {
 #[derive(Clone)]
 enum ConfirmAction {
     DeleteWorkspace(Uuid),
+    /// Go to another workspace, which drops unsaved text in the editors here.
+    SwitchWorkspace(pending_quit::NextWorkspace),
     DeletePreset(usize),
     DeleteProject(Uuid),
     DeleteRunner(Uuid),
@@ -8862,6 +8896,11 @@ impl ConfirmAction {
             Self::FileTooLarge(iid) => Some(*iid),
             _ => None,
         }
+    }
+
+    /// Whether the editors go once this is done, with any unsaved text.
+    fn drops_editors(&self) -> bool {
+        matches!(self, Self::SwitchWorkspace(_))
     }
 
     /// Whether this only tells the user something, with nothing to cancel.
@@ -10997,6 +11036,8 @@ impl MuxelApp {
             kept_panes: Vec::new(),
             pending_browser_redock: Vec::new(),
             show_quit_confirm: false,
+            quit_unsaved: Default::default(),
+            confirm_unsaved: Default::default(),
             pending_inputs: Default::default(),
             restart_question: None,
             restart_preparing: false,
@@ -15456,7 +15497,7 @@ impl MuxelApp {
                 view.read(cx).session().kill();
             }
         }
-        // Editors just drop (unsaved changes lost on workspace switch).
+        // Editors just drop. `choose_workspace` asked about unsaved changes.
         {
             let _phase = ui_profile::phase("workspace", "drop-editors", None);
             self.editors.clear();
@@ -15608,9 +15649,8 @@ impl MuxelApp {
         if name.is_empty() {
             return;
         }
-        self.workspace_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.create_workspace(name, window, cx);
+        let next = pending_quit::NextWorkspace::New(name);
+        self.choose_workspace(next, window, cx);
     }
 
     /// Reopen the selector to switch workspaces (pre-selects the current one).
@@ -29794,6 +29834,9 @@ impl MuxelApp {
         // Nothing can accept a close prompt once another replaces it.
         self.cancel_close_prompt_answers();
         self.confirm_stop_asking = false;
+        let drops = action.drops_editors();
+        let unsaved = drops.then(|| self.unsaved_question(None, cx)).flatten();
+        self.confirm_unsaved = unsaved.unwrap_or_default();
         self.confirm = Some(PendingConfirm {
             title: title.into(),
             message: message.into(),
@@ -29835,6 +29878,7 @@ impl MuxelApp {
     fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
         self.cancel_close_prompt_answers();
         self.confirm = None;
+        self.confirm_unsaved = Default::default();
         self.confirm_stop_asking = false;
         cx.notify();
     }
@@ -29980,6 +30024,15 @@ impl MuxelApp {
         let Some(pending) = self.confirm.take() else {
             return;
         };
+        let answered = std::mem::take(&mut self.confirm_unsaved);
+        if pending.action.drops_editors()
+            && let Some(question) = self.unsaved_question(Some(&answered), cx)
+        {
+            self.confirm_unsaved = question;
+            self.confirm = Some(pending);
+            cx.notify();
+            return;
+        }
         // The panes in a worktree go with it.
         let closing = match &pending.action {
             ConfirmAction::DiscardWorktree(wid)
@@ -29991,6 +30044,7 @@ impl MuxelApp {
         let typing = self.windows_typing_in(&closing);
         match pending.action {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
+            ConfirmAction::SwitchWorkspace(next) => self.go_to_workspace(next, window, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
             ConfirmAction::DeleteProject(pid) => self.delete_project(pid, cx),
             ConfirmAction::DeleteRunner(id) => {
@@ -33269,7 +33323,9 @@ impl MuxelApp {
                     self.raise_main_window(window, cx);
                 } else if self.show_quit_confirm {
                     self.raise_main_window(window, cx);
-                } else if self.quit_pending_input_rows(cx).is_empty() {
+                } else if self.quit_pending_input_rows(cx).is_empty()
+                    && self.unsaved_rows(cx).is_empty()
+                {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
                 } else {
@@ -35856,7 +35912,8 @@ impl MuxelApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, window, cx| {
-                                this.enter_workspace(id, window, cx)
+                                let next = pending_quit::NextWorkspace::Listed(id);
+                                this.choose_workspace(next, window, cx)
                             }),
                         )
                         .child(Icon::new(IconName::Folder).small())
@@ -41754,6 +41811,11 @@ impl MuxelApp {
         let stop_asking = recoverable_close_ui::offers_stop_asking(&pending.action)
             .then_some(self.confirm_stop_asking);
         let details = pending.details.clone();
+        let unsaved = if pending.action.drops_editors() {
+            self.render_unsaved(&self.confirm_unsaved, cx)
+        } else {
+            Vec::new()
+        };
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
         let mono = cx.theme().mono_font_family.clone();
@@ -41764,7 +41826,11 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .debug_selector(|| "confirm-card".into())
                     .w(px(width))
+                    // In a short window the list shrinks, so the answers stay in reach. The
+                    // card itself can't scroll: that would cut off answers wider than it.
+                    .when(!unsaved.is_empty(), |card| card.max_h(relative(0.95)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -41776,12 +41842,13 @@ impl MuxelApp {
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .child(div().text_lg().font_semibold().child(title))
-                    .child(
+                    .children((!message.is_empty()).then(|| {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(message),
-                    )
+                            .child(message)
+                    }))
+                    .children(unsaved)
                     .children((!details.is_empty()).then(|| {
                         div()
                             .flex()
@@ -41819,6 +41886,7 @@ impl MuxelApp {
                             .pt_2()
                             .children((!notice).then(|| {
                                 Button::new("confirm-cancel")
+                                    .debug_selector(|| "confirm-cancel".into())
                                     .ghost()
                                     .label(t("Cancel"))
                                     .on_click(
@@ -41827,6 +41895,7 @@ impl MuxelApp {
                             }))
                             .children(alternative.map(|label| {
                                 Button::new("confirm-alternative")
+                                    .debug_selector(|| "confirm-alternative".into())
                                     .ghost()
                                     .label(label)
                                     .on_click(
@@ -42096,8 +42165,13 @@ impl MuxelApp {
                             )
                             .child(
                                 div()
-                                    .when(restart, |button| {
-                                        button.debug_selector(|| "restart-confirm".into())
+                                    .debug_selector(move || {
+                                        let id = if restart {
+                                            "restart-confirm"
+                                        } else {
+                                            "quit-confirm"
+                                        };
+                                        id.into()
                                     })
                                     .child(
                                         Button::new("quit-confirm")
@@ -42194,6 +42268,7 @@ impl MuxelApp {
 
     fn open_quit_dialog(&mut self, cx: &mut Context<Self>) {
         self.restart_question = None;
+        self.quit_unsaved = self.unsaved_question(None, cx).unwrap_or_default();
         self.quit_kill_tmux_local = false;
         self.quit_kill_tmux_remote = false;
         self.show_quit_confirm = true;
@@ -42223,6 +42298,11 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        if let Some(question) = self.unsaved_question(Some(&self.quit_unsaved), cx) {
+            self.quit_unsaved = question;
+            cx.notify();
+            return;
+        }
         self.interrupt_pending_input(cx);
         self.kill_checked_tmux_sessions(cx);
         self.confirm_quit = true;
@@ -42231,37 +42311,33 @@ impl MuxelApp {
 
     fn cancel_quit_dialog(&mut self) {
         self.show_quit_confirm = false;
+        self.quit_unsaved = Default::default();
         if self.restart_question.take().is_some() {
             self.show_update_modal = true;
         }
     }
 
     fn render_exit_rows(&self, cx: &App) -> Vec<AnyElement> {
-        let rows = self
-            .restart_question
-            .clone()
-            .unwrap_or_else(|| self.quit_pending_input_rows(cx));
-        if rows.is_empty() {
-            return Vec::new();
+        if let Some(rows) = &self.restart_question {
+            return question_rows("quit-pending-input", None, rows.clone());
         }
-        let mut drawn = Vec::new();
-        if self.restart_question.is_none() {
-            let warning = t("Quitting will interrupt this input.");
-            drawn.push(div().text_sm().child(warning).into_any_element());
-        }
-        let list = div()
-            .id("quit-pending-input")
-            .debug_selector(|| "quit-pending-input".to_string())
-            .min_h(rems(1.5))
-            .max_h(px(160.0))
-            .overflow_y_scroll()
-            .text_sm()
-            .children(
-                rows.into_iter()
-                    .map(|row| div().debug_selector(|| row.clone()).child(row)),
-            );
-        drawn.push(list.into_any_element());
+        let mut drawn = question_rows(
+            "quit-pending-input",
+            Some(t("Quitting will interrupt this input.")),
+            self.quit_pending_input_rows(cx),
+        );
+        drawn.extend(self.render_unsaved(&self.quit_unsaved, cx));
         drawn
+    }
+
+    /// The editors with unsaved text now, for a question that drops them.
+    fn render_unsaved(
+        &self,
+        question: &pending_quit::UnsavedQuestion,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let warning = Some(question.warning());
+        question_rows("unsaved-editors", warning, self.unsaved_rows(cx))
     }
 
     /// The floating terminal-search bar (shown while `term_search` is Some).
