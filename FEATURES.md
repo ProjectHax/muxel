@@ -3027,6 +3027,10 @@ feature is added or changed, update the matching entry here in the same change**
   a confirmation or the Quit question shows, muxel intercepts key-down
   events in that window before they reach the pane or trigger a shortcut. This
   applies in the main window, project windows, pop-outs, and floating Settings.
+  On Windows and Wayland, holding Enter or Escape in the dialog won't repeat
+  that key into the terminal after it closes. On macOS, ordinary Enter is
+  protected but Escape can still reach the terminal. On X11, both keys can
+  still get through.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
