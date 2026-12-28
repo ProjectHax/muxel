@@ -609,7 +609,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Read Aloud settings** — Settings → Read aloud: show or hide the read-aloud buttons;
   final message vs. whole turn; **auto-read** when the focused pane's agent (or any
   agent) finishes, queued one reply at a time (shells are never auto-read, nor is a Codex
-  that muxel started in tmux, where the screen can be another window's); say the
+  that muxel started in tmux, where the screen can be another window's, nor another
+  agent there while a window or a zoomed split is in front of it); say the
   agent's name first; a length limit (about 30 s / 1 min / 3 min) that stops at the
   end of a sentence; say "link" instead of spelling out URLs; say only a path's file
   name; read tables row by row or skip them; and the voice itself (below).
@@ -842,21 +843,30 @@ feature is added or changed, update the matching entry here in the same change**
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
   Ambiguous waiting rows do not claim
-  active work. Codex tells its state in its title, which tmux keeps to itself. So for a
-  Codex that muxel started in tmux, muxel turns `set-titles` on, locally and on a host,
-  and **working**, **blocked** and **done** show there as they do without tmux.
-  It's always the title of the pane Codex runs in, also while a split has the focus.
+  active work. tmux keeps an agent's title to itself, and Codex tells its state nowhere
+  else. So for an agent that muxel started in tmux, muxel turns `set-titles` on, locally
+  and on a host, and Codex's **working**, **blocked** and **done** show there as they do
+  without tmux. It's always the title of the pane the agent runs in, also while a split
+  has the focus. In front of it tmux writes where that pane is on the screen, so muxel
+  reads the agent's own pane and not a split beside it, for the state as for `ctl show`
+  and read-aloud. While another window, a zoomed split or tmux's copy mode covers the
+  agent, the pane keeps the state it had, until the agent's title tells a new one.
   Both options are set for that session alone, where they take the place of your own
   `set-titles` and `set-titles-string`. No other session's options change, and a session
   that you made yourself and imported keeps its own, unless you have linked or moved a
-  pane that muxel started for an agent into it. The session's number and name go
-  in front, so that muxel knows whose title it is: if you switch that tmux client to
-  another session, the pane keeps the state it had until you switch back. A second
-  terminal that you attach to the session shows that text in its title, too. Such a title
-  only sets what you see: it doesn't confirm a `ctl send`, it opens no `ctl answer`, muxel
-  doesn't take the conversation from it, and closing the pane asks whatever it says. If
-  Codex ends beside a split in the middle of a turn, the pane reads **idle** and `ctl`
-  calls it `exited`. Local Codex `/rename` values are read
+  pane that muxel started for an agent into it. With options of its own muxel reads the whole
+  screen, as it does while the window is larger than the pane. The session's number and
+  name go in front, too, so that muxel knows whose title it is: if you switch that tmux
+  client to another session, the pane keeps the state it had until you switch back. But if
+  that session sends no title, which is tmux's default, muxel reads its screen as the
+  agent's. If you turn `set-titles` off by hand while the agent runs, or set a
+  `set-titles-string` of your own, muxel goes by what tmux told last until the pane
+  attaches again. A second terminal that you attach to the session shows all of that in
+  its title. Such a title only sets what you see: it doesn't confirm a `ctl send`, muxel
+  doesn't take the conversation from it, and closing the pane asks whatever it says. A
+  question that only the title tells of, or that something covers in tmux, opens no `ctl
+  answer`. If an agent ends beside a split in the middle of a turn, the pane reads
+  **idle** and `ctl` calls it `exited`. Local Codex `/rename` values are read
   from its session index by the pane's captured session UUID. The index is checked
   for changes and reread in full when it changes; truncating it rebuilds the names. Child commands
   such as `npm` cannot replace the session name or forge a title-derived state
@@ -922,9 +932,11 @@ feature is added or changed, update the matching entry here in the same change**
   and the *next* nudge keys off the todo list actually moving, so it follows a
   multi-phase plan even when a phase finishes and the agent re-pauses in a blink. It
   never nudges a genuinely-finished agent, and never answers a permission prompt
-  (that needs your real yes/no). If `continue` fires a few times and the screen
-  never changes at all — a dead loop, like an agent erroring out the instant it
-  resumes — it stands down on its own and posts a notification rather than
+  (that needs your real yes/no). In tmux it types only while the agent has the
+  keyboard, and not while a split, another window or copy mode has it. If the keyboard
+  goes elsewhere before its Enter, the text stays in the agent's input box. If
+  `continue` fires a few times and the screen never changes at all — a dead loop,
+  like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
   hammering forever; but an agent that keeps answering with fresh work (even when
   its remaining tasks are blocked on you and no checkbox moves) is left running.
   When the agent says it's out of work it can do ("no responsible work left",
@@ -1056,6 +1068,9 @@ feature is added or changed, update the matching entry here in the same change**
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
+  For an agent that muxel started in tmux, the task is also given up when a split, another
+  window or copy mode has the keyboard, which would get the keys. The notification says
+  whether the task was typed by then.
   When muxel starts a pane again, after a dropped connection or a restart, tmux may
   still run its agent. That one has had its input, so nothing is typed into it,
   and nothing either if tmux doesn't say.
@@ -1106,7 +1121,7 @@ feature is added or changed, update the matching entry here in the same change**
   window, the task goes by the title of the pane the agent was started in. muxel
   asks for that pane's title for the conversation a Codex pane resumes, too. But if
   your tmux config has `set-titles` on and passes the pane's title on, muxel goes by
-  that one, and it can be a split's. It doesn't for a Codex that it started in tmux. For
+  that one, and it can be a split's. It doesn't for an agent that it started in tmux. For
   a slash command or `!`
   typed into a Codex that muxel started directly, it adds that a word in front
   sends it as an ordinary task.
@@ -1140,7 +1155,9 @@ feature is added or changed, update the matching entry here in the same change**
   copy. Nor does one whose agent may go on in tmux after somebody detached it, the
   connection was lost or the pane was restarted, until tmux says that the session
   has ended, the pane is closed or the cap is reached. Attaching to it again
-  doesn't change that, and its pane isn't closed after a turn there. A loop whose
+  doesn't change that, and its pane isn't closed after a turn there. Exiting ends the
+  tmux session, so if something else runs there at that moment, such as a split you
+  opened, the pane is left open as if you had set that. A loop whose
   agent starts through a deferred launch (Claude's launch check) is tracked from
   the moment it fires and adopts only the terminal that launch installs; if the
   pane is relaunched first or the launch starts nothing, the run ends without
@@ -1847,10 +1864,10 @@ feature is added or changed, update the matching entry here in the same change**
     withheld: `pasted: true` says that the prompt is in the agent and wasn't sent. So
     it is at a question muxel knows only from the agent's title or report (`blocked`
     without that reason). In a pane too low for the whole box, muxel can't read it and
-    refuses too. `--force` types anyway. In tmux, muxel sees the other panes of a split
-    window with the agent's, so there a missing box doesn't stop it. It refuses at a
-    menu, a permission request or a plan to approve that it knows by its shape, and
-    when Codex's title says that it asks.
+    refuses too. `--force` types anyway. In tmux the agent can be ready while another
+    window is in front of it or a split has the cursor, so there a missing box doesn't
+    stop it. It refuses at a menu, a permission request or a plan to approve that it
+    knows by its shape, and when Codex's title says that it asks.
   - Text is in the box, and Enter would submit both (`draft_present`). The reason
     `typed_text` means your half-written message, say, or a pasted image. A box in
     shell mode (`!`) counts too, even with nothing after the `!`: a prompt sent there

@@ -204,11 +204,39 @@ counts. Local and remote tmux panes keep fallback detection because tmux does
 not forward OSC 7501 reports.
 
 tmux forwards titles only when told, so muxel sets `set-titles` in a session it made for
-a Codex. Each starts with `#{session_id}:#{session_name}:`. The first one with the name
+an agent. Each starts with `#{session_id}:#{session_name}:`. The first one with the name
 that muxel attached to gives the number, and from then on only titles with that number
 count, so a renamed session still does and another one never does. Such a title is level
 state and completion edges for the badge. It is no provider binding, no ctl receipt, no
 reason to close without asking and no question for `answer`.
+
+Behind that comes where tmux shows the agent's pane (`PanePlace`). When a window or a split
+changes, tmux sends the title before it draws, so the place belongs to the picture that
+follows. Around copy mode the title comes last; the pane shows the same text before and
+after it. `startup_screen` and
+`recent_text` read that part of the screen only, and nothing while something else covers
+it; the state then stays until the title tells a new one. A popup of tmux's own isn't in
+the title. Without a place (an imported session, a window larger than the client, a format
+that an older muxel on another computer has set) they read the whole screen. When somebody
+turns `set-titles` off there by hand, or the client goes to a session where it is off, no title
+comes, and the last place stands. With a `set-titles-string` of somebody's own the client counts
+as showing another session. So Codex, whose turn ends in the title alone, is never read out by
+itself while tmux passes that on.
+
+An agent whose pane isn't in the session is `Gone`. Only a title of its own session that tells of
+the pane takes that back, also when the window is larger than the client.
+
+The place also has how many windows and panes there are. Closing a loop's pane ends the session,
+so a run that ends while another pane is there leaves its own open.
+
+The cursor isn't in the title: tmux sends none when only the cursor moves. While a split has
+the focus, `startup_screen` has no cursor, so whoever reads an input box by it can't tell what
+is in there. State and question don't need it.
+
+What muxel types by itself, for Auto and at startup, goes to the client and so to the pane with
+the focus. `keys_reach_agent` says whether that is the agent, and is asked right before each
+write. If it isn't, nothing is typed, and nobody waits for it: by the time the focus is back,
+the draft, the connection or the schedule can be another one.
 
 ## Provider bindings
 

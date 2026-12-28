@@ -932,18 +932,16 @@ fn a_dropped_remote_pane_checks_the_shared_layout_and_goes_once_it_is_unlisted()
     });
 }
 
-/// Codex tells its state in its title, which tmux keeps to itself unless told. A shell's
-/// tab would get the host's name that way.
+/// tmux keeps an agent's title to itself unless told, and muxel has it say there where the
+/// agent's pane is. A shell's tab would get the host's name that way.
 #[test]
-fn only_codex_in_a_local_tmux_has_its_titles_passed_on() {
+fn an_agent_in_tmux_has_its_titles_passed_on_and_a_shell_does_not() {
     with_app(|cx, window, pid, iid| {
         window
             .update(cx, |app, _, _| {
-                for (program, passed) in [
-                    (Some("codex"), true),
-                    (Some("claude"), false),
-                    (None, false),
-                ] {
+                for (program, passed) in
+                    [(Some("codex"), true), (Some("claude"), true), (None, false)]
+                {
                     let pane = app.workspace.instance_mut(iid).unwrap();
                     pane.program = program.map(String::from);
                     pane.tmux_session = Some("fixture-session".into());

@@ -11,11 +11,12 @@ use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapsh
 use crate::session::{
     CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, TerminalSession,
 };
-use crate::startup::{AntigravityFooter, StartupQuestion};
+use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
 use muxel_core::control::BackgroundWork;
+use muxel_core::tmux::PanePlace;
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -314,10 +315,12 @@ struct RuntimeStatusState {
     semantic_title_status: Option<AgentStatus>,
     /// Only Codex's title says that it works. It says Starting, and came through tmux.
     only_starting: bool,
-    /// Codex ended beside a tmux split while it was working or asking.
+    /// The agent ended beside a tmux split while it was working or asking.
     ended_mid_turn: bool,
-    /// Only a title that muxel has tmux pass on says that the agent asks.
-    asks_by_title: bool,
+    /// Its pane isn't in the tmux session any more.
+    gone: bool,
+    /// It asks, and the question on the screen may be another program's.
+    asks_out_of_sight: bool,
     grok_blocked_at: Option<Instant>,
     grok_screen_working_at: Option<Instant>,
     /// Antigravity's footer has been read on this pane's screen. Its idle
@@ -371,7 +374,8 @@ impl RuntimeStatusState {
             semantic_title_status: None,
             only_starting: false,
             ended_mid_turn: false,
-            asks_by_title: false,
+            gone: false,
+            asks_out_of_sight: false,
             grok_blocked_at: None,
             grok_screen_working_at: None,
             antigravity_ui: false,
@@ -478,6 +482,7 @@ impl RuntimeStatusState {
         // for, so a deadline the caller's clock has reached has passed there too.
         let wall = wall_time_at(now);
         let evidence = session.runtime_evidence_at(self.title_cursor, wall);
+        let title_before = self.semantic_title_status;
         self.title_cursor = Some(evidence.cursor);
         // An uncertain level state settles at a deadline of its own, in case
         // no fresh evidence ever comes; just after it, so it has passed.
@@ -607,6 +612,30 @@ impl RuntimeStatusState {
             self.prev_raw = None;
             self.ended_mid_turn = session.titles_are_passed_on();
         }
+        // It has ended in tmux and other panes keep the session. Nothing takes a busy state
+        // back, and what's drawn from now on is theirs. That's no completion either.
+        let gone = session.agent_place() == PanePlace::Gone;
+        if self.gone && !gone {
+            // Somebody had moved its pane to another session, and it's back.
+            self.ended_mid_turn = false;
+        }
+        self.gone = gone;
+        if gone {
+            // A title in this read is newer than the status.
+            let last = if self.semantic_title_status == title_before {
+                Some(self.status)
+            } else {
+                self.semantic_title_status
+            };
+            if matches!(last, Some(AgentStatus::Working | AgentStatus::Blocked)) {
+                self.semantic_title_status = None;
+                self.prev_raw = None;
+                self.ended_mid_turn = true;
+            }
+            (self.working_marker, self.blocked_marker) = (false, false);
+            (self.provider_screen, self.provider_background) = (None, None);
+            (self.grok_blocked_at, self.grok_screen_working_at) = (None, None);
+        }
         let mut title = sticky_title_status(self.semantic_title_status, observed_title);
 
         let antigravity_cards =
@@ -624,13 +653,27 @@ impl RuntimeStatusState {
             || !blocked_markers.is_empty()
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
-        match status_screen_capture_plan(
-            self.content_generation,
-            content_generation,
-            has_visible_sources,
-            self.last_screen_capture,
-            now,
-        ) {
+        let away = session.agent_place() == PanePlace::Away;
+        if away {
+            // tmux shows something else, so what the agent's screen said last still holds,
+            // until its title says otherwise.
+            if self.semantic_title_status != title_before {
+                (self.working_marker, self.blocked_marker) = (false, false);
+                (self.provider_screen, self.provider_background) = (None, None);
+            }
+        }
+        let plan = if away || gone {
+            StatusScreenCapture::None
+        } else {
+            status_screen_capture_plan(
+                self.content_generation,
+                content_generation,
+                has_visible_sources,
+                self.last_screen_capture,
+                now,
+            )
+        };
+        match plan {
             StatusScreenCapture::Now => {
                 self.content_generation = content_generation;
                 self.last_screen_capture = Some(now);
@@ -678,6 +721,7 @@ impl RuntimeStatusState {
         // is judged by output activity like an unknown terminal. Its hooks
         // still report blocked and finished turns.
         let activity_fallback = working_markers.is_empty()
+            && !gone
             && match title_provider {
                 TitleProvider::Other => true,
                 TitleProvider::Muse => self.semantic_title_status.is_none(),
@@ -734,6 +778,7 @@ impl RuntimeStatusState {
             |root| root.state == ProgramState::Working,
         );
         let (background_holds, background_deadline) = if exited
+            || gone
             || ended_before_a_turn
             || program_root.is_some_and(|root| root.state == ProgramState::Error)
         {
@@ -783,7 +828,7 @@ impl RuntimeStatusState {
         // state; it does not make an unchanged Working title new work. Give
         // that title five seconds from observing the switch and five seconds
         // of PTY quiet, without releasing the newer policy's screen hold.
-        let hook = (title_provider == TitleProvider::Muse && !exited)
+        let hook = (title_provider == TitleProvider::Muse && !exited && !gone)
             .then(|| muse_hook_status(self.muse_hook_state, title, screen_working))
             .flatten();
         let stale_busy_title = matches!(title, Some(AgentStatus::Working | AgentStatus::Blocked));
@@ -1080,10 +1125,10 @@ impl RuntimeStatusState {
         self.only_starting = is_starting
             && status == AgentStatus::Working
             && reason == TerminalStatusReason::ProviderTitle;
-        self.asks_by_title = session.titles_are_passed_on()
-            && status == AgentStatus::Blocked
+        let by_title = session.titles_are_passed_on()
             && reason == TerminalStatusReason::ProviderTitle
             && !blocked_marker;
+        self.asks_out_of_sight = status == AgentStatus::Blocked && (away || by_title);
         self.coverage = coverage;
         self.attributable = attributable;
         self.binding_rev = binding_rev;
@@ -3245,8 +3290,10 @@ trait QuietStartupTarget {
     fn output_unparsed(&self) -> bool;
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
+    fn keys_reach_agent(&self) -> bool;
+    fn agent_is_gone(&self) -> bool;
     /// Have the app say that the task was given up.
-    fn task_not_started(&self, question: StartupQuestion);
+    fn task_not_started(&self, why: TaskNotStarted);
 }
 
 impl QuietStartupTarget for TerminalSession {
@@ -3274,8 +3321,14 @@ impl QuietStartupTarget for TerminalSession {
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
         startup_question(provider, &self.startup_screen())
     }
-    fn task_not_started(&self, question: StartupQuestion) {
-        *self.task_not_started.lock() = Some(question);
+    fn keys_reach_agent(&self) -> bool {
+        TerminalSession::keys_reach_agent(self)
+    }
+    fn agent_is_gone(&self) -> bool {
+        self.agent_place() == PanePlace::Gone
+    }
+    fn task_not_started(&self, why: TaskNotStarted) {
+        *self.task_not_started.lock() = Some(why);
     }
 }
 
@@ -3288,41 +3341,56 @@ struct QuietStartup {
     pending: Option<crate::startup::PendingInput>,
 }
 
-/// Whether startup automation may send its next key. Not while the agent has a
-/// question up: its answer is for a person, and the task is given up.
-///
-/// After the first Shift+Tab (`switching_mode`) only the folder-trust question
-/// counts. That key can open Claude's question about auto mode, which the Enter
-/// that follows is there to answer.
+/// What startup automation has typed that no Enter has taken yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    Nothing,
+    /// Shift+Tab, which can open Claude's question about auto mode. The Enter that follows is
+    /// there to answer that one, so only the folder-trust question counts.
+    ModeKey,
+    Task,
+}
+
+/// Whether startup automation may send its next key. If not, the task is given up: while the
+/// agent has a question up, whose answer is for a person, and while its pane in tmux doesn't
+/// have the keyboard and another one would get the key.
 async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output = ()>>(
     target: &T,
     plan: &QuietStartup,
-    switching_mode: bool,
+    typed: Typed,
     timer: &mut impl FnMut(u64) -> F,
     can_write: &impl Fn() -> bool,
 ) -> bool {
-    if matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other) {
-        return can_write(); // No question muxel knows.
-    }
+    let known = !matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other);
     // Give output that has arrived a moment to reach the screen.
     let mut waited = 0;
-    while target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
+    while known && target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
         timer(STARTUP_POLL_MS).await;
         waited += STARTUP_POLL_MS;
     }
     if !can_write() {
         return false;
     }
-    let question = target
-        .question(plan.provider)
-        .filter(|question| !switching_mode || *question == StartupQuestion::FolderTrust);
+    let why = if !target.keys_reach_agent() {
+        Some(TaskNotStarted::NoKeyboard {
+            typed: typed == Typed::Task,
+            gone: target.agent_is_gone(),
+        })
+    } else if known {
+        target
+            .question(plan.provider)
+            .filter(|asked| typed != Typed::ModeKey || *asked == StartupQuestion::FolderTrust)
+            .map(TaskNotStarted::Asked)
+    } else {
+        None // No question muxel knows.
+    };
     // A reopened runner only switches modes. It has no task to run again.
-    if let Some(question) = question
+    if let Some(why) = why
         && plan.input.is_some()
     {
-        target.task_not_started(question);
+        target.task_not_started(why);
     }
-    question.is_none()
+    why.is_none()
 }
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
@@ -3420,7 +3488,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     event("automation-settled", 0);
     for press in 0..plan.auto_mode_presses {
-        if !may_type(target, &plan, press > 0, &mut timer, &can_write).await {
+        let typed = if press > 0 {
+            Typed::ModeKey
+        } else {
+            Typed::Nothing
+        };
+        if !may_type(target, &plan, typed, &mut timer, &can_write).await {
             return;
         }
         target.write_input(SHIFT_TAB);
@@ -3428,7 +3501,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
-        if !may_type(target, &plan, true, &mut timer, &can_write).await {
+        if !may_type(target, &plan, Typed::ModeKey, &mut timer, &can_write).await {
             return;
         }
         target.write_input(b"\r");
@@ -3441,7 +3514,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !may_type(target, &plan, false, &mut timer, &can_write).await {
+        if !may_type(target, &plan, Typed::Nothing, &mut timer, &can_write).await {
             return;
         }
         if let Err(error) = target.paste(input) {
@@ -3453,7 +3526,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, false, &mut timer, &can_write).await {
+            if !may_type(target, &plan, Typed::Task, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -4444,9 +4517,7 @@ impl TerminalView {
                             profile::output_update_started(instance_id);
                             let t0 = Instant::now();
                             view.session.process_drained(&output);
-                            if !view.has_visible_content
-                                && !view.session.visible_text().trim().is_empty()
-                            {
+                            if !view.has_visible_content && !view.session.is_blank() {
                                 view.has_visible_content = true;
                                 profile::startup_event(
                                     instance_id,
@@ -4783,17 +4854,25 @@ impl TerminalView {
         self.exited
     }
 
-    /// Whether Codex has ended beside a tmux split while it was working or asking. The
+    /// Whether the agent has ended beside a tmux split while it was working or asking. The
     /// split keeps this terminal open, so [`Self::exited`] doesn't tell.
     pub fn ended_mid_turn(&self) -> bool {
         self.runtime.ended_mid_turn
     }
 
-    /// Whether this reads Blocked only because of a title that muxel has tmux pass on. It
-    /// tells that the agent asks, and not that the question on the screen is the agent's:
-    /// tmux may show another window or a split there.
-    pub fn asks_by_title(&self) -> bool {
-        self.runtime.asks_by_title
+    /// Whether this reads Blocked and muxel can't tell which question it is: something else
+    /// covers the agent in tmux, or only the title says that it asks, and then what is on the
+    /// screen can be another program's.
+    pub fn asks_out_of_sight(&self) -> bool {
+        self.runtime.asks_out_of_sight
+    }
+
+    /// Whether tmux told that the reply on the screen isn't the agent's.
+    pub fn reply_out_of_sight(&self) -> bool {
+        matches!(
+            self.session.agent_place(),
+            PanePlace::Away | PanePlace::Gone
+        )
     }
 
     /// Whether this reads Working only because Codex's title says Starting, in tmux.
@@ -5129,6 +5208,11 @@ impl TerminalView {
     /// rejoined. Used by read-aloud to find an agent's last reply.
     pub fn recent_text(&self, max_lines: usize) -> String {
         self.session.recent_text(max_lines)
+    }
+
+    /// The same as the user sees it: in tmux also what is beside the agent or in front of it.
+    pub fn client_text(&self, max_lines: usize) -> String {
+        self.session.client_text(max_lines)
     }
 
     pub fn title(&self) -> Option<String> {
@@ -5874,7 +5958,8 @@ mod program_is_new_tests {
 #[cfg(all(test, unix))]
 mod tmux_startup_tests {
     use super::{
-        AgentStatus, RuntimeStatusState, TerminalStatusCoverage, TitleProvider, startup_ready,
+        AgentStatus, PanePlace, RuntimeStatusState, TerminalStatusCoverage, TitleProvider,
+        startup_ready,
     };
     use crate::TmuxInputRoute;
     use crate::session::{CommandSpec, PtyChunk, PtyReceiver, TerminalSession};
@@ -5929,6 +6014,8 @@ sleep 30
         session: Arc<TerminalSession>,
         rx: PtyReceiver,
         runtime: RuntimeStatusState,
+        /// Codex, unless a test puts another agent in its place.
+        provider: TitleProvider,
     }
 
     impl Codex {
@@ -5981,6 +6068,7 @@ sleep 30
                 session,
                 rx,
                 runtime: RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible),
+                provider: TitleProvider::Codex,
             })
         }
 
@@ -5995,7 +6083,7 @@ sleep 30
                 }
                 self.runtime.reconcile(
                     &self.session,
-                    TitleProvider::Codex,
+                    self.provider,
                     &[],
                     &[],
                     false,
@@ -6012,6 +6100,18 @@ sleep 30
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+
+        /// The agent's pane, once it's there and tmux has told where.
+        fn agent_pane(&mut self) -> String {
+            let session = self.session.clone();
+            self.until("where the agent is", |_, _| {
+                session.agent_place() != PanePlace::Unknown
+            });
+            let note = ["show-options", "-v", "-t", "=codex:", "@muxel_control_pane"];
+            let pane = self.tmux(&note);
+            assert!(!pane.is_empty());
+            pane
         }
 
         fn tmux(&self, args: &[&str]) -> String {
@@ -6056,8 +6156,12 @@ step gone
             codex.until("asking", |status, _| status == AgentStatus::Blocked);
             step("answered");
             codex.until("working again", |status, _| status == AgentStatus::Working);
+            let session = codex.session.clone();
+            assert_ne!(session.agent_place(), PanePlace::Gone);
             step("gone");
             codex.until("over", |status, _| status == AgentStatus::Idle);
+            codex.until("gone", |_, _| session.agent_place() == PanePlace::Gone);
+            assert!(!session.keys_reach_agent());
             let panes = codex.tmux(&["list-panes", "-t", "=codex:", "-F", "pane"]);
             assert_eq!(panes, "pane", "the split goes on");
             // It could have been another session's title.
@@ -6112,9 +6216,7 @@ sleep 60
             codex.tmux(&["switch-client", "-c", &client, "-t", &to]);
             // tmux sends the title before it draws the session.
             let shown = format!("this is {other}");
-            codex.until(&shown, |_, _| {
-                session.startup_screen().text.contains(&shown)
-            });
+            codex.until(&shown, |_, _| session.client_text(24).contains(&shown));
             assert_eq!(
                 codex.runtime.snapshot(&session).status,
                 AgentStatus::Working,
@@ -6129,13 +6231,213 @@ sleep 60
         codex.until("over", |status, _| status != AgentStatus::Working);
     }
 
+    /// What muxel takes for the agent's screen is what tmux has in the agent's pane, wherever
+    /// that is, and nothing while tmux shows something else.
+    #[test]
+    fn only_the_agents_own_pane_is_read_in_tmux() {
+        let script = r#"n=0
+while [ $n -lt 4 ]; do n=$((n+1)); printf 'AGENT %s abcdefghijklmnopqrstuvwxyz\r\n' $n; done
+printf 'AGENT> '
+sleep 60
+"#;
+        let Some(mut codex) = Codex::start(script, false) else {
+            return;
+        };
+        let agent = codex.agent_pane();
+        let session = codex.session.clone();
+        let other = "printf 'OTHER 1\\nOTHER 2\\nOTHER> '; sleep 60";
+        let split = |side: &'static [&'static str]| -> Vec<&str> {
+            [&["split-window", "-t", "{agent}"], side, &[other]].concat()
+        };
+        let steps: [(&str, Vec<Vec<&str>>, bool); 15] = [
+            ("alone", vec![], true),
+            ("a split below", vec![split(&["-v"])], true),
+            ("a split above", vec![split(&["-v", "-b"])], true),
+            ("a split on the left", vec![split(&["-h", "-b"])], true),
+            (
+                "narrower",
+                vec![vec!["resize-pane", "-t", "{agent}", "-x", "20"]],
+                true,
+            ),
+            (
+                "with the focus",
+                vec![vec!["select-pane", "-t", "{agent}"]],
+                true,
+            ),
+            (
+                "zoomed",
+                vec![vec!["resize-pane", "-Z", "-t", "{agent}"]],
+                true,
+            ),
+            (
+                "behind a zoomed split",
+                vec![
+                    vec!["resize-pane", "-Z", "-t", "{agent}"],
+                    vec!["select-pane", "-t", "{agent}", "-L"],
+                    vec!["resize-pane", "-Z"],
+                ],
+                false,
+            ),
+            ("beside it again", vec![vec!["resize-pane", "-Z"]], true),
+            (
+                "the status line on top",
+                vec![vec!["set", "-g", "status-position", "top"]],
+                true,
+            ),
+            (
+                "two rows of it",
+                vec![vec!["set", "-g", "status", "2"]],
+                true,
+            ),
+            ("none", vec![vec!["set", "-g", "status", "off"]], true),
+            (
+                "another window",
+                vec![vec!["new-window", "-t", "=codex:", other]],
+                false,
+            ),
+            ("back", vec![vec!["last-window", "-t", "=codex:"]], true),
+            ("copy mode", vec![vec!["copy-mode", "-t", "{agent}"]], false),
+        ];
+        let rows = |text: &str| -> Vec<String> {
+            let mut rows: Vec<String> = text.lines().map(|row| row.trim_end().into()).collect();
+            rows.truncate(
+                rows.iter()
+                    .rposition(|row| !row.is_empty())
+                    .map_or(0, |n| n + 1),
+            );
+            rows
+        };
+        for (step, commands, here) in steps {
+            for command in commands {
+                let command: Vec<&str> = command
+                    .into_iter()
+                    .map(|arg| if arg == "{agent}" { &agent } else { arg })
+                    .collect();
+                codex.tmux(&command);
+            }
+            // The others leave the keyboard with a split, another window or copy mode.
+            let keys = matches!(step, "alone" | "with the focus" | "zoomed");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                codex.until(step, |_, _| true);
+                let seen = rows(&session.startup_screen().text);
+                let shown = rows(&session.client_text(24));
+                let own = rows(&codex.tmux(&["capture-pane", "-p", "-t", &agent]));
+                let settled = if here {
+                    seen == own && own.last().is_some_and(|row| row == "AGENT>")
+                } else {
+                    seen.is_empty() && !shown.is_empty()
+                };
+                if settled && session.keys_reach_agent() == keys {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{step}: {:?}, read {seen:#?} of {shown:#?}, {agent} has {own:#?}",
+                    session.agent_place()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                rows(&session.recent_text(500)),
+                rows(&session.startup_screen().text)
+            );
+            // tmux sends no title when only the cursor moves, so muxel has it only from the
+            // client, and that has it in the pane with the focus.
+            if step == "a split below" {
+                let screen = session.startup_screen();
+                assert!(!screen.cursor_visible && screen.bracketed_paste);
+            }
+            if step == "with the focus" {
+                let place = "#{cursor_x} #{cursor_y}";
+                let cursor = codex.tmux(&["display-message", "-p", "-t", &agent, place]);
+                codex.until("the cursor", |_, _| {
+                    let screen = session.startup_screen();
+                    screen.cursor_visible
+                        && cursor == format!("{} {}", screen.cursor_column, screen.cursor_row)
+                });
+            }
+        }
+    }
+
+    /// tmux gives every pane the host's name for a title.
+    #[test]
+    fn the_hosts_name_is_no_agents_title() {
+        let Some(mut codex) = Codex::start("sleep 60", false) else {
+            return;
+        };
+        let agent = codex.agent_pane();
+        let [title, host, short] = ["#{pane_title}", "#{host}", "#{host_short}"]
+            .map(|format| codex.tmux(&["display-message", "-p", "-t", &agent, format]));
+        assert_eq!(title, host);
+        assert_eq!(codex.session.title().unwrap_or_default(), "");
+        for own in [&short, &host] {
+            codex.tmux(&["select-pane", "-t", &agent, "-T", "a, b}"]);
+            codex.until("a title", |_, title| title == "a, b}");
+            codex.tmux(&["select-pane", "-t", &agent, "-T", own]);
+            codex.until("none", |_, title| title.is_empty());
+        }
+    }
+
+    /// Closing the agent ends the session, and with it whatever else runs there.
+    #[test]
+    fn tmux_tells_whether_the_agent_is_alone_in_its_session() {
+        let Some(mut codex) = Codex::start("sleep 60", false) else {
+            return;
+        };
+        let agent = codex.agent_pane();
+        let session = codex.session.clone();
+        assert!(!session.has_other_tmux_panes());
+        let steps: [(&[&str], bool); 6] = [
+            (&["split-window", "-d", "-t", &agent, "sleep 60"], true),
+            (&["kill-pane", "-a", "-t", &agent], false),
+            (&["new-window", "-d", "-t", "=codex:", "sleep 60"], true),
+            (&["kill-window", "-a", "-t", &agent], false),
+            (&["split-window", "-d", "-t", &agent, "sleep 60"], true),
+            // The one pane that's left isn't the agent's.
+            (&["kill-pane", "-t", &agent], true),
+        ];
+        for (command, others) in steps {
+            codex.tmux(command);
+            codex.until(&command.join(" "), |_, _| {
+                session.has_other_tmux_panes() == others
+            });
+        }
+        codex.until("gone", |_, _| session.agent_place() == PanePlace::Gone);
+        assert!(session.has_other_tmux_panes());
+    }
+
+    /// An agent that is judged by its output alone, so no title takes the end back.
+    #[test]
+    fn an_agent_that_is_moved_out_of_its_tmux_session_and_back_goes_on() {
+        let script = "while :; do echo work; sleep 0.2; done";
+        let Some(mut agent) = Codex::start(script, false) else {
+            return;
+        };
+        agent.provider = TitleProvider::Other;
+        let pane = agent.agent_pane();
+        agent.until("at work", |status, _| status == AgentStatus::Working);
+        agent.tmux(&["split-window", "-d", "-t", &pane, "sleep 60"]);
+        agent.tmux(&["new-session", "-d", "-s", "other", "sleep 60"]);
+        agent.tmux(&["join-pane", "-d", "-s", &pane, "-t", "=other:"]);
+        let session = agent.session.clone();
+        agent.until("over", |status, _| {
+            status == AgentStatus::Idle && session.agent_place() == PanePlace::Gone
+        });
+        assert!(agent.runtime.ended_mid_turn);
+        agent.tmux(&["join-pane", "-d", "-s", &pane, "-t", "=codex:"]);
+        agent.until("at work again", |status, _| status == AgentStatus::Working);
+        assert!(!agent.runtime.ended_mid_turn);
+    }
+
     /// Without the note that muxel leaves with an agent it starts, the session is somebody
     /// else's, and so are its options.
     #[test]
     fn a_tmux_session_that_muxel_did_not_make_keeps_its_options() {
-        let Some(codex) = Codex::start("sleep 60", false) else {
+        let Some(mut codex) = Codex::start("sleep 60", false) else {
             return;
         };
+        codex.agent_pane();
         codex.tmux(&["new-session", "-d", "-s", "theirs", "sleep 60"]);
         for (session, set) in [("codex", "on"), ("theirs", "")] {
             let options = muxel_core::tmux::agent_title_args(session, Some("codex"));
@@ -6831,7 +7133,7 @@ mod startup_readiness_tests {
         startup_pending_draft_matches, startup_provider_accepted, startup_ready,
         startup_retry_allowed,
     };
-    use crate::startup::{Screen, StartupQuestion};
+    use crate::startup::{Screen, StartupQuestion, TaskNotStarted};
 
     fn codex_screen(draft: &str) -> Screen {
         Screen {
@@ -6861,9 +7163,13 @@ mod startup_readiness_tests {
         asked: Option<(StartupQuestion, u64)>,
         /// Whether the first Enter answers it. Else it stays up.
         enter_answers: bool,
+        /// From when another tmux pane has the keyboard.
+        away_from: Option<u64>,
+        /// Whether the agent has ended by then.
+        gone: bool,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
-        given_up: std::cell::RefCell<Vec<StartupQuestion>>,
+        given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
     }
 
     impl QuietStartupTarget for FakeUi {
@@ -6903,8 +7209,14 @@ mod startup_readiness_tests {
             let entered = || self.writes.borrow().iter().any(|(_, keys)| keys == b"\r");
             (self.clock.get() >= at && !(self.enter_answers && entered())).then_some(question)
         }
-        fn task_not_started(&self, question: StartupQuestion) {
-            self.given_up.borrow_mut().push(question);
+        fn keys_reach_agent(&self) -> bool {
+            self.away_from.is_none_or(|at| self.clock.get() < at)
+        }
+        fn agent_is_gone(&self) -> bool {
+            self.gone && !self.keys_reach_agent()
+        }
+        fn task_not_started(&self, why: TaskNotStarted) {
+            self.given_up.borrow_mut().push(why);
         }
     }
 
@@ -7173,8 +7485,14 @@ mod startup_readiness_tests {
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
             }
-            fn task_not_started(&self, question: StartupQuestion) {
-                panic!("nobody asked: {question:?}");
+            fn keys_reach_agent(&self) -> bool {
+                true
+            }
+            fn agent_is_gone(&self) -> bool {
+                false
+            }
+            fn task_not_started(&self, why: TaskNotStarted) {
+                panic!("nothing in the way: {why:?}");
             }
         }
         let mut phases = Vec::new();
@@ -7201,6 +7519,10 @@ mod startup_readiness_tests {
     /// Run startup with one mode press and the task, or none, while `ui` asks
     /// something. Returns what went in.
     fn startup_asked(ui: &FakeUi, input: Option<&str>) -> Vec<String> {
+        startup_of(TitleProvider::Claude, ui, input)
+    }
+
+    fn startup_of(provider: TitleProvider, ui: &FakeUi, input: Option<&str>) -> Vec<String> {
         run_now(quiet_startup(
             ui,
             0,
@@ -7209,7 +7531,7 @@ mod startup_readiness_tests {
                 std::future::ready(())
             },
             QuietStartup {
-                provider: TitleProvider::Claude,
+                provider,
                 input: input.map(str::to_owned),
                 auto_mode_presses: 1,
                 startup_delay_ms: 0,
@@ -7248,7 +7570,11 @@ mod startup_readiness_tests {
             let case = format!("{question:?} at {asked_at}");
             assert_eq!(startup_asked(&ui, Some(TASK)), expected, "{case}");
             assert!(!ui.submitted.get(), "{case}");
-            assert_eq!(*ui.given_up.borrow(), [question], "{case}");
+            assert_eq!(
+                *ui.given_up.borrow(),
+                [TaskNotStarted::Asked(question)],
+                "{case}"
+            );
         }
         // A reopened runner switches modes and has no task to give up.
         let reopened = FakeUi {
@@ -7258,6 +7584,32 @@ mod startup_readiness_tests {
         };
         assert!(startup_asked(&reopened, None).is_empty());
         assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    /// In tmux the keys go to the pane with the focus, and that can be a split.
+    #[test]
+    fn a_startup_task_is_given_up_when_another_pane_has_the_keyboard() {
+        // Before each key and each text, and how many of them have gone in by then.
+        for (from, before) in [(1_900, 0), (2_050, 1), (2_250, 2), (2_700, 3)] {
+            for (provider, gone) in [
+                (TitleProvider::Claude, false),
+                (TitleProvider::Claude, true),
+                (TitleProvider::Other, false),
+            ] {
+                let ui = FakeUi {
+                    output_at: Some(0),
+                    away_from: Some(from),
+                    gone,
+                    ..Default::default()
+                };
+                let expected = &["\x1b[Z", "\r", TASK][..before];
+                assert_eq!(startup_of(provider, &ui, Some(TASK)), expected, "{from}");
+                assert!(!ui.submitted.get(), "{from}");
+                let typed = before == 3;
+                let why = TaskNotStarted::NoKeyboard { typed, gone };
+                assert_eq!(*ui.given_up.borrow(), [why], "{provider:?} at {from}");
+            }
+        }
     }
 
     /// The runner's Shift+Tab can open Claude's question about auto mode, and the
@@ -9597,7 +9949,7 @@ mod tests {
 mod provider_switch_tests {
     // Import specifically: see `tests`.
     use super::{
-        AgentStatus, RuntimeStatusState, TerminalStatusCoverage, TerminalStatusReason,
+        AgentStatus, PanePlace, RuntimeStatusState, TerminalStatusCoverage, TerminalStatusReason,
         TitleProvider, muse_title_status, screen_hold_after, status_is_attributable,
         title_status_trace, wall_time_at,
     };
@@ -11531,21 +11883,24 @@ mod provider_switch_tests {
         fn hidden_composer_cannot_supply_status_or_authorize_input() {
             use crate::startup::Screen;
             use crate::view::{provider_screen_status, status_screen_context};
-            let screen = Screen {
-                text: "Previous output\n────────────\n❯ Do you want to proceed?\n  1. Yes\n  3. No\n  Esc to cancel\n────────────\n? for shortcuts".to_string(),
-                cursor_row: 5,
-                cursor_column: 15,
-                cursor_visible: false,
-                bracketed_paste: true,
-            };
-            let context = status_screen_context(TitleProvider::Claude, &screen);
-            assert!(!context.contains("Do you want to proceed"));
-            assert_eq!(
-                provider_screen_status(TitleProvider::Claude, &context),
-                None
-            );
-            assert!(!context.contains("Esc to cancel"));
-            assert!(screen.claude_composer_context(false).is_none());
+            // In the box, and in a tmux split beside Claude.
+            for (cursor_row, cursor_column) in [(5, 15), (-1, 0)] {
+                let screen = Screen {
+                    text: "Previous output\n────────────\n❯ Do you want to proceed?\n  1. Yes\n  3. No\n  Esc to cancel\n────────────\n? for shortcuts".to_string(),
+                    cursor_row,
+                    cursor_column,
+                    cursor_visible: false,
+                    bracketed_paste: true,
+                };
+                let context = status_screen_context(TitleProvider::Claude, &screen);
+                assert!(!context.contains("Do you want to proceed"));
+                assert_eq!(
+                    provider_screen_status(TitleProvider::Claude, &context),
+                    None
+                );
+                assert!(!context.contains("Esc to cancel"));
+                assert!(screen.claude_composer_context(false).is_none());
+            }
         }
 
         #[test]
@@ -14222,6 +14577,133 @@ mod provider_switch_tests {
         }
         // The number stays when somebody renames the session.
         assert_eq!(show(&format!("$1:renamed:{id} | Ready")), AgentStatus::Done);
+        session.kill();
+    }
+
+    /// Behind another window Claude's question is still open. Its title tells when it goes on.
+    #[test]
+    fn another_window_in_front_of_an_agent_changes_no_state() {
+        let (session, _receiver) = fixture_in_tmux();
+        let mut viewer = Viewer::new(TitleProvider::Claude);
+        let mut show = |shown: u8, title: &str, screen: &str| {
+            let title = format!("$1:codex:on.bottom.0.1.1.1/0.0.80.23.{shown}.0.1.0.0:{title}");
+            let screen = screen.replace('\n', "\r\n");
+            session.process_output(format!("\x1b]0;{title}\x07\x1b[2J\x1b[H{screen}").as_bytes());
+            viewer.sample(&session).0
+        };
+        let card = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel";
+        // A turn finishes only for an agent that muxel has seen waiting before.
+        assert_eq!(show(1, "✳ Note", ""), AgentStatus::Idle);
+        assert_eq!(show(1, "✳ Note", card), AgentStatus::Blocked);
+        assert_eq!(show(0, "✳ Note", "$ ls"), AgentStatus::Blocked);
+        assert_eq!(show(0, "⠂ Note", "$ ls"), AgentStatus::Working);
+        assert_eq!(show(0, "✳ Note", card), AgentStatus::Done);
+        // A muxel on another computer that knows no places has set its own format.
+        // The whole screen is read then, so the card goes first.
+        session.process_output("\x1b]0;$1:codex:⠂ Note\x07\x1b[2J\x1b[H".as_bytes());
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
+        assert_eq!(session.agent_place(), PanePlace::Unknown);
+        session.kill();
+    }
+
+    /// A split keeps the session then, and no title takes back what the agent's said last.
+    #[test]
+    fn an_agent_that_ended_beside_a_tmux_split_is_busy_no_more() {
+        let card = "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n\r\nEsc to cancel";
+        for (provider, title, screen, status) in [
+            (TitleProvider::Claude, "⠂ Note", "", AgentStatus::Working),
+            (TitleProvider::Claude, "✳ Note", card, AgentStatus::Blocked),
+            (
+                TitleProvider::Grok,
+                "/ - Thinking - grok",
+                "",
+                AgentStatus::Working,
+            ),
+            // Judged by its output alone, and the split has output too.
+            (TitleProvider::Other, "", "$ ls", AgentStatus::Working),
+        ] {
+            let (session, _receiver) = fixture_in_tmux();
+            let mut viewer = Viewer::new(provider);
+            let titled =
+                |place: &str, title: &str| format!("$1:codex:on.bottom.0.1.1.2/{place}:{title}");
+            let mut show = |place: &str, title: &str, screen: &str| {
+                let title = titled(place, title);
+                let sent = format!("\x1b]0;{title}\x07\x1b[2J\x1b[H{screen}");
+                session.process_output(sent.as_bytes());
+                viewer.sample(&session).0
+            };
+            let here = "0.0.80.23.1.0.1.0.0";
+            assert_eq!(show(here, title, screen), status, "{title}");
+            // That isn't the end: most agents set none at first.
+            assert_eq!(show(here, "", screen), status, "{title}");
+            // Closed, and kept by `remain-on-exit`.
+            for gone in ["", "0.0.80.23.1.0.1.0.1"] {
+                assert_eq!(show(gone, "", "$ ls"), AgentStatus::Idle, "{title}");
+            }
+            assert_eq!(viewer.runtime.launch_completion_revision, 0, "{title}");
+            assert!(viewer.runtime.ended_mid_turn, "{title}");
+            // Neither another session's title nor a muxel on another computer that knows no
+            // places tells that it goes on.
+            for other in ["$2:other:their title", "$1:codex:"] {
+                session.process_output(format!("\x1b]0;{other}\x07").as_bytes());
+                viewer.sample(&session);
+                assert!(viewer.runtime.ended_mid_turn, "{title}: {other}");
+            }
+            // Its pane was only moved, and is back.
+            session.process_output(format!("\x1b]0;{}\x07", titled(here, "")).as_bytes());
+            viewer.sample(&session);
+            assert!(!viewer.runtime.ended_mid_turn, "{title}");
+            session.kill();
+        }
+    }
+
+    /// The window can have the size of a larger client then, and the title doesn't tell where
+    /// this one shows the pane.
+    #[test]
+    fn an_agent_is_back_in_its_tmux_session_whatever_the_windows_size() {
+        let (session, _receiver) = fixture_in_tmux();
+        let mut viewer = Viewer::new(TitleProvider::Other);
+        for (sent, place, ended) in [
+            ("0.1.1.2/0.0.80.11.1.0.1.0.0", None, false),
+            ("0.1.1.1/", Some(PanePlace::Gone), true),
+            (
+                "1.1.1.2/0.0.200.30.1.0.0.0.0",
+                Some(PanePlace::Unknown),
+                false,
+            ),
+        ] {
+            let title = format!("\x1b]0;$1:codex:on.bottom.{sent}:\x07work\r\n");
+            session.process_output(title.as_bytes());
+            viewer.sample(&session);
+            if let Some(place) = place {
+                assert_eq!(session.agent_place(), place, "{sent}");
+            }
+            assert_eq!(viewer.runtime.ended_mid_turn, ended, "{sent}");
+        }
+        session.kill();
+    }
+
+    /// An agent that ends with its turn can have both in one read.
+    #[test]
+    fn a_turn_that_finished_before_the_agent_ended_in_tmux_counts() {
+        let (session, _receiver) = fixture_in_tmux();
+        let mut viewer = Viewer::new(TitleProvider::Claude);
+        let sent = |place: &str, title: &str| {
+            format!("\x1b]0;$1:codex:on.bottom.0.1.1.1/{place}:{title}\x07")
+        };
+        let here = "0.0.80.23.1.0.1.0.0";
+        let mut statuses = Vec::new();
+        for batch in [
+            sent(here, "✳ Note"),
+            sent(here, "⠂ Note"),
+            sent(here, "✳ Note") + &sent("", ""),
+        ] {
+            session.process_output(batch.as_bytes());
+            statuses.push(viewer.sample(&session).0);
+        }
+        use AgentStatus::{Done, Idle, Working};
+        assert_eq!(statuses, [Idle, Working, Done]);
+        assert!(!viewer.runtime.ended_mid_turn);
         session.kill();
     }
 

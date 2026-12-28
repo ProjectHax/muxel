@@ -1,17 +1,17 @@
 #![cfg(windows)]
 
 use super::super::{
-    MuxelApp, Quit,
+    LoopLaunch, LoopRun, MuxelApp, Quit, SessionLeft,
     popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
     register_actions,
     session_discovery::inject_codex_tmux_title_reader,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
-use muxel_core::{Instance, PaneNode, Project};
+use muxel_core::{Instance, PaneNode, PostRunAction, Project};
 use muxel_terminal::{
-    AgentStatus, CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView,
-    TmuxInputRoute,
+    AgentStatus, CommandSpec, ControlInput, LaunchBinding, TerminalLaunch, TerminalSession,
+    TerminalView, TmuxInputRoute,
 };
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -909,6 +909,19 @@ fn poll_pane(
     });
 }
 
+/// Let everything through that the console sends at its start and at the pane's real size. Its
+/// title is among it, and would be somebody else's to a pane that knows its tmux session.
+fn pass_console_start(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    session: &TerminalSession,
+) {
+    settle_size(cx, window, session);
+    session.write_input(b"ready");
+    poll_drawn(cx, window, pane, "ready");
+}
+
 /// Send to `pane` and stop 50 ms before its Enter. Returns the pending reply and
 /// the input count after the paste.
 fn send_almost_due(
@@ -1149,18 +1162,21 @@ fn add_agent_in_tmux(
     titles_of: Option<&str>,
     blocked: &[&str],
 ) -> (Uuid, Arc<TerminalSession>) {
+    add_terminal(cx, window, agent_in_tmux(program, titles_of, blocked))
+}
+
+fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
     let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
         Err(std::io::Error::other("nothing is typed here"))
     });
-    let spec = CommandSpec::program(
+    CommandSpec::program(
         "cmd.exe",
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
     )
     .with_status_program(Some(program.into()))
     .with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
     .with_titles_of(titles_of.map(String::from))
-    .with_tmux_input(route);
-    add_terminal(cx, window, spec)
+    .with_tmux_input(route)
 }
 
 /// The titles of its own session start with `$1:own:`.
@@ -1252,8 +1268,8 @@ fn closing_a_codex_in_tmux_asks_whatever_its_title_says() {
     });
 }
 
-/// Muxel has tmux pass on Codex's titles alone. Where somebody's own tmux.conf passes
-/// Grok's on, they count as they do without tmux.
+/// A session that somebody made themselves keeps its options. Where those pass Grok's titles
+/// on, they count as they do without tmux.
 #[test]
 fn closing_a_grok_in_tmux_goes_by_its_title() {
     use muxel_core::recoverable_close::{CloseDecision, decide};
@@ -1390,22 +1406,173 @@ fn a_turn_that_only_a_tmux_title_ends_is_not_read_out_by_itself() {
     }
 }
 
-/// The client may show another window or a split, so what it shows is no question of the
-/// agent's because a title says that it asks. A marker of the preset's counts as before.
+/// Claude's state is on its screen, so what ends its turn is there. Codex's place can be an old
+/// one: a session that the client went to sends no title unless its options say so.
 #[test]
-fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
-    for marked in [false, true] {
+fn a_reply_in_tmux_is_not_read_out_by_itself_while_the_agent_is_out_of_sight() {
+    let (here, away) = ("0.0.80.23.1.0.1.0.0", "0.0.80.23.0.0.1.0.0");
+    let at = |place: &str| format!("$1:own:on.bottom.0.1.1.1/{place}:");
+    for (program, mark, read) in [
+        ("claude", at(here), true),
+        ("claude", at(away), false),
+        ("claude", at(""), false),
+        ("claude", "$1:own:".into(), true),
+        ("codex", at(here), false),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_agent_in_tmux(cx, window, program, Some("own"), &[]);
+            pass_console_start(cx, window, pane, &session);
+            show_title(cx, &session, &format!("{mark}Note"));
+            window
+                .update(cx, |app, _, cx| {
+                    app.workspace.instance_mut(pane).unwrap().program = Some(program.into());
+                    app.settings.read_aloud_auto = muxel_core::ReadAloudAuto::All;
+                    assert_eq!(
+                        app.auto_read_wanted(pane, false, cx),
+                        read,
+                        "{program} {mark}"
+                    );
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Another window can come in front of the agent while another reply is read out.
+#[test]
+fn a_reply_waiting_to_be_read_out_is_dropped_once_the_agent_is_out_of_sight() {
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "claude", Some("own"), &[]);
+        let title = "$1:own:on.bottom.0.1.1.1/0.0.80.23.0.0.1.0.0:✳ Note";
+        show_title(cx, &session, title);
+        window
+            .update(cx, |app, _, cx| {
+                app.workspace.instance_mut(pane).unwrap().program = Some("claude".into());
+                app.readings.queue.push_back(pane);
+                let reading = app.readings.begin(None);
+                app.finish_read_aloud(reading, cx);
+                assert!(app.readings.queue.is_empty());
+                assert!(app.readings.current.is_none(), "it was read out");
+            })
+            .unwrap();
+    });
+}
+
+/// What tmux says of Claude while the agent has the keyboard, a split beside it, another
+/// window, and once it has ended.
+fn claude_in_tmux() -> [String; 4] {
+    [
+        "0.0.80.23.1.0.1.0.0",
+        "0.0.80.23.1.0.0.0.0",
+        "0.0.80.23.0.0.1.0.0",
+        "",
+    ]
+    .map(|place| format!("$1:own:on.bottom.0.1.1.1/{place}:✳ Note"))
+}
+
+/// What Auto types goes to the pane with the focus, and that can be a split. Its Enter comes
+/// later, and the focus can have moved by then.
+#[test]
+fn auto_types_only_while_the_agent_has_the_keyboard_in_tmux() {
+    let [agent, split, other, gone] = claude_in_tmux();
+    for keeps_it in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_agent_in_tmux(cx, window, "claude", Some("own"), &[]);
+            pass_console_start(cx, window, pane, &session);
+            session.process_probe_output(b"\x1b[5;1H3 pending, 1 completed");
+            window
+                .update(cx, |app, _, _| app.auto.entry(pane).or_default().enable())
+                .unwrap();
+            let before = session.prompt_input_rev();
+            let types = |cx: &mut TestAppContext| {
+                for _ in 0..8 {
+                    if session.prompt_input_rev() != before {
+                        return true;
+                    }
+                    window
+                        .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+                        .unwrap();
+                }
+                false
+            };
+            for elsewhere in [&split, &other, &gone] {
+                show_title(cx, &session, elsewhere);
+                assert!(!types(cx), "{elsewhere}");
+            }
+            show_title(cx, &session, &agent);
+            assert!(types(cx));
+            if !keeps_it {
+                show_title(cx, &session, &split);
+            }
+            let delay = Duration::from_millis(super::SUBMIT_DELAY_MS);
+            cx.executor().advance_clock(delay);
+            cx.run_until_parked();
+            // It isn't pressed later either.
+            show_title(cx, &session, &agent);
+            cx.executor().advance_clock(delay * 4);
+            cx.run_until_parked();
+            assert_eq!(session.has_submitted_turn(), keeps_it);
+        });
+    }
+}
+
+#[test]
+fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
+    let [agent, split, ..] = claude_in_tmux();
+    with_app_drawing(true, |cx, window| {
+        let spec = agent_in_tmux("claude", Some("own"), &[])
+            .with_startup_input("echo submitted")
+            .with_submit(true);
+        let (pane, session) = add_terminal(cx, window, spec);
+        pass_console_start(cx, window, pane, &session);
+        let before = session.prompt_input_rev();
+        // Each longer than startup waits for quiet, and all its pauses after that.
+        for title in [&split, &agent] {
+            show_title(cx, &session, title);
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    let titles = app.notifications.iter().map(|n| &n.title);
+                    let given_up = titles.filter(|title| title.contains("its task wasn't started"));
+                    assert_eq!(given_up.count(), 1);
+                })
+                .unwrap();
+        }
+        assert_eq!(session.prompt_input_rev(), before);
+    });
+}
+
+/// The client may show another window or a split, and only a title says then that the agent
+/// asks. That isn't enough to answer. A marker of the preset's counts as before, where tmux
+/// doesn't tell the place or shows the agent's pane there.
+#[test]
+fn a_question_in_tmux_is_answered_only_when_it_is_the_agents() {
+    let here = "on.bottom.0.1.1.1/0.0.500.200.1.0.1.0.0:";
+    let other_window = "on.bottom.0.1.2.1/0.0.500.200.0.0.1.0.0:";
+    for (place, marked, answers) in [
+        ("", false, false),
+        ("", true, true),
+        // A popup isn't in the title.
+        (here, false, false),
+        (here, true, true),
+        (other_window, true, false),
+    ] {
         with_app_drawing(true, |cx, window| {
             let markers: &[&str] = if marked { &["1. No"] } else { &[] };
             let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), markers);
+            pass_console_start(cx, window, pane, &session);
             session.process_probe_output(b"\x1b[2J\x1b[HContinue?\r\n  1. No\r\n  2. Yes\r\n");
             // Muxel searches the screen for a marker every 50 ms at most.
             std::thread::sleep(Duration::from_millis(60));
-            show_title(
-                cx,
-                &session,
-                "$1:own:[ ! ] Action Required | 00000000-0000-4000-8000-000000000001",
-            );
+            // What the agent's pane showed still holds while something covers it.
+            for place in [here, place] {
+                let title = "[ ! ] Action Required | 00000000-0000-4000-8000-000000000001";
+                show_title(cx, &session, &format!("$1:own:{place}{title}"));
+            }
             let show = Command::Show {
                 agent: pane.to_string(),
                 full: false,
@@ -1420,7 +1587,8 @@ fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
                 })
                 .unwrap();
             assert_eq!(shown["agent"]["status"], "blocked");
-            assert_eq!(shown["question"].is_null(), !marked, "{shown}");
+            let options = shown["question"]["options"].as_array().map_or(0, Vec::len);
+            assert_eq!(options, if answers { 2 } else { 0 }, "{place}: {shown}");
             let answered = ask(
                 cx,
                 window,
@@ -1436,10 +1604,133 @@ fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
                 response.is_some()
             });
             // Only an answer that is let through gets as far as tmux, which finds no pane here.
-            let code = marked.then_some(ErrorCode::TmuxPaneUnresolved);
-            assert_eq!(response.unwrap().code, code, "marker: {marked}");
+            let code = answers.then_some(ErrorCode::TmuxPaneUnresolved);
+            let response = response.unwrap();
+            assert_eq!(
+                response.code, code,
+                "{place}, marker: {marked}: {response:?}"
+            );
+            let told = response.error.unwrap_or_default();
+            let advice = told.contains("to the front in tmux");
+            assert_eq!(advice, !answers, "{place}, marker: {marked}: {told}");
         });
     }
+}
+
+/// Closing its pane ends the tmux session, and somebody can have a split there. What the agent
+/// opened itself and closed again doesn't count.
+#[test]
+fn a_finished_loop_stays_open_while_its_tmux_session_has_another_pane() {
+    let title = |place: &str, title: &str| format!("$1:own:on.bottom.0.1.{place}:{title}");
+    let (working, over) = ("⠂ Note", "✳ Note");
+    let alone = "1.1/0.0.80.23.1.0.1.0.0";
+    let split = "1.2/0.0.80.11.1.0.1.0.0";
+    let other_window = "2.1/0.0.80.23.1.0.1.0.0";
+    for (during, end, closes) in [
+        (title(alone, working), title(alone, over), true),
+        (title(split, working), title(split, over), false),
+        (title(split, working), title(alone, over), true),
+        (title(alone, working), title(other_window, over), false),
+        // The agent has ended, and the split is what is left.
+        (title(split, working), title("1.1/", ""), false),
+        // tmux doesn't tell.
+        ("$1:own:⠂ Note".into(), "$1:own:✳ Note".into(), true),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let conversation = LaunchBinding::Known(Some(Uuid::new_v4().to_string()));
+            let agent = agent_in_tmux("claude", Some("own"), &[]).with_binding(conversation);
+            let (pane, session) = add_terminal(cx, window, agent);
+            session.mark_turn_submitted();
+            let check = |cx: &mut TestAppContext, sent: &str| {
+                show_title(cx, &session, sent);
+                window
+                    .update(cx, |app, _, cx| {
+                        let launch = LoopLaunch::Installed(session.id);
+                        app.running_loops.entry(pane).or_insert_with(|| {
+                            LoopRun::new(Uuid::new_v4(), launch, PostRunAction::Exit)
+                        });
+                        app.process_running_loops(cx);
+                        let open = app.workspace.instance(pane).is_some();
+                        (app.running_loops.contains_key(&pane), open)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(check(cx, &during), (true, true), "{during}");
+            assert_eq!(check(cx, &end), (false, !closes), "{during}, then {end}");
+        });
+    }
+}
+
+/// Once the session has ended, nothing runs in the split that its last title tells of.
+#[test]
+fn a_loop_closes_its_pane_once_its_tmux_session_has_ended_with_the_split_in_it() {
+    with_app_drawing(true, |cx, window| {
+        let conversation = LaunchBinding::Known(Some(Uuid::new_v4().to_string()));
+        let agent = agent_in_tmux("claude", Some("own"), &[]).with_binding(conversation);
+        let (pane, session) = add_terminal(cx, window, agent);
+        session.mark_turn_submitted();
+        show_title(
+            cx,
+            &session,
+            "$1:own:on.bottom.0.1.1.2/0.0.80.11.1.0.1.0.0:⠂ Note",
+        );
+        let open = |cx: &mut TestAppContext, ended: bool| {
+            window
+                .update(cx, |app, _, cx| {
+                    if ended {
+                        app.session_left.insert(pane, SessionLeft::Ended);
+                    }
+                    app.process_running_loops(cx);
+                    app.workspace.instance(pane).is_some()
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |app, _, _| {
+                let launch = LoopLaunch::Installed(session.id);
+                let mut run = LoopRun::new(Uuid::new_v4(), launch, PostRunAction::Exit);
+                run.in_tmux = true;
+                app.running_loops.insert(pane, run);
+            })
+            .unwrap();
+        assert!(open(cx, false), "it works");
+
+        session.kill();
+        poll_app(cx, |cx| {
+            // The end of its output is read on a timer.
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, cx| {
+                    app.terminal_view(pane).unwrap().read(cx).exited()
+                })
+                .unwrap()
+        });
+        assert!(session.has_other_tmux_panes(), "the last title stands");
+        assert!(open(cx, false), "it may go on without this client");
+        assert!(!open(cx, true));
+    });
+}
+
+/// tmux can have another window in front when muxel attaches. The user sees that, so the pane
+/// isn't loading any more.
+#[test]
+fn a_pane_has_loaded_when_tmux_shows_another_window() {
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), &[]);
+        let view = window
+            .read_with(cx, |app, _| app.terminal_view(pane).unwrap().clone())
+            .unwrap();
+        let away = "$1:own:on.bottom.0.1.1.1/0.0.80.23.0.0.1.0.0:Ready";
+        show_title(cx, &session, away);
+        assert!(!view.read_with(cx, |view, _| view.has_visible_content()));
+        session.write_input(b"another window");
+        poll_app(cx, |cx| {
+            if session.output_unparsed() {
+                cx.executor().advance_clock(Duration::from_millis(250));
+            }
+            view.read_with(cx, |view, _| view.has_visible_content())
+        });
+    });
 }
 
 /// After `/resume` the title names another conversation. Restart would open the old one, so

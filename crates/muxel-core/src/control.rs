@@ -2483,10 +2483,11 @@ Newly created agents record their pane id before the program starts. That
 record survives pane moves and splits; reattaches preserve it. Older or adopted
 sessions use the lowest-pane lookup. Copy mode refuses input with
 `tmux_pane_in_mode`, leaving the user's scroll position intact. Leave copy mode
-before retrying. When only the title tmux passes on says that a Codex asks, `show`
-has no `question` and `answer` is refused: the question on the screen can be another
-split's, and `keys` would go to the agent's. Bring the agent's own pane to the front in
-tmux and answer it there.
+before retrying. In tmux `show` reads the agent's own pane. While another window, a
+zoomed split or copy mode covers it, or when only the title tmux passes on says that the
+agent asks, `show` has no `question` and `answer` is refused. Bring the agent's own pane
+to the front in tmux and answer it there: `screen` shows what is in front, and `keys` go
+to the agent's pane.
 If the prompt was already pasted before Enter was refused,
 the failure has `pasted: true`: inspect `screen` before resending. An unanswered
 Enter also guards the turn as just submitted, because it may have landed.

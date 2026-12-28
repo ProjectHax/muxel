@@ -62,7 +62,7 @@ pub use session::{
     literal_program_for_spawn, muse_config_supported, resolve_program_for_spawn,
     sanitize_appimage_command_env, spawning_task,
 };
-pub use startup::StartupQuestion;
+pub use startup::{StartupQuestion, TaskNotStarted};
 pub use view::{
     AgentStatus, DisplayEpoch, LocalPaste, LocalPasteHandler, OpenLink, OpenLinkBackground,
     PathPasteErrorHandler, PromptSubmission, PromptSubmissionState, TerminalCursorShape,

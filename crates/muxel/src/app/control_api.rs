@@ -1842,7 +1842,7 @@ impl MuxelApp {
             .terminal_view(iid)
             .map(|view| view.read(cx))
             // The question there could be another program's.
-            .filter(|view| !view.asks_by_title())
+            .filter(|view| !view.asks_out_of_sight())
             .map(|view| view.visible_text())
             .unwrap_or_default();
         let scope = if full {
@@ -1885,14 +1885,17 @@ impl MuxelApp {
         let lines = lines
             .unwrap_or(ctl::SCREEN_LINES)
             .clamp(1, ctl::SCREEN_LINES_MAX);
-        let Some(source) = self.reply_source(iid, cx) else {
+        // In tmux everything the pane shows, also what is beside the agent.
+        let Some(text) = self
+            .terminal_view(iid)
+            .map(|view| view.read(cx).client_text(ctl::SCREEN_LINES_MAX))
+        else {
             return Answer::Now(Err(
                 "that pane isn't a running terminal, so it has no screen".into(),
             ));
         };
         let id = ctl::short_id(iid);
         Answer::Later(Box::new(move || {
-            let text = source.screen;
             let kept: Vec<&str> = text.trim_end().lines().collect();
             let tail = kept[kept.len().saturating_sub(lines)..].join("\n");
             Ok(json!({ "agent": id, "text": tail }))
@@ -2223,7 +2226,7 @@ impl MuxelApp {
             .into());
         }
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        if view.is_some_and(TerminalView::asks_by_title) {
+        if view.is_some_and(TerminalView::asks_out_of_sight) {
             return Err(
                 "the agent asks something, but in tmux muxel can't tell whether the question on \
                  the screen is the agent's: bring the agent's own pane to the front in tmux and \
