@@ -1793,6 +1793,9 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if !is_remote && matches!(result, Ok(None)) {
+                    this.worktree_writes.push(saved_path.clone());
+                }
                 let (iid, rest) = this.close_now(iid, rest, since);
                 if this
                     .close_editor(iid)

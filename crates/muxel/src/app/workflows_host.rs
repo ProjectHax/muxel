@@ -680,6 +680,10 @@ impl AppHost<'_, '_> {
             WorkflowResult::Delivery { ticket, delivery } => {
                 // A stage of publishing may have committed.
                 let published = matches!(delivery, Delivery::Published(_));
+                let run = engine.active(ticket.workflow).filter(|_| published);
+                let worktree = run.and_then(|run| run.worktree());
+                let writes = worktree.map(|worktree| worktree.path.clone());
+                self.app.worktree_writes.extend(writes);
                 engine.deliver(self, ticket, delivery);
                 if published {
                     self.app.request_changes(self.cx);
