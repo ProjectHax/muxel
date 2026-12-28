@@ -345,6 +345,60 @@ fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
     });
 }
 
+fn finish_workflow_pane(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes, iid: Uuid) {
+    use crate::workflow_engine::Host as _;
+
+    cx.update_window(main, |_, window, cx| {
+        panes.app.update(cx, |app, cx| {
+            app.with_workflow_engine(window, cx, |_, host, _| host.close_pane(iid))
+                .unwrap();
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[test]
+fn a_finished_workflow_popout_does_not_pass_typing_to_the_main_window() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let iid = panes.get("two").iid;
+        let own = pop_out(cx, &panes.app, main, iid);
+        cx.simulate_input(own, "half a sen");
+        finish_workflow_pane(cx, main, panes, iid);
+        to_front(cx, main);
+        let session = &panes.get("one").session;
+        let before = session.input_rev();
+        cx.simulate_input(main, "tence");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(session.input_rev(), before, "the main pane received input");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+    });
+}
+
+#[test]
+fn another_popout_waits_until_you_return_after_a_workflow_closes_its_window() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        let [other, yours] =
+            ["one", "two"].map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+        cx.simulate_input(yours, "half a sen");
+        finish_workflow_pane(cx, main, panes, panes.get("two").iid);
+        let session = &panes.get("one").session;
+        let typed = |cx: &mut TestAppContext| {
+            let before = session.input_rev();
+            cx.simulate_keystrokes(other, "enter");
+            session.input_rev() != before
+        };
+        to_front(cx, other);
+        let once = typed(cx);
+        to_front(cx, main);
+        to_front(cx, other);
+        assert_eq!([once, typed(cx)], [false, true]);
+    });
+}
+
 #[test]
 fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_there() {
     in_its_own_window(|cx, own, panes| {

@@ -7636,6 +7636,8 @@ pub struct MuxelApp {
     /// The text field outside the panes that had it when it was last cut off. That can be
     /// hidden only: see [`Self::go_on_in_hidden_field`].
     hidden_fields: HashMap<WindowId, WeakFocusHandle>,
+    /// Waiting for the window behind a pop-out that just closed itself.
+    popout_handoff: Option<Task<()>>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
@@ -8227,6 +8229,7 @@ fn compute_redock_anchor(layout: &Option<PaneNode>, iid: Uuid) -> RedockAnchor {
 struct PopoutView {
     view: PaneView,
     iid: Uuid,
+    resume_on_return: bool,
     close_confirm: Option<PendingConfirm>,
     app_state: Option<PopoutAppState>,
     /// Profiler-only correlation state. Keeping it on the root that owns the
@@ -8315,6 +8318,13 @@ impl PopoutView {
             });
         }
         ui_profile::register_profile_window(ui_profile::ProfileWindowKind::Popout, window);
+        // The app itself can be raising us. Let that update finish first.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                cx.defer_in(window, Self::take_keyboard);
+            }
+        })
+        .detach();
         cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
             .detach();
         let profile_status = if ui_profile::is_enabled() {
@@ -8369,11 +8379,30 @@ impl PopoutView {
         Self {
             view,
             iid,
+            resume_on_return: false,
             close_confirm: None,
             app_state: None,
             profile_status,
             profile_window_active,
             shown: DisplayEpoch::default(),
+        }
+    }
+
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let app = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade());
+        let handoff = app.and_then(|app| app.update(cx, |app, _| app.popout_handoff.take()));
+        let pane = self.view.focus_handle(cx);
+        if handoff.is_some() {
+            // Address and find fields have their own focus. Leave them alone.
+            if pane.is_focused(window) {
+                window.blur();
+                self.resume_on_return = true;
+            }
+        } else if std::mem::take(&mut self.resume_on_return) && window.focused(cx).is_none() {
+            window.focus(&pane, cx);
         }
     }
 
@@ -10764,6 +10793,7 @@ impl MuxelApp {
             drawn_focus: HashMap::new(),
             safe_focus: HashMap::new(),
             hidden_fields: HashMap::new(),
+            popout_handoff: None,
             keyboard_waits: HashSet::new(),
             settings,
             _status_timer: status_timer,
@@ -19155,7 +19185,7 @@ impl MuxelApp {
             if self.session_left.get(&iid) == Some(&SessionLeft::Ended) {
                 self.close_ended_pane(iid, "loop post-run", cx);
             } else {
-                self.close_pane(iid, "loop post-run", true, cx);
+                self.close_finished_pane(iid, "loop post-run", true, cx);
             }
         }
     }
@@ -24073,6 +24103,27 @@ impl MuxelApp {
         self.close_pane(iid, reason, true, cx);
     }
 
+    /// No one chose a new pane to type in. When the active pop-out goes, the
+    /// next window must leave the rest of the sentence out of its panes.
+    fn close_finished_pane(
+        &mut self,
+        iid: Uuid,
+        reason: &'static str,
+        ends_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popout) = self.popouts.get(&iid)
+            && cx.active_window() == Some(popout.window.into())
+        {
+            // If another app comes forward, don't block a later return to muxel.
+            self.popout_handoff = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, _| this.popout_handoff = None);
+            }));
+        }
+        self.close_pane(iid, reason, ends_session, cx);
+    }
+
     /// [`Self::close_instance_inner`], which leaves tmux alone without `ends_session`.
     fn close_pane(
         &mut self,
@@ -25170,7 +25221,7 @@ impl MuxelApp {
     /// another machine restarted the pane.
     fn close_ended_pane(&mut self, iid: Uuid, reason: &'static str, cx: &mut Context<Self>) {
         let session_end = self.session_end_close(iid);
-        self.close_pane(iid, reason, false, cx);
+        self.close_finished_pane(iid, reason, false, cx);
         if let Some(pid) = session_end {
             self.stamp_session_end_close(pid);
         }
@@ -27133,6 +27184,9 @@ impl MuxelApp {
             return;
         }
         self.take_back_keyboard(window, cx);
+        if self.popout_handoff.take().is_some() && !self.typing_in_a_box(window, cx) {
+            self.cut_off_typing(window, cx);
+        }
         if !self.active_pane_in_use(window) {
             self.active_instance = self.window_pane(window, cx);
         }
