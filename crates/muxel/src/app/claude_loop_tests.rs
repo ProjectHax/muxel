@@ -364,6 +364,35 @@ fn a_claude_loop_keeps_its_run_through_its_deferred_launch_and_closes_after_its_
     });
 }
 
+/// A crash reads like a finished turn as well, so the loop closes the pane. The feed is all that
+/// tells of it then.
+#[test]
+fn a_crash_stays_in_the_feed_after_an_exit_loop_has_closed_its_pane() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        session.mark_turn_submitted();
+        session.write_input(b"esc to interrupt\r");
+        wait_for(cx, window, "the pane to work", |app, cx| {
+            (app.terminals[&pane].read(cx).status() == AgentStatus::Working).then_some(())
+        });
+        heartbeat(cx, window);
+        kill(cx, window, pane, &session);
+        status_tick(cx, window);
+        heartbeat(cx, window);
+        assert_eq!(panes(cx, window, pid), 0, "the loop left the pane open");
+        window
+            .read_with(cx, |app, _| {
+                let mut feed = app.notifications.iter();
+                let crash = feed.any(|entry| entry.title.ends_with("process exited unexpectedly"));
+                assert!(crash, "nothing tells of the crash");
+            })
+            .unwrap();
+    });
+}
+
 /// A client that somebody detached reads like a finished turn.
 #[test]
 fn an_exit_loop_leaves_a_detached_agent_running() {

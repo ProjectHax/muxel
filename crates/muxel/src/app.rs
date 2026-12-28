@@ -967,9 +967,20 @@ fn done_is_read(status: AgentStatus, activity: Option<&AgentActivity>) -> bool {
     status == AgentStatus::Done && attention_rank(Some(status), activity).is_none()
 }
 
+/// The status whose color a pane is shown in. One whose program `ended` with a failure is Done,
+/// but needs you like a Blocked one.
+fn color_status(status: AgentStatus, ended: bool) -> AgentStatus {
+    if ended { AgentStatus::Blocked } else { status }
+}
+
 /// A pane's status icon color: `status_hsla`, dimmed for a Done already read.
-fn pane_status_hsla(status: AgentStatus, activity: Option<&AgentActivity>, cx: &App) -> Hsla {
-    let color = status_hsla(status, cx);
+fn pane_status_hsla(
+    status: AgentStatus,
+    ended: bool,
+    activity: Option<&AgentActivity>,
+    cx: &App,
+) -> Hsla {
+    let color = status_hsla(color_status(status, ended), cx);
     if done_is_read(status, activity) {
         color.opacity(READ_DONE_OPACITY)
     } else {
@@ -2657,6 +2668,7 @@ fn background_label(work: muxel_core::control::BackgroundWork) -> String {
 
 fn localized_activity_label(
     status: AgentStatus,
+    ended: bool,
     activity: &AgentActivity,
     background: Option<muxel_core::control::BackgroundWork>,
     now: i64,
@@ -2672,8 +2684,9 @@ fn localized_activity_label(
         "working" => t("working").to_string(),
         "idle" => t("idle").to_string(),
         "blocked" => t("blocked").to_string(),
+        // New keys: catalogs fall back to English until regenerated.
+        "done" if ended => t("ended").to_string(),
         "done" => t("done").to_string(),
-        // New key: catalogs fall back to English until regenerated.
         "stale" => t("stale").to_string(),
         _ => word.to_string(),
     };
@@ -2709,7 +2722,7 @@ mod activity_label_tests {
             (AgentStatus::Blocked, "blocked · 3m"),
         ] {
             assert_eq!(
-                localized_activity_label(status, &activity, background, 240_000),
+                localized_activity_label(status, false, &activity, background, 240_000),
                 expected,
                 "{status:?} must retain its age beside background work"
             );
@@ -2721,7 +2734,7 @@ mod activity_label_tests {
             (AgentStatus::Blocked, "blocked · 3m"),
         ] {
             assert_eq!(
-                localized_activity_label(status, &activity, None, 240_000),
+                localized_activity_label(status, false, &activity, None, 240_000),
                 expected,
                 "{status:?} without background work must retain its label"
             );
@@ -7632,6 +7645,10 @@ pub struct MuxelApp {
     /// In-app notification feed shown in the sidebar (collected regardless of the
     /// desktop toggle). Session-only; newest pushed last. One entry per instance.
     notifications: Vec<Notification>,
+    /// The workspace and the pane of each crash in the feed, by its entry's id. Only a click on
+    /// the entry reads this: the entry itself is muxel's report, and outlives the pane. Two
+    /// workspaces that share a layout can have the same pane.
+    crash_entries: HashMap<Uuid, (Option<Uuid>, Uuid)>,
     /// Error log for the developer console (newest pushed last; capped). Fed by
     /// `add_event` errors + failed instance launches.
     dev_log: Vec<DevLogEntry>,
@@ -11075,6 +11092,7 @@ impl MuxelApp {
             runner_input,
             notifications_enabled: settings.notifications_enabled,
             notifications: Vec::new(),
+            crash_entries: HashMap::new(),
             dev_log: Vec::new(),
             dev_console_window: None,
             last_status: HashMap::new(),
@@ -18955,13 +18973,16 @@ impl MuxelApp {
                 }
                 muxel_store::append_event_log(&line);
             }
-            if effect.completed && self.auto_read_wanted(iid, pane_active, cx) {
+            // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
+            // is said below.
+            let failed = self.program_failed(iid, cx);
+            if effect.completed && !failed && self.auto_read_wanted(iid, pane_active, cx) {
                 to_read_aloud.push(iid);
             }
             self.raise_alert(
                 iid,
                 status,
-                effect.notify,
+                effect.notify.filter(|_| !failed),
                 attended,
                 &mut alert_states,
                 alert_now,
@@ -19099,11 +19120,20 @@ impl MuxelApp {
                     }
                     (None, None, None) => t("exit code unknown").to_string(),
                 };
-                self.add_event(
+                // Nobody waits for an answer any more.
+                self.notifications
+                    .retain(|n| n.instance != Some(iid) || n.kind != NotifKind::Blocked);
+                let entry = Uuid::new_v4();
+                self.put_event(
+                    entry,
                     NotifKind::Error,
                     tf("{title}: process exited unexpectedly", &[("title", &title)]),
                     detail,
                 );
+                self.crash_entries
+                    .retain(|id, _| self.notifications.iter().any(|n| n.id == *id));
+                self.crash_entries
+                    .insert(entry, (self.current_workspace, iid));
                 if self.notifications_enabled && !self.window_active {
                     notify(
                         tf("{title} exited unexpectedly", &[("title", &title)]),
@@ -20219,11 +20249,17 @@ impl MuxelApp {
     /// Click a notification: navigate to its pane (focusing a popout window, or
     /// switching project + focusing the pane) and dismiss it.
     fn open_notification(&mut self, nid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let inst = self
-            .notifications
-            .iter()
-            .find(|n| n.id == nid)
-            .and_then(|n| n.instance);
+        let crashed = self.crash_entries.get(&nid).copied();
+        // That pane can be closed by now, or in another workspace. Its entry stays then.
+        if crashed.is_some_and(|(workspace, iid)| {
+            workspace != self.current_workspace || self.has_gone(iid)
+        }) {
+            return;
+        }
+        let entry = self.notifications.iter().find(|n| n.id == nid);
+        let inst = crashed
+            .map(|(_, iid)| iid)
+            .or(entry.and_then(|n| n.instance));
         self.notifications.retain(|n| n.id != nid);
         // Generic events have no pane to navigate to — clicking just dismisses.
         if let Some(iid) = inst {
@@ -31659,6 +31695,35 @@ impl MuxelApp {
         printed
     }
 
+    /// Whether the program in pane `iid` crashed, was killed or lost its connection. Its status
+    /// is Done then, as after any exit.
+    fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
+        self.terminal_view(iid).is_some_and(|view| {
+            let view = view.read(cx);
+            view.exited() && view.exit_code() != Some(0)
+        })
+    }
+
+    /// Whether pane `iid` is shown as "ended" and not as "done". While muxel reconnects one, only
+    /// its connection has ended.
+    fn shows_ended(&self, iid: Uuid, cx: &App) -> bool {
+        !self.reconnecting.contains_key(&iid) && self.program_failed(iid, cx)
+    }
+
+    /// The words for the `status` of pane `iid`, on its sidebar row and its Dashboard card.
+    fn pane_status_label(
+        &self,
+        iid: Uuid,
+        status: AgentStatus,
+        activity: &AgentActivity,
+        cx: &App,
+    ) -> String {
+        let view = self.terminal_view(iid);
+        let background = view.and_then(|view| view.read(cx).background_work());
+        let now = chrono::Utc::now().timestamp_millis();
+        localized_activity_label(status, self.shows_ended(iid, cx), activity, background, now)
+    }
+
     /// How long ago `iid`'s current launch started.
     fn launch_elapsed(&self, iid: Uuid) -> Option<Duration> {
         self.terminal_launches
@@ -33082,7 +33147,7 @@ impl MuxelApp {
     /// Build the current tray menu model: every agent (with status) + the most
     /// recent notifications. Labels are formatted + localized here so the tray
     /// crate stays i18n-free.
-    fn build_tray_model(&self) -> muxel_tray::TrayModel {
+    fn build_tray_model(&self, cx: &App) -> muxel_tray::TrayModel {
         let agents = self
             .terminals
             .keys()
@@ -33104,6 +33169,7 @@ impl MuxelApp {
                     AgentStatus::Working => t("working"),
                     AgentStatus::Idle => t("idle"),
                     AgentStatus::Blocked => t("needs input"),
+                    AgentStatus::Done if self.shows_ended(*iid, cx) => t("ended"),
                     AgentStatus::Done => t("finished"),
                 };
                 Some(muxel_tray::TrayAgent {
@@ -33151,7 +33217,7 @@ impl MuxelApp {
         if self.tray.is_none() {
             return;
         }
-        let model = self.build_tray_model();
+        let model = self.build_tray_model(cx);
         if model != self.last_tray_model {
             if let Some(t) = &self.tray {
                 t.update(model.clone());
@@ -36051,7 +36117,10 @@ impl MuxelApp {
                     )
                 });
                 let color = status
-                    .map(|s| pane_status_hsla(s, inst.map(|i| &i.activity), cx))
+                    .map(|s| {
+                        let ended = self.shows_ended(iid, cx);
+                        pane_status_hsla(s, ended, inst.map(|i| &i.activity), cx)
+                    })
                     .unwrap_or(cx.theme().muted_foreground);
                 card = card.child(
                     div()
@@ -36084,13 +36153,11 @@ impl MuxelApp {
                                     status
                                         .zip(inst)
                                         .map(|(status, instance)| {
-                                            localized_activity_label(
+                                            self.pane_status_label(
+                                                iid,
                                                 status,
                                                 &instance.activity,
-                                                self.terminal_view(iid).and_then(|view| {
-                                                    view.read(cx).background_work()
-                                                }),
-                                                chrono::Utc::now().timestamp_millis(),
+                                                cx,
                                             )
                                         })
                                         .unwrap_or_else(|| status_label(status).to_string()),
@@ -37825,6 +37892,7 @@ impl MuxelApp {
                     let status =
                         persisted_status(status, inst, self.restoring_activity.contains(&iid));
                     let read_done = done_is_read(status, inst.map(|i| &i.activity));
+                    let ended = !loading && self.shows_ended(iid, cx);
                     // A user-assigned name fully replaces the agent's own title
                     // (no "custom — title" composite).
                     let display = match custom {
@@ -37864,6 +37932,7 @@ impl MuxelApp {
                                 } else {
                                     status
                                 },
+                                ended,
                                 inst.map(|i| &i.activity),
                                 cx,
                             ),
@@ -37925,19 +37994,13 @@ impl MuxelApp {
                                 status_tag(AgentStatus::Idle, t("stopped").to_string())
                             } else {
                                 let tag = status_tag(
-                                    status,
+                                    color_status(status, ended),
                                     inst.map(|instance| {
-                                        localized_activity_label(
-                                            status,
-                                            &instance.activity,
-                                            self.terminal_view(iid)
-                                                .and_then(|view| view.read(cx).background_work()),
-                                            chrono::Utc::now().timestamp_millis(),
-                                        )
+                                        self.pane_status_label(iid, status, &instance.activity, cx)
                                     })
                                     .unwrap_or_else(|| status_label(Some(status)).to_string()),
                                 );
-                                // A read finish keeps its green as an outline, so
+                                // A read finish keeps its color as an outline, so
                                 // the label stays legible on the sidebar.
                                 if read_done { tag.outline() } else { tag }
                             }))
