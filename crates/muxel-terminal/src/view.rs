@@ -2592,6 +2592,8 @@ pub struct TerminalView {
     startup_turn: Option<muxel_core::control::StartupTurn>,
     focus_handle: FocusHandle,
     focus_window: FocusWindow,
+    /// Enter or Escape pressed in this terminal and not yet released.
+    pressed_key: Option<String>,
     ime_window: Option<ImeWindowBinding>,
     palette: TerminalPalette,
     font_family: SharedString,
@@ -4531,6 +4533,7 @@ impl TerminalView {
             startup_turn,
             focus_handle,
             focus_window,
+            pressed_key: None,
             ime_window: None,
             palette: TerminalPalette::default(),
             font_family: SharedString::default(),
@@ -4579,6 +4582,9 @@ impl TerminalView {
     /// The terminal got its window's keyboard, or lost it. More than one thing says so,
     /// and the program is told once.
     fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !here {
+            self.pressed_key = None;
+        }
         if here == self.has_keyboard() {
             return;
         }
@@ -4598,6 +4604,7 @@ impl TerminalView {
             return;
         }
         let observer = self.focus_window.observer;
+        self.pressed_key = None;
         self.focus_window = FocusWindow::watch(&self.focus_handle, observer, window, cx);
         cx.defer_in(window, |view, window, cx| {
             let here = window.is_window_active() && view.focus_handle.contains_focused(window, cx);
@@ -5208,6 +5215,16 @@ impl TerminalView {
         let t0 = Instant::now();
         let held = event.is_held;
         let m = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        // A dialog can give focus back before the key that closed it comes up.
+        // Its repeats would submit a draft or interrupt an agent.
+        let dialog_key = matches!(key, "enter" | "return" | "kp_enter" | "escape");
+        if !held {
+            self.pressed_key = dialog_key.then(|| key.to_owned());
+        } else if dialog_key && self.pressed_key.as_deref() != Some(key) {
+            cx.stop_propagation();
+            return;
+        }
 
         // Copy / paste. On macOS the platform shortcut is ⌘C / ⌘V; elsewhere
         // ctrl-shift-c / ctrl-shift-v (plain ctrl-c must stay SIGINT).
@@ -5223,7 +5240,6 @@ impl TerminalView {
         // Always `stop_propagation` when we consume a key. On Windows, Alt+letter
         // is `WM_SYSKEYDOWN`; if gpui returns unhandled, DefWindowProc rings the
         // system ding (Windows Terminal never does — it eats the message).
-        let key = event.keystroke.key.as_str();
         if key == "insert" || key == "ins" {
             if m.control && !m.alt && !m.shift {
                 if let Some(text) = self.session.selection_to_string()
@@ -5482,6 +5498,11 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if this.pressed_key.as_ref() == Some(&event.keystroke.key) {
+                    this.pressed_key = None;
+                }
+            }))
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
                 crate::element::handle_modifiers_changed(
                     &this.session,

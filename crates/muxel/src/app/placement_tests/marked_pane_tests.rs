@@ -523,6 +523,71 @@ fn a_text_field_that_was_hidden_isnt_typed_in_behind_a_question() {
     }
 }
 
+#[test]
+fn escape_repeating_after_cancel_does_not_interrupt_the_agent() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        panes.app.update(cx, |app, cx| {
+            let action = ConfirmAction::DeleteProject(one.pid);
+            app.request_confirm("Remove?", "", "Remove", action, cx);
+        });
+        cx.run_until_parked();
+        let before = one.session.input_rev();
+        let mut visual = VisualTestContext::from_window(main, cx);
+        let escape = |is_held| KeyDownEvent {
+            keystroke: Keystroke::parse("escape").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        visual.simulate_event(escape(false));
+        assert!(panes.app.read_with(&visual, |app, _| app.confirm.is_none()));
+        assert_eq!(one.session.input_rev(), before);
+        visual.simulate_event(escape(true));
+        assert_eq!(one.session.input_rev(), before, "repeat reached the agent");
+    });
+}
+
+#[test]
+fn an_enter_held_over_a_question_does_not_submit_a_draft_after_cancel() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        press_enter(cx, main);
+        cx.simulate_input(main, "draft");
+        let before = one.session.input_rev();
+        panes.app.update(cx, |app, cx| {
+            let action = ConfirmAction::DeleteProject(one.pid);
+            app.request_confirm("Remove?", "", "Remove", action, cx);
+        });
+        cx.run_until_parked();
+        let enter = |is_held| KeyDownEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        VisualTestContext::from_window(main, cx).simulate_event(enter(false));
+        assert!(panes.app.read_with(cx, |app, _| app.confirm.is_some()));
+        panes.app.update(cx, |app, cx| app.cancel_confirm(cx));
+        cx.run_until_parked();
+        assert_eq!(one.session.input_rev(), before);
+        let mut visual = VisualTestContext::from_window(main, cx);
+        visual.simulate_event(enter(true));
+        assert_eq!(
+            one.session.input_rev(),
+            before,
+            "held Enter reached the draft"
+        );
+        visual.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        // A new press in the terminal still repeats there.
+        for is_held in [false, true] {
+            let before = one.session.input_rev();
+            visual.simulate_event(enter(is_held));
+            assert_ne!(one.session.input_rev(), before);
+        }
+    });
+}
+
 /// Enter on the button that has the keyboard. That's pressed once the key goes up.
 fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
     let mut visual = VisualTestContext::from_window(window, cx);

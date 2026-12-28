@@ -3011,6 +3011,8 @@ feature is added or changed, update the matching entry here in the same change**
   a confirmation or the Quit question shows, muxel intercepts key-down
   events in that window before they reach the pane or trigger a shortcut. This
   applies in the main window, project windows, pop-outs, and floating Settings.
+  The terminal ignores repeats of Enter or Escape first pressed in the dialog.
+  On X11, repeats still reach the terminal because they look like new presses.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
