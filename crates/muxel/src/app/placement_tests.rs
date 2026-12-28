@@ -3,6 +3,7 @@
 //! and never behind a maximized pane. Focus stays with the window that shows
 //! the pane holding it.
 
+mod dictation_tests;
 mod editor_owner_window_tests;
 mod marked_pane_tests;
 

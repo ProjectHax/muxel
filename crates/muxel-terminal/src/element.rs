@@ -19,8 +19,42 @@ use gpui::*;
 use std::collections::HashMap;
 use std::rc::Weak;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use uuid::Uuid;
+
+/// The keys that are held to talk to an agent, if the link key is one of them. While they are,
+/// the link key is down for that. A click then opens nothing, and no link is underlined.
+#[derive(Clone, Default)]
+pub struct TalkKeys(Arc<AtomicBool>);
+
+impl Global for TalkKeys {}
+
+impl TalkKeys {
+    pub fn set_held(&self, held: bool) {
+        self.0.store(held, Ordering::Relaxed);
+    }
+
+    pub fn are_held(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// With the link key up, nobody holds it to talk any more. The hold itself may not know that
+/// yet: a page in a browser pane that was clicked meanwhile gets its key-up.
+fn see_link_key(modifiers: Modifiers, cx: &App) {
+    if !modifiers.secondary()
+        && let Some(keys) = cx.try_global::<TalkKeys>()
+    {
+        keys.set_held(false);
+    }
+}
+
+/// Whether `modifiers` has the key that opens a link with a click, held for that.
+fn link_key(modifiers: Modifiers, cx: &App) -> bool {
+    let talking = cx.try_global::<TalkKeys>().is_some_and(TalkKeys::are_held);
+    modifiers.secondary() && !talking
+}
 
 /// gpui element rendering one [`TerminalSession`].
 pub struct TerminalElement {
@@ -1470,7 +1504,8 @@ pub(crate) fn handle_modifiers_changed(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !e.modifiers.secondary() {
+    see_link_key(e.modifiers, cx);
+    if !link_key(e.modifiers, cx) {
         session.set_hover_modifiers_active(false);
         if session.set_hovered_link(None) {
             cx.notify(view_id);
@@ -1524,7 +1559,7 @@ fn refresh_hover_after_remote_probe(
     cx.spawn(async move |cx| {
         waiter.wait().await;
         let _ = window_handle.update(cx, |_, window, cx| {
-            if !window.modifiers().secondary() || !session.hover_modifiers_active() {
+            if !link_key(window.modifiers(), cx) || !session.hover_modifiers_active() {
                 return;
             }
             let Some(hit) = session.pointer_hit() else {
@@ -1578,7 +1613,7 @@ fn refresh_hover_after_issue_lookup(
     cx.spawn(async move |cx| {
         lookup.wait().await;
         let _ = window_handle.update(cx, |_, window, cx| {
-            if !window.modifiers().secondary() || !session.hover_modifiers_active() {
+            if !link_key(window.modifiers(), cx) || !session.hover_modifiers_active() {
                 return;
             }
             let Some(hit) = session.pointer_hit() else {
@@ -2096,7 +2131,7 @@ impl TerminalElement {
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
                     || e.button != MouseButton::Left
-                    || !e.modifiers.secondary()
+                    || !link_key(e.modifiers, cx)
                 {
                     return;
                 }
@@ -2211,7 +2246,11 @@ impl TerminalElement {
                 } else {
                     session.set_pointer_hit(None);
                 }
-                let hover_active = e.modifiers.secondary()
+                // A file dragged in comes as moves with a button down, and without modifiers.
+                if e.pressed_button.is_none() {
+                    see_link_key(e.modifiers, cx);
+                }
+                let hover_active = link_key(e.modifiers, cx)
                     && e.pressed_button.is_none()
                     && hitbox.is_hovered(window);
                 session.set_hover_modifiers_active(hover_active);
@@ -2455,7 +2494,8 @@ impl TerminalElement {
             let hitbox = hitbox.clone();
             let instance_id = self.instance_id;
             window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                // Also under a bar that keeps clicks off the terminal.
+                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
                 }
                 profile::pointer_routed(

@@ -129,6 +129,9 @@ pub struct Recording {
     /// handed back this `Recording` — the capture then holds no samples.
     failure: mpsc::Receiver<String>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// What was said in it, so a test needs nothing to transcribe it.
+    #[cfg(all(test, windows))]
+    pub said: Option<&'static str>,
 }
 
 impl Recording {
@@ -142,7 +145,16 @@ impl Recording {
             channels: 1,
             failure: mpsc::channel().1,
             thread: None,
+            said: None,
         }
+    }
+
+    /// A recording in which someone said `words`, without a microphone.
+    #[cfg(all(test, windows))]
+    pub fn saying(words: &'static str) -> Self {
+        let mut recording = Self::silent();
+        recording.said = Some(words);
+        recording
     }
 
     /// Stop capture and return `(samples, source_rate, channels)`.
@@ -236,6 +248,8 @@ pub fn start_capture() -> Result<Recording> {
         channels,
         failure: rx,
         thread: Some(thread),
+        #[cfg(all(test, windows))]
+        said: None,
     })
 }
 

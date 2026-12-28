@@ -259,7 +259,7 @@ impl MuxelApp {
             }
         }
         // Dropping it turns the microphone off.
-        self.stt_recording = None;
+        self.take_recording();
         self.stt_state = super::SttState::Idle;
         self.stt_hold = false;
         cancelled_rows.sort_unstable();

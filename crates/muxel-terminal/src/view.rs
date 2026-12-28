@@ -5360,6 +5360,13 @@ impl TerminalView {
         .map(|link| link.url)
     }
 
+    /// Take the underline off a link the pointer is on, until it moves.
+    pub fn unmark_link(&self, cx: &mut Context<Self>) {
+        if self.session.set_hovered_link(None) {
+            cx.notify();
+        }
+    }
+
     /// Set the mouse copy/paste mode (pushed from settings).
     pub fn set_mouse_mode(&mut self, mode: TerminalMouseMode) {
         self.mouse_mode = mode;
