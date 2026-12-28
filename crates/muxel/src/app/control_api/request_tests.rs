@@ -3,7 +3,7 @@
 use super::super::MuxelApp;
 use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::pending_input_tests::add_shell;
-use super::{ControlTurn, SUBMIT_DELAY_MS};
+use super::{ControlTurn, SUBMIT_DELAY_MS, SendInFlight};
 use gpui::{TestAppContext, WindowHandle};
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -85,6 +85,39 @@ fn a_send_with_a_guard_muxel_does_not_know_types_nothing() {
         let sent = ask(cx, window, 2, send(launch));
         assert_eq!(sent["result"]["pasted"], true, "{sent}");
         assert_ne!(session.input_rev(), before);
+    });
+}
+
+/// The check for another muxel can outlast the caller, who is told that the send timed out
+/// and looks after the agent. Nothing goes in after that.
+#[test]
+fn a_send_whose_caller_has_given_up_types_nothing() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        for waiting in [false, true] {
+            let before = session.input_rev();
+            let (reply, _answer) = std::sync::mpsc::channel();
+            let (finished, written) = async_channel::bounded(1);
+            let finished = waiting.then_some(finished);
+            let send = json!({"cmd":"send","agent":pane,"text":"rem typed","force":true});
+            let incoming = crate::control::Incoming {
+                dispatch_claimed: Default::default(),
+                command: serde_json::from_value(send).unwrap(),
+                caller_instance_id: None,
+                task_launch_hash: None,
+                reply,
+                written: Some(written),
+            };
+            window
+                .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(session.input_rev() != before, waiting, "waiting: {waiting}");
+            if !waiting {
+                SendInFlight::begin(pane, false).expect("the pane is free again");
+            }
+            drop(finished);
+        }
     });
 }
 

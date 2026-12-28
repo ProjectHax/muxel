@@ -2081,7 +2081,8 @@ feature is added or changed, update the matching entry here in the same change**
   session — which every muxel attached to it reads — and refuses while another
   muxel's turn with it is still open ("muxel on *host* is using this agent"),
   then marks it as its own. Two muxels that reach an idle agent at the same moment
-  settle it between them: only one types. A marker left by a muxel that quit or
+  settle it between them: only one types. If tmux doesn't say in time who is using it,
+  nothing is typed and the reply says so. A marker left by a muxel that quit or
   crashed lapses once the agent is seen to finish, or when its grace period runs
   out. `show` reports it as `controller`: which computer last typed into the agent
   this way, whether that was this muxel, and whether its turn is still open.
