@@ -112,6 +112,8 @@ mod markdown_links_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod merge_into_tests;
 #[cfg(test)]
+mod moved_editor_tests;
+#[cfg(test)]
 mod new_item_tests;
 #[cfg(test)]
 mod new_pane_tests;
@@ -7888,7 +7890,8 @@ pub struct MuxelApp {
     main_window: Option<AnyWindowHandle>,
     /// Editors to rebuild bound to the main window after their project moved
     /// back from a secondary window. Unlike `pending_editor_redock` the instance
-    /// is still in its layout — only the view is re-created.
+    /// is still in its layout — only the view is re-created. See
+    /// [`Self::rebuild_moved_editors`].
     pending_editor_rebuild: Vec<(Uuid, EditorSnapshot)>,
     /// Editors awaiting re-dock into the main window (rebuilt in `render`, which
     /// has the main window — gpui-component input focus is window-bound).
@@ -28771,7 +28774,34 @@ impl MuxelApp {
                 });
             });
         }
+        self.rebuild_moved_editors(cx);
         cx.notify();
+    }
+
+    /// Rebuild the editors that moved to the main window as soon as it can be used. It isn't
+    /// drawn while it's minimized or hidden, and until then Close, Save As and whatever starts
+    /// a project's missing panes would go by the file, not by what was typed. The text of a
+    /// diff comes from git, so those wait for `render`, which also sees when to refresh them.
+    fn rebuild_moved_editors(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main_window else {
+            return;
+        };
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                app.update(cx, |this, cx| {
+                    let config = this.editor_config();
+                    let typed_in: Vec<_> = this
+                        .pending_editor_rebuild
+                        .extract_if(.., |(_, snap)| snap.diff_dir.is_none())
+                        .collect();
+                    for (iid, snap) in typed_in {
+                        let ed = snap.build(config.clone(), window, cx);
+                        this.editors.insert(iid, ed);
+                    }
+                })
+            });
+        });
     }
 
     /// Repoint a secondary window at a different project (its sidebar click).
@@ -28832,6 +28862,7 @@ impl MuxelApp {
             self.focus_instance(iid, window, cx);
         }
         self.ensure_project_terminals_deferred(pid, window, cx);
+        self.rebuild_moved_editors(cx);
         self.persist();
         cx.notify();
     }

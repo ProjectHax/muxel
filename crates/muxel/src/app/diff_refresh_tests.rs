@@ -201,6 +201,15 @@ pub(super) fn secondary_window(
     main: &Main,
     pid: Uuid,
 ) -> WindowHandle<Root> {
+    // In two windows, its editors would have them draw in turns without end.
+    main.update(cx, |app, _, _| {
+        let in_main = app.workspace.active_project;
+        assert_ne!(
+            in_main,
+            Some(pid),
+            "a project shows in one window at a time"
+        );
+    });
     let weak = main.app.downgrade();
     let display_uuid = Uuid::new_v4();
     let mut view = None;
@@ -223,6 +232,21 @@ pub(super) fn secondary_window(
         });
     });
     secondary
+}
+
+/// [`secondary_window`], with the diff pane of `pid` on screen in it.
+fn own_window_showing_its_diff(
+    cx: &mut TestAppContext,
+    main: &Main,
+    pid: Uuid,
+) -> WindowHandle<Root> {
+    let own = secondary_window(cx, main, pid);
+    // Its first frame came before the app knew it.
+    own.update(cx, |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    // Only one on screen is read again and again.
+    assert_ne!(launches_while(|| tick(cx)), 0, "the diff isn't on screen");
+    own
 }
 
 /// Give the app a watcher whose events the test plays.
@@ -697,6 +721,73 @@ fn a_diff_pane_docked_back_refreshes_at_once() {
             assert!(!app.popouts.contains_key(&a));
             assert!(app.editors.contains_key(&a), "rebuilt in the main window");
         });
+        assert!(diff_text(cx, main, a).contains("+second"));
+    });
+}
+
+/// It was on screen in its project's own window until that closed, and is on screen again in
+/// the main window's next frame.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_pane_that_comes_home_with_its_project_refreshes_at_once() {
+    with_app(|cx, main, fx| {
+        let a = open_diff(cx, main, fx, &fx.a);
+        let other = project_on_b(cx, main, fx);
+        // As when it's popped out: the main window shows another one first.
+        main.update(cx, |app, _, cx| {
+            app.workspace.active_project = Some(other);
+            cx.notify();
+        });
+        own_window_showing_its_diff(cx, main, fx.pid);
+        add_line(&fx.a);
+        main.update(cx, |app, _, cx| app.bring_project_to_main(fx.pid, cx));
+        // Frames only: the timer doesn't tick.
+        cx.run_until_parked();
+        main.update(cx, |app, _, _| {
+            assert!(app.secondary_windows.is_empty());
+            assert!(app.editors.contains_key(&a), "rebuilt in the main window");
+        });
+        assert!(diff_text(cx, main, a).contains("+second"));
+    });
+}
+
+/// A project's own window shows another one now, and the main window a third. Nobody sees the
+/// first one's diff then, so git runs for it once it's shown again.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_pane_runs_no_git_after_its_window_shows_another_project() {
+    with_app(|cx, main, fx| {
+        let a = open_diff(cx, main, fx, &fx.a);
+        let next = project_on_b(cx, main, fx);
+        let in_main = project_on_b(cx, main, fx);
+        main.update(cx, |app, _, cx| {
+            app.workspace.active_project = Some(in_main);
+            cx.notify();
+        });
+        let own = own_window_showing_its_diff(cx, main, fx.pid);
+        add_line(&fx.a);
+        let launches = launches_while(|| {
+            own.update(cx, |_, window, cx| {
+                main.app
+                    .update(cx, |app, cx| app.select_project(next, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            tick(cx);
+        });
+        main.update(cx, |app, window, cx| {
+            assert_eq!(app.secondary_windows[0].pid, next);
+            assert_eq!(app.workspace.active_project, Some(in_main));
+            assert_eq!(launches, 0);
+            app.select_project(fx.pid, window, cx);
+        });
+        cx.run_until_parked();
         assert!(diff_text(cx, main, a).contains("+second"));
     });
 }

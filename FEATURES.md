@@ -2611,7 +2611,8 @@ feature is added or changed, update the matching entry here in the same change**
   workspace**, so reopening the workspace restores each window right where it
   was — dragging a window to another monitor updates its pin, and a
   disconnected monitor keeps the pin for when it returns. **Bring back to
-  main window** or closing the window returns the project. Heavy chrome
+  main window** or closing the window returns the project, with the unsaved text in
+  its editors, also while the main window is minimized. Heavy chrome
   (settings, command palette, notification feed) stays in the main window, which
   is raised automatically when needed, and what you type next goes into the
   palette, Find in project or the Broadcast bar there. That bar writes to the
