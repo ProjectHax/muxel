@@ -1523,6 +1523,10 @@ pub struct Workspace {
     /// Persisted Tasks panel width in pixels (None = default).
     #[serde(default)]
     pub tasks_panel_width: Option<f32>,
+    /// The panes added to each worktree since the last answer about its files, whoever added
+    /// them. That answer didn't cover the work of a new one. Not saved, as the answers aren't.
+    #[serde(skip)]
+    pub joined_worktrees: std::collections::HashMap<Uuid, std::collections::HashSet<Uuid>>,
 }
 
 #[cfg(test)]
@@ -1633,6 +1637,10 @@ impl Workspace {
     }
 
     pub fn add_instance(&mut self, instance: Instance) {
+        if let Some(wid) = instance.worktree_id {
+            let joined = self.joined_worktrees.entry(wid).or_default();
+            joined.insert(instance.id);
+        }
         self.instances.push(instance);
     }
 

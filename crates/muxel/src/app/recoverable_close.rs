@@ -265,9 +265,9 @@ impl MuxelApp {
     }
 
     /// A close someone just asked for. It replaces any request these panes were
-    /// part of, and a file answer given for that request ends with it.
+    /// part of, and a file answer given for that request no longer counts.
     pub(super) fn request_recoverable_close(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
-        self.drop_unaccepted_worktree_answers(&ids);
+        self.outdate_unaccepted_worktree_answers(&ids);
         self.continue_close_request(ids, cx);
     }
 
@@ -515,15 +515,16 @@ impl MuxelApp {
             for (&wid, answer) in answers.iter_mut().filter(|(_, answer)| !answer.accepted) {
                 // A captured pane removed since the answer without a local close
                 // (a peer closed it through the shared layout) left first. The
-                // panes still open can't cover what it wrote.
-                if answer
-                    .choice
-                    .close_after
-                    .iter()
-                    .any(|&iid| self.workspace.instance(iid).is_none())
+                // panes still open can't cover what it wrote, so the last one asks
+                // again. Keep covers that too.
+                if answer.needs_its_close()
+                    && answer
+                        .choice
+                        .close_after
+                        .iter()
+                        .any(|&iid| self.workspace.instance(iid).is_none())
                 {
-                    ended.push((project, wid));
-                    continue;
+                    answer.outdate();
                 }
                 let open: Vec<_> = answer
                     .choice
@@ -548,7 +549,7 @@ impl MuxelApp {
                 });
                 if takes_all {
                     answer.accepted = true;
-                } else {
+                } else if !answer.outdated {
                     ended.push((project, wid));
                 }
             }
@@ -860,6 +861,9 @@ impl MuxelApp {
             }
         }
         self.prune_close_history();
+        self.interrupt_worktree_answers(|answered| {
+            answered.close_after.iter().any(|iid| gone.contains(iid))
+        });
         for iid in gone {
             muxel_store::append_event_log(&format!("close: a peer closed held pane [{iid}]"));
             self.forget_close(iid);
@@ -1603,7 +1607,8 @@ impl MuxelApp {
             if self
                 .deferred_worktree_dispose
                 .get(&worktree.project_id)
-                .is_some_and(|choices| choices.contains_key(&wid))
+                .and_then(|choices| choices.get(&wid))
+                .is_some_and(|answer| members.iter().all(|iid| answer.covers(*iid)))
             {
                 continue;
             }
@@ -1614,7 +1619,7 @@ impl MuxelApp {
                 // git couldn't say, the worktree is kept once its panes are gone.
                 continue;
             };
-            self.pending_worktree_dispose.push_back(WorktreeDispose {
+            self.ask_about_worktree(WorktreeDispose {
                 close_rest: ids
                     .iter()
                     .copied()
@@ -1634,6 +1639,7 @@ impl MuxelApp {
 
     /// A pane opened after the question was shown was never part of its answer.
     /// Re-plan the captured selection rather than touching that pane's worktree.
+    /// Until that has asked again, the answer keeps the folder.
     pub(super) fn take_worktree_dispose(
         &mut self,
         cx: &mut Context<Self>,
@@ -1646,14 +1652,13 @@ impl MuxelApp {
             .iter()
             .any(|iid| !captured.contains(iid))
         {
-            self.continue_close_request(
-                choice
-                    .close_after
-                    .into_iter()
-                    .chain(choice.close_rest)
-                    .collect(),
-                cx,
-            );
+            let ids = choice.close_after.iter().chain(&choice.close_rest);
+            let ids = ids.copied().collect();
+            let answers = self.deferred_worktree_dispose.entry(choice.project_id);
+            answers
+                .or_default()
+                .insert(choice.wid, WorktreeAnswer::outdated(choice));
+            self.continue_close_request(ids, cx);
             cx.notify();
             return None;
         }
