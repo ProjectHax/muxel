@@ -14027,10 +14027,11 @@ impl MuxelApp {
             .session()
             .set_text_paste_error_handler(Some(handler));
         // The first one to run in the pane you spoke to is the one you meant. A shell
-        // that stands in for it isn't.
+        // that stands in for it isn't. After a lost connection it's the same agent, which
+        // went on in its tmux session.
         if let Some(agent) = &mut self.stt_agent
             && agent.iid == instance_id
-            && agent.session.is_none()
+            && (agent.session.is_none() || self.reconnecting.contains_key(&instance_id))
             && view.read(cx).launch_error().is_none()
         {
             agent.session = Some(Arc::downgrade(view.read(cx).session()));

@@ -707,6 +707,23 @@ fn what_you_say_to_an_agent_is_not_for_the_next_one_in_its_pane() {
     });
 }
 
+/// Its connection drops while you speak, and muxel attaches to its tmux session again.
+#[test]
+fn what_you_say_to_an_agent_that_reconnects_still_gets_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, yours] = side_by_side(cx, &app, main);
+        let speaking = |cx: &mut TestAppContext| {
+            app.update(cx, |app, _| app.reconnecting.insert(yours.iid, 1));
+            start_again(cx, &app, &yours);
+            wait_until(cx, &app, |app, _| app.terminals.contains_key(&yours.iid));
+        };
+        dictate(cx, &app, main, speaking, |_| {});
+        heard(cx, &app, &yours, false);
+    });
+}
+
 /// Its agent is the active one then. You didn't pick it.
 #[test]
 fn a_project_that_opens_while_you_speak_gets_none_of_it() {
