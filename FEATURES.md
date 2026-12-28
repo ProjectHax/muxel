@@ -2670,7 +2670,10 @@ feature is added or changed, update the matching entry here in the same change**
   host's sessions a moment before the kill landed can't bring the pane back either.
   Unconfirmed closes are listed in the developer log. On a host without tmux no session
   can run, so the close is done at once. Only where tmux was removed and left a socket
-  behind can muxel not tell.
+  behind can muxel not tell. Closing or quitting a terminal that was started without
+  tmux ends no session. Another computer can run the same pane in one, and it goes on.
+  A worktree that such a session may be working in is kept, whatever was chosen for its
+  files.
   Discovery and import retain the session's socket as well as its name. Attach,
   restart, close and quit use that owner, leaving a same-named session on another
   socket alone. Older panes resolve their owner before teardown. Claim cleanup
