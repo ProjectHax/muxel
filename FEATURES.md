@@ -172,15 +172,33 @@ feature is added or changed, update the matching entry here in the same change**
   open as tabs in its project's window, and a click into the page takes the focus
   from its address bar.
 - **Independent refresh** — popouts follow their own pane's title, status and
-  content, theme changes, and their own close state. Unrelated app updates,
-  including sidebar and other panes' activity, do not request a popout render.
+  content, theme changes, their own close state and whether they are
+  reconnecting. Unrelated app updates, including sidebar and other panes'
+  activity, do not request a popout render.
 - **Alerts** — an agent in its own window calls you as a docked one does, with a
   card, a desktop notification and a chime. Bringing its window to the front takes
   the card away, and nothing alerts while that window is in front.
+- **When its program ends** — a popped-out terminal is treated like a docked one,
+  in its own window. A dropped connection reconnects there, a crash leaves the
+  final screen under a "process exited" strip, and a clean exit closes the window
+  when close-on-exit is on, but not while you are dictating for it. Without tmux it
+  also stays while another computer has the pane docked: that one has a terminal of
+  its own there, which would close too. With close-on-exit on, docking the ended pane
+  can still close that one. A terminal
+  that comes back has the old one's size, and the keyboard only if the old one had
+  it. You can pop a pane out or dock it while it reconnects: it comes back
+  wherever it is by then. One that can't be started at all docks, because the
+  error and Restart are in the app's window. It goes behind the tab in front there
+  and leaves you the keyboard. If you were in its own window, it's in front there
+  instead, and what you type goes nowhere until you restart it or pick another pane.
+  To start an ended program again yourself, dock its pane, select it, then use
+  Restart, or Run again for a command you gave muxel as it is.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
-  needs-input card.
+  needs-input card. If another computer's layout still has the pane docked, that place
+  says it's open in its own window, and the Dock button puts it there. The window goes
+  on when that computer takes the pane out of the layout again.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -2839,16 +2857,17 @@ feature is added or changed, update the matching entry here in the same change**
 - **Survives a dropped connection** — every SSH connection keeps itself alive with
   periodic probes (`ServerAliveInterval`), so a drop (Wi-Fi blip, laptop sleep, host
   reboot) is *detected* — roughly a minute of silence — instead of the pane freezing
-  on a dead socket forever. A dropped remote tmux pane then shows **"Connection lost —
-  reconnecting…"** (not "exited"), because its session is still running on the host,
+  on a dead socket forever. A dropped remote tmux pane, docked or in its own window,
+  then shows **"Connection lost — reconnecting…"** (not "exited"), because its
+  session is still running on the host,
   and muxel keeps retrying on its own — backing off to one attempt every 30s, for as
   long as the outage lasts — until the host is reachable and reattaches the agent
   right where it left off. Resuming a laptop whose Wi-Fi isn't up yet just costs a
-  retry or two. If another machine closed the pane during the outage, reconnecting
-  doesn't start its agent again: when the session is gone, the host checks that the
-  shared layout still lists the pane before creating a new one, and a pane no longer
-  listed goes away at the next layout sync. A session lost to a host reboot is still
-  listed, so its agent starts again and resumes its conversation.
+  retry or two. After a reboot of the host a docked pane's agent starts again and
+  resumes its conversation, and a docked pane that was closed on another computer
+  meanwhile normally disappears. A pane already in its own window can start again here
+  after a host reboot or after somebody closes it elsewhere. One popped out during an
+  outage can stay stopped after a later reboot. Restarting muxel can open it again.
   An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
   to a new attempt so a hung worker cannot stall recovery forever.

@@ -857,7 +857,7 @@ fn a_popped_out_agent_alerts_once_until_its_window_is_in_front() {
     });
 }
 
-/// How it failed is said once it's docked.
+/// It says how it failed, and nothing more once it's docked.
 #[test]
 fn a_popped_out_program_that_fails_does_not_say_it_finished() {
     with_app(|cx, main| {
@@ -886,12 +886,12 @@ fn a_popped_out_program_that_fails_does_not_say_it_finished() {
                     .collect()
             };
             app.tick(window, cx);
-            assert_eq!(told(app), Vec::<String>::new());
+            let failed = told(app);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].contains("exited unexpectedly"), "{failed:?}");
             app.redock_popout(pane, cx);
             app.tick(window, cx);
-            let told = told(app);
-            assert_eq!(told.len(), 1, "{told:?}");
-            assert!(told[0].contains("exited unexpectedly"), "{told:?}");
+            assert_eq!(told(app), failed);
         })
         .unwrap();
     });
