@@ -8,9 +8,14 @@ use super::{
 };
 use crate::editor::RemoteImage;
 use crate::theme;
-use gpui::{AppContext as _, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
-use muxel_core::{RemoteHost, RemoteOs, RemoteRef};
+use gpui::{
+    AppContext as _, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, PlatformInput, TestAppContext, VisualTestContext, point, px,
+};
+use muxel_core::{RemoteHost, RemoteOs, RemoteRef, SplitDirection, add_tab, split};
+use muxel_terminal::{CommandSpec, RemoteFileProbe, TerminalLaunch, TerminalView};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Valid 1x1 transparent PNG bytes.
@@ -543,6 +548,132 @@ fn late_remote_terminal_link_answer_preserves_focus_when_user_moved_elsewhere() 
                     "late file must still open"
                 );
             });
+        });
+    }
+}
+
+/// You Ctrl+click a path, and the host takes a while to say that it's a file. If you go on
+/// in another pane until then, that one gets all you type, and the file opens behind it.
+#[test]
+fn a_path_the_host_confirms_late_leaves_the_keyboard_where_you_went() {
+    for went_on in [false, true] {
+        with_visual_app(|visual, app| {
+            let (pid, term) = add_remote_project(visual, &app, RemoteOs::Unix, "/srv/app");
+            let name = "src/long_enough_to_click.rs";
+            let path = format!("/srv/app/{name}");
+            let on_host = path.clone();
+            // The terminal prints it itself, so nothing its console does later takes that off the
+            // screen. More words come after it, or the lines are taken for one path that wraps.
+            #[cfg(windows)]
+            let spec = {
+                let args = format!("/d /k for /l %i in (1,1,12) do @echo {name} is there");
+                CommandSpec::program("cmd.exe", args.split(' ').map(String::from).collect())
+            };
+            #[cfg(not(windows))]
+            let spec = {
+                let lines = format!("{name} is there\\n").repeat(12);
+                let script = format!("printf '{lines}'; cat");
+                CommandSpec::program("/bin/sh", vec!["-c".into(), script])
+            };
+            let spec = spec
+                .with_remote_cwd("/srv/app", RemoteOs::Unix)
+                .with_remote_file_probe(RemoteFileProbe::new(move |asked| Some(asked == on_host)));
+
+            let (linked, notes, session) = visual.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn");
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, term, Instant::now(), window, cx));
+                    let session = view.read(cx).session().clone();
+                    app.terminals.insert(term, view);
+                    // The file is open with changes, so that showing it needs no host. It's a
+                    // tab behind another one.
+                    let paths = [path.as_str(), "/srv/app/notes.rs", "/srv/app/other.rs"];
+                    let [linked, notes, other] = paths.map(|path| {
+                        let (from, focus) = (ResourceOrigin::Pane(term), OpenFocus::Focus);
+                        let iid = app
+                            .open_remote_editor_pane(pid, path.into(), from, focus, window, cx)
+                            .unwrap();
+                        let text = Ok(Some("text\n".into()));
+                        app.apply_remote_editor_content(iid, path, text, window, cx);
+                        iid
+                    });
+                    let mut layout = Some(PaneNode::leaf(term));
+                    assert!(split(&mut layout, term, SplitDirection::Horizontal, notes));
+                    assert!(split(&mut layout, notes, SplitDirection::Vertical, linked));
+                    assert!(add_tab(&mut layout, linked, other));
+                    app.workspace.project_mut(pid).unwrap().layout = layout;
+                    app.editors[&linked]
+                        .read(cx)
+                        .input_for_test()
+                        .update(cx, |input, cx| {
+                            input.replace_text_in_range(None, "draft ", window, cx)
+                        });
+                    app.focus_instance(notes, window, cx);
+                    (linked, notes, session)
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let printed = |visual: &mut VisualTestContext| {
+                let text =
+                    visual.update(|_, cx| app.read(cx).terminals[&term].read(cx).visible_text());
+                text.matches(name).count()
+            };
+            while printed(visual) < 12 {
+                assert!(Instant::now() < deadline, "the path never got there");
+                std::thread::sleep(Duration::from_millis(10));
+                visual.executor().advance_clock(Duration::from_millis(250));
+                draw(visual);
+            }
+            draw(visual);
+
+            let tab = format!("tab-{}", term.simple());
+            let tab = visual.debug_bounds(tab.leak()).expect("the tab is drawn");
+            let position = tab.bottom_left() + point(px(60.0), px(60.0));
+            let (button, modifiers) = (MouseButton::Left, Modifiers::secondary_key());
+            // Without waiting for the host in between.
+            visual.update(|window, cx| {
+                let down = MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            });
+            visual.update(|window, cx| {
+                let up = MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                assert_eq!(app.read(cx).active_instance, Some(term), "the click missed");
+                if went_on {
+                    app.update(cx, |app, cx| app.focus_instance(notes, window, cx));
+                }
+            });
+            draw(visual);
+            visual.simulate_input("typed");
+
+            let (typed_in, shown) = visual.update(|_, cx| {
+                let app = app.read(cx);
+                let typed_in = [linked, notes]
+                    .map(|iid| app.editors[&iid].read(cx).text(cx).contains("typed"));
+                let layout = app.workspace.project(pid).unwrap().layout.as_ref();
+                (
+                    typed_in,
+                    layout.unwrap().shown_tabs(None, None).contains(&linked),
+                )
+            });
+            assert_eq!(typed_in, [!went_on, went_on], "went_on={went_on}");
+            assert!(
+                shown,
+                "the file stayed behind the other tab, went_on={went_on}"
+            );
+            session.kill();
         });
     }
 }
