@@ -4600,9 +4600,14 @@ impl TerminalSession {
         self.ime_preedit.lock().clone()
     }
 
+    /// Whether the user is in the middle of a word with an input method.
+    pub fn is_composing(&self) -> bool {
+        self.ime_preedit.lock().is_some()
+    }
+
     /// Update the active IME preedit text. An empty string clears it.
     /// Returns `true` if the preedit state changed.
-    pub(crate) fn set_ime_preedit(
+    pub fn set_ime_preedit(
         &self,
         text: String,
         selected_range: Option<std::ops::Range<usize>>,

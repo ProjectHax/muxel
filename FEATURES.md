@@ -3059,6 +3059,9 @@ feature is added or changed, update the matching entry here in the same change**
   protected but Escape can still reach the terminal. On X11, both keys can
   still get through.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
+  Text that comes without a key, from an input method, the emoji panel or the
+  system's voice typing, doesn't reach a terminal meanwhile. A text box behind
+  the question still takes it.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take

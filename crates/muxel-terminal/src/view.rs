@@ -5441,7 +5441,8 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    fn clear_ime_preedit(&self, cx: &mut Context<Self>) {
+    /// Drop the word being typed with an input method, before it is finished.
+    pub fn clear_ime_preedit(&self, cx: &mut Context<Self>) {
         if self.session.clear_ime_preedit() {
             cx.notify();
         }
