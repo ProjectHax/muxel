@@ -8875,6 +8875,15 @@ mod tests {
             let up = within("", path.to_str().unwrap());
             drop(shared);
             assert!(path.exists());
+            // A program that another test is starting has a copy of the socket until it runs.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the socket stays open"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let killed = within("", path.to_str().unwrap());
             let _ = std::fs::remove_file(&path);
             assert_eq!([up, killed], [0, 15]);

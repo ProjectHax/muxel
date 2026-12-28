@@ -1704,8 +1704,11 @@ mod tests {
         );
         fs::write(repo.join("a.txt"), "changed\n").unwrap();
 
-        let (result, overshoot) =
-            until_the_hook_runs(&sleeper_pid, |deadline| commit_all(&repo, "msg", deadline));
+        let (result, overshoot) = until_the_hook_runs(&sleeper_pid, |deadline| {
+            // An attempt that ran out of time before the hook can leave git's lock.
+            let _ = fs::remove_file(repo.join(".git/index.lock"));
+            commit_all(&repo, "msg", deadline)
+        });
         let err = result.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
         assert!(overshoot < Duration::from_secs(4), "{overshoot:?}");
