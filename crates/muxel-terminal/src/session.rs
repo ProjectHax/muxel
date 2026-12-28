@@ -3389,7 +3389,7 @@ impl TerminalSession {
 
     /// Whether the program has set a mode that one which only prints and asks
     /// leaves alone. tmux sets some first thing, its agent's bracketed paste too.
-    /// A console can keep them from muxel ([`Self::console_may_hide_modes`]).
+    /// A console can keep some of them from muxel ([`Self::console_may_hide_modes`]).
     pub fn has_set_modes(&self) -> bool {
         let modes = TermMode::ALT_SCREEN
             | TermMode::APP_CURSOR
@@ -3398,8 +3398,10 @@ impl TerminalSession {
         self.term.lock().mode().intersects(modes)
     }
 
-    /// Whether the console that panes open in may keep the modes a program sets
-    /// to itself. Windows 10's own does. The one in muxel's releases passes them on.
+    /// Whether the console that panes open in may keep modes a program sets to
+    /// itself. Windows' own can: Windows Server 2022's keeps the alternate screen, and
+    /// Windows 10's, going by its source, the cursor key and keypad modes too. None is
+    /// known to keep bracketed paste. The one in muxel's releases passes them on.
     pub fn console_may_hide_modes() -> bool {
         #[cfg(windows)]
         {
@@ -4648,6 +4650,11 @@ impl TerminalSession {
 
     /// [`Self::startup_screen`], with the text its program drew dim told apart.
     pub(crate) fn send_screen(&self) -> crate::send_check::SendScreen {
+        self.send_screen_in(Self::console_may_hide_modes())
+    }
+
+    /// [`Self::send_screen`] in a console that may hide modes, or in one that doesn't.
+    pub(crate) fn send_screen_in(&self, may_hide_modes: bool) -> crate::send_check::SendScreen {
         use alacritty_terminal::term::cell::Flags;
         use alacritty_terminal::vte::ansi::{Color, NamedColor};
         let (mut undimmed, mut row) = (String::new(), 0);
@@ -4667,9 +4674,9 @@ impl TerminalSession {
                 styled.push(row);
             }
         });
-        // Windows' own console keeps to itself that a program turned this on, and with it
-        // every send would be refused there. The box around the cursor is proof enough.
-        screen.bracketed_paste |= cfg!(windows);
+        // A console that hid this mode would have every send refused. The box around the
+        // cursor has to be proof enough there.
+        screen.bracketed_paste |= may_hide_modes;
         crate::send_check::SendScreen {
             screen,
             undimmed,

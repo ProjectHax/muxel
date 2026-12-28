@@ -1179,17 +1179,38 @@ mod tests {
         session.kill();
     }
 
-    /// Windows' own console doesn't pass on that an agent takes pastes. Elsewhere its box
-    /// can be what it left on the screen.
+    /// Where the console may hide that an agent takes pastes, its box is enough. Elsewhere
+    /// it can be what the agent left on the screen.
     #[test]
     fn a_box_counts_without_paste_mode_only_where_the_console_can_hide_that() {
         let (session, _output) = terminal();
+        let refusal = |may_hide_modes| {
+            let screen = session.send_screen_in(may_hide_modes);
+            screen.refusal(Codex, false, NOTHING)
+        };
         session.process_output(EMPTY_CODEX.replace("\x1b[?2004h", "").as_bytes());
-        let refusal = session.send_screen().refusal(Codex, false, NOTHING);
-        let expected = (!cfg!(windows)).then_some(SendRefusal::PromptHidden);
-        assert_eq!(refusal, expected);
+        assert_eq!(refusal(true), None);
+        assert_eq!(refusal(false), Some(SendRefusal::PromptHidden));
         session.process_output(EMPTY_CODEX.as_bytes());
-        assert_eq!(session.send_screen().refusal(Codex, false, NOTHING), None);
+        assert_eq!(refusal(false), None);
+        session.kill();
+    }
+
+    /// Codex 0.180 outside its fullscreen view, with its draft open in an editor that has a
+    /// window of its own. It turns paste mode off and leaves its last frame up, with the
+    /// cursor in the box. When the editor closes, it throws away what was typed meanwhile.
+    #[test]
+    fn a_codex_that_waits_for_an_editor_takes_no_prompt() {
+        let (session, _output) = terminal();
+        let refusal = || session.send_screen_in(false).refusal(Codex, false, NOTHING);
+        let hint = "Save and close external editor to continue.";
+        let frame = format!(
+            "\x1b[?2004h\x1b[2J\x1b[H{RULE}\r\n› \x1b[2mAsk Codex to do anything\x1b[22m\r\n{RULE}\r\n  {hint}\x1b[2;3H\x1b[?25h"
+        );
+        session.process_output(frame.as_bytes());
+        assert_eq!(refusal(), None);
+        session.process_output(b"\x1b[?2004l\x1b[?1004l\x1b[?25h");
+        assert_eq!(refusal(), Some(SendRefusal::PromptHidden));
         session.kill();
     }
 
