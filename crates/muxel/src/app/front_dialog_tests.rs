@@ -1160,7 +1160,9 @@ fn what_you_are_typing_goes_on_to_the_agent_until_you_stop() {
             assert!(fixture.gets(cx, key), "{key} is lost");
         }
         assert!(fixture.is_open(cx, Shows::Reminder), "a key answered it");
-        // Enter is still down, and comes again.
+        // Enter goes down, stays down, and comes again.
+        cx.executor().advance_clock(Duration::from_millis(400));
+        key_down(cx, "enter", false);
         for _ in 0..3 {
             let before = fixture.agent.input_rev();
             cx.executor().advance_clock(Duration::from_millis(400));
