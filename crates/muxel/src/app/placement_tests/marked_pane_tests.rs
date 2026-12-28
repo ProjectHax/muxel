@@ -6,8 +6,8 @@ use super::super::{
     ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
-    MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
-    to_front,
+    MuxelApp, OnTerminal, PaneView, add_project, dictate, focused, live_terminal, pane, pop_out,
+    text_file, to_front,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
@@ -379,6 +379,31 @@ fn a_finished_workflow_popout_does_not_pass_typing_to_the_main_window() {
 }
 
 #[test]
+fn pressing_maximize_leaves_a_popped_out_terminal_the_keyboard() {
+    use gpui_component::TITLE_BAR_HEIGHT;
+
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let own = pop_out(cx, &panes.app, main, one.iid);
+        let mut visual = VisualTestContext::from_window(own, cx);
+        // The Windows controls are square, with Maximize next to Close.
+        let maximize = visual.update(|window, _| {
+            let side = TITLE_BAR_HEIGHT;
+            point(window.viewport_size().width - side * 1.5, side / 2.)
+        });
+        visual.simulate_click(maximize, Modifiers::none());
+        cx.run_until_parked();
+        let before = one.session.input_rev();
+        cx.simulate_input(own, "x");
+        assert_ne!(
+            one.session.input_rev(),
+            before,
+            "Maximize took the keyboard"
+        );
+    });
+}
+
+#[test]
 fn another_popout_waits_until_you_return_after_a_workflow_closes_its_window() {
     in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
         let [other, yours] =
@@ -387,16 +412,78 @@ fn another_popout_waits_until_you_return_after_a_workflow_closes_its_window() {
         finish_workflow_pane(cx, main, panes, panes.get("two").iid);
         let session = &panes.get("one").session;
         let typed = |cx: &mut TestAppContext| {
-            let before = session.input_rev();
-            cx.simulate_keystrokes(other, "tab shift-tab enter");
-            session.input_rev() != before
+            ["tab", "shift-tab", "enter"].map(|key| {
+                let before = session.input_rev();
+                cx.simulate_keystrokes(other, key);
+                session.input_rev() != before
+            })
         };
         to_front(cx, other);
-        let once = typed(cx);
+        assert_eq!(typed(cx), [false; 3], "Tab, Shift+Tab, Enter on handoff");
         to_front(cx, main);
         to_front(cx, other);
-        assert_eq!([once, typed(cx)], [false, true]);
+        assert_eq!(typed(cx), [true; 3], "Tab, Shift+Tab, Enter on return");
     });
+}
+
+fn check_popout_field_after_workflow(editor: bool) {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let step = panes.get("two");
+        let iid = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let (pid, near) = (step.pid, ResourceOrigin::Pane(step.iid));
+                    let focus = OpenFocus::Focus;
+                    if editor {
+                        let path = Some(text_file(app, pid, "notes.txt"));
+                        app.open_editor_at(pid, path, near, focus, window, cx)
+                    } else {
+                        let url = "https://example.test/first".to_string();
+                        app.open_browser_in_project(pid, url, near, None, focus, window, cx)
+                    }
+                    .unwrap()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let other = pop_out(cx, &panes.app, main, iid);
+        let view = panes
+            .app
+            .read_with(cx, |app, _| app.popouts[&iid].view.clone());
+        if let PaneView::Browser(page) = &view {
+            cx.update_window(other, |_, window, cx| {
+                page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+            })
+            .unwrap();
+        } else {
+            cx.simulate_keystrokes(other, "ctrl-f");
+        }
+        cx.run_until_parked();
+        let in_field = |cx: &mut TestAppContext| {
+            cx.update_window(other, |_, window, cx| match &view {
+                PaneView::Browser(page) => page.read(cx).address_focused(window, cx),
+                PaneView::Editor(file) => file.read(cx).find_bar_focused(window, cx),
+                PaneView::Terminal(_) => unreachable!(),
+            })
+            .unwrap()
+        };
+        assert!(in_field(cx), "field did not open");
+        let own = pop_out(cx, &panes.app, main, step.iid);
+        cx.simulate_input(own, "half a sen");
+        finish_workflow_pane(cx, main, panes, step.iid);
+        to_front(cx, other);
+        assert!(in_field(cx), "field lost the keyboard on handoff");
+    });
+}
+
+#[test]
+fn a_popped_out_address_bar_keeps_the_keyboard_when_a_workflow_closes() {
+    check_popout_field_after_workflow(false);
+}
+
+#[test]
+fn a_popped_out_find_bar_keeps_the_keyboard_when_a_workflow_closes() {
+    check_popout_field_after_workflow(true);
 }
 
 /// A project window is already open behind the workflow. Only a close in

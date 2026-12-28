@@ -8229,8 +8229,8 @@ fn compute_redock_anchor(layout: &Option<PaneNode>, iid: Uuid) -> RedockAnchor {
 struct PopoutView {
     view: PaneView,
     iid: Uuid,
-    /// Keep window shortcuts available while the pane must not take input.
-    waiting: FocusHandle,
+    /// The same empty focus target as in the main and project windows.
+    given_up_focus: FocusHandle,
     close_confirm: Option<PendingConfirm>,
     app_state: Option<PopoutAppState>,
     /// Profiler-only correlation state. Keeping it on the root that owns the
@@ -8288,7 +8288,13 @@ thread_local! {
 }
 
 impl PopoutView {
-    fn new(view: PaneView, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        view: PaneView,
+        iid: Uuid,
+        given_up_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(app) = cx
             .try_global::<MuxelHandle>()
             .and_then(|handle| handle.0.upgrade())
@@ -8380,7 +8386,7 @@ impl PopoutView {
         Self {
             view,
             iid,
-            waiting: cx.focus_handle(),
+            given_up_focus,
             close_confirm: None,
             app_state: None,
             profile_status,
@@ -8399,9 +8405,9 @@ impl PopoutView {
         if handoff.is_some() {
             // Address and find fields have their own focus. Leave them alone.
             if pane.is_focused(window) {
-                window.focus(&self.waiting, cx);
+                window.focus(&self.given_up_focus, cx);
             }
-        } else if self.waiting.is_focused(window) {
+        } else if self.given_up_focus.is_focused(window) {
             window.focus(&pane, cx);
         }
     }
@@ -9203,7 +9209,7 @@ impl DevLogEntry {
 }
 
 impl Render for PopoutView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         POPOUT_TEST_RENDERS.with(|counts| *counts.borrow_mut().entry(self.iid).or_default() += 1);
         self.shown.advance();
@@ -9221,14 +9227,17 @@ impl Render for PopoutView {
             });
         }
         let root = div()
-            .track_focus(&self.waiting)
-            .when(self.waiting.is_focused(window), |root| {
-                root.key_context("Launching")
-            })
             .size_full()
             .flex()
             .flex_col()
             .relative()
+            // A focusable root would also take unclaimed presses on Maximize.
+            .child(
+                div()
+                    .absolute()
+                    .track_focus(&self.given_up_focus)
+                    .key_context("Launching"),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             // Behind the app's keystroke interceptor, which answers the close
@@ -9255,14 +9264,14 @@ impl Render for PopoutView {
                 }),
             )
             .on_action(cx.listener(|this, _: &SendTab, window, cx| {
-                if !this.waiting.is_focused(window)
+                if !this.given_up_focus.is_focused(window)
                     && let PaneView::Terminal(v) = &this.view
                 {
                     v.read(cx).session().write_user_input(b"\t");
                 }
             }))
             .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
-                if !this.waiting.is_focused(window)
+                if !this.given_up_focus.is_focused(window)
                     && let PaneView::Terminal(v) = &this.view
                 {
                     v.read(cx).session().write_user_input(b"\x1b[Z");
@@ -28299,6 +28308,7 @@ impl MuxelApp {
             {
                 let slot = slot.clone();
                 let config = config.clone();
+                let given_up_focus = self.given_up_focus.clone();
                 // Clone the content into the closure; the original is kept for the
                 // failure path below.
                 let content = match &content {
@@ -28330,7 +28340,8 @@ impl MuxelApp {
                     );
                     window.focus(&fh, cx);
                     *slot.borrow_mut() = Some(pane.clone());
-                    let popout = cx.new(|cx| PopoutView::new(pane, iid, window, cx));
+                    let popout =
+                        cx.new(|cx| PopoutView::new(pane, iid, given_up_focus, window, cx));
                     cx.new(|cx| {
                         gpui_component::Root::new(popout, window, cx).bg(cx.theme().background)
                     })
