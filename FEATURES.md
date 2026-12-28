@@ -937,11 +937,14 @@ feature is added or changed, update the matching entry here in the same change**
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
-  **Merge & close**, **Discard**, or **Keep**. All but Keep also remove files git
-  ignores. Merge & close needs the project on the branch it names and the worktree
-  on its own, and keeps a worktree that still holds other work. Commit & close
-  needs a branch checked out in the worktree, to hold the commit. Neither commits
-  a conflict that isn't marked resolved. A merge that a hook refuses is undone, here
+  **Merge & close**, **Discard**, or **Keep**. Each worktree has a commit message of its
+  own. If you keep one, or cancel closing its panes, what you typed is there when muxel
+  asks about its files again, until it's committed, the worktree is removed or muxel
+  quits. All but Keep also remove files git ignores. Merge & close needs the
+  project on the branch it names and the worktree on its own, and keeps a worktree that
+  still holds other work. Commit & close needs a branch checked out in the worktree, to
+  hold the commit. Neither commits a conflict that isn't marked resolved.
+  A merge that a hook refuses is undone, here
   and in the Changes panel, and what was staged in the project meanwhile stays. If
   undoing it would lose any of that, the merge stays open and the feed names the
   files. Git before 2.33 can't tell the two apart, so there a copy of all that was
@@ -957,7 +960,8 @@ feature is added or changed, update the matching entry here in the same change**
   is kept, and the feed says why. A workflow run that found no changes checks the
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
-  resumed (spawn a new agent into them) or resolved later.
+  resumed (spawn a new agent into them) or resolved later. **Resolve…** leaves one alone
+  while a pane uses it, also one that is still closing.
 - **Review workflow** — each worktree of a local project shows its uncommitted-change count;
   right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its
