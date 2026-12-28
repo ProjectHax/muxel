@@ -1516,6 +1516,45 @@ fn auto_types_only_while_the_agent_has_the_keyboard_in_tmux() {
     }
 }
 
+/// Without a word it would look as if Auto had stopped working.
+#[test]
+fn auto_says_once_that_the_agent_has_lost_the_keyboard_in_tmux() {
+    let [agent, split, other, gone] = claude_in_tmux();
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "claude", Some("own"), &[]);
+        pass_console_start(cx, window, pane, &session);
+        session.process_probe_output(b"\x1b[5;1H3 pending, 1 completed");
+        window
+            .update(cx, |app, _, _| app.auto.entry(pane).or_default().enable())
+            .unwrap();
+        let before = session.prompt_input_rev();
+        // It has the keyboard for a moment only, too short for Auto to type.
+        for (title, ticks, told) in [
+            (&agent, 1, 0),
+            (&split, 200, 1),
+            (&other, 200, 1),
+            (&agent, 1, 1),
+            (&other, 200, 2),
+            (&agent, 1, 2),
+            (&gone, 200, 2),
+        ] {
+            show_title(cx, &session, title);
+            window
+                .update(cx, |app, _, cx| {
+                    for _ in 0..ticks {
+                        app.tick_auto_continue(cx);
+                    }
+                    let titles = app.notifications.iter().map(|n| &n.title);
+                    let waits = titles.filter(|title| title.contains("Auto-continue is waiting"));
+                    assert_eq!(waits.count(), told, "{title}");
+                    assert!(app.auto_continue_on(pane));
+                })
+                .unwrap();
+        }
+        assert_eq!(session.prompt_input_rev(), before);
+    });
+}
+
 #[test]
 fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
     let [agent, split, ..] = claude_in_tmux();

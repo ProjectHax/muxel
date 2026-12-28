@@ -3325,7 +3325,7 @@ impl QuietStartupTarget for TerminalSession {
         TerminalSession::keys_reach_agent(self)
     }
     fn agent_is_gone(&self) -> bool {
-        self.agent_place() == PanePlace::Gone
+        TerminalSession::agent_is_gone(self)
     }
     fn task_not_started(&self, why: TaskNotStarted) {
         *self.task_not_started.lock() = Some(why);

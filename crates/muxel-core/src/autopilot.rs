@@ -80,6 +80,9 @@ pub const COOLDOWN_TICKS: u32 = 5;
 /// an otherwise idle screen doesn't masquerade as work.)
 pub const STABLE_TICKS_REQUIRED: u32 = 3;
 
+/// How many ticks Auto waits before it tells the user what it waits for.
+pub const WAITING_TICKS: u32 = 60;
+
 /// What an agent pane is doing, coarsened from its lifecycle status: the two
 /// paused states (idle / finished-a-turn) collapse to one, since auto-continue
 /// treats them alike.
@@ -101,6 +104,9 @@ pub enum AutoAction {
     None,
     /// Type [`AUTO_CONTINUE_MESSAGE`] and press Enter.
     Continue,
+    /// It has waited for a while on an agent that doesn't have the keyboard in tmux. Still
+    /// on. The app tells the user, once until the agent has it back.
+    WaitsForKeyboard,
     /// Auto-continue disarmed itself: `continue` fired repeatedly against a screen
     /// that never changed — a dead loop. The app tells the user and clears the toggle.
     StopStalled,
@@ -131,6 +137,13 @@ pub struct AutoContinue {
     last_nudge_screen: Option<u64>,
     /// Consecutive nudges fired against an unchanged screen.
     no_progress: u32,
+    /// For how many ticks the agent has waited without the keyboard.
+    keyless_ticks: u32,
+    /// Whether the user was told of that.
+    keyless_told: bool,
+    /// Whether the last screen that could be read had work left. `None` when the agent has
+    /// done something since.
+    work_left: Option<bool>,
 }
 
 impl AutoContinue {
@@ -162,6 +175,36 @@ impl AutoContinue {
         }
     }
 
+    /// A tick in which something else in tmux has the keyboard, such as a split or copy mode.
+    /// Nothing is typed then, and the screen counts as still only from when the agent has it
+    /// back. That can last, so the user is told if there's work left, or if muxel can't tell.
+    /// `waiting` is whether the agent is paused, and `screen` what it shows, if that's in sight.
+    pub fn without_keyboard(&mut self, waiting: bool, screen: Option<&str>) -> AutoAction {
+        if !self.enabled {
+            return AutoAction::None;
+        }
+        self.cooldown = self.cooldown.saturating_sub(1);
+        self.last_screen = None;
+        self.stable_ticks = 0;
+        if !waiting {
+            self.keyless_ticks = 0;
+            self.work_left = None;
+            return AutoAction::None;
+        }
+        if let Some(screen) = screen {
+            self.work_left = Some(has_work(screen));
+        }
+        if self.work_left == Some(false) {
+            return AutoAction::None;
+        }
+        self.keyless_ticks = self.keyless_ticks.saturating_add(1);
+        if self.keyless_told || self.keyless_ticks < WAITING_TICKS {
+            return AutoAction::None;
+        }
+        self.keyless_told = true;
+        AutoAction::WaitsForKeyboard
+    }
+
     /// Decide what to do with the pane this tick, given what it's doing and the
     /// text on its screen. Advances the internal state (stability, cooldown, stall).
     ///
@@ -181,6 +224,9 @@ impl AutoContinue {
             return AutoAction::None;
         }
         self.cooldown = self.cooldown.saturating_sub(1);
+        self.keyless_ticks = 0;
+        self.keyless_told = false;
+        self.work_left = (activity != PaneActivity::Working).then(|| has_work(screen));
 
         // Track screen stillness every tick, whatever the status.
         let digest = screen_digest(screen);
@@ -328,6 +374,11 @@ fn should_continue(screen: &str) -> bool {
     has_pending_tasks(screen) || is_checkpoint_pause(screen)
 }
 
+/// Whether there's something that waiting holds up.
+fn has_work(screen: &str) -> bool {
+    !looks_finished(screen) && should_continue(screen)
+}
+
 /// Empty (unchecked) todo-box glyphs an agent might render.
 fn is_empty_checkbox(c: char) -> bool {
     matches!(c, '☐' | '⬜' | '▢' | '◻' | '◽' | '□')
@@ -352,9 +403,9 @@ fn count_before(hay: &str, word: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, PaneActivity, auto_continue_message,
-        has_own_auto_continue_message, has_pending_tasks, is_checkpoint_pause, looks_finished,
-        pane_auto_continue_message,
+        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, PaneActivity, WAITING_TICKS,
+        auto_continue_message, has_own_auto_continue_message, has_pending_tasks,
+        is_checkpoint_pause, looks_finished, pane_auto_continue_message,
     };
 
     #[test]
@@ -530,6 +581,54 @@ Wrapped up.
         }
     }
 
+    /// What Auto does in five times the ticks that it waits for the keyboard.
+    fn told_without_keyboard(a: &mut AutoContinue, screen: Option<&str>) -> Vec<AutoAction> {
+        (0..5 * WAITING_TICKS)
+            .map(|_| a.without_keyboard(true, screen))
+            .filter(|action| *action != AutoAction::None)
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_for_the_keyboard_is_told_once_until_the_agent_has_it_back() {
+        // In sight beside a split, and covered: by copy mode, a window or a zoomed split.
+        for screen in [Some(MID_PLAN), None] {
+            let mut a = AutoContinue::default();
+            a.enable();
+            for _ in 0..2 {
+                assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
+                for _ in 1..WAITING_TICKS {
+                    assert_eq!(a.without_keyboard(true, screen), AutoAction::None);
+                }
+                assert_eq!(
+                    told_without_keyboard(&mut a, screen),
+                    [AutoAction::WaitsForKeyboard]
+                );
+                assert!(a.enabled);
+                a.step(PaneActivity::Working, PROGRESSED);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_for_the_keyboard_that_holds_nothing_up_is_not_told() {
+        let mut a = AutoContinue::default();
+        assert_eq!(told_without_keyboard(&mut a, Some(MID_PLAN)), []);
+        a.enable();
+        a.step(PaneActivity::Paused, ALL_DONE);
+        assert_eq!(told_without_keyboard(&mut a, Some(ALL_DONE)), []);
+        assert_eq!(told_without_keyboard(&mut a, None), []);
+        // While it works or asks, the pane says so itself.
+        for _ in 0..5 * WAITING_TICKS {
+            assert_eq!(a.without_keyboard(false, Some(MID_PLAN)), AutoAction::None);
+        }
+        // What it did there, nobody has seen.
+        assert_eq!(
+            told_without_keyboard(&mut a, None),
+            [AutoAction::WaitsForKeyboard]
+        );
+    }
+
     #[test]
     fn a_finished_agent_stops_the_loop_even_while_rewording() {
         // Screenshot: the agent has run out of work it can do and keeps rewording
@@ -669,7 +768,7 @@ Wrapped up.
                     break;
                 }
                 AutoAction::None => {} // settling or cooling down
-                AutoAction::StopDone => panic!("MID_PLAN isn't a finished screen"),
+                other => panic!("{other:?} at an unfinished plan"),
             }
         }
         assert!(stopped, "auto-continue never gave up on a frozen list");

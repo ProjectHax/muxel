@@ -3778,6 +3778,11 @@ impl TerminalSession {
         }
     }
 
+    /// Whether tmux told that the agent has ended, or that its pane went to another session.
+    pub fn agent_is_gone(&self) -> bool {
+        self.agent_place() == PanePlace::Gone
+    }
+
     /// Whether tmux told that the agent's session has a pane that isn't the agent's. Closing
     /// this terminal can end the session, and with it whatever runs there.
     pub fn has_other_tmux_panes(&self) -> bool {

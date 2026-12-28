@@ -934,7 +934,9 @@ feature is added or changed, update the matching entry here in the same change**
   never nudges a genuinely-finished agent, and never answers a permission prompt
   (that needs your real yes/no). In tmux it types only while the agent has the
   keyboard, and not while a split, another window or copy mode has it. If the keyboard
-  goes elsewhere before its Enter, the text stays in the agent's input box. If
+  goes elsewhere before its Enter, the text stays in the agent's input box. When an
+  agent with work left has waited for the keyboard for a minute, a notification says
+  so, and Auto goes on once the agent has it back. If
   `continue` fires a few times and the screen never changes at all — a dead loop,
   like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
   hammering forever; but an agent that keeps answering with fresh work (even when

@@ -19686,8 +19686,8 @@ impl MuxelApp {
 
     /// Auto-continue pass, run each `tick`. For every armed pane, feed its current
     /// activity and screen to the pure state machine and act on its verdict:
-    /// resume a stalled-but-unfinished agent, or stand down when it's clearly
-    /// getting nowhere.
+    /// resume a stalled-but-unfinished agent, tell the user what it waits for, or stand
+    /// down when it's clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
@@ -19695,35 +19695,47 @@ impl MuxelApp {
         // Snapshot (activity, screen) for the armed panes first, so the mutable
         // pass over `self.auto` below doesn't also borrow `self.terminals`.
         // `visible_text` builds a string, so only pay it for panes that opted in.
-        let inputs: Vec<(Uuid, PaneActivity, String)> = self
+        let inputs: Vec<(Uuid, Option<PaneActivity>, bool, String)> = self
             .auto
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, _)| {
                 let v = self.terminals.get(iid)?.read(cx);
-                // In tmux another pane can have the keyboard. Nothing is typed then, and the
-                // screen counts as still only from when the agent has it back.
-                if !v.session().keys_reach_agent() {
-                    return Some((*iid, PaneActivity::Working, String::new()));
-                }
+                let session = v.session();
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
                     AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
                 };
-                Some((*iid, activity, v.visible_text()))
+                // One that has ended waits for nothing.
+                let waiting =
+                    activity == PaneActivity::Paused && !v.exited() && !session.agent_is_gone();
+                let activity = session.keys_reach_agent().then_some(activity);
+                Some((*iid, activity, waiting, v.visible_text()))
             })
             .collect();
 
-        for (iid, activity, screen) in inputs {
-            let action = self
-                .auto
-                .get_mut(&iid)
-                .map(|a| a.step(activity, &screen))
-                .unwrap_or(AutoAction::None);
+        for (iid, activity, waiting, screen) in inputs {
+            let Some(auto) = self.auto.get_mut(&iid) else {
+                continue;
+            };
+            let action = match activity {
+                Some(activity) => auto.step(activity, &screen),
+                // In tmux another pane can have the keyboard.
+                None => {
+                    let in_sight = !screen.trim().is_empty();
+                    auto.without_keyboard(waiting, in_sight.then_some(screen.as_str()))
+                }
+            };
             match action {
                 AutoAction::None => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
+                AutoAction::WaitsForKeyboard => self.tell_auto_waits(
+                    iid,
+                    t("In tmux the agent's pane doesn't have the keyboard: it's scrolled back, or another pane or window is in front. Auto-continue stays on, and goes on once the agent has the keyboard again.")
+                        .to_string(),
+                    cx,
+                ),
                 // Both stops already disabled the state machine; drop the entry so
                 // the toolbar button reflects "off".
                 AutoAction::StopStalled => {
@@ -19750,6 +19762,16 @@ impl MuxelApp {
                 }
             }
         }
+    }
+
+    fn tell_auto_waits(&mut self, iid: Uuid, why: String, cx: &mut Context<Self>) {
+        let title = self.instance_title(iid, cx).to_string();
+        self.add_event(
+            NotifKind::Blocked,
+            tf("Auto-continue is waiting for {title}", &[("title", &title)]),
+            why,
+        );
+        cx.notify();
     }
 
     /// Scheduled-loop heartbeat (every ~30s): post-run cleanup, then fire any loop
