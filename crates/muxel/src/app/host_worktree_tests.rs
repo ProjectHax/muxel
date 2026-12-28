@@ -169,8 +169,6 @@ fn panes_open_in_their_own_worktrees_once_those_are_made() {
     });
 }
 
-/// The main window's sidebar lists a project that is in a window of its own, too. Whoever
-/// starts an agent from there goes on in it, and the pane isn't there yet.
 /// git on this computer can't look at the work in it, so it's never taken away unasked.
 #[test]
 fn a_worktree_on_a_host_stays_in_the_sidebar_without_its_panes() {
@@ -208,6 +206,8 @@ fn a_worktree_on_a_host_stays_in_the_sidebar_without_its_panes() {
     });
 }
 
+/// The main window's sidebar lists a project that is in a window of its own, too. Whoever
+/// starts an agent from there goes on in it, and the pane isn't there yet.
 #[test]
 fn a_late_pane_that_was_started_from_another_window_opens_in_front() {
     with_app(|cx, main, fx| {
