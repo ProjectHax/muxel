@@ -93,6 +93,9 @@ mod editor_save_tests;
 mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
+mod front_dialog;
+#[cfg(all(test, windows))]
+mod front_dialog_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -230,6 +233,7 @@ mod worktree_discard_tests;
 mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
+use front_dialog::{ByYou, FrontDialog};
 use pending_quit::Dropped;
 use popout_lifecycle::loop_heartbeat;
 use question_text::question_backdrop;
@@ -4151,9 +4155,7 @@ fn in_front_dialog(window: &Window, cx: &App) -> bool {
     let front = cx
         .try_global::<FrontDialogs>()
         .and_then(|front| front.0.get(&here));
-    let contexts = window.context_stack();
-    let dialog = contexts.iter().rfind(|c| c.contains(DIALOG_CONTEXT));
-    dialog.is_some() && dialog == front
+    front.is_some_and(|front| window.context_stack().contains(front))
 }
 
 /// The dialog in front in each window that shows one, by the key context of its backdrop.
@@ -8000,6 +8002,9 @@ pub struct MuxelApp {
     /// [`Self::give_up_keyboard`]. Every window draws it, empty, so its
     /// shortcuts still work.
     given_up_focus: FocusHandle,
+    /// Has the main window's while one of the dialogs that take it from a terminal is in
+    /// front.
+    front: front_dialog::FrontKeyboard,
     /// What had it there, for each window that gave it up.
     gave_up: HashMap<WindowId, WeakFocusHandle>,
     /// The pane last typed in, or picked for that, in each window. If the person
@@ -10856,6 +10861,7 @@ impl MuxelApp {
             if ui_profile::is_enabled() {
                 this.profile_focus_path_lost(window, cx);
             }
+            this.front_lost_keyboard(window, cx);
             this.keyboard_lost(window, cx);
         })
         .detach();
@@ -10911,6 +10917,9 @@ impl MuxelApp {
                 window,
             );
             this.follow_window_keyboard(window, cx);
+            if this.window_active {
+                this.front_came_forward(window, cx);
+            }
             cx.notify();
         })
         .detach();
@@ -11546,6 +11555,7 @@ impl MuxelApp {
             deferred_activation_generation: HashMap::new(),
             focus_handle: cx.focus_handle(),
             given_up_focus: cx.focus_handle(),
+            front: front_dialog::FrontKeyboard::new(cx.focus_handle()),
             gave_up: HashMap::new(),
             keyboard_panes: HashMap::new(),
             drawn_focus: HashMap::new(),
@@ -13032,7 +13042,7 @@ impl MuxelApp {
         let focused = view.is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
         self.refuse_terminal_launch(iid, why, cx);
         if focused {
-            window.focus(&self.focus_handle, cx);
+            self.focus_root(self.focus_handle.clone(), window, cx);
         }
     }
 
@@ -16812,6 +16822,7 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        let mut has_view = true;
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -16832,14 +16843,17 @@ impl MuxelApp {
             // leave those working — only a click *into the page* should hand the
             // keyboard over (see the click handler in the tick).
         } else {
-            // Deferred activation has selected the pane but has not created its
-            // window-bound view yet. Neutral focus records the intent without
-            // leaving keyboard input on a now-hidden pane from the old project.
-            window.focus(&self.focus_handle, cx);
+            has_view = false;
         }
         let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
         self.note_pane(iid, None, here);
+        if !has_view {
+            // Deferred activation has selected the pane but has not created its
+            // window-bound view yet. Neutral focus records the intent without
+            // leaving keyboard input on a now-hidden pane from the old project.
+            self.focus_root(self.focus_handle.clone(), window, cx);
+        }
         if let Some(focus) = window.focused(cx) {
             self.safe_focus.insert(here, focus.downgrade());
         }
@@ -16883,6 +16897,9 @@ impl MuxelApp {
     /// Tab must not take it on to a button then, which the next Enter would press. All
     /// other keys work as ever.
     fn root_context(&self, window: &Window, cx: &App) -> &'static str {
+        if self.front_keeps_terminal_keys(window, cx) {
+            return "muxel Terminal";
+        }
         let launching = self
             .active_instance
             .is_some_and(|iid| self.terminal_launching.contains_key(&iid));
@@ -16899,9 +16916,19 @@ impl MuxelApp {
     /// instead of going to the focused terminal. Triggered by clicking app chrome.
     fn deselect_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ui_profile::focus_action(ui_profile::FocusActionReason::AppRootChrome, None, window);
-        let root = self.window_root(window).clone();
-        window.focus(&root, cx);
+        self.end_loan(window.window_handle().window_id());
+        self.focus_root(self.window_root(window).clone(), window, cx);
         cx.notify();
+    }
+
+    /// Tab or Shift+Tab is for the terminal that has the keyboard. While a dialog has it from
+    /// there, the root still has a terminal's key context, and the key goes round the dialog.
+    fn tab_for_terminal(&self, bytes: &[u8], window: &Window, cx: &mut Context<Self>) {
+        if self.front_dialog().is_some() && self.front.focus.contains_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
+        self.send_to_focused_terminal(bytes, window, cx);
     }
 
     /// Write raw bytes to the terminal holding the keyboard in `window` (used
@@ -21816,7 +21843,15 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_link_from(&a.url, Some(a.pane), OpenFocus::Focus, window, cx);
+        // Nobody clicks through a dialog, so it came up after the click, while a remote host
+        // still had to say that the file is there.
+        let late = self.front.focus.contains_focused(window, cx);
+        let focus = if late {
+            OpenFocus::Background
+        } else {
+            OpenFocus::Focus
+        };
+        self.open_link_from(&a.url, Some(a.pane), focus, window, cx);
     }
 
     /// A middle-clicked terminal link, or the right-click menu's "Open in new
@@ -29264,9 +29299,20 @@ impl MuxelApp {
         let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
         self.note_cut_off(here);
-        let root = self.window_root(window).clone();
-        window.focus(&root, cx);
+        self.focus_root(self.window_root(window).clone(), window, cx);
         cx.notify();
+    }
+
+    /// Nothing in the window has the keyboard, so `root` gets it. Muxel puts it there
+    /// nowhere else. While one of the two dialogs of [`front_dialog`] is in front, or still
+    /// owes it to a terminal, that has it instead.
+    fn focus_root(&mut self, root: FocusHandle, window: &mut Window, cx: &mut App) {
+        let focus = if self.front_takes_over(window) {
+            self.front.focus.clone()
+        } else {
+            root
+        };
+        window.focus(&focus, cx);
     }
 
     fn note_cut_off(&mut self, window: WindowId) {
@@ -29297,16 +29343,16 @@ impl MuxelApp {
             self.keyboard_waits
                 .insert(window.window_handle().window_id());
         }
-        let root = self.window_root(window).clone();
-        window.focus(&root, cx);
+        self.focus_root(self.window_root(window).clone(), window, cx);
         cx.notify();
     }
 
     /// The pane that `window`'s keyboard is for, whatever had it in between: the one
     /// last typed in or picked there, also when its program was launched again, else the
-    /// one the window is on. It's none while typing is cut off.
+    /// one the window is on. It's none while typing is cut off, and none while a dialog has
+    /// the keyboard from nobody: only the person ends that, with a pick or a click.
     fn pane_to_type_in(&self, window: WindowId) -> Option<Uuid> {
-        if self.typing_is_cut_off(window) {
+        if self.typing_is_cut_off(window) || self.front_owes_nobody(window) {
             return None;
         }
         let project = self.project_in(window)?;
@@ -29369,6 +29415,7 @@ impl MuxelApp {
             };
             self.keyboard_panes.insert(window, last);
             self.hidden_fields.remove(&window);
+            self.end_loan(window);
         }
     }
 
@@ -29521,16 +29568,26 @@ impl MuxelApp {
 
     /// Whether something is open over the panes of `window` that the next key is for.
     fn open_over_panes(&self, window: &Window) -> bool {
+        self.question_over_panes(window)
+            || (self.is_main_window(window) && self.overlay_holds_keyboard())
+    }
+
+    /// Whether a question or the automatic message is, which any window can have.
+    fn question_over_panes(&self, window: &Window) -> bool {
         let message_here = self.auto_message_popup.is_some()
             && self.auto_message_window_pid() == self.secondary_pid_for(window);
-        self.confirm_in(window)
-            || message_here
-            || (self.is_main_window(window) && self.overlay_holds_keyboard())
+        self.confirm_in(window) || message_here
     }
 
     /// Whether `window` shows pane `iid`, and nothing else has to be done there first.
     fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
-        let covered = self.open_over_panes(window)
+        !self.open_over_panes(window) && self.can_go_on_in(iid, window)
+    }
+
+    /// Whether pane `iid` can have `window`'s keyboard again, which a dialog only borrowed.
+    /// What else is open there, such as the question about a worktree, had left it that.
+    fn can_go_on_in(&self, iid: Uuid, window: &Window) -> bool {
+        let covered = self.question_over_panes(window)
             || (self.is_main_window(window) && self.main_panes_covered());
         // Open in any window, these still have to act on the active pane.
         let in_use = self.stt_state == SttState::Recording
@@ -29601,6 +29658,7 @@ impl MuxelApp {
                 if !this.keyboard_on_nothing(window, cx)
                     || !this.window_root(window).contains(&field, window)
                     || this.dialog_shown_in(window, cx)
+                    || this.front.focus.is_focused(window)
                 {
                     return;
                 }
@@ -29624,9 +29682,12 @@ impl MuxelApp {
                     // Before whatever is under it takes the press.
                     if phase == DispatchPhase::Capture {
                         let here = window.window_handle().window_id();
-                        let _ = app.update(cx, |app, _| {
+                        let _ = app.update(cx, |app, cx| {
                             app.picked.remove(&here);
-                            app.end_cut_off(here);
+                            if !app.click_is_for_front(window) {
+                                app.end_cut_off(here);
+                            }
+                            app.front_clicked(window, cx);
                         });
                     }
                 });
@@ -30132,11 +30193,13 @@ impl MuxelApp {
                 this.activate_main_window(window, cx);
                 this.toggle_settings(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &SendTab, window, cx| {
-                this.send_to_focused_terminal(b"\t", window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &SendTab, window, cx| {
+                    this.tab_for_terminal(b"\t", window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
-                this.send_to_focused_terminal(b"\x1b[Z", window, cx)
+                this.tab_for_terminal(b"\x1b[Z", window, cx)
             }))
             .on_action(|_: &DialogNext, window, cx| tab_in_dialog(true, window, cx))
             .on_action(|_: &DialogPrev, window, cx| tab_in_dialog(false, window, cx))
@@ -30176,7 +30239,7 @@ impl MuxelApp {
             }))
             .on_action(cx.listener(|this, _: &ShowKeys, window, cx| {
                 this.activate_main_window(window, cx);
-                this.show_keys = !this.show_keys;
+                this.toggle_shortcut_list();
                 cx.notify();
             }))
             .on_action(
@@ -30537,8 +30600,7 @@ impl MuxelApp {
                         if let Some(next) = next {
                             self.focus_instance_with_attendance(next, false, window, cx);
                         } else {
-                            let root = self.window_root(window).clone();
-                            window.focus(&root, cx);
+                            self.focus_root(self.window_root(window).clone(), window, cx);
                         }
                     }
                     self.active_instance = active;
@@ -30721,14 +30783,17 @@ impl MuxelApp {
         window.focused(cx).is_some_and(|focus| {
             !self.is_window_root(&focus, window)
                 && focus != self.given_up_focus
+                && focus != self.front.focus
                 && self.window_root(window).contains(&focus, window)
         })
     }
 
-    /// Whether `window`'s keyboard is on nothing, as after a click on the toolbar.
+    /// Whether `window`'s keyboard is on nothing, as after a click on the toolbar, or was
+    /// until the dialog in front took it.
     fn keyboard_on_nothing(&self, window: &Window, cx: &App) -> bool {
         let focus = window.focused(cx);
         focus.is_some_and(|focus| self.is_window_root(&focus, window))
+            || self.front_has_nobodys_keyboard(window)
     }
 
     /// Whether `focus` is where `window`'s keyboard is when it's on nothing in it. In a
@@ -31084,7 +31149,8 @@ impl MuxelApp {
     /// Handle a key-down event before GPUI matches bindings or calls key-down
     /// listeners. While a dialog shows, Escape cancels it and the Quit shortcut
     /// still quits (a second press answers the Quit question). Return true to
-    /// consume Escape and every other key-down event except Quit.
+    /// consume Escape and every other key-down event except Quit. The dialogs that take
+    /// the keyboard themselves consume far less: see [`Self::front_keystroke`].
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -31092,7 +31158,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.dialog_shown_in(window, cx) {
-            return false;
+            return self.front_keystroke(&event.keystroke, window, cx);
         }
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
@@ -31117,9 +31183,9 @@ impl MuxelApp {
     /// nothing under `root` focused it never reaches the root's handlers.
     /// While a dialog shows, `root` takes focus then, so the window's
     /// shortcuts work once the dialog goes.
-    fn focus_root_for_dialog(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
+    fn focus_root_for_dialog(&mut self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
         if self.dialog_shown_in(window, cx) && !root.contains_focused(window, cx) {
-            window.focus(root, cx);
+            self.focus_root(root.clone(), window, cx);
         }
     }
 
@@ -44115,7 +44181,7 @@ impl MuxelApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
-                    this.show_keys = false;
+                    this.toggle_shortcut_list();
                     cx.notify();
                 }),
             )
@@ -44532,6 +44598,7 @@ impl Render for MuxelApp {
         self.shown.advance();
         let shown = self.shown.clone();
         self.show_commit_draft(window, cx);
+        self.keep_keyboard_in_front(window, cx);
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Main);
         let prep = ui_profile::region_scope(ui_profile::Region::Prep);
         // Native browser webviews draw above all gpui content in their bounds —
@@ -44600,6 +44667,8 @@ impl Render for MuxelApp {
                         cx.stop_propagation();
                     }
                 }))
+                // A dialog that this hides goes on having the keyboard.
+                .child(div().absolute().track_focus(&self.front.focus))
                 .child(self.watch_presses(cx))
                 .child(note_front_dialog(None))
                 .child(self.render_minimal_titlebar(cx))
@@ -44961,7 +45030,7 @@ impl Render for MuxelApp {
             body
         };
 
-        self.focus_root_for_dialog(&self.focus_handle, window, cx);
+        self.focus_root_for_dialog(&self.focus_handle.clone(), window, cx);
         self.note_keyboard(window, cx);
         let root = div()
             .size_full()
@@ -44973,6 +45042,10 @@ impl Render for MuxelApp {
             // context) routes muxel shortcuts (incl. Ctrl+P) to the root handlers.
             .track_focus(&self.focus_handle)
             .child(div().absolute().track_focus(&self.given_up_focus))
+            .children(self.front_dialog().is_none().then(|| {
+                // The one that was in front can still have the keyboard.
+                div().absolute().track_focus(&self.front.focus)
+            }))
             .child(self.watch_presses(cx))
             .child(note_front_dialog(None))
             .bg(cx.theme().background)
@@ -45037,7 +45110,9 @@ impl Render for MuxelApp {
                     .is_some()
                     .then(|| ov(|| self.render_password_prompt(cx))),
             )
-            .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
+            .children(self.show_keys.then(|| {
+                ov(|| self.in_front(FrontDialog::ShortcutList, self.render_keys_overlay(cx), cx))
+            }))
             .children(
                 self.term_search
                     .is_some()
@@ -45105,11 +45180,9 @@ impl Render for MuxelApp {
                 (self.auto_message_popup.is_some() && self.auto_message_window_pid().is_none())
                     .then(|| ov(|| self.render_auto_message_popup(cx))),
             )
-            .children(
-                self.reminders
-                    .popup
-                    .then(|| ov(|| self.render_reminder_popup(cx))),
-            )
+            .children(self.reminders.popup.then(|| {
+                ov(|| self.in_front(FrontDialog::Reminder, self.render_reminder_popup(cx), cx))
+            }))
             .children(
                 {
                     let _scope = ui_profile::region_scope(ui_profile::Region::Overlay);

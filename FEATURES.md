@@ -741,7 +741,10 @@ feature is added or changed, update the matching entry here in the same change**
   once so one cancelled elsewhere doesn't go off. A due reminder alerts with a
   **popup** in muxel that brings its window forward, or a **desktop notification**
   (Settings → Notifications → Reminders), and optionally a sound that **repeats until
-  you stop it**. Each reminder can be **dismissed** (its line is removed from the file)
+  you stop it**. What you were typing in another program when the popup came forward
+  doesn't end up in a terminal. Esc hides the popup, a moment after you stop typing. Each
+  reminder can be **dismissed** (its line is removed from the file; in the popup only with
+  the mouse)
   or **snoozed** 5 min, 15 min or 1 h; **Silence** stops the sound and keeps the
   reminder. A bell in the title bar (shown while any project has reminders on) opens
   the all-projects Reminders view; while anything is due it turns into an alarm showing
@@ -2398,7 +2401,8 @@ feature is added or changed, update the matching entry here in the same change**
   `Cmd` chords do not fall through as literal text.
 - **Tab stays in a dialog** — with the command palette, Find in project or a dialog open,
   `Tab` / `Shift+Tab` go round inside the one in front, and not on to the buttons it covers.
-  With one that has nothing to go to, such as the list of shortcuts, they still go on.
+  With one that has nothing to go to, such as the list of shortcuts, they still go on
+  from a text field or a button behind it.
 - **Agent draft shortcuts (macOS)** — enable **Forward agent editing shortcuts**
   in Settings → Agents and launch a pane from that preset. `Cmd+A` sends
   Shift+F1 (xterm F13) and `Cmd+C` sends Ctrl+Insert. Enable this only for agents
@@ -3183,7 +3187,19 @@ feature is added or changed, update the matching entry here in the same change**
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take
   it so shortcuts work after dismissal. Releasing a push-to-hold dictation
-  chord still ends the recording.
+  chord still ends the recording. A due reminder and the shortcut list take the
+  keyboard from the terminal behind them. It changes hands at once when you did it, by
+  opening the dialog or closing it, and after a pause when it happened by itself: a
+  reminder that comes up while you type leaves you typing in the terminal until you've
+  stopped for a moment (750 ms). One that brings muxel in front of another program has the
+  keyboard at once, and Tab, Enter, Space and Esc do nothing in it before that pause. Then
+  Tab goes round its buttons, except Dismiss, and Enter or Space presses one. Esc closes
+  the one in front. You then go on in the terminal you were in, or in the next one if you
+  closed it. If it ended by itself, nobody gets what you type until you pick a pane. If no
+  pane had the keyboard before, none has it after. Shortcuts work meanwhile,
+  and one that goes to another pane takes the keyboard there. What a terminal does with a
+  key itself, such as paste, doesn't. A toolbar button or a text field that has the
+  keyboard keeps it, also one in a pane, such as a page's address.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't

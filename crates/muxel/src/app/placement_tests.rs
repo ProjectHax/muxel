@@ -121,7 +121,7 @@ fn open_file(
 
 /// A file in `pid`'s root, spelled as a terminal prints it: without the `\\?\`
 /// prefix the test root's canonical path carries.
-fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
+pub(super) fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
     let path = app.workspace.project(pid).unwrap().root_path.join(name);
     std::fs::write(&path, "notes\n").unwrap();
     PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"))
@@ -832,7 +832,7 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
 }
 
 /// A recording in which nobody speaks, started with the hold key or the button.
-fn record(app: &mut MuxelApp, held: bool) {
+pub(super) fn record(app: &mut MuxelApp, held: bool) {
     let pending = app
         .pending_inputs
         .begin(super::pending_input::PendingKind::Dictation, None)
