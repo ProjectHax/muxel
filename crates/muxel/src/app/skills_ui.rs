@@ -42,6 +42,8 @@ pub(super) struct SkillsPage {
     fetch_error: Option<String>,
     /// Skills of `fetched` ticked for install.
     picks: BTreeSet<usize>,
+    /// Checks the user cleared in this preview, even on a different target.
+    unchecked: BTreeSet<usize>,
     /// Agents an install targets; `None` = every detected agent.
     targets: Option<BTreeSet<SkillAgent>>,
     /// Skills (by folder name) or curated ids (`curated:<id>`) being changed.
@@ -56,6 +58,16 @@ pub(super) struct SkillsPage {
 }
 
 impl SkillsPage {
+    fn set_pick(&mut self, i: usize, checked: bool) {
+        if checked {
+            self.unchecked.remove(&i);
+            self.picks.insert(i);
+        } else {
+            self.unchecked.insert(i);
+            self.picks.remove(&i);
+        }
+    }
+
     /// An install replaces existing files. Only select new skills by default.
     fn tick_new_skills(&mut self) {
         let Some(fetched) = &self.fetched else {
@@ -66,7 +78,9 @@ impl SkillsPage {
             .skills
             .iter()
             .enumerate()
-            .filter(|(_, c)| snapshot.is_none_or(|s| s.row(&c.name).is_none()))
+            .filter(|(i, c)| {
+                !self.unchecked.contains(i) && snapshot.is_none_or(|s| s.row(&c.name).is_none())
+            })
             .map(|(i, _)| i)
             .collect();
     }
@@ -385,6 +399,7 @@ impl MuxelApp {
                                 Some(t("No skills were found in that repository.").to_string());
                         }
                         release(page.fetched.replace(Arc::new(f)));
+                        page.unchecked.clear();
                         page.tick_new_skills();
                     }
                     Err(e) => page.fetch_error = Some(e),
@@ -1077,11 +1092,7 @@ impl MuxelApp {
                         Checkbox::new(SharedString::from(format!("skill-pick-{i}")))
                             .checked(checked)
                             .on_click(cx.listener(move |this, on: &bool, _w, cx| {
-                                if *on {
-                                    this.skills_page.picks.insert(i);
-                                } else {
-                                    this.skills_page.picks.remove(&i);
-                                }
+                                this.skills_page.set_pick(i, *on);
                                 cx.notify();
                             })),
                     )
@@ -1462,33 +1473,46 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    const ALPHA: &str = "---\nname: alpha\ndescription: The alpha skill.\n---\n";
+
+    fn preview(repo: &TestRepo) -> (sk::Host, sk::Fetched) {
+        repo.commit(
+            &[
+                ("skills/alpha/SKILL.md", ALPHA),
+                (
+                    "skills/beta/SKILL.md",
+                    "---\nname: beta\ndescription: The beta skill.\n---\n",
+                ),
+                ("skills/beta/scripts/run.sh", "#!/bin/sh\n"),
+            ],
+            "skills",
+        );
+        let env = Arc::new(GitEnv::for_tests());
+        let work = repo.path().join("fetch");
+        let fetched = sk::fetch(&env, &work, &file_url(repo.path())).unwrap();
+        let home = repo.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let os = if cfg!(windows) {
+            RemoteOs::Windows
+        } else {
+            RemoteOs::Unix
+        };
+        let host = sk::connect_local_with(SkillHome::new(home.to_string_lossy(), os), &|_| false);
+        (host, fetched)
+    }
+
+    fn install_local_alpha(root: &std::path::Path) {
+        let installed = root.join(".claude/skills/alpha");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("SKILL.md"), format!("{ALPHA}Local edits")).unwrap();
+    }
+
     #[test]
     fn changing_target_unchecks_skills_already_installed_there() {
         let repo = TestRepo::init();
         with_app(|cx, window| {
-            let [alpha, beta] = ["alpha", "beta"]
-                .map(|name| format!("---\nname: {name}\ndescription: The {name} skill.\n---\n"));
-            repo.commit(
-                &[
-                    ("skills/alpha/SKILL.md", &alpha),
-                    ("skills/beta/SKILL.md", &beta),
-                ],
-                "skills",
-            );
-            let env = Arc::new(GitEnv::for_tests());
-            let work = repo.path().join("fetch");
-            let fetched = sk::fetch(&env, &work, &file_url(repo.path())).unwrap();
-            let home = repo.path().join("home");
-            let installed = home.join(".claude/skills/alpha");
-            std::fs::create_dir_all(&installed).unwrap();
-            std::fs::write(installed.join("SKILL.md"), format!("{alpha}Local edits")).unwrap();
-            let os = if cfg!(windows) {
-                RemoteOs::Windows
-            } else {
-                RemoteOs::Unix
-            };
-            let host =
-                sk::connect_local_with(SkillHome::new(home.to_string_lossy(), os), &|_| false);
+            let (host, fetched) = preview(&repo);
+            install_local_alpha(&repo.path().join("home"));
             let scan = || SkillsOutcome::Scanned(Ok(sk::scan(&host, &Scope::User).unwrap()));
             window
                 .update(cx, |app, _, cx| {
@@ -1503,5 +1527,65 @@ mod tests {
                 })
                 .unwrap();
         });
+    }
+
+    /// Feed the scans from two project folders to the page, then install its
+    /// picks in the second one. Neither project uses the machine's real home.
+    fn switch_without_beta(alpha_in: Option<&str>, expected: &[&str]) {
+        let repo = TestRepo::init();
+        with_app(|cx, window| {
+            let (host, fetched) = preview(&repo);
+            let project = |name: &str| repo.path().join(name);
+            for name in ["first", "second"] {
+                std::fs::create_dir_all(project(name)).unwrap();
+            }
+            if let Some(name) = alpha_in {
+                install_local_alpha(&project(name));
+            }
+            let scan = |name: &str| {
+                let scope = Scope::Project(project(name).to_string_lossy().into_owned());
+                SkillsOutcome::Scanned(Ok(sk::scan(&host, &scope).unwrap()))
+            };
+            window
+                .update(cx, |app, _, cx| {
+                    app.skills_apply(scan("first"), cx);
+                    app.skills_apply(SkillsOutcome::Fetched(Ok(fetched)), cx);
+                    assert!(app.skills_page.picks.contains(&1));
+                    app.skills_page.set_pick(1, false);
+                    app.skills_reset_view();
+                    app.skills_apply(scan("second"), cx);
+                    let page = &app.skills_page;
+                    let picks: Vec<_> = page.picks.iter().copied().collect();
+                    let report = sk::install(
+                        &host,
+                        page.snapshot.as_ref().unwrap(),
+                        page.fetched.as_ref().unwrap(),
+                        &picks,
+                        &app.skills_targets(),
+                    );
+                    assert_eq!(report.failed, []);
+                    assert_eq!(report.done, expected, "installed after switch");
+                })
+                .unwrap();
+            let folder = project("second").join(".claude/skills");
+            assert!(!folder.join("beta").exists());
+            let text = std::fs::read_to_string(folder.join("alpha/SKILL.md")).unwrap();
+            assert_eq!(text.contains("Local edits"), alpha_in == Some("second"));
+        });
+    }
+
+    #[test]
+    fn switching_to_an_empty_project_keeps_the_script_unchecked() {
+        switch_without_beta(None, &["alpha"]);
+    }
+
+    #[test]
+    fn switching_projects_does_not_substitute_an_unchecked_skill_for_an_installed_one() {
+        switch_without_beta(Some("second"), &[]);
+    }
+
+    #[test]
+    fn switching_from_a_scanned_project_distinguishes_installed_from_unchecked() {
+        switch_without_beta(Some("first"), &["alpha"]);
     }
 }
