@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
-fn offers_copy(app: &MuxelApp, cx: &App) -> bool {
+/// Whether the palette has it when it's opened now.
+fn offers_copy(app: &mut MuxelApp, cx: &App) -> bool {
+    app.palette_target = app.snippet_target(app.active_instance, cx);
     app.palette_commands(cx)
         .iter()
         .any(|cmd| matches!(cmd, PaletteCommand::CopyRichText))
@@ -197,6 +199,79 @@ fn copy_converts_in_the_background_and_writes_afterwards() {
     drop(held);
     drop(cx);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What becomes of a file while the palette is open on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// Another window came to the front and was left again.
+    AnotherIsActive,
+    PopsOut,
+    Closes,
+}
+
+/// Open the palette on one of two files, let `meanwhile` happen to that, then pick "Copy
+/// as rich text". Returns what was copied, and whether the feed says that it wasn't run.
+fn copied_after(meanwhile: Meanwhile) -> (Vec<String>, bool) {
+    let (root, project) = project_with(&[("notes.md", b"# Notes\n"), ("other.md", b"# Other\n")]);
+    let _storage = muxel_store::test_support::set_root(root.clone());
+    let mut cx = test_cx();
+    let window = cx.add_window(MuxelApp::new);
+    let writes = Recorder::default();
+    window
+        .update(&mut cx, |app, window, cx| {
+            app.rich_clipboard = Some(Box::new(writes.clone()));
+            let pid = app
+                .workspace
+                .add_project(Project::new("rich-copy", project.clone()));
+            let other = open(app, pid, &project.join("other.md"), window, cx);
+            let notes = open(app, pid, &project.join("notes.md"), window, cx);
+            app.palette_target = app.snippet_target(app.active_instance, cx);
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::AnotherIsActive => app.active_instance = Some(other),
+                Meanwhile::PopsOut => app.pop_out_instance(notes, window, cx),
+                Meanwhile::Closes => app.close_instance_inner(notes, "rich copy test", cx),
+            }
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |app, window, cx| {
+            app.run_palette_command(PaletteCommand::CopyRichText, window, cx)
+        })
+        .unwrap();
+    while cx.executor().tick() {}
+    let written = writes.0.borrow().clone();
+    let copied = written.into_iter().map(|(_, text)| text).collect();
+    let said = window
+        .read_with(&cx, |app, _| {
+            app.notifications
+                .iter()
+                .any(|n| n.title == "Command not run")
+        })
+        .unwrap();
+    drop(cx);
+    let _ = std::fs::remove_dir_all(&root);
+    (copied, said)
+}
+
+/// The palette copies the file it was opened on, in whatever window that is by now. If it
+/// has closed, no other one is copied in its place.
+#[test]
+fn the_palette_copies_the_file_it_was_opened_on_or_none() {
+    use Meanwhile::{AnotherIsActive, Closes, Nothing, PopsOut};
+    let notes = || (vec!["# Notes\n".to_string()], false);
+    let expected = [
+        (Nothing, notes()),
+        (AnotherIsActive, notes()),
+        (PopsOut, notes()),
+        (Closes, (vec![], true)),
+    ];
+    let got = [Nothing, AnotherIsActive, PopsOut, Closes]
+        .map(|meanwhile| (meanwhile, copied_after(meanwhile)));
+    assert_eq!(got, expected);
 }
 
 /// Fails every write, as when another process keeps the clipboard open.

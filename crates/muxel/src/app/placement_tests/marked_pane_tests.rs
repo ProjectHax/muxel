@@ -5,19 +5,20 @@ use super::super::hotbar::MainView;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::reminders_ui::Ringing;
 use super::super::{
-    ConfirmAction, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
-    WorktreeDispose, libraries_ui::LibraryDialog, steps_into,
+    ConfirmAction, FindHit, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion,
+    ResourceOrigin, WorktreeDispose, libraries_ui::LibraryDialog, steps_into,
 };
 use super::{
-    MuxelApp, OnTerminal, WAIT, add_project, dictate, focused, live_terminal, pane, pop_out,
-    text_file, to_front,
+    Meanwhile, MuxelApp, OnTerminal, PaletteCommand, PaneReading, ReadState, SearchItem, WAIT,
+    add_project, dictate, focused, let_happen, live_terminal, not_run, pane, pop_out, text_file,
+    to_front,
 };
 use crate::integrations::edit_reminders;
 use crate::settings_view::SettingsSection;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    PlatformInput, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
 use muxel_core::library::hub::{JobKind, JobOutcome};
@@ -1850,14 +1851,592 @@ fn clear_and_close_hit_the_pane_you_see() {
     }
 }
 
-/// You see it in its own window, and dictate to it. Clear scrollback never reached one there.
+/// You see it in its own window, and dictate to it.
 #[test]
 fn close_still_hits_a_popped_out_pane() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
         dictate(cx, &panes.app);
         pop_out(cx, &panes.app, main, panes.get("two").iid);
         to_front(cx, main);
-        assert_eq!(clear_and_close(cx, main, panes), "cleared: , closed: two");
+        assert_eq!(
+            clear_and_close(cx, main, panes),
+            "cleared: two, closed: two"
+        );
+    });
+}
+
+/// You went nowhere, so the active pane is the one they're for.
+#[test]
+fn clear_and_close_hit_the_active_pane_beside_the_palette_or_find() {
+    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let hit = clear_and_close(cx, main, panes);
+            assert_eq!(hit, "cleared: two, closed: two");
+        });
+    }
+}
+
+/// Find is open in the main window, and drawn over the palette that you open on "three" from
+/// its own window. Then you pick "four" there.
+#[test]
+fn clear_and_close_hit_no_pane_when_the_palette_is_hidden_behind_find() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_find_panel(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        to_front(cx, own);
+        pick(cx, panes, "three");
+        cx.simulate_keystrokes(own, PALETTE);
+        to_front(cx, own);
+        pick(cx, panes, "four");
+        to_front(cx, main);
+        let open = app.read_with(cx, |app, _| (app.show_search_palette, app.show_find_panel));
+        assert_eq!(open, (true, true));
+        assert_eq!(clear_and_close(cx, main, panes), "cleared: , closed: ");
+    });
+}
+
+/// A saved task.
+fn review() -> Runner {
+    Runner {
+        id: Uuid::new_v4(),
+        name: "Review".into(),
+        prompt: "Review".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }
+}
+
+/// Go to the palette in the main window, pick what `typed` finds first, and wait for it.
+fn pick_in_the_palette(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes, typed: &str) {
+    to_front(cx, main);
+    cx.simulate_input(main, typed);
+    cx.simulate_keystrokes(main, "enter");
+    cx.run_until_parked();
+    assert!(!panes.app.read_with(cx, |app, _| app.show_search_palette));
+}
+
+/// It's open on "two" when you go to the window of "four". Its shortcut leaves it on "two" if
+/// you press that back in the main window, and moves it to "four" if you press it there.
+#[test]
+fn the_palette_opened_again_in_its_window_is_still_for_its_pane() {
+    for (back_first, expected) in [(true, "two"), (false, "four")] {
+        in_its_own_window(|cx, own, panes| {
+            let main = panes.get("one").window;
+            to_front(cx, main);
+            cx.simulate_keystrokes(main, PALETTE);
+            to_front(cx, own);
+            let from = if back_first { main } else { own };
+            to_front(cx, from);
+            cx.simulate_keystrokes(from, PALETTE);
+            cx.run_until_parked();
+            for (_, on) in &panes.all {
+                let lines = "a line\r\n".repeat(300);
+                on.session.process_probe_output(lines.as_bytes());
+            }
+            pick_in_the_palette(cx, main, panes, "clear scrollback");
+            assert_eq!(panes.cleared(), expected);
+        });
+    }
+}
+
+/// The palette stays open when "two" closes. Its shortcut opens it afresh then.
+#[test]
+fn the_palette_opened_again_after_its_pane_closed_is_for_the_active_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, PALETTE);
+        let_happen(cx, &panes.app, panes.get("two"), Meanwhile::Closes);
+        cx.run_until_parked();
+        assert!(palette_is_open(cx, panes));
+        cx.simulate_keystrokes(main, PALETTE);
+        for (_, on) in &panes.all {
+            let lines = "a line\r\n".repeat(300);
+            on.session.process_probe_output(lines.as_bytes());
+        }
+        pick_in_the_palette(cx, main, panes, "clear scrollback");
+        assert_eq!(panes.cleared(), "one");
+    });
+}
+
+fn palette_is_open(cx: &TestAppContext, panes: &Panes) -> bool {
+    panes.app.read_with(cx, |app, _| app.show_search_palette)
+}
+
+/// Those whose program isn't the one they started with.
+fn restarted(cx: &TestAppContext, panes: &Panes) -> Vec<&'static str> {
+    panes.app.read_with(cx, |app, cx| {
+        let all = panes.all.iter();
+        let restarted = all.filter(|(_, on)| {
+            let now = app.terminal_view(on.iid);
+            now.is_none_or(|now| !Arc::ptr_eq(now.read(cx).session(), &on.session))
+        });
+        restarted.map(|(name, _)| *name).collect()
+    })
+}
+
+/// The palette was opened on "one". Ctrl+Alt+Right takes you on to "two" beside it.
+#[test]
+fn the_palette_closes_when_you_go_to_another_pane_in_its_window() {
+    for again in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            pick(cx, panes, "one");
+            cx.simulate_keystrokes(main, PALETTE);
+            cx.simulate_keystrokes(main, "ctrl-alt-right");
+            assert!(!palette_is_open(cx, panes));
+            if again {
+                cx.simulate_keystrokes(main, PALETTE);
+                pick_in_the_palette(cx, main, panes, "restart agent");
+                assert_eq!(restarted(cx, panes), ["two"]);
+            } else {
+                let hit = clear_and_close(cx, main, panes);
+                assert_eq!(hit, "cleared: two, closed: two");
+            }
+        });
+    }
+}
+
+/// Something else makes "one" the active pane, as `muxel ctl new` does with the pane it opens.
+#[test]
+fn the_palette_closes_when_another_pane_in_its_window_becomes_active_by_itself() {
+    for opened_on in ["two", "four"] {
+        in_its_own_window(|cx, _, panes| {
+            let (app, one, on) = (&panes.app, panes.get("one"), panes.get(opened_on));
+            to_front(cx, on.window);
+            pick(cx, panes, opened_on);
+            cx.simulate_keystrokes(on.window, PALETTE);
+            cx.simulate_input(one.window, "restart agent");
+            assert!(palette_is_open(cx, panes));
+            cx.update_window(one.window, |_, window, cx| {
+                app.update(cx, |app, cx| app.focus_instance(one.iid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(!palette_is_open(cx, panes), "opened on {opened_on}");
+            let before = on.session.input_rev();
+            cx.simulate_keystrokes(one.window, "enter");
+            cx.run_until_parked();
+            assert!(restarted(cx, panes).is_empty(), "opened on {opened_on}");
+            assert_eq!(on.session.input_rev(), before, "opened on {opened_on}");
+        });
+    }
+}
+
+/// The palette was opened on "one", and "two" is the active pane by now. That isn't drawn yet
+/// when you click Restart agent, so the click hits the row for "one".
+#[test]
+fn a_click_on_a_row_of_a_palette_that_closed_runs_nothing() {
+    for again in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            pick(cx, panes, "one");
+            cx.simulate_keystrokes(main, PALETTE);
+            cx.simulate_input(main, "restart agent");
+            let position = drawn_in(cx, main, "pal-0".into()).center();
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    app.focus_instance(panes.get("two").iid, window, cx);
+                    app.close_search_palette(window, cx);
+                    if again {
+                        app.open_search_palette(window, cx);
+                    }
+                });
+                let click = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(click), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(restarted(cx, panes).is_empty(), "opened again: {again}");
+        });
+    }
+}
+
+/// The only project has a window of its own, so the main one is empty. The project comes back
+/// when that window closes.
+#[test]
+fn the_palette_closes_when_a_project_comes_to_an_empty_main_window() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let project = app.update(cx, |app, _| add_project(app, main, "project"));
+        let own = open_its_own_window(cx, &app, main, project);
+        to_front(cx, main);
+        // With no pane, nothing there has had the keyboard yet. A click gives it to the window.
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.deselect_pane(window, cx))
+        })
+        .unwrap();
+        cx.simulate_keystrokes(main, PALETTE);
+        let state = |cx: &TestAppContext| {
+            app.read_with(cx, |app, _| {
+                (app.show_search_palette, app.workspace.active_project)
+            })
+        };
+        assert_eq!(state(cx), (true, None));
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, Some(project)));
+    });
+}
+
+/// "two" moves to a window of its own while you type a command for it. "one" is the active pane
+/// then, and what you type next isn't for that.
+#[test]
+fn nobody_gets_the_rest_of_a_command_when_the_palette_closes_by_itself() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, PALETTE);
+        cx.simulate_input(main, "restart");
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        assert!(!palette_is_open(cx, panes));
+        to_front(cx, main);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
+/// Ctrl+2 takes you to a project that has "two", or no pane.
+#[test]
+fn the_palette_closes_when_you_go_to_another_project_in_its_window() {
+    for empty in [false, true] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let mut panes = Panes {
+                app: app.clone(),
+                all: Vec::new(),
+            };
+            let [first, second] = ["first", "second"]
+                .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+            if !empty {
+                panes.fill(cx, main, second, &[&["two"]]);
+            }
+            panes.fill(cx, main, first, &[&["one"]]);
+            app.update(cx, |app, _| app.runners = vec![review()]);
+            cx.simulate_keystrokes(main, PALETTE);
+            cx.simulate_keystrokes(main, "ctrl-2");
+            assert!(!palette_is_open(cx, &panes));
+            cx.simulate_keystrokes(main, PALETTE);
+            pick_in_the_palette(cx, main, &panes, "run: review");
+            let now = app.read_with(cx, |app, _| {
+                [first, second].map(|pid| app.workspace.project(pid).unwrap().instances().len())
+            });
+            assert_eq!(now, [1, if empty { 1 } else { 2 }]);
+        });
+    }
+}
+
+/// Find in project was opened over it, and you click a match there.
+#[test]
+fn the_palette_closes_when_you_go_to_a_file_you_find() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, pid) = (&panes.app, panes.get("one").pid);
+        cx.simulate_keystrokes(main, PALETTE);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_find_panel(window, cx);
+                let path = text_file(app, pid, "notes.txt");
+                let (line, text) = (0, "notes".to_string());
+                app.activate_find_hit(FindHit { path, line, text }, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let file = app.read_with(cx, |app, _| app.active_instance.unwrap());
+        assert_ne!(file, panes.get("one").iid);
+        assert!(!palette_is_open(cx, panes));
+        cx.simulate_keystrokes(main, PALETTE);
+        pick_in_the_palette(cx, main, panes, "close pane");
+        assert_eq!(panes.closed(cx), "closed: ");
+        app.read_with(cx, |app, _| {
+            assert!(app.is_closing(file) || app.workspace.instance(file).is_none())
+        });
+    });
+}
+
+/// You go to the window of "three" and "four" while the palette is open, and the panes that
+/// `closes` names close.
+#[test]
+fn a_task_picked_in_the_palette_runs_beside_the_pane_it_was_opened_on() {
+    let expected: [(&str, &[&str], [&str; 2]); 4] = [
+        ("one", &[], ["one new two", "three four"]),
+        ("one", &["one"], ["two new", "three four"]),
+        ("three", &[], ["one two", "three new four"]),
+        ("three", &["three", "four"], ["one two", "new"]),
+    ];
+    for (opened_on, closes, expected) in expected {
+        in_its_own_window(|cx, own, panes| {
+            let (app, main) = (&panes.app, panes.get("one").window);
+            app.update(cx, |app, _| {
+                app.runners = vec![review()];
+            });
+            let from = panes.get(opened_on).window;
+            to_front(cx, from);
+            pick(cx, panes, opened_on);
+            cx.simulate_keystrokes(from, PALETTE);
+            to_front(cx, own);
+            for name in closes {
+                let iid = panes.get(name).iid;
+                app.update(cx, |app, cx| {
+                    app.close_instance_inner(iid, "close (test)", cx)
+                });
+            }
+            pick_in_the_palette(cx, main, panes, "run: review");
+
+            let now = app.read_with(cx, |app, _| {
+                ["one", "three"].map(|name| {
+                    let project = app.workspace.project(panes.get(name).pid).unwrap();
+                    let names = project.instances().into_iter().map(|iid| {
+                        let known = panes.all.iter().find(|(_, on)| on.iid == iid);
+                        known.map_or("new", |(name, _)| *name)
+                    });
+                    names.collect::<Vec<_>>().join(" ")
+                })
+            });
+            assert_eq!(now, expected, "opened on {opened_on}, closed: {closes:?}");
+            assert!(cx.update(|cx| cx.active_window()) == Some(from));
+        });
+    }
+}
+
+/// Each window's project has a repository of its own. The palette is opened on a file, and you
+/// go to the second window meanwhile.
+#[test]
+fn an_issue_number_in_the_palette_is_for_the_project_it_was_opened_in() {
+    for (opened_on, expected) in [("two", "main"), ("four", "second")] {
+        in_its_own_window(|cx, own, panes| {
+            let (app, main) = (&panes.app, panes.get("two").window);
+            for (name, repo) in [("two", "main"), ("four", "second")] {
+                let pid = panes.get(name).pid;
+                let root = app.read_with(cx, |app, _| {
+                    app.workspace.project(pid).unwrap().root_path.clone()
+                });
+                std::fs::create_dir_all(root.join(".git")).unwrap();
+                let url = format!("https://github.com/acme/{repo}.git");
+                let config = format!("[remote \"origin\"]\n url = {url}\n");
+                std::fs::write(root.join(".git/config"), config).unwrap();
+            }
+            let on = panes.get(opened_on);
+            to_front(cx, on.window);
+            open_a_file(cx, app, on);
+            cx.simulate_keystrokes(on.window, PALETTE);
+            to_front(cx, own);
+            to_front(cx, main);
+            cx.simulate_input(main, "#12");
+            cx.run_until_parked();
+            let first = app.read_with(cx, |app, _| match app.search_results.first() {
+                Some(SearchItem::OpenIssue { url, .. }) => url.clone(),
+                _ => "no issue".into(),
+            });
+            assert_eq!(
+                first,
+                format!("https://github.com/acme/{expected}/issues/12")
+            );
+        });
+    }
+}
+
+/// The palette was opened on "four", in a project's own window. If that closes while you're
+/// in the palette, "three" becomes the active pane, but the shortcuts aren't for it.
+#[test]
+fn a_shortcut_in_the_palette_isnt_for_the_pane_that_is_active_once_its_own_closed() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        cx.simulate_keystrokes(own, PALETTE);
+        let four = panes.get("four").iid;
+        app.update(cx, |app, cx| app.close_instance(four, cx));
+        cx.run_until_parked();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(panes.get("three").iid));
+        let hit = clear_and_close(cx, main, panes);
+        assert_eq!(hit, "cleared: , closed: four");
+    });
+}
+
+/// The palette was opened on "four", in a project's own window. You go there and pick "three",
+/// whose tab hides it. Back in the palette, that tab stays in front, and nothing you do there
+/// hits either.
+#[test]
+fn going_back_to_the_palette_doesnt_bring_the_tab_it_was_opened_on_to_the_front() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let mut panes = Panes {
+            app: app.clone(),
+            all: Vec::new(),
+        };
+        let [shown, other] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        panes.fill(cx, main, shown, &[&["one"]]);
+        let own = open_its_own_window(cx, &app, main, other);
+        panes.fill(cx, own, other, &[&["three", "four"]]);
+        cx.simulate_keystrokes(own, PALETTE);
+        to_front(cx, own);
+        pick(cx, &panes, "three");
+        to_front(cx, main);
+        let in_sight = |cx: &TestAppContext| {
+            let ids = ["three", "four"].map(|name| panes.get(name).iid);
+            app.read_with(cx, |app, _| ids.map(|iid| app.on_screen(iid)))
+        };
+        assert_eq!(in_sight(cx), [true, false]);
+        assert_eq!(clear_and_close(cx, main, &panes), "cleared: , closed: ");
+
+        let restart = SearchItem::RunCommand(PaletteCommand::RestartAgent);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.activate_search_item(restart, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(in_sight(cx), [true, false]);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(not_run(app).len(), 1);
+            for (name, on) in &panes.all {
+                let now = app.terminals[&on.iid].read(cx).session();
+                assert!(Arc::ptr_eq(now, &on.session), "{name} was started again");
+            }
+        });
+    });
+}
+
+/// Leaving the broadcast bar puts the keyboard on nothing, with the palette still open. The
+/// shortcuts work then too if its pane is the active one.
+#[test]
+fn a_shortcut_beside_the_palette_is_for_its_pane_or_for_none() {
+    for (opened_on, hit) in [
+        ("four", "cleared: four, closed: four"),
+        ("two", "cleared: , closed: "),
+    ] {
+        in_its_own_window(|cx, own, panes| {
+            let (main, from) = (panes.get("one").window, panes.get(opened_on).window);
+            to_front(cx, from);
+            cx.simulate_keystrokes(from, PALETTE);
+            to_front(cx, own);
+            to_front(cx, main);
+            open_and_leave_broadcast(cx, main, panes);
+            assert_eq!(clear_and_close(cx, main, panes), hit, "{opened_on}");
+        });
+    }
+}
+
+/// With the palette open.
+fn open_and_leave_broadcast(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes) {
+    let shown = |cx: &TestAppContext| {
+        let app = &panes.app;
+        app.read_with(cx, |app, _| (app.show_search_palette, app.broadcasting))
+    };
+    let field = focused(cx, main);
+    cx.simulate_keystrokes(main, "ctrl-shift-i");
+    assert_eq!(shown(cx), (true, true));
+    cx.simulate_keystrokes(main, "escape");
+    assert_eq!(shown(cx), (true, false));
+    assert_ne!(focused(cx, main), field, "the palette has the keyboard");
+}
+
+/// Both windows show a file with edits. The palette was opened on the one in a project's own.
+#[test]
+fn save_beside_the_palette_writes_the_file_it_was_opened_on() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        for (window, near) in [(main, "two"), (own, "four")] {
+            to_front(cx, window);
+            open_a_file(cx, app, panes.get(near));
+            cx.simulate_input(window, "typed ");
+        }
+        cx.simulate_keystrokes(own, PALETTE);
+        open_and_leave_broadcast(cx, main, panes);
+        cx.simulate_keystrokes(main, "ctrl-s");
+        cx.run_until_parked();
+        let on_disk = ["two", "four"].map(|near| file_near(cx, panes, near));
+        assert_eq!(on_disk, ["notes\n", "typed notes\n"]);
+    });
+}
+
+/// What [`open_a_file`] opened near the pane `name`, as it is on disk.
+fn file_near(cx: &mut TestAppContext, panes: &Panes, name: &str) -> String {
+    let pid = panes.get(name).pid;
+    let root = panes.app.read_with(cx, |app, _| {
+        app.workspace.project(pid).unwrap().root_path.clone()
+    });
+    std::fs::read_to_string(root.join("notes.txt")).unwrap()
+}
+
+/// Pause a reading in "one" and in "two", and let `happen` happen. Returns which of them are
+/// still paused once you press the shortcut for Stop reading. No test speaks.
+fn stop_reading_after(
+    happen: impl FnOnce(&mut TestAppContext, AnyWindowHandle, &Panes),
+) -> [bool; 2] {
+    let mut paused = [false; 2];
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = &panes.app;
+        app.update(cx, |app, _| {
+            for (_, on) in &panes.all {
+                let pieces = vec!["One.".to_string()];
+                let reading = PaneReading { pieces, next: 0 };
+                app.readings.panes.insert(on.iid, reading);
+            }
+        });
+        happen(cx, main, panes);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-alt-s");
+        paused = app.read_with(cx, |app, _| {
+            ["one", "two"].map(|name| app.readings.state(panes.get(name).iid) == ReadState::Paused)
+        });
+    });
+    paused
+}
+
+/// The palette was opened on "two". When that closes, "one" becomes the active pane.
+#[test]
+fn stop_reading_in_the_palette_leaves_the_pane_beside_its_own_alone() {
+    let [one, _] = stop_reading_after(|cx, main, panes| {
+        cx.simulate_keystrokes(main, PALETTE);
+        let_happen(cx, &panes.app, panes.get("two"), Meanwhile::Closes);
+    });
+    assert!(one, "its reading was dropped");
+}
+
+/// You dictate to it, so it stays the active pane in a window of its own.
+#[test]
+fn stop_reading_is_for_the_active_pane_in_another_window_too() {
+    let paused = stop_reading_after(|cx, main, panes| {
+        dictate(cx, &panes.app);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+    });
+    assert_eq!(paused, [true, false]);
+}
+
+/// You were in the file meanwhile, and its edits are for you to save.
+#[test]
+fn save_in_the_palette_doesnt_write_a_file_of_the_window_you_were_in() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, PALETTE);
+        to_front(cx, own);
+        open_a_file(cx, app, panes.get("four"));
+        cx.simulate_input(own, "typed ");
+        let mut saved_in = |window| {
+            to_front(cx, window);
+            cx.simulate_keystrokes(window, "ctrl-s");
+            cx.run_until_parked();
+            file_near(cx, panes, "four")
+        };
+        assert_eq!(saved_in(main), "notes\n");
+        assert_eq!(saved_in(own), "typed notes\n");
     });
 }
 
