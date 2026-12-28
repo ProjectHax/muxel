@@ -521,6 +521,15 @@ mod agent_activity_tests {
     }
 }
 
+/// What this machine notes on a pane that no other one has: see [`Instance::only_here`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OnlyHere {
+    /// The tab that other machines have in front in its group, noted when this pane came to
+    /// the front here. Without a note it's the one after this pane, which is put there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    front: Option<Uuid>,
+}
+
 /// A single agent/terminal instance's persistent metadata. The live terminal
 /// (PTY + view) is owned by the app, keyed by `id`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -643,6 +652,11 @@ pub struct Instance {
     /// Tab is pinned: kept in the leftmost block of its pane. App-enforced order.
     #[serde(default)]
     pub pinned: bool,
+    /// Only open on this machine, so [`RemoteLayout::capture`] leaves it out: an editor
+    /// that stayed for its unsaved text when another machine closed it. Its id is one that
+    /// no other machine has seen: see [`Workspace::keep_only_here`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_here: Option<OnlyHere>,
     /// Registry id of the [`Worktree`] this instance runs in (None = none, or a
     /// legacy instance before migration).
     #[serde(default)]
@@ -862,6 +876,7 @@ impl Instance {
             // to false (so restored runners re-type without auto-submitting).
             auto_submit: true,
             pinned: false,
+            only_here: None,
             worktree_id: None,
             session_id: None,
             session_path: None,
@@ -959,6 +974,7 @@ impl Instance {
             auto_submit: false,
             control_created: false,
             pinned: false,
+            only_here: None,
             worktree_id: None,
             session_id: None,
             session_path: None,
@@ -1624,6 +1640,86 @@ impl Workspace {
         self.instances.retain(|i| i.id != id);
     }
 
+    /// Make pane `id` one that is [only open here](Instance::only_here), in its place. It
+    /// gets a new id, which this returns. So whatever a peer's layout does with the old one,
+    /// it can't be about this pane.
+    pub fn keep_only_here(&mut self, id: Uuid) -> Option<Uuid> {
+        let new = Uuid::new_v4();
+        let pane = self.instance_mut(id)?;
+        (pane.id, pane.only_here) = (new, Some(OnlyHere::default()));
+        let pid = pane.project_id;
+        if let Some(project) = self.project_mut(pid) {
+            pane::change_id(&mut project.layout, id, new);
+            if project.last_focused_instance == Some(id) {
+                project.last_focused_instance = Some(new);
+            }
+        }
+        Some(new)
+    }
+
+    /// Project `pid` has a peer's layout now, in place of `before`. Put back the panes that
+    /// are [only open here](Instance::only_here).
+    pub fn put_back_only_here(&mut self, pid: Uuid, before: &PaneNode) {
+        for id in before.collect_instances() {
+            if let Some(only_here) = self.instance_mut(id).and_then(|i| i.only_here.as_mut()) {
+                // The peer's tabs in front are the ones that count now.
+                *only_here = OnlyHere::default();
+                if let Some(project) = self.project_mut(pid) {
+                    pane::keep_pane(&mut project.layout, before, id);
+                }
+            }
+        }
+    }
+
+    /// Show pane `id` in front in its tab group. If it's [only open
+    /// here](Instance::only_here), other machines go on with the tab they have in front.
+    pub fn show_tab(&mut self, id: Uuid) {
+        let front = self.front_elsewhere(id);
+        let Some(pane) = self.instance_mut(id) else {
+            return;
+        };
+        if let Some(only_here) = &mut pane.only_here {
+            only_here.front = front;
+        }
+        let pid = pane.project_id;
+        if let Some(project) = self.project_mut(pid) {
+            set_active_tab(&mut project.layout, id);
+        }
+    }
+
+    /// The tab that other machines have in front in the group of pane `id`, which is only
+    /// open here.
+    fn front_elsewhere(&self, id: Uuid) -> Option<Uuid> {
+        let pane = self.instance(id).filter(|pane| pane.only_here.is_some())?;
+        let project = self.project(pane.project_id)?;
+        let shared = self.shared_layout(project)?;
+        let (group, _) = project.layout.as_ref()?.leaf_containing(id)?.tabs()?;
+        let there = group.iter().find_map(|&tab| shared.leaf_containing(tab))?;
+        let (tabs, front) = there.tabs()?;
+        tabs.get(front).copied()
+    }
+
+    /// The layout of `project` without the panes that are [only open
+    /// here](Instance::only_here).
+    fn shared_layout(&self, project: &Project) -> Option<PaneNode> {
+        let mut layout = project.layout.clone();
+        for id in project.instances() {
+            let pane = self.instance(id);
+            let Some(only_here) = pane.and_then(|pane| pane.only_here.as_ref()) else {
+                continue;
+            };
+            let group = layout.as_ref().and_then(|root| root.leaf_containing(id));
+            if let Some((tabs, active)) = group.and_then(PaneNode::tabs)
+                && tabs.get(active) == Some(&id)
+                && let Some(front) = only_here.front.filter(|front| tabs.contains(front))
+            {
+                set_active_tab(&mut layout, front);
+            }
+            remove(&mut layout, id);
+        }
+        layout
+    }
+
     pub fn worktree(&self, id: Uuid) -> Option<&Worktree> {
         self.worktrees.iter().find(|w| w.id == id)
     }
@@ -1779,7 +1875,8 @@ fn serialize_shared_instances<S: serde::Serializer>(
 impl RemoteLayout {
     /// Snapshot `project`'s layout plus the instances it references and the
     /// worktrees those instances use, in a canonical (id-sorted) order so two
-    /// captures of identical content compare equal. `updated_at` is the project's
+    /// captures of identical content compare equal. A pane that is
+    /// [only open here](Instance::only_here) isn't in it. `updated_at` is the project's
     /// `layout_updated_at`, falling back to `now` when it has never been stamped.
     pub fn capture(project: &Project, workspace: &Workspace, now: u64) -> Self {
         // A remote project is identified by its path on the host; a local project
@@ -1790,8 +1887,10 @@ impl RemoteLayout {
             .map(|r| r.remote_root.clone())
             .unwrap_or_else(|| project.root_path.display().to_string());
 
-        let mut instances: Vec<Instance> = project
-            .instances()
+        let layout = workspace.shared_layout(project);
+        let panes = layout.as_ref().map(PaneNode::collect_instances);
+        let mut instances: Vec<Instance> = panes
+            .unwrap_or_default()
             .iter()
             .filter_map(|id| workspace.instance(*id).cloned())
             .collect();
@@ -1810,7 +1909,7 @@ impl RemoteLayout {
             version: REMOTE_LAYOUT_VERSION,
             updated_at: project.layout_updated_at.unwrap_or(now),
             remote_root,
-            layout: project.layout.clone(),
+            layout,
             instances,
             worktrees,
             memory_enabled: Some(project.memory_enabled),
@@ -5076,6 +5175,76 @@ mod remote_layout_tests {
         emptied.layout = None;
         let json = RemoteLayout::capture(&emptied, &ws, 60).to_json();
         assert!(!RemoteLayout::parse(&json, "/srv/app").unwrap().has_panes());
+    }
+
+    #[test]
+    fn a_pane_kept_only_here_gets_an_id_of_its_own_and_is_not_shared() {
+        let mut ws = Workspace::default();
+        let mut proj = remote_project("/srv/app");
+        let [shared, pane] = [0, 1].map(|_| Instance::editor(proj.id, None));
+        let (shared_id, id) = (shared.id, pane.id);
+        proj.layout = Some(PaneNode::leaf(shared_id));
+        ws.instances = vec![shared, pane];
+        let without = RemoteLayout::capture(&proj, &ws, 1).to_json();
+        let across = SplitDirection::Horizontal;
+        assert!(split(&mut proj.layout, shared_id, across, id));
+        proj.last_focused_instance = Some(id);
+        let pid = ws.add_project(proj);
+
+        let new = ws.keep_only_here(id).unwrap();
+        let project = ws.project(pid).unwrap();
+        assert_eq!(project.instances(), [shared_id, new]);
+        assert_eq!(project.last_focused_instance, Some(new));
+        // Nothing of it is in the file that other machines read.
+        let file = RemoteLayout::capture(project, &ws, 1).to_json();
+        assert_eq!(file, without);
+        assert!(!file.contains("only_here"), "{file}");
+        // This machine still knows after a restart.
+        let saved = serde_json::to_string(&ws).unwrap();
+        assert!(!saved.contains(&id.to_string()));
+        let ws: Workspace = serde_json::from_str(&saved).unwrap();
+        assert!(ws.instance(new).unwrap().only_here.is_some());
+    }
+
+    #[test]
+    fn showing_a_pane_that_is_only_open_here_leaves_the_tab_in_front_elsewhere() {
+        let mut ws = Workspace::default();
+        let mut proj = remote_project("/srv/app");
+        let panes = [0, 1, 2].map(|_| Instance::editor(proj.id, None));
+        let [a, pane, b] = [0, 1, 2].map(|i| panes[i].id);
+        proj.layout = Some(PaneNode::leaf(a));
+        for tab in [pane, b] {
+            add_tab(&mut proj.layout, a, tab);
+        }
+        ws.instances = panes.to_vec();
+        let pid = ws.add_project(proj);
+        let front = |ws: &Workspace| {
+            let shared = RemoteLayout::capture(ws.project(pid).unwrap(), ws, 1);
+            let layout = shared.layout.unwrap();
+            let (tabs, front) = layout.leaf_containing(a).unwrap().tabs().unwrap();
+            assert_eq!(tabs, [a, b]);
+            tabs[front]
+        };
+        let new = ws.keep_only_here(pane).unwrap();
+        // It's between the two, so without a note it would be the one after it.
+        for shown in [a, b] {
+            ws.show_tab(shown);
+            ws.show_tab(new);
+            ws.show_tab(new);
+            assert_eq!(front(&ws), shown);
+        }
+        // A peer's layout has `a` in front. Here it's still the pane that only this machine
+        // has.
+        let before = ws.project(pid).unwrap().layout.clone().unwrap();
+        let mut peers = Some(PaneNode::leaf(a));
+        add_tab(&mut peers, a, b);
+        set_active_tab(&mut peers, a);
+        ws.project_mut(pid).unwrap().layout = peers;
+        ws.put_back_only_here(pid, &before);
+        assert_eq!(front(&ws), a);
+        let layout = ws.project(pid).unwrap().layout.as_ref().unwrap();
+        let (tabs, active) = layout.leaf_containing(a).unwrap().tabs().unwrap();
+        assert_eq!(tabs[active], new);
     }
 
     #[test]

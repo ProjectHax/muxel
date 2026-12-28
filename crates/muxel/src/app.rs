@@ -189,6 +189,9 @@ mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 use markdown_links::markdown;
 mod tmux_install_modal;
+#[cfg(test)]
+mod unsaved_editor_tests;
+mod unsaved_editors;
 mod upkeep;
 mod watching;
 mod work_facts;
@@ -7757,6 +7760,9 @@ pub struct MuxelApp {
     /// Editors awaiting re-dock into the main window (rebuilt in `render`, which
     /// has the main window — gpui-component input focus is window-bound).
     pending_editor_redock: Vec<(Uuid, EditorSnapshot, RedockAnchor)>,
+    /// Each pane that got a new id while it stayed open here, with that id, oldest first:
+    /// see [`Self::pane_now`]. Runtime-only.
+    kept_panes: Vec<(Uuid, Uuid)>,
     /// Browsers awaiting re-dock into the main window, carrying the URL to
     /// rebuild from (a native webview child can't move between windows) and
     /// the queues the page's new-window links arrive on.
@@ -10630,6 +10636,7 @@ impl MuxelApp {
             main_window: Some(window.window_handle()),
             pending_editor_rebuild: Vec::new(),
             pending_editor_redock: Vec::new(),
+            kept_panes: Vec::new(),
             pending_browser_redock: Vec::new(),
             show_quit_confirm: false,
             pending_inputs: Default::default(),
@@ -15782,8 +15789,8 @@ impl MuxelApp {
             self.clear_notifications_for(iid);
         }
         // Make `iid` the active tab of its pane, so the right tab is shown.
+        self.workspace.show_tab(iid);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
-            set_active_tab(&mut p.layout, iid);
             p.last_focused_instance = Some(iid);
         }
         // Keep the maximize anchored on the tab its group is showing, so dragging
@@ -17593,11 +17600,13 @@ impl MuxelApp {
         // A held pane is still in the shared document: the peer's layout
         // places it, or drops it if the peer closed it.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
         let Some(project) = self.workspace.project(pid) else {
             return;
         };
         let name = project.name.clone();
         let before = project.instances();
+        let old_layout = project.layout.clone();
         let local: Vec<Instance> = before
             .iter()
             .filter_map(|id| self.workspace.instance(*id).cloned())
@@ -17631,7 +17640,7 @@ impl MuxelApp {
         let closed: Vec<Uuid> = before
             .iter()
             .copied()
-            .filter(|id| !keep.contains(id))
+            .filter(|id| !keep.contains(id) && !self.is_only_here(*id))
             .collect();
         let added = instances.iter().filter(|i| !before.contains(&i.id)).count();
         // A pane the peer closed: drop only this side's view. Closing it on the peer
@@ -17679,6 +17688,9 @@ impl MuxelApp {
             if let Some(enabled) = reminders_enabled {
                 p.reminders_enabled = enabled;
             }
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -21689,6 +21701,7 @@ impl MuxelApp {
             return;
         }
         let known = ed.read(cx).known_text();
+        let since = self.kept_panes.len();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
             let content = cx
@@ -21703,7 +21716,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.apply_remote_editor_content(iid, &path, content, window, cx);
+                let iid = this.remote_text_came(iid, since, &path, content, window, cx);
                 if opened {
                     this.warn_if_too_large(iid, cx);
                 }
@@ -22031,10 +22044,8 @@ impl MuxelApp {
         if focus == OpenFocus::Background {
             // The link's open then gives every window its focus back and keeps
             // the tab holding it in front.
-            if let Some(project) = self.workspace.project_mut(pid) {
-                set_active_tab(&mut project.layout, iid);
-                cx.notify();
-            }
+            self.workspace.show_tab(iid);
+            cx.notify();
             return;
         }
         match self.project_window(pid) {
@@ -23037,6 +23048,7 @@ impl MuxelApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let saved = text.clone();
+                    let since = self.kept_panes.len();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
@@ -23051,6 +23063,7 @@ impl MuxelApp {
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
+                            let iid = this.pane_now(iid, since);
                             match res {
                                 Ok(Some(change)) => this.refuse_stale_save(iid, change, cx),
                                 Ok(None) => {
@@ -23152,8 +23165,12 @@ impl MuxelApp {
         else {
             return;
         };
+        let since = self.kept_panes.len();
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let Ok(iid) = view.read_with(cx, |this, _| this.pane_now(iid, since)) else {
                 return;
             };
             let own = view.read_with(cx, |this, cx| this.is_own_file(iid, &path, cx));
@@ -25707,10 +25724,14 @@ impl MuxelApp {
         self.backup_local_layout(pid, &local, remote.updated_at);
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
         let remote_key = remote.content_key();
+
+        let old_layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
 
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
+        // An editor with unsaved text keeps its view, and so does one that is only open here.
         for iid in self
             .workspace
             .project(pid)
@@ -25721,10 +25742,12 @@ impl MuxelApp {
             if let Some(view) = self.terminals.remove(&iid) {
                 view.read(cx).session().kill();
             }
-            self.editors.remove(&iid);
+            if !self.is_only_here(iid) && !self.has_unsaved_text(iid, cx) {
+                self.editors.remove(&iid);
+                self.workspace.remove_instance_meta(iid);
+            }
             self.browsers.remove(&iid);
             self.last_status.remove(&iid);
-            self.workspace.remove_instance_meta(iid);
         }
 
         let RemoteLayout {
@@ -25771,11 +25794,15 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {
             p.layout = layout;
             p.layout_updated_at = Some(updated_at);
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -29821,6 +29848,7 @@ impl MuxelApp {
             inst.use_tmux = false;
         }
         inst.pinned = false; // a duplicate starts unpinned
+        inst.only_here = None; // and is shared, as any new pane
         // A pane owns one resumable conversation. Reusing the source session id
         // lets two live Claudes create branches in one transcript; after restart
         // there is only one resumable id, so one pane appears to vanish. Start the

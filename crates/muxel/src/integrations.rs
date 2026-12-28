@@ -605,13 +605,14 @@ pub(crate) fn save_remote_text(
     text: &str,
 ) -> Result<Option<ExternalChange>> {
     let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
-    let now = read_remote_text(loc, abs_path, max_bytes(known.as_deref()));
-    let change = change_since(now, known.as_deref(), kept_over, text)?;
-    if change.is_none() {
-        write_remote_file(loc, abs_path, text)?;
-        *known = Some(text.to_string());
-    }
-    Ok(change)
+    let host = match loc {
+        RepoLoc::Remote(c) => Some(c.host.id),
+        RepoLoc::Local(_) => None,
+    };
+    let read = |max_bytes| read_remote_text(loc, abs_path, max_bytes);
+    let write = || write_remote_file(loc, abs_path, text);
+    let file = (host, Path::new(abs_path));
+    save_text(file, &mut known, kept_over, text, read, write)
 }
 
 /// [`save_remote_text`], for a file on this computer. The caller has the lock: the UI
@@ -622,13 +623,41 @@ pub(crate) fn save_local_text(
     kept_over: Option<&Unreadable>,
     text: &str,
 ) -> Result<Option<ExternalChange>> {
-    let now = read_text_file(path, max_bytes(known.as_deref()));
+    let read = |max_bytes| read_text_file(path, max_bytes);
+    let write = || std::fs::write(path, text).map_err(anyhow::Error::from);
+    save_text((None, path), known, kept_over, text, read, write)
+}
+
+/// Compare `file`, on its host or on this computer, and write it. Two editors can have
+/// the same file. Their saves run one at a time too, so the second finds what the first
+/// one wrote. That's the only save the UI thread can wait for.
+fn save_text(
+    file: (Option<uuid::Uuid>, &Path),
+    known: &mut Option<String>,
+    kept_over: Option<&Unreadable>,
+    text: &str,
+    read: impl FnOnce(u64) -> std::result::Result<Option<String>, Unreadable>,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<Option<ExternalChange>> {
+    let lock = save_lock(file.0, file.1);
+    let _saving = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = read(max_bytes(known.as_deref()));
     let change = change_since(now, known.as_deref(), kept_over, text)?;
     if change.is_none() {
-        std::fs::write(path, text)?;
+        write()?;
         *known = Some(text.to_string());
     }
     Ok(change)
+}
+
+/// The lock for saves of the file at `path` on `host`, or on this computer.
+fn save_lock(host: Option<uuid::Uuid>, path: &Path) -> Arc<Mutex<()>> {
+    type Locks = std::collections::BTreeMap<(Option<uuid::Uuid>, PathBuf), Arc<Mutex<()>>>;
+    static LOCKS: Mutex<Locks> = Mutex::new(Locks::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Those of files no save has any more.
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry((host, path.to_path_buf())).or_default().clone()
 }
 
 /// What happened to a file since it held `known`, which saving `text` would
@@ -8023,6 +8052,48 @@ mod tests {
             change(Err(Unreadable::Failed("no connection".into()))),
             Err(error) if error == "no connection"
         ));
+    }
+
+    /// Two editors have the same file, and the second is saved while the first save is between
+    /// comparing and writing.
+    #[test]
+    fn the_second_of_two_saves_at_the_same_time_finds_what_the_first_wrote() {
+        let file = (Some(uuid::Uuid::new_v4()), Path::new("/project/notes.md"));
+        let there = &Mutex::new("opened".to_string());
+        let save = move |text: &str, before_write: &dyn Fn()| {
+            let read = |_| Ok(Some(there.lock().unwrap().clone()));
+            let write = || {
+                before_write();
+                *there.lock().unwrap() = text.to_string();
+                Ok(())
+            };
+            let known = &mut Some("opened".to_string());
+            save_text(file, known, None, text, read, write)
+        };
+        let (compared, has_compared) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                save("first", &|| {
+                    compared.send(()).unwrap();
+                    may_go_on.recv().unwrap();
+                })
+            });
+            has_compared.recv().unwrap();
+            let second = scope.spawn(move || save("second", &|| ()));
+            // Long enough for the second to go by, if it could.
+            let until = Instant::now() + Duration::from_millis(300);
+            while !second.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            go_on.send(()).unwrap();
+            assert!(matches!(first.join().unwrap(), Ok(None)));
+            assert!(matches!(
+                second.join().unwrap(),
+                Ok(Some(ExternalChange::Modified(now))) if now == "first"
+            ));
+        });
+        assert_eq!(*there.lock().unwrap(), "first");
     }
 
     /// Nothing opens a file past the editor's limit, but one can grow past it there.
