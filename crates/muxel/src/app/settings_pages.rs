@@ -1534,6 +1534,7 @@ impl MuxelApp {
         let custom_color = project_text_color(project);
         let color_hex = project.text_color.clone();
         let color_control = div()
+            .debug_selector(|| "project-text-color".into())
             .flex()
             .items_center()
             .gap_2()
