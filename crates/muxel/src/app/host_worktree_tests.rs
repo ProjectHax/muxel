@@ -171,6 +171,43 @@ fn panes_open_in_their_own_worktrees_once_those_are_made() {
 
 /// The main window's sidebar lists a project that is in a window of its own, too. Whoever
 /// starts an agent from there goes on in it, and the pane isn't there yet.
+/// git on this computer can't look at the work in it, so it's never taken away unasked.
+#[test]
+fn a_worktree_on_a_host_stays_in_the_sidebar_without_its_panes() {
+    with_app(|cx, main, fx| {
+        for session in [None, Some("fixture")] {
+            let [first, second] = main.update(cx, |app, window, cx| {
+                on_a_host(app, fx);
+                app.workspace.worktrees.clear();
+                [(); 2].map(|()| waiting(app, fx.pid, window, cx))
+            });
+            let ids = [first.instance.id, second.instance.id];
+            open(cx, main, first, made("one"));
+            open(cx, main, second, Ok(None));
+            let wid = main.update(cx, |app, _, _| {
+                let wid = app.workspace.instance(ids[0]).unwrap().worktree_id;
+                for iid in ids {
+                    let pane = app.workspace.instance_mut(iid).unwrap();
+                    pane.worktree_id = wid;
+                    pane.tmux_session = session.map(Into::into);
+                }
+                wid.expect("it has a worktree")
+            });
+            let mut close = |iid| {
+                main.update(cx, |app, _, cx| {
+                    app.close_instance_inner(iid, "test", cx);
+                    app.kept_without_panes(app.workspace.project(fx.pid).unwrap())
+                })
+            };
+            assert!(
+                close(ids[0]).is_empty(),
+                "{session:?}: a pane is still in it"
+            );
+            assert_eq!(close(ids[1]), [wid], "{session:?}: out of reach");
+        }
+    });
+}
+
 #[test]
 fn a_late_pane_that_was_started_from_another_window_opens_in_front() {
     with_app(|cx, main, fx| {

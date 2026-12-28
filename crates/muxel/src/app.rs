@@ -25056,7 +25056,7 @@ impl MuxelApp {
                 }
                 // SSH teardown is asynchronous. Never remove files under the
                 // agent until its death is confirmed; keep this worktree.
-                self.log_kept_close_worktree(iid, &worktree_cleanup);
+                self.keep_closed_worktree(iid, &worktree_cleanup);
                 return;
             }
             // A remote instance's session lives on the host, not here; killing the
@@ -25086,7 +25086,7 @@ impl MuxelApp {
             }
             // Its worktree is on the host too, where git here can't check it.
             _ if is_remote => {
-                self.log_kept_close_worktree(iid, &worktree_cleanup);
+                self.keep_closed_worktree(iid, &worktree_cleanup);
                 return;
             }
             _ => {}
@@ -25149,8 +25149,8 @@ impl MuxelApp {
         }
     }
 
-    /// The sidebar lists a worktree with no panes only when detached, so a local
-    /// one kept here has to be, or nothing could reach it again.
+    /// The sidebar lists a worktree with no panes only when detached, so one kept
+    /// here has to be, or nothing could reach it again.
     fn keep_closed_worktree(&mut self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
         self.log_kept_close_worktree(iid, cleanup);
         let mut kept = self.interrupt_worktree_answers(|answered| {

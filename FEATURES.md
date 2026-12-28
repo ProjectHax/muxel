@@ -311,7 +311,7 @@ feature is added or changed, update the matching entry here in the same change**
   cancelled without killing. The event log records the retained target; Import
   keeps its existing server-discovery scope and excludes pending kills on that host.
   Local worktree cleanup waits for confirmed session death. A remote close keeps
-  its worktree on the host and logs why. Legacy worktrees are kept when
+  its worktree on the host, listed as kept in the sidebar, and logs why. Legacy worktrees are kept when
   dirty, unmerged, still shared by another pane, or when git can't tell.
   Removing a project never waits on those kills. One already running finishes in
   the background and an older unconfirmed one gets a last try, but nothing retries
@@ -1025,7 +1025,8 @@ feature is added or changed, update the matching entry here in the same change**
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
   resumed (spawn a new agent into them) or resolved later. **Resolve…** leaves one alone
-  while a pane uses it, also one that is still closing.
+  while a pane uses it, also one that is still closing. One on an SSH host is merged or
+  deleted from the Changes panel's Worktrees tab.
 - **Review workflow** — each worktree of a local project shows its uncommitted-change count.
   muxel looks every ten seconds while a pane in the worktree prints and every thirty
   while nothing does, and at once after a save there, or after Stage, Unstage, Discard
