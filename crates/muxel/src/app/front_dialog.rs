@@ -426,7 +426,8 @@ impl MuxelApp {
     /// [`MuxelApp::typing_is_cut_off`].
     ///
     /// While the terminal can't have it, as with a confirm in front, it stays where it is, and
-    /// this is asked again as the window is next drawn.
+    /// this is asked again as the window is next drawn. If there is no terminal, as after a
+    /// launch that failed, the window waits for one, and its shortcuts work meanwhile.
     fn return_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = window.window_handle().window_id();
         if self.front.lender == Some(Lender::Terminal)
@@ -434,6 +435,9 @@ impl MuxelApp {
         {
             if self.can_go_on_in(iid, window) {
                 self.give_keyboard(iid, window, cx);
+            } else if !self.has_view(iid) {
+                self.front.lender = None;
+                self.pass_keyboard_on(window, cx);
             }
             return;
         }

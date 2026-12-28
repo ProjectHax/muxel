@@ -942,6 +942,34 @@ fn a_pane_that_starts_behind_the_dialog_has_the_keyboard_after_it() {
     }
 }
 
+/// The terminal it has the keyboard from can be gone by the time you close it, as when there's
+/// no tmux on its host. Ctrl+P is muxel's then, and once it runs again you type on in it.
+#[test]
+fn shortcuts_work_after_the_dialog_when_the_terminal_didnt_start() {
+    for shows in ALL {
+        with_an_agent(|fixture, cx| {
+            fixture.open(cx, shows);
+            let view = fixture.update(cx, |app, _, cx| {
+                let view = app.terminals[&fixture.pane].clone();
+                app.refuse_terminal_launch(fixture.pane, "no tmux".into(), cx);
+                view
+            });
+            press(cx, "escape");
+            assert!(!fixture.is_open(cx, shows), "{shows:?}");
+            press(cx, "ctrl-p");
+            let palette = |app: &MuxelApp, _: &_| app.show_search_palette;
+            assert!(fixture.app.read_with(cx, palette), "{shows:?}: no palette");
+            press(cx, "escape");
+            assert!(!fixture.app.read_with(cx, palette), "{shows:?}");
+            fixture.update(cx, |app, _, _| {
+                app.failed_launches.remove(&fixture.pane);
+                app.terminals.insert(fixture.pane, view);
+            });
+            assert!(fixture.gets(cx, "x"), "{shows:?}: it has no keyboard");
+        });
+    }
+}
+
 /// The dialogs only take the keyboard from a terminal. You go on in a text field.
 #[test]
 fn a_text_field_keeps_the_keyboard() {

@@ -29593,13 +29593,18 @@ impl MuxelApp {
         let in_use = self.stt_state == SttState::Recording
             || self.show_search_palette
             || self.show_find_panel;
-        let is_there = self.terminals.contains_key(&iid)
-            || self.editors.contains_key(&iid)
-            || self.browsers.contains_key(&iid);
         !covered
-            && is_there
+            && self.has_view(iid)
             && (!in_use || self.active_instance == Some(iid))
             && self.panes_shown_in(window).contains(&iid)
+    }
+
+    /// Whether there is something to type in in pane `iid`, which has no window of its own.
+    /// While it starts, or after it couldn't, there isn't.
+    fn has_view(&self, iid: Uuid) -> bool {
+        self.terminals.contains_key(&iid)
+            || self.editors.contains_key(&iid)
+            || self.browsers.contains_key(&iid)
     }
 
     /// As `window` is drawn: note the pane that has its keyboard, and give it to
