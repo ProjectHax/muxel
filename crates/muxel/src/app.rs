@@ -126,10 +126,10 @@ mod pending_input;
 mod pending_quit;
 #[cfg(all(test, windows))]
 mod pending_quit_tests;
-#[cfg(all(test, not(target_os = "macos")))]
-mod picked_pane_tests;
 #[cfg(all(test, windows))]
 mod pending_quit_unsaved_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod picked_pane_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
@@ -7824,6 +7824,8 @@ pub struct MuxelApp {
     /// The text field outside the panes that had it when it was last cut off. That can be
     /// hidden only: see [`Self::go_on_in_hidden_field`].
     hidden_fields: HashMap<WindowId, WeakFocusHandle>,
+    /// Waiting for the window behind a pop-out that just closed itself.
+    popout_handoff: Option<Task<()>>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
@@ -8466,6 +8468,8 @@ fn compute_redock_anchor(layout: &Option<PaneNode>, iid: Uuid) -> RedockAnchor {
 struct PopoutView {
     view: PaneView,
     iid: Uuid,
+    /// The same empty focus target as in the main and project windows.
+    given_up_focus: FocusHandle,
     close_confirm: Option<PendingConfirm>,
     app_state: Option<PopoutAppState>,
     /// Profiler-only correlation state. Keeping it on the root that owns the
@@ -8523,7 +8527,13 @@ thread_local! {
 }
 
 impl PopoutView {
-    fn new(view: PaneView, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        view: PaneView,
+        iid: Uuid,
+        given_up_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(app) = cx
             .try_global::<MuxelHandle>()
             .and_then(|handle| handle.0.upgrade())
@@ -8554,6 +8564,13 @@ impl PopoutView {
             });
         }
         ui_profile::register_profile_window(ui_profile::ProfileWindowKind::Popout, window);
+        // The app itself can be raising us. Let that update finish first.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                cx.defer_in(window, Self::take_keyboard);
+            }
+        })
+        .detach();
         cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
             .detach();
         let profile_status = if ui_profile::is_enabled() {
@@ -8608,11 +8625,29 @@ impl PopoutView {
         Self {
             view,
             iid,
+            given_up_focus,
             close_confirm: None,
             app_state: None,
             profile_status,
             profile_window_active,
             shown: DisplayEpoch::default(),
+        }
+    }
+
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let app = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade());
+        let handoff = app.and_then(|app| app.update(cx, |app, _| app.popout_handoff.take()));
+        let pane = self.view.focus_handle(cx);
+        if handoff.is_some() {
+            // Address and find fields have their own focus. Leave them alone.
+            if pane.is_focused(window) {
+                window.focus(&self.given_up_focus, cx);
+            }
+        } else if self.given_up_focus.is_focused(window) {
+            window.focus(&pane, cx);
         }
     }
 
@@ -9592,6 +9627,13 @@ impl Render for PopoutView {
             .flex()
             .flex_col()
             .relative()
+            // A focusable root would also take unclaimed presses on Maximize.
+            .child(
+                div()
+                    .absolute()
+                    .track_focus(&self.given_up_focus)
+                    .key_context("Launching"),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             // Behind the app's keystroke interceptor, which answers the close
@@ -9617,13 +9659,17 @@ impl Render for PopoutView {
                     _ => cx.propagate(),
                 }),
             )
-            .on_action(cx.listener(|this, _: &SendTab, _w, cx| {
-                if let PaneView::Terminal(v) = &this.view {
+            .on_action(cx.listener(|this, _: &SendTab, window, cx| {
+                if !this.given_up_focus.is_focused(window)
+                    && let PaneView::Terminal(v) = &this.view
+                {
                     v.read(cx).session().write_user_input(b"\t");
                 }
             }))
-            .on_action(cx.listener(|this, _: &SendBackTab, _w, cx| {
-                if let PaneView::Terminal(v) = &this.view {
+            .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
+                if !this.given_up_focus.is_focused(window)
+                    && let PaneView::Terminal(v) = &this.view
+                {
                     v.read(cx).session().write_user_input(b"\x1b[Z");
                 }
             }))
@@ -11190,6 +11236,7 @@ impl MuxelApp {
             drawn_focus: HashMap::new(),
             safe_focus: HashMap::new(),
             hidden_fields: HashMap::new(),
+            popout_handoff: None,
             keyboard_waits: HashSet::new(),
             picked: HashMap::new(),
             settings,
@@ -19804,7 +19851,7 @@ impl MuxelApp {
             if self.session_left.get(&iid) == Some(&SessionLeft::Ended) {
                 self.close_ended_pane(iid, "loop post-run", cx);
             } else {
-                self.close_pane(iid, "loop post-run", true, cx);
+                self.close_finished_pane(iid, "loop post-run", true, cx);
             }
         }
     }
@@ -24930,6 +24977,27 @@ impl MuxelApp {
         self.close_pane(iid, reason, true, cx);
     }
 
+    /// No one chose a new pane to type in. When the active pop-out goes, the
+    /// next window must leave the rest of the sentence out of its panes.
+    fn close_finished_pane(
+        &mut self,
+        iid: Uuid,
+        reason: &'static str,
+        ends_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popout) = self.popouts.get(&iid)
+            && cx.active_window() == Some(popout.window.into())
+        {
+            // If another app comes forward, don't block a later return to muxel.
+            self.popout_handoff = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, _| this.popout_handoff = None);
+            }));
+        }
+        self.close_pane(iid, reason, ends_session, cx);
+    }
+
     /// [`Self::close_instance_inner`], which leaves tmux alone without `ends_session`.
     fn close_pane(
         &mut self,
@@ -25540,7 +25608,7 @@ impl MuxelApp {
         let root = integrations::RepoLoc::Local(project.root_path.clone());
         let left = integrations::left_behind(&root, &w.path, &w.branch, target);
         if self.worktree_has_landed(&w.name, target, left) {
-            self.close_worktree_panes(wid, cx);
+            self.close_worktree_panes(wid, false, cx);
             self.take_deferred_worktree_dispose(w.project_id, wid);
             self.remove_landed_worktree(wid, target, cx);
         }
@@ -26217,7 +26285,7 @@ impl MuxelApp {
     /// another machine restarted the pane.
     fn close_ended_pane(&mut self, iid: Uuid, reason: &'static str, cx: &mut Context<Self>) {
         let session_end = self.session_end_close(iid);
-        self.close_pane(iid, reason, false, cx);
+        self.close_finished_pane(iid, reason, false, cx);
         if let Some(pid) = session_end {
             self.stamp_session_end_close(pid);
         }
@@ -28011,11 +28079,15 @@ impl MuxelApp {
     /// still exists, so each kill's ledger entry records this worktree; one saved
     /// after it went would count as any worktree. Preserving skips the dispose
     /// prompt.
-    fn close_worktree_panes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+    fn close_worktree_panes(&mut self, wid: Uuid, by_workflow: bool, cx: &mut Context<Self>) {
         let preserving = self.preserve_close_worktrees;
         self.preserve_close_worktrees = true;
         for iid in self.workspace.instances_using(wid) {
-            self.close_instance_inner(iid, "worktree discard", cx);
+            if by_workflow {
+                self.close_finished_pane(iid, "worktree discard", true, cx);
+            } else {
+                self.close_instance_inner(iid, "worktree discard", cx);
+            }
         }
         self.preserve_close_worktrees = preserving;
     }
@@ -28028,7 +28100,7 @@ impl MuxelApp {
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
-        self.close_worktree_panes(wid, cx);
+        self.close_worktree_panes(wid, false, cx);
         // An answer waiting on these panes has nothing left to act on.
         self.take_deferred_worktree_dispose(w.project_id, wid);
         self.discard_worktree_and_branch(wid, &root, &w.path, &w.branch, cx);
@@ -28201,6 +28273,9 @@ impl MuxelApp {
             return;
         }
         self.take_back_keyboard(window, cx);
+        if self.popout_handoff.take().is_some() && !self.typing_in_a_box(window, cx) {
+            self.cut_off_typing(window, cx);
+        }
         if !self.active_pane_in_use(window) {
             self.active_instance = self.window_pane(window, cx);
         }
@@ -29389,6 +29464,7 @@ impl MuxelApp {
             {
                 let slot = slot.clone();
                 let config = config.clone();
+                let given_up_focus = self.given_up_focus.clone();
                 // Clone the content into the closure; the original is kept for the
                 // failure path below.
                 let content = match &content {
@@ -29420,7 +29496,8 @@ impl MuxelApp {
                     );
                     window.focus(&fh, cx);
                     *slot.borrow_mut() = Some(pane.clone());
-                    let popout = cx.new(|cx| PopoutView::new(pane, iid, window, cx));
+                    let popout =
+                        cx.new(|cx| PopoutView::new(pane, iid, given_up_focus, window, cx));
                     cx.new(|cx| {
                         gpui_component::Root::new(popout, window, cx).bg(cx.theme().background)
                     })

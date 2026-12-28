@@ -1099,7 +1099,7 @@ impl Host for AppHost<'_, '_> {
         let preserving = std::mem::replace(&mut self.app.preserve_close_worktrees, true);
         // Saves the workspace and redraws, as for any close.
         self.app
-            .close_instance_inner(pane, "workflow step", self.cx);
+            .close_finished_pane(pane, "workflow step", true, self.cx);
         self.app.preserve_close_worktrees = preserving;
     }
 
@@ -1212,7 +1212,7 @@ impl MuxelApp {
         {
             // With submodules it stays, and so does what somebody opened in it.
             if !work.submodules {
-                self.close_worktree_panes(wid, cx);
+                self.close_worktree_panes(wid, true, cx);
                 // An answer waiting on these panes has nothing left to act on.
                 self.take_deferred_worktree_dispose(made.project_id, wid);
             }

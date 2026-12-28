@@ -9,9 +9,9 @@ use super::super::{
     ResourceOrigin, WorktreeDispose, libraries_ui::LibraryDialog, steps_into,
 };
 use super::{
-    Meanwhile, MuxelApp, OnTerminal, PaletteCommand, PaneReading, ReadState, SearchItem, WAIT,
-    add_project, dictate, focused, let_happen, live_terminal, not_run, pane, pop_out, text_file,
-    to_front,
+    Meanwhile, MuxelApp, OnTerminal, PaletteCommand, PaneReading, PaneView, ReadState, SearchItem,
+    WAIT, add_project, dictate, focused, let_happen, live_terminal, not_run, pane, pop_out,
+    text_file, to_front,
 };
 use crate::integrations::edit_reminders;
 use crate::settings_view::SettingsSection;
@@ -361,6 +361,370 @@ fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
         );
         cx.simulate_keystrokes(main, DASHBOARD);
         assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
+    });
+}
+
+fn finish_workflow_pane(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes, iid: Uuid) {
+    use crate::workflow_engine::Host as _;
+
+    cx.update_window(main, |_, window, cx| {
+        panes.app.update(cx, |app, cx| {
+            app.with_workflow_engine(window, cx, |_, host, _| host.close_pane(iid))
+                .unwrap();
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[test]
+fn a_finished_workflow_popout_does_not_pass_typing_to_the_main_window() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let iid = panes.get("two").iid;
+        let own = pop_out(cx, &panes.app, main, iid);
+        cx.simulate_input(own, "half a sen");
+        finish_workflow_pane(cx, main, panes, iid);
+        to_front(cx, main);
+        let session = &panes.get("one").session;
+        let before = session.input_rev();
+        cx.simulate_input(main, "tence");
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(session.input_rev(), before, "the main pane received input");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: two"
+        );
+    });
+}
+
+#[test]
+fn pressing_maximize_leaves_a_popped_out_terminal_the_keyboard() {
+    use gpui_component::TITLE_BAR_HEIGHT;
+
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let own = pop_out(cx, &panes.app, main, one.iid);
+        let mut visual = VisualTestContext::from_window(own, cx);
+        // The Windows controls are square, with Maximize next to Close.
+        let maximize = visual.update(|window, _| {
+            let side = TITLE_BAR_HEIGHT;
+            point(window.viewport_size().width - side * 1.5, side / 2.)
+        });
+        visual.simulate_click(maximize, Modifiers::none());
+        cx.run_until_parked();
+        let before = one.session.input_rev();
+        cx.simulate_input(own, "x");
+        assert_ne!(
+            one.session.input_rev(),
+            before,
+            "Maximize took the keyboard"
+        );
+    });
+}
+
+#[test]
+fn another_popout_waits_until_you_return_after_a_workflow_closes_its_window() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        let [other, yours] =
+            ["one", "two"].map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+        cx.simulate_input(yours, "half a sen");
+        finish_workflow_pane(cx, main, panes, panes.get("two").iid);
+        let session = &panes.get("one").session;
+        let typed = |cx: &mut TestAppContext| {
+            ["tab", "shift-tab", "enter"].map(|key| {
+                let before = session.input_rev();
+                cx.simulate_keystrokes(other, key);
+                session.input_rev() != before
+            })
+        };
+        to_front(cx, other);
+        assert_eq!(typed(cx), [false; 3], "Tab, Shift+Tab, Enter on handoff");
+        to_front(cx, main);
+        to_front(cx, other);
+        assert_eq!(typed(cx), [true; 3], "Tab, Shift+Tab, Enter on return");
+    });
+}
+
+fn check_popout_field_after_workflow(editor: bool) {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let step = panes.get("two");
+        let iid = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let (pid, near) = (step.pid, ResourceOrigin::Pane(step.iid));
+                    let focus = OpenFocus::Focus;
+                    if editor {
+                        let path = Some(text_file(app, pid, "notes.txt"));
+                        app.open_editor_at(pid, path, near, focus, window, cx)
+                    } else {
+                        let url = "https://example.test/first".to_string();
+                        app.open_browser_in_project(pid, url, near, None, focus, window, cx)
+                    }
+                    .unwrap()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let other = pop_out(cx, &panes.app, main, iid);
+        let view = panes
+            .app
+            .read_with(cx, |app, _| app.popouts[&iid].view.clone());
+        if let PaneView::Browser(page) = &view {
+            cx.update_window(other, |_, window, cx| {
+                page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+            })
+            .unwrap();
+        } else {
+            cx.simulate_keystrokes(other, "ctrl-f");
+        }
+        cx.run_until_parked();
+        let in_field = |cx: &mut TestAppContext| {
+            cx.update_window(other, |_, window, cx| match &view {
+                PaneView::Browser(page) => page.read(cx).address_focused(window, cx),
+                PaneView::Editor(file) => file.read(cx).find_bar_focused(window, cx),
+                PaneView::Terminal(_) => unreachable!(),
+            })
+            .unwrap()
+        };
+        assert!(in_field(cx), "field did not open");
+        let own = pop_out(cx, &panes.app, main, step.iid);
+        cx.simulate_input(own, "half a sen");
+        finish_workflow_pane(cx, main, panes, step.iid);
+        to_front(cx, other);
+        assert!(in_field(cx), "field lost the keyboard on handoff");
+        to_front(cx, main);
+        to_front(cx, other);
+        assert!(in_field(cx), "field lost the keyboard on return");
+    });
+}
+
+#[test]
+fn a_popped_out_address_bar_keeps_the_keyboard_when_a_workflow_closes() {
+    check_popout_field_after_workflow(false);
+}
+
+#[test]
+fn a_popped_out_find_bar_keeps_the_keyboard_when_a_workflow_closes() {
+    check_popout_field_after_workflow(true);
+}
+
+#[test]
+fn two_popouts_can_wait_for_the_keyboard_independently() {
+    in_the_main_window(
+        &[
+            &["one"],
+            &["two"],
+            &["first step"],
+            &["second step"],
+            &["main"],
+        ],
+        |cx, main, panes| {
+            let [one, two, first, second] = ["one", "two", "first step", "second step"]
+                .map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+            let typed = |cx: &mut TestAppContext, window, name| {
+                let session = &panes.get(name).session;
+                let before = session.input_rev();
+                cx.simulate_keystrokes(window, "enter");
+                session.input_rev() != before
+            };
+            to_front(cx, first);
+            finish_workflow_pane(cx, main, panes, panes.get("first step").iid);
+            to_front(cx, one);
+            assert!(!typed(cx, one, "one"));
+            to_front(cx, second);
+            finish_workflow_pane(cx, main, panes, panes.get("second step").iid);
+            to_front(cx, two);
+            assert!(!typed(cx, two, "two"), "second pop-out took Enter");
+            assert_ne!(focused(cx, one), Some(panes.get("one").keyboard.clone()));
+            to_front(cx, one);
+            assert!(typed(cx, one, "one"));
+            assert_ne!(focused(cx, two), Some(panes.get("two").keyboard.clone()));
+            to_front(cx, two);
+            assert!(typed(cx, two, "two"));
+        },
+    );
+}
+
+#[test]
+fn undo_close_works_while_a_popout_waits_for_the_keyboard() {
+    in_the_main_window(
+        &[&["main"], &["other"], &["step"], &["mine"]],
+        |cx, main, panes| {
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            assert_eq!(panes.closed(cx), "closed: mine");
+            let other = pop_out(cx, &panes.app, main, panes.get("other").iid);
+            let step = panes.get("step").iid;
+            pop_out(cx, &panes.app, main, step);
+            finish_workflow_pane(cx, main, panes, step);
+            to_front(cx, other);
+            cx.simulate_keystrokes(other, "ctrl-alt-z");
+            assert_eq!(panes.closed(cx), "closed: step");
+            assert_eq!(focused(cx, main), Some(panes.get("mine").keyboard.clone()));
+        },
+    );
+}
+
+/// A project window is already open behind the workflow. Only a close in
+/// front of it should interrupt input, and only when it brings us forward.
+fn enter_in_project_after_close(background: bool, delay: Duration) -> bool {
+    let mut typed = false;
+    in_its_own_window(|cx, project, panes| {
+        let step = panes.get("two");
+        let own = pop_out(cx, &panes.app, step.window, step.iid);
+        cx.simulate_input(own, "half a sen");
+        if background {
+            to_front(cx, step.window);
+        }
+        finish_workflow_pane(cx, step.window, panes, step.iid);
+        if !delay.is_zero() {
+            cx.executor().advance_clock(delay);
+            cx.run_until_parked();
+        }
+        to_front(cx, project);
+        let session = &panes.get("four").session;
+        let before = session.input_rev();
+        cx.simulate_keystrokes(project, "enter");
+        typed = session.input_rev() != before;
+    });
+    typed
+}
+
+#[test]
+fn only_the_front_workflow_popout_can_cut_off_a_project_windows_typing() {
+    let typed =
+        [false, true].map(|background| enter_in_project_after_close(background, Duration::ZERO));
+    assert_eq!(typed, [false, true]);
+}
+
+#[test]
+fn a_workflow_popout_handoff_expires_if_no_window_came_forward() {
+    let typed =
+        [500, 2000].map(|ms| enter_in_project_after_close(false, Duration::from_millis(ms)));
+    assert_eq!(typed, [false, true]);
+}
+
+#[test]
+fn a_popped_out_editor_saves_but_takes_no_typing_when_a_workflow_closes() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let step = panes.get("two");
+        let (file, iid) = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let file = text_file(app, step.pid, "edited.txt");
+                    let origin = ResourceOrigin::Pane(step.iid);
+                    let iid = app.open_editor_at(
+                        step.pid,
+                        Some(file.clone()),
+                        origin,
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    );
+                    (file, iid.unwrap())
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let editor = pop_out(cx, &panes.app, main, iid);
+        cx.simulate_input(editor, "save this ");
+        let own = pop_out(cx, &panes.app, main, step.iid);
+        cx.simulate_input(own, "half a sen");
+        finish_workflow_pane(cx, main, panes, step.iid);
+        to_front(cx, editor);
+        cx.simulate_input(editor, "tence");
+        cx.simulate_keystrokes(editor, "ctrl-s");
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(file).unwrap();
+        assert!(saved.contains("save this "), "{saved}");
+        assert!(!saved.contains("tence"), "{saved}");
+    });
+}
+
+#[test]
+fn a_finished_loop_popout_keeps_enter_out_of_the_main_window() {
+    use super::super::{LoopLaunch, LoopRun, MAX_LOOP_RUNTIME, PostRunAction};
+    use muxel_terminal::{CommandSpec, LaunchBinding, TerminalLaunch, TerminalView};
+
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let iid = panes.get("two").iid;
+        // A loop owns its launch only if the first submission had a known recipient.
+        cx.update_window(main, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                let args = super::WAIT.map(String::from).into();
+                let spec = CommandSpec::program("cmd.exe", args);
+                let spec = spec.with_binding(LaunchBinding::Known(None));
+                let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                let session = view.read(cx).session();
+                session.mark_prompt_submitted();
+                let owned = LoopLaunch::Installed(session.id);
+                let mut run = LoopRun::new(Uuid::new_v4(), owned, PostRunAction::Exit);
+                run.started -= MAX_LOOP_RUNTIME;
+                app.running_loops.insert(iid, run);
+                app.terminals.insert(iid, view);
+            })
+        })
+        .unwrap();
+        pop_out(cx, &panes.app, main, iid);
+        panes
+            .app
+            .update(cx, |app, cx| app.process_running_loops(cx));
+        cx.run_until_parked();
+        assert_eq!(panes.closed(cx), "closed: two");
+        to_front(cx, main);
+        let session = &panes.get("one").session;
+        let before = session.input_rev();
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(session.input_rev(), before);
+    });
+}
+
+#[test]
+fn a_workflow_discarding_its_unchanged_worktree_keeps_enter_out_of_the_main_window() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("notes.txt", "notes")], "initial");
+        let path = repo.path().join("clean");
+        let branch = "muxel/clean";
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ]);
+        let step = panes.get("two");
+        let wid = Uuid::new_v4();
+        panes.app.update(cx, |app, _| {
+            let project = app.workspace.project_mut(step.pid).unwrap();
+            project.root_path = repo.path().to_path_buf();
+            app.workspace.add_worktree(Worktree {
+                id: wid,
+                project_id: step.pid,
+                name: "clean".into(),
+                path,
+                branch: branch.into(),
+                color: 0,
+                detached: false,
+                base: Some("main".into()),
+            });
+            app.workspace.instance_mut(step.iid).unwrap().worktree_id = Some(wid);
+        });
+        let own = pop_out(cx, &panes.app, main, step.iid);
+        cx.simulate_input(own, "half a sen");
+        assert!(
+            panes
+                .app
+                .update(cx, |app, cx| app.discard_run_worktree(wid, cx))
+        );
+        cx.run_until_parked();
+        assert_eq!(panes.closed(cx), "closed: two");
+        to_front(cx, main);
+        let session = &panes.get("one").session;
+        let before = session.input_rev();
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(session.input_rev(), before);
     });
 }
 
