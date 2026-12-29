@@ -143,6 +143,8 @@ pub enum SettingsSection {
     Libraries,
     Remotes,
     Identities,
+    /// This muxel in a browser.
+    WebPanel,
     Projects,
     Keybindings,
     /// muxel Cloud: account, sync and teams.
@@ -337,6 +339,15 @@ pub struct SettingsUi {
     /// Comma/space-separated chords passed through to a focused terminal.
     pub passthrough_keys: Entity<InputState>,
 
+    // Web panel.
+    pub web_password: Entity<InputState>,
+    pub web_address: Entity<InputState>,
+    pub web_port: Entity<InputState>,
+    pub web_hostnames: Entity<InputState>,
+    /// The user's own certificate and key files.
+    pub web_certificate: Entity<InputState>,
+    pub web_key: Entity<InputState>,
+
     // The window itself.
     /// Searches every setting; non-empty replaces the section with results.
     pub search: Entity<InputState>,
@@ -390,7 +401,7 @@ impl SettingsSection {
                     OutsideControl,
                 ],
             ),
-            (t("Remote"), &[Remotes, Identities]),
+            (t("Remote"), &[Remotes, Identities, WebPanel]),
             (t("Workspace"), &[Projects]),
             (t("Cloud"), &[Cloud]),
         ]
@@ -423,6 +434,7 @@ impl SettingsSection {
             Self::Libraries => t("Libraries"),
             Self::Remotes => t("Hosts"),
             Self::Identities => t("Identities"),
+            Self::WebPanel => t("Web panel"),
             Self::Projects => t("Projects"),
             Self::Keybindings => t("Keybindings"),
             Self::Cloud => t("muxel Cloud"),
@@ -453,6 +465,7 @@ impl SettingsSection {
             Self::Libraries => t("Snippets, runners and loops your team shares from git."),
             Self::Remotes => t("SSH hosts for remote projects."),
             Self::Identities => t("Logins that several hosts can share."),
+            Self::WebPanel => t("Use this muxel from a browser."),
             Self::Projects => t("Defaults for new projects, and each project's own settings."),
             Self::Keybindings => t("Click a shortcut, then press the keys you want instead."),
             Self::Cloud => {
@@ -481,6 +494,7 @@ impl SettingsSection {
             Self::Libraries => SectionIcon::Named(IconName::BookOpen),
             Self::Remotes => SectionIcon::Named(IconName::Network),
             Self::Identities => SectionIcon::Named(IconName::CircleUser),
+            Self::WebPanel => SectionIcon::Path("icons/globe.svg"),
             Self::Projects => SectionIcon::Named(IconName::Folder),
             Self::Keybindings => SectionIcon::Path("icons/keyboard.svg"),
             Self::Cloud => SectionIcon::Path("icons/muxel-logo.svg"),
@@ -702,6 +716,20 @@ impl SettingsUi {
             kb_recording: None,
             passthrough_keys: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("ctrl-p, ctrl-t"))),
+            web_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(t("New password"))
+            }),
+            web_address: cx.new(|cx| InputState::new(window, cx).placeholder("192.0.2.10")),
+            web_port: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(muxel_core::web::DEFAULT_PORT.to_string())
+            }),
+            web_hostnames: cx
+                .new(|cx| InputState::new(window, cx).placeholder("muxel.example.com")),
+            web_certificate: cx
+                .new(|cx| InputState::new(window, cx).placeholder("/path/to/fullchain.pem")),
+            web_key: cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/privkey.pem")),
             search: cx.new(|cx| InputState::new(window, cx).placeholder(t("Search settings"))),
             themes_expanded: false,
             theme_swatches: Vec::new(),

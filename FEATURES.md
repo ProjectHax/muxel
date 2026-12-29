@@ -2997,6 +2997,42 @@ feature is added or changed, update the matching entry here in the same change**
   half of one, and what you type during an upload stays unsaved. Open-in-terminal
   opens a remote shell in that directory.
 
+## Web panel (Preview)
+
+- **muxel in a browser** — Settings → Remote → **Web panel** serves the open workspace
+  to a browser on this computer, or on another device such as a phone. It is off by
+  default. It shows the sidebar with its projects, worktrees, panes and their status,
+  tabs and splits, and live terminals with colors, links, mouse and scrollback, in
+  muxel's own theme. You can type, paste and click in every terminal. More of the
+  desktop's features follow; until then it is marked **Preview**.
+- **A view of its own** — a browser picks its own project and pane, so using it never
+  moves the desktop's focus. Opening a project there starts its panes, as it does on
+  the desktop.
+- **On a phone** — one pane at a time fills the screen, with a bar of the keys that an
+  on-screen keyboard lacks: Esc, Tab, Ctrl, Alt, arrows and more.
+- **Size follows use** — a terminal has the size of the screen it was last used on. The
+  desktop draws one that a browser is using smaller, to fit its pane, with a button
+  that sizes it for the pane again. Clicking or typing in it does the same, and so does
+  closing the browser.
+- **Address and port** — it listens on this computer only (`127.0.0.1`, port 8722)
+  until you choose all networks, one of this computer's addresses, or an address you
+  type. Other names it is opened by can be added; requests for any other name are
+  refused.
+- **Password** — turning the panel on asks for one, which you can skip. Repeated wrong
+  guesses are slowed down. Without a password, opening the panel to a network needs an
+  extra confirmation. A password keeps out other people and devices, not programs that
+  run as you. Setting a new password signs every browser out, and Settings
+  lists the browsers that are signed in, with **Sign everyone out**.
+- **HTTPS** — always on, with a certificate muxel makes or your own files. A device
+  stops warning about muxel's certificate once it is installed there from
+  `/certificate.crt`; Settings shows its fingerprint to compare first. **Also allow plain HTTP** answers HTTP on the same port; without
+  it, HTTP requests are sent on to HTTPS.
+- **Several windows** — every muxel window shares the one port. The panel lists
+  every workspace and can open those that a muxel window has open. When the window that
+  had the port closes, another one takes over.
+- **Who is connected** — a globe in the desktop's title bar shows while a browser has
+  the workspace open, and names it.
+
 ## iOS companion
 
 - **Background status monitoring** — watched projects get read-only tmux

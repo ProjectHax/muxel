@@ -1,0 +1,60 @@
+// The connection of this page, and what can be said over it from anywhere.
+
+import { signal } from "@preact/signals";
+import { Connection } from "./connection";
+import type { Command, Key } from "./proto";
+import { clear, show } from "./store";
+
+export const connection = signal<Connection | null>(null);
+
+export function connect(workspace: string): void {
+  disconnect();
+  connection.value = new Connection(workspace, show);
+}
+
+export function disconnect(): void {
+  connection.value?.close();
+  connection.value = null;
+  clear();
+}
+
+export const problem = signal<string | null>(null);
+let hide: ReturnType<typeof setTimeout> | undefined;
+
+export function report(error: unknown): void {
+  problem.value = error instanceof Error ? error.message : String(error);
+  clearTimeout(hide);
+  hide = setTimeout(() => (problem.value = null), 6000);
+}
+
+/** Do something in the app, and tell the user if it can't be done. */
+export function run(command: Command): void {
+  connection.value?.run(command).catch(report);
+}
+
+/** Ctrl or Alt tapped on the phone's key bar, for the next key. */
+export const held = signal({ ctrl: false, alt: false });
+
+export function press(pane: string, key: Partial<Key> & { key: string }): void {
+  const { ctrl, alt } = held.value;
+  held.value = { ctrl: false, alt: false };
+  run({
+    name: "press",
+    pane,
+    key: { ctrl, alt, shift: false, platform: false, ...key },
+  });
+}
+
+/** Characters from the keyboard, or an input method, or a phone's dictation. */
+export function type(pane: string, text: string): void {
+  if (text === "\r" || text === "\n") return press(pane, { key: "enter" });
+  if (text === "\x7f") return press(pane, { key: "backspace" });
+  const { ctrl, alt } = held.value;
+  if ((ctrl || alt) && text.length === 1) {
+    return press(pane, { key: text === " " ? "space" : text.toLowerCase() });
+  }
+  // Several lines at once would otherwise be sent one by one.
+  if (/[\r\n]/.test(text)) return run({ name: "paste", pane, text });
+  const plain = text.replace(/[\x00-\x1f\x7f]/g, "");
+  if (plain) run({ name: "type", pane, text: plain });
+}

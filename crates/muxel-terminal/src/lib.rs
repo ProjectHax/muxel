@@ -34,8 +34,10 @@ mod send_check;
 mod session;
 #[cfg(windows)]
 mod shell_process;
+mod snapshot;
 mod startup;
 mod view;
+mod viewers;
 
 pub use colors::TerminalPalette;
 pub use control_input::{
@@ -44,6 +46,7 @@ pub use control_input::{
 };
 pub use element::TalkKeys;
 pub use git_remote::{IssueRepo, IssueRepoLookup, issue_repo_of};
+pub use keymap::KeyModifiers;
 pub use links::{
     FileLinkTarget, IssueSource, RemoteFileLinkTarget, file_target_from_uri, file_uri,
     is_issue_query, issue_query, path_from_file_uri, remote_file_target_from_uri, remote_file_uri,
@@ -72,3 +75,4 @@ pub use view::{
     TerminalView, TextPasteErrorHandler, clean_agent_title, pane_grid,
     paste_clipboard_into_session,
 };
+pub use viewers::{HeldSize, TerminalViewer, ViewerEvent};

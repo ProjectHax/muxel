@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+/* muxel sends the colours of its theme as --mx-*. Until it has, these. */
+:root {
+  --mx-background: #181818;
+  --mx-foreground: #e6e6e6;
+  --mx-border: #2e2e2e;
+  --mx-secondary: #1f1f1f;
+  --mx-muted: #262626;
+  --mx-muted-foreground: #8c8c8c;
+  --mx-sidebar: #1b1b1b;
+  --mx-sidebar-foreground: #d4d4d4;
+  --mx-sidebar-accent: #2a2a2a;
+  --mx-sidebar-accent-foreground: #ffffff;
+  --mx-title-bar: #202020;
+  --mx-tab-active: #181818;
+  --mx-primary: #d0a75c;
+  --mx-primary-foreground: #181818;
+  --mx-warning: #e0a43a;
+  --mx-danger: #e5534b;
+  --mx-success: #57ab5a;
+  --mx-terminal: #181818;
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-background: var(--mx-background);
+  --color-foreground: var(--mx-foreground);
+  --color-border: var(--mx-border);
+  --color-secondary: var(--mx-secondary);
+  --color-muted: var(--mx-muted);
+  --color-muted-foreground: var(--mx-muted-foreground);
+  --color-sidebar: var(--mx-sidebar);
+  --color-sidebar-foreground: var(--mx-sidebar-foreground);
+  --color-sidebar-accent: var(--mx-sidebar-accent);
+  --color-sidebar-accent-foreground: var(--mx-sidebar-accent-foreground);
+  --color-title-bar: var(--mx-title-bar);
+  --color-tab-active: var(--mx-tab-active);
+  --color-primary: var(--mx-primary);
+  --color-primary-foreground: var(--mx-primary-foreground);
+  --color-warning: var(--mx-warning);
+  --color-danger: var(--mx-danger);
+  --color-success: var(--mx-success);
+  --color-terminal: var(--mx-terminal);
+}
+
+@layer base {
+  html,
+  body,
+  #app {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans text-sm antialiased;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  button {
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--mx-primary);
+    outline-offset: -2px;
+  }
+}
+
+@layer components {
+  /* An icon of the app, in the colour of the text around it. */
+  .icon {
+    display: inline-block;
+    flex: none;
+    width: 1em;
+    height: 1em;
+    background: currentColor;
+    mask: var(--icon) center / contain no-repeat;
+  }
+}
+
+.xterm-viewport {
+  overscroll-behavior: contain;
+}

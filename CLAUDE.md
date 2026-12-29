@@ -12,7 +12,7 @@ emulator running a PTY child process.
 
 ## Architecture
 
-Cargo workspace, four crates (depend downward only):
+Cargo workspace; the main crates (they depend downward only):
 
 - `crates/muxel-core` — the **pure** domain model: the pane layout tree
   (`PaneNode`), agent presets (`AgentPreset`), worktree naming, tmux arg helpers,
@@ -24,6 +24,9 @@ Cargo workspace, four crates (depend downward only):
   (`TerminalSession`, `session.rs`), its GPUI view + custom paint element
   (`TerminalView`/`TerminalElement`, `view.rs`/`element.rs`), and agent status
   detection (`AgentStatus`, `classify`).
+- `crates/muxel-web` — the web panel's server and its page (`ui/`, TypeScript; built
+  into `dist`, which is committed). No GPUI. Read `docs/web-panel.md` before changing
+  it, above all its security rules.
 - `crates/muxel` — the GPUI application (`app.rs`, the large `MuxelApp` entity):
   window, sidebar, toolbar, pane rendering, settings UI (`settings_view.rs`),
   editor (`editor.rs`), git/tmux side effects (`integrations.rs`), and embedded
@@ -53,6 +56,9 @@ you change those Rust contracts, update the matching Swift port. See `ios/README
   missing (Muse Code's v18 step is the model). Bumping alone only reaches installs
   older than v17: earlier catch-ups are deliberately not replayed, so a user's
   deleted presets and edited fields survive the upgrade.
+- **Web panel parity** — a new palette command, `ConfirmAction`, settings section or
+  shortcut needs an entry in `crates/muxel/src/app/web/parity.rs`: the panel has it,
+  doesn't yet, or leaves it to the desktop for a reason.
 - **GPUI patterns** — render builds an element tree with `div()…`; handlers use
   `cx.listener(|this, ev, window, cx| …)`; the terminal is a custom `Element`
   (manual layout/paint). Mouse `on_drag_move` fires for all listeners — guard with

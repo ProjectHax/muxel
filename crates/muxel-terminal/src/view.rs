@@ -2559,7 +2559,7 @@ fn runtime_timer_delay(deadline: Instant, now: Instant) -> Duration {
     deadline.saturating_duration_since(now)
 }
 
-fn is_submission_input(bytes: &[u8]) -> bool {
+pub(crate) fn is_submission_input(bytes: &[u8]) -> bool {
     bytes == b"\r"
 }
 
@@ -4512,8 +4512,10 @@ impl TerminalView {
                 // A pane that was just resized is read like a focused one: Windows'
                 // console tells the program of the size once muxel has answered it,
                 // and not at all if the size is gone by then.
-                let focused_hint =
-                    transport.session.is_focused() || transport.session.just_resized();
+                // So is one that someone else is looking at.
+                let focused_hint = transport.session.is_focused()
+                    || transport.session.just_resized()
+                    || transport.session.is_watched();
                 if exit.is_none() && output.len() < MAX_BYTES_PER_TURN {
                     let wait = if !focused_hint {
                         Some(BACKGROUND_PAINT_INTERVAL)

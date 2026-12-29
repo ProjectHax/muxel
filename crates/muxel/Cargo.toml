@@ -22,6 +22,7 @@ muxel-terminal.workspace = true
 muxel-store.workspace = true
 muxel-cloud.workspace = true
 muxel-tray.workspace = true
+muxel-web.workspace = true
 anyhow.workspace = true
 log.workspace = true
 uuid.workspace = true
@@ -34,6 +35,7 @@ hex = "0.4"
 # `muxel ctl` requests reach the UI thread over this (already in the tree via
 # muxel-terminal).
 async-channel = "2.3"
+futures = "0.3"
 # Wakes session discovery when Claude's hook writes a pane's record (already in
 # the tree, with these features, through gpui-component).
 notify = "7.0.0"

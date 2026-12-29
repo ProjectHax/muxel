@@ -20,10 +20,11 @@ pub(super) enum TextSetting {
     ChatSystemPrompt,
     TtsProvider,
     Passthrough,
+    Web(web::Field),
 }
 
 impl TextSetting {
-    pub(super) const ALL: [TextSetting; 10] = [
+    pub(super) const ALL: [TextSetting; 14] = [
         Self::TerminalFont,
         Self::EditorFont,
         Self::DefaultShellCommand,
@@ -34,6 +35,10 @@ impl TextSetting {
         Self::ChatSystemPrompt,
         Self::TtsProvider,
         Self::Passthrough,
+        Self::Web(web::Field::Address),
+        Self::Web(web::Field::Port),
+        Self::Web(web::Field::Hostnames),
+        Self::Web(web::Field::Certificate),
     ];
 }
 
@@ -339,6 +344,7 @@ impl MuxelApp {
         self.load_speech_inputs(window, cx);
         self.load_read_aloud_inputs(window, cx);
         self.load_keybinding_inputs(window, cx);
+        self.load_web_inputs(window, cx);
     }
 
     /// Apply one text field if what is typed differs from the saved setting.
@@ -438,6 +444,7 @@ impl MuxelApp {
                     self.apply_passthrough_keys(cx);
                 }
             }
+            TextSetting::Web(field) => self.apply_web_field(field, window, cx),
         }
     }
 
@@ -1241,6 +1248,7 @@ impl MuxelApp {
             SettingsSection::ReadAloud => self.read_aloud_blocks(form, cx),
             SettingsSection::Chat => self.chat_blocks(form),
             SettingsSection::Projects => self.project_blocks(form, cx),
+            SettingsSection::WebPanel => self.web_blocks(form, cx),
             _ => Vec::new(),
         }
     }
@@ -1505,6 +1513,14 @@ pub(super) fn settings_input_subscriptions(
         (&ui.tts_provider_voice, TextSetting::TtsProvider),
         (&ui.tts_provider_model, TextSetting::TtsProvider),
         (&ui.passthrough_keys, TextSetting::Passthrough),
+        (&ui.web_address, TextSetting::Web(web::Field::Address)),
+        (&ui.web_port, TextSetting::Web(web::Field::Port)),
+        (&ui.web_hostnames, TextSetting::Web(web::Field::Hostnames)),
+        (
+            &ui.web_certificate,
+            TextSetting::Web(web::Field::Certificate),
+        ),
+        (&ui.web_key, TextSetting::Web(web::Field::Certificate)),
     ] {
         subs.push(cx.subscribe_in(
             input,

@@ -1,0 +1,102 @@
+# The web panel
+
+`crates/muxel-web` serves the open workspace to a browser. The desktop app stays
+what runs everything: a browser is one more viewer of it, with a selection of its
+own. The page is in `crates/muxel-web/ui`, the app's side in
+`crates/muxel/src/app/web`, the pure rules in `muxel-core/src/web.rs`, and its files
+in `muxel-store/src/web.rs`.
+
+## Two servers in each window
+
+Every muxel window is a process, and all of them share one port.
+
+- **`window`** answers for the workspace that window has open, on a random loopback
+  port. It writes that port and a token to `web.json` in the workspace's folder,
+  readable only by the user.
+- **`gate`** listens on the port from Settings, in the window that holds
+  `web/port.lock`. It does TLS, signing in and the page, and passes
+  `/w/{workspace}/…` on to the window that has that workspace open. When the window
+  with the port closes, another one gets the lock and starts its gate. Browsers
+  connect again, still signed in.
+
+The two prove to each other that they know the token without sending it: each request
+carries a nonce and a SHA-256 proof, and so does the answer. A stale `web.json` whose
+port some other program took over gets nothing from either side.
+
+## The connection
+
+One WebSocket for each browser.
+
+- **JSON text** carries commands (`FromPage`) and state (`ToPage`). The types are in
+  `proto.rs`. State comes in topics; a topic is sent again only when it changed.
+- **Binary frames** carry terminals: a kind (0 is a new screen with its size, 1 is
+  output), the feed's number, then the bytes.
+- A browser says how much it drew. With 1 MiB unconfirmed the feed waits, and a viewer
+  that falls too far behind gets a new screen instead of what it missed. The program
+  in the pane is never slowed down.
+
+A terminal starts with a snapshot written as escape codes
+(`muxel-terminal/src/snapshot.rs`), taken under the lock that parsing holds, so no byte
+is missed or repeated. xterm.js must never answer a query itself, because muxel does
+already and the reply would be typed into the agent (`ui/src/answers.ts`). It must also
+agree with muxel on how wide characters are, so `ui/src/widths.ts` is generated from
+the same tables.
+
+Whoever used a pane last decides its size. A browser takes it with `TakeSize`; typing
+or clicking in the pane on the desktop takes it back, and so does the browser leaving.
+
+## Security
+
+Whoever can use the panel can run commands as the user. So:
+
+- A request must name this computer in `Host`: an IP address, its own names, or one
+  from Settings. This stops DNS rebinding.
+- Everything but a plain read, and every WebSocket, must have this panel's own
+  `Origin`. A panel without a password is safe from other websites only because of
+  these two, so nothing may be let past them.
+- A session has two halves, and both must be shown for anything but an icon. Browsers
+  send the cookie to every port of a computer, so other programs on it may see that
+  one. The page keeps the key in its own storage, which only this address and port
+  can read, and sends it as `X-Muxel-Key`, or as `?key=` for the live connection.
+- The password is stored as an Argon2id hash, and sessions as hashes of their two
+  halves. Guessing is slowed down for each address. Changing the password ends
+  every session, and connections that are open are checked again every two seconds.
+- Without a password the panel stays shut until the user has said on the desktop who
+  may do without: this computer, or the network, too. That answer is in `web.toml`, so
+  losing the file with the password doesn't open the panel.
+- A password doesn't keep out programs that run as the user: they can read the files
+  that muxel's windows find each other by. Settings says so.
+- The certificate authority muxel makes can sign only for servers, with this computer's
+  names or private addresses. Its key never leaves the data folder. A device gets it
+  over a connection it can't trust yet, so Settings shows its fingerprint to compare.
+- The panel's own settings, outside control and the Cloud account can't be changed
+  from a browser.
+- Never serve a project's file as a page from the panel's address: it would run with
+  the panel's rights.
+
+## Working on it
+
+`dist` is the built page and is committed, so building muxel never needs Node. After a
+change in `ui/`:
+
+```sh
+cd crates/muxel-web/ui
+npm ci --ignore-scripts
+npm run check && npm test && npm run build
+```
+
+A debug build of muxel reads `dist` from disk, so reloading the browser is enough. CI
+builds the page again and fails when `dist` differs. After a change to `proto.rs`, or an
+update of the `unicode-width` crate, generate the TypeScript side again:
+
+```sh
+MUXEL_WRITE_TYPES=1 cargo test -p muxel-web
+```
+
+Everything bundled must have a permissive licence, since muxel is also sold under a
+commercial one. `aws-lc-rs` must stay out of `Cargo.lock`: rustls panics when two
+crypto providers are compiled in, and muxel uses `ring`.
+
+`app/web/parity.rs` lists every palette command, confirmation, settings page and
+shortcut, and whether the panel has it. A new one doesn't compile, or fails a test,
+until it is in there. The panel is called a Preview while anything is `NotYet`.

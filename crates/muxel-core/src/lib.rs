@@ -51,6 +51,7 @@ pub mod tmux;
 pub mod tmux_install;
 pub mod tts;
 pub mod url;
+pub mod web;
 pub mod winshell;
 pub mod workflow;
 pub mod worktree;

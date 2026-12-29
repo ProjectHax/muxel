@@ -219,6 +219,7 @@ mod unsaved_editor_tests;
 mod unsaved_editors;
 mod upkeep;
 mod watching;
+mod web;
 mod work_facts;
 mod workflows_ctl;
 mod workflows_host;
@@ -8361,6 +8362,8 @@ pub struct MuxelApp {
     /// Active project's file contents, read once when the panel opens, so typing
     /// re-searches in memory without re-reading from disk.
     find_contents: Vec<(PathBuf, String)>,
+    /// The web panel, and the browsers that have this workspace open.
+    web: web::Web,
     /// The `muxel ctl` server, while outside control is on (see `control_api`).
     control: Option<crate::control::Server>,
     /// muxel Cloud: sign-in state, sync coordination, tasks and teams.
@@ -9185,6 +9188,10 @@ enum ConfirmAction {
     /// Remove a skill (by folder name) from every agent on the Skills page's
     /// machine and scope.
     RemoveSkill(String),
+    /// Let other devices use the web panel without a password.
+    OpenWebPanel(web::Opening),
+    /// Make another certificate for the web panel, which no device trusts yet.
+    ReplaceWebCertificate,
 }
 
 impl ConfirmAction {
@@ -10726,6 +10733,7 @@ impl MuxelApp {
                         this.handle_notification_click(window, cx);
                         this.pump_tray(window, cx);
                         this.sync_control(cx);
+                        this.sync_web(cx);
                         this.tick_cloud(cx);
                         this.tick_task_links(cx);
                     })
@@ -11591,6 +11599,7 @@ impl MuxelApp {
             control: None,
             cloud: cloud_ui::CloudRuntime::new(),
             control_task: None,
+            web: web::Web::default(),
             control_failed: false,
             control_turns: HashMap::new(),
             control_approvals: Default::default(),
@@ -19098,7 +19107,10 @@ impl MuxelApp {
             .terminals
             .iter()
             .filter(|(iid, _)| !self.is_closing(**iid))
-            .map(|(iid, view)| (*iid, view.read(cx).session().size()))
+            .map(|(iid, view)| (*iid, view.read(cx).session()))
+            // A browser's size isn't the pane's.
+            .filter(|(_, session)| session.held_size().is_none())
+            .map(|(iid, session)| (iid, session.size()))
             .collect();
         let mut resized = false;
         for (iid, size) in sizes {
@@ -31302,6 +31314,8 @@ impl MuxelApp {
             }
             ConfirmAction::ResyncLibrary(id) => self.confirm_library_resync(id, cx),
             ConfirmAction::RemoveSkill(key) => self.skills_remove(key, cx),
+            ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
+            ConfirmAction::ReplaceWebCertificate => self.replace_web_certificate(cx),
         }
         self.go_on_in_the_next_pane(typing);
         cx.notify();
@@ -36230,6 +36244,7 @@ impl MuxelApp {
                             },
                         )),
                     )
+                    .children(self.own_size_button(iid, cx))
                     // Agent panes get an auto-continue toggle and a "show git diff"
                     // button; diff panes get a "refresh" button instead.
                     .children((kind == InstanceKind::Terminal).then(|| {
@@ -38554,6 +38569,26 @@ impl MuxelApp {
         col.into_any_element()
     }
 
+    /// A project's panes in the order the sidebar has them: those without a
+    /// worktree first, then each worktree's together.
+    fn panes_by_worktree(&self, project: &Project) -> Vec<(Option<Uuid>, Uuid)> {
+        let mut panes: Vec<(Option<Uuid>, Uuid)> = Vec::new();
+        let mut groups: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+        for iid in project.instances() {
+            match self.workspace.instance(iid).and_then(|i| i.worktree_id) {
+                Some(wid) => match groups.iter_mut().find(|(w, _)| *w == wid) {
+                    Some(g) => g.1.push(iid),
+                    None => groups.push((wid, vec![iid])),
+                },
+                None => panes.push((None, iid)),
+            }
+        }
+        for (wid, members) in groups {
+            panes.extend(members.into_iter().map(|iid| (Some(wid), iid)));
+        }
+        panes
+    }
+
     fn sidebar_rows(&self, width: Pixels, window: &Window) -> SidebarRows {
         let notifications = if self.workspace.notifications_collapsed {
             (0, 0)
@@ -38570,26 +38605,9 @@ impl MuxelApp {
                     ..Default::default()
                 };
             }
-            // Group instances by worktree: plain (no-worktree) panes first,
-            // then a subcategory per worktree (a colored subheader followed by
-            // its instances).
-            let mut panes: Vec<(Option<Uuid>, Uuid)> = Vec::new();
-            let mut groups: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
-            for iid in project.instances() {
-                match self.workspace.instance(iid).and_then(|i| i.worktree_id) {
-                    Some(wid) => match groups.iter_mut().find(|(w, _)| *w == wid) {
-                        Some(g) => g.1.push(iid),
-                        None => groups.push((wid, vec![iid])),
-                    },
-                    None => panes.push((None, iid)),
-                }
-            }
-            for (wid, members) in groups {
-                panes.extend(members.into_iter().map(|iid| (Some(wid), iid)));
-            }
             SidebarProject {
                 id,
-                panes,
+                panes: self.panes_by_worktree(project),
                 kept: self.kept_without_panes(project),
             }
         });
@@ -40314,6 +40332,7 @@ impl MuxelApp {
                                 )
                             }),
                     )
+                    .children(self.web_visitors_button(cx).map(nodrag))
                     .child(nodrag(
                         Button::new("settings")
                             .ghost()

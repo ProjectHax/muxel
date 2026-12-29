@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray"]
+members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray", "crates/muxel-web"]
 exclude = ["vendor/portable-pty"]
 
 [patch.crates-io]
@@ -40,6 +40,7 @@ muxel-core = { path = "crates/muxel-core" }
 muxel-terminal = { path = "crates/muxel-terminal" }
 muxel-store = { path = "crates/muxel-store" }
 muxel-tray = { path = "crates/muxel-tray" }
+muxel-web = { path = "crates/muxel-web" }
 
 # --- shared third-party deps ---
 anyhow = "1"

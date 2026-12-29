@@ -121,6 +121,23 @@ pub struct TermLayout {
     font_bold_italic: Font,
 }
 
+impl TermLayout {
+    /// Draw smaller if a grid this large, which a viewer elsewhere chose, needs it.
+    fn shrink_to_fit(&mut self, (cols, rows): (u16, u16), area: Size<Pixels>, window: &Window) {
+        // A cell's size is rounded, so one step can fall just short.
+        for _ in 0..4 {
+            let room = grid_in(area, self.cell_width, self.line_height);
+            if room.0 >= cols && room.1 >= rows {
+                return;
+            }
+            let across = f32::from(room.0) / f32::from(cols);
+            let down = f32::from(room.1) / f32::from(rows);
+            self.font_size = (self.font_size * across.min(down)).max(px(1.0));
+            (self.cell_width, self.line_height) = cell_size(window, &self.font, self.font_size);
+        }
+    }
+}
+
 /// The regular face a terminal grid is measured and drawn in: `family`, or the
 /// platform's monospace default when it's empty.
 pub(crate) fn terminal_font(family: &SharedString) -> Font {
@@ -261,6 +278,10 @@ impl Element for TerminalElement {
     ) {
         let paint_t0 = Instant::now();
 
+        let held = self.session.held_size().map(|held| (held.cols, held.rows));
+        if let Some(held) = held {
+            state.shrink_to_fit(held, bounds.size, window);
+        }
         let cell_width = state.cell_width;
         let line_height = state.line_height;
         let font_size = state.font_size;
@@ -268,7 +289,7 @@ impl Element for TerminalElement {
         let line_h = f32::from(line_height);
 
         // Size the PTY/grid to the available area.
-        let (cols, rows) = grid_in(bounds.size, cell_width, line_height);
+        let (cols, rows) = held.unwrap_or_else(|| grid_in(bounds.size, cell_width, line_height));
         // Resize the PTY/grid to fit — but NOT while a pane/tab is being dragged.
         // A drag churns the layout through many intermediate sizes; resizing on
         // each one floods the agent with SIGWINCHes, making it redraw (and often
@@ -2326,6 +2347,8 @@ impl TerminalElement {
                 {
                     return;
                 }
+                // Whoever uses it here wants it the size of its pane.
+                session.release_size();
                 let local = e.position - origin;
                 let col = ((f32::from(local.x).max(0.0) / cw) as usize)
                     .min(cols.saturating_sub(1) as usize);

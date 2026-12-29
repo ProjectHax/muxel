@@ -8,6 +8,7 @@
 
 use crate::colors::TerminalPalette;
 use crate::cut_screen::{self, CutScreen};
+use crate::keymap::{KeyModifiers, key_to_bytes};
 use crate::listener::{
     EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, TmuxTitles, session_thread_field,
     thread_names,
@@ -18,6 +19,7 @@ use crate::program_status::{
 };
 use crate::pty_spawn::spawn_on_pty;
 use crate::replies::{GridSize, ImmediateReplies, Replies, ReplyPeer};
+use crate::viewers::{HeldSize, MouseInput, TerminalViewer, Viewers};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::test::TermSize;
@@ -1497,6 +1499,9 @@ impl CommandSpec {
 /// takes two. With one, the emulator would rewrap it forever, a new row each time.
 const MIN_COLS: u16 = alacritty_terminal::term::MIN_COLUMNS as u16;
 
+/// The most columns and rows a viewer can ask for.
+const MAX_HELD: (u16, u16) = (1000, 500);
+
 /// How long the requested size must hold steady before we actually resize. A
 /// pane close / divider drag produces a burst of size changes; coalescing them
 /// into one resize avoids repeated SIGWINCHes that make TUIs redraw (and can
@@ -2292,6 +2297,8 @@ pub struct TerminalSession {
     scrollbar_drag: Mutex<Option<f32>>,
     /// Resize debounce state (skips redundant resizes + coalesces bursts).
     resize: Mutex<ResizeState>,
+    /// Whoever else shows this terminal; see [`crate::viewers`].
+    viewers: Viewers,
     /// Holds a signal once its output shouldn't wait; see [`Self::read_now`].
     read_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// What the reader thread reports for `CSI 18 t`; see [`GridSize`].
@@ -3005,6 +3012,7 @@ impl TerminalSession {
                 applied_at: None,
                 cut: None,
             }),
+            viewers: Viewers::default(),
             read_signal: async_channel::bounded(1),
             resize_revision: AtomicU64::new(0),
             search: Mutex::new(Vec::new()),
@@ -3312,6 +3320,7 @@ impl TerminalSession {
                     read_at,
                 );
             }
+            self.viewers.printed(bytes);
             parsed = true;
         }
         // Expiry without another read uses the same original frame time.
@@ -3352,6 +3361,7 @@ impl TerminalSession {
             // erase the partial lines we just collected.
             self.pending_damage.lock().merge(dmg);
             self.content_gen.fetch_add(1, Ordering::Relaxed);
+            self.serve_viewers_locked(&mut term, &processor);
         }
         // tmux redraws its status bar in every pane when its clock ticks;
         // that's not the program doing anything, so an idle shell stays idle.
@@ -3359,6 +3369,96 @@ impl TerminalSession {
             *self.last_output.lock() = Instant::now();
         }
         self.output_seen.store(true, Ordering::Relaxed);
+    }
+
+    /// Show this terminal somewhere else as well, starting with its screen and up
+    /// to `scrollback` rows of history. Its output is read without delay for as
+    /// long as the viewer is kept.
+    pub fn attach_viewer(self: &Arc<Self>, scrollback: usize) -> TerminalViewer {
+        let viewer = TerminalViewer::join(self, scrollback);
+        let _ = self.read_signal.0.try_send(());
+        viewer
+    }
+
+    /// Press a key for somebody at a viewer. `false` if no terminal has such a key.
+    pub fn viewer_pressed(&self, key: &str, mods: &KeyModifiers) -> std::io::Result<bool> {
+        let typed = (key.chars().count() == 1).then_some(key);
+        match key_to_bytes(key, typed, mods, self.is_app_cursor_mode()) {
+            Some(bytes) => self.viewer_wrote(&bytes).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Type characters for somebody at a viewer.
+    pub fn viewer_typed(&self, text: &str) -> std::io::Result<()> {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.viewer_wrote(text.as_bytes())
+    }
+
+    fn viewer_wrote(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.clear_selection();
+        if crate::view::is_submission_input(bytes) {
+            self.mark_turn_submitted();
+        }
+        self.viewer_is_here();
+        self.try_write_input(bytes)
+    }
+
+    pub fn viewer_pasted(&self, text: &str) -> std::io::Result<()> {
+        self.clear_selection();
+        self.viewer_is_here();
+        self.try_paste(text)
+    }
+
+    /// Pass on what a viewer's own terminal made of the mouse. Its idea of whether
+    /// the program wants that is a little old, and a report that comes too late
+    /// would be typed into whatever runs now.
+    pub fn viewer_moused(&self, report: &[u8]) {
+        let wanted = match MouseInput::parse(report) {
+            Some(MouseInput::Report) => self.mouse_reporting(),
+            // The wheel in a full-screen program that doesn't know the mouse.
+            Some(MouseInput::Arrows) => self.term.lock().mode().contains(TermMode::ALT_SCREEN),
+            None => false,
+        };
+        if wanted {
+            self.viewer_is_here();
+            self.write_pointer(report, true);
+        }
+    }
+
+    /// Somebody at a viewer is as present as somebody at the pane, and keeps the
+    /// size they chose.
+    fn viewer_is_here(&self) {
+        *self.last_user_input.lock() = Some(Instant::now());
+    }
+
+    pub(crate) fn viewers(&self) -> &Viewers {
+        &self.viewers
+    }
+
+    /// Whether someone is looking at this terminal from outside its pane.
+    pub(crate) fn is_watched(&self) -> bool {
+        self.viewers.any()
+    }
+
+    /// Give the viewers that are waiting for the screen the one there is now.
+    pub(crate) fn serve_viewers(&self) {
+        if self.viewers.wanted() {
+            let mut term = self.term.lock();
+            let processor = self.processor.lock();
+            self.serve_viewers_locked(&mut term, &processor);
+        }
+    }
+
+    fn serve_viewers_locked(&self, term: &mut Term<MuxelListener>, processor: &Processor) {
+        // A synchronized update that hasn't ended is read, but not on the screen.
+        if processor.sync_timeout().sync_timeout().is_some() || !self.viewers.wanted() {
+            return;
+        }
+        let (cols, rows) = (term.columns() as u16, term.screen_lines() as u16);
+        self.viewers.serve(cols, rows, |scrollback| {
+            crate::snapshot::write_screen(term, scrollback)
+        });
     }
 
     /// Take accumulated damage for the next paint.
@@ -4035,6 +4135,7 @@ impl TerminalSession {
     /// auto-continue and outside control type on their own and never mark it.
     pub fn mark_user_input(&self) {
         *self.last_user_input.lock() = Some(Instant::now());
+        self.release_size();
     }
 
     /// Send pastes that name this machine's files — a clipboard image, copied or
@@ -4359,8 +4460,10 @@ impl TerminalSession {
     /// lands without invalidating every cached terminal.
     #[must_use]
     pub fn resize(&self, cols: u16, rows: u16) -> bool {
-        let cols = cols.max(MIN_COLS);
-        let rows = rows.max(1);
+        let (cols, rows) = match self.held_size() {
+            Some(held) => (held.cols, held.rows),
+            None => (cols.max(MIN_COLS), rows.max(1)),
+        };
         let mut st = self.resize.lock();
         if st.applied == (cols, rows) {
             st.target = (cols, rows); // drops a size that didn't last
@@ -4376,7 +4479,12 @@ impl TerminalSession {
         if st.since.elapsed() < RESIZE_SETTLE {
             return true; // same target, still settling
         }
-        // Settled — apply to the PTY (SIGWINCH) and the grid together.
+        self.apply_size(&mut st, cols, rows);
+        false
+    }
+
+    /// Give the PTY (SIGWINCH) and the grid this size together.
+    fn apply_size(&self, st: &mut ResizeState, cols: u16, rows: u16) {
         self.grid_size.set(cols, rows);
         if let Some(master) = self.master.inner.lock().as_ref()
             && let Err(error) = master.resize(PtySize {
@@ -4392,13 +4500,40 @@ impl TerminalSession {
         cut_screen::resize(&mut term, &mut st.cut, cols as usize, rows as usize);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
+        // Another emulator would wrap the lines its own way.
+        self.viewers.changed();
         st.applied = (cols, rows);
         st.applied_at = Some(Instant::now());
         let _ = self.read_signal.0.try_send(());
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
         self.trigger_runtime();
-        false
+    }
+
+    /// Give the terminal the size that a viewer asked for, whatever its pane has
+    /// room for, until someone uses it in the pane.
+    pub fn hold_size(&self, by: Uuid, cols: u16, rows: u16) {
+        let cols = cols.clamp(MIN_COLS, MAX_HELD.0);
+        let rows = rows.clamp(1, MAX_HELD.1);
+        self.viewers.hold_size(Some(HeldSize { by, cols, rows }));
+        let mut st = self.resize.lock();
+        st.target = (cols, rows);
+        if st.applied != (cols, rows) {
+            self.apply_size(&mut st, cols, rows);
+        }
+    }
+
+    /// The size a viewer asked for, while it lasts.
+    pub fn held_size(&self) -> Option<HeldSize> {
+        self.viewers.held_size()
+    }
+
+    /// Let the pane decide the size again, from its next paint on.
+    pub fn release_size(&self) {
+        if self.viewers.hold_size(None) {
+            self.bump_content();
+            self.trigger_runtime();
+        }
     }
 
     #[cfg(test)]
@@ -4416,6 +4551,7 @@ impl TerminalSession {
         term.scroll_display(Scroll::Bottom);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
+        self.viewers.changed();
         self.bump_content();
     }
 
@@ -5115,6 +5251,7 @@ impl TerminalSession {
         let mut clock = self.read_clock.lock();
         if self.flush_expired_sync_locked(&mut term, &mut processor, &mut clock) {
             self.settle_prompt_end(&term, &processor);
+            self.serve_viewers_locked(&mut term, &processor);
             self.bump_content();
             self.trigger_runtime();
         }

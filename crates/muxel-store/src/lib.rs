@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 pub mod chats;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod web;
 pub mod workflows;
 
 /// Names a directory that holds muxel's settings and its own state in place of

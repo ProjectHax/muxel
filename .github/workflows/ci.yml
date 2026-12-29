@@ -33,6 +33,23 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lint muxel without default features
         run: cargo clippy -p muxel --no-default-features --all-targets -- -D warnings
+      # The web panel's page is committed as built, so that cargo, Nix and the
+      # releases never need Node. This builds it again and compares.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: The web panel's page is built from its source
+        working-directory: crates/muxel-web/ui
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          npm run build
+          test -z "$(git status --porcelain -- ../dist)" || {
+            echo "::error::crates/muxel-web/dist is out of date: run npm run build in crates/muxel-web/ui"
+            git status --short -- ../dist
+            exit 1
+          }
 
   test:
     strategy:
