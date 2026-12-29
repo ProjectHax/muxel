@@ -113,7 +113,7 @@ impl MuxelApp {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos"), unix))]
     pub(super) fn found_for(
         &self,
         browser: Uuid,

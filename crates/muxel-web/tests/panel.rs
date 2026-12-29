@@ -1,7 +1,7 @@
 //! The panel as a browser sees it, and as somebody who shouldn't get in does.
 
 use muxel_core::Uuid;
-use muxel_core::web::{WebConfig, WithoutPassword};
+use muxel_core::web::{RELAY_PORTS, WebConfig, WithoutPassword};
 use muxel_store::test_support::TestRoot;
 use muxel_web::{
     Ask, Command, Contents, FileOf, FromBrowser, Html, PaneEvent, Panel, Problem, Role, State,
@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio_rustls::rustls;
 use tungstenite::Message;
@@ -26,12 +27,17 @@ struct Home {
     port: u16,
 }
 
-/// One with room above it for pages of this computer.
+/// One with room above it for pages of this computer. It is lower than those that a
+/// system gives to whoever asks for any port: macOS and Windows give them out in turn, so
+/// a site that a test starts would get one of those above the panel's.
 fn free_port() -> u16 {
+    static TRIED: AtomicU16 = AtomicU16::new(0);
+    static FIRST: LazyLock<u16> = LazyLock::new(|| Uuid::new_v4().as_fields().1 % 750);
     loop {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if port < 65_000 {
+        let nth = (*FIRST + TRIED.fetch_add(1, Ordering::Relaxed)) % 750;
+        let port = 20_000 + nth * 16;
+        let mut all = port..=port + RELAY_PORTS;
+        if all.all(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()) {
             return port;
         }
     }

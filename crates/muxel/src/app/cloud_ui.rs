@@ -178,7 +178,7 @@ impl CloudRuntime {
             .flatten()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos"), unix))]
     pub(super) fn sign_in_as(&mut self, user: Uuid) {
         self.account = Some(AccountFile {
             user,

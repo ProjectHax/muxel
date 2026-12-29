@@ -365,9 +365,7 @@ fn a_port_stays_with_its_page_and_never_becomes_the_panels() {
     assert_eq!(muxel_web::sessions().unwrap().len(), 1);
 
     // Whatever listens at the old port next is sent the cookies of those signed in.
-    let its_own = home.port..=home.port + RELAY_PORTS;
-    let elsewhere = || Some(free_port()).filter(|port| !its_own.contains(port));
-    config.port = std::iter::repeat_with(elsewhere).flatten().next().unwrap();
+    config.port = free_port();
     muxel_store::web::save_config(&config).unwrap();
     app.panel.settings_changed();
     app.listens();
