@@ -1,10 +1,24 @@
 import { signal } from "@preact/signals";
+import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { launchGroups, paneGroups, presetItems, worktreeGroups } from "./actions";
+import { dragDivider, dragPane, drop, smallest } from "./drag";
 import { t } from "./i18n";
-import { colorOf, Icon, Notice } from "./parts";
+import { openMenu } from "./menu";
+import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Layout, Pane, Project } from "./proto";
 import { connection, run } from "./session";
-import { findPane, focused, frontOf, selectPane, statuses, type Tabs } from "./store";
+import {
+  findPane,
+  focused,
+  frontOf,
+  groups,
+  maximized,
+  openedHere,
+  selectPane,
+  statuses,
+  type Tabs,
+} from "./store";
 import { PaneTerminal } from "./terminal";
 
 /** Showing a project starts what isn't running yet, as on the desktop. */
@@ -18,23 +32,107 @@ export function useStarted(inProject: Project | null): void {
   }, [id, link]);
 }
 
+/** The pane in front here has been looked at, so it's no news that it finished. */
+export function useSeen(): void {
+  const pane = focused.value;
+  const status = pane ? statuses.value[pane] : undefined;
+  const online = connection.value?.link.value === "open";
+  const news = online && status?.status === "done" && !status.seen;
+  useEffect(() => {
+    if (!pane || !news) return;
+    const seen = (): void => {
+      if (document.visibilityState === "visible") run({ name: "seen", pane });
+    };
+    seen();
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, [pane, news]);
+}
+
 export function Panes({ inProject }: { inProject: Project }) {
-  if (!inProject.layout) return <Notice title={t("No panes are open in this project")} />;
-  return <Node node={inProject.layout} inProject={inProject} />;
+  if (!inProject.layout) {
+    return (
+      <Notice title={t("No panes are open in this project")}>
+        <button
+          type="button"
+          class="mt-2 rounded bg-primary px-3 py-1.5 text-primary-foreground hover:opacity-90"
+          onClick={(event) => openMenu(event, launchGroups(inProject, null))}
+        >
+          {t("New agent")}
+        </button>
+      </Notice>
+    );
+  }
+  const alone = groups(inProject.layout).find(({ id }) => id === maximized.value);
+  return <Whole layout={alone ?? inProject.layout} inProject={inProject} />;
+}
+
+/** The layout, which is scrolled where the window is too small for it. */
+function Whole({ layout, inProject }: { layout: Layout; inProject: Project }) {
+  const box = useRef<HTMLDivElement>(null);
+  const pane = focused.value;
+  useEffect(() => {
+    const group = pane && box.current?.querySelector(`[data-pane="${pane}"]`);
+    if (group) group.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [pane, layout]);
+  return (
+    <div ref={box} class="size-full overflow-auto">
+      <div
+        class="size-full"
+        style={{ minWidth: `${smallest(layout, "width")}px`, minHeight: `${smallest(layout, "height")}px` }}
+      >
+        <Node node={layout} inProject={inProject} />
+      </div>
+    </div>
+  );
 }
 
 function Node({ node, inProject }: { node: Layout; inProject: Project }) {
   if (node.kind === "tabs") return <Group tabs={node} inProject={inProject} />;
+  return <Split node={node} inProject={inProject} />;
+}
+
+type SplitNode = Extract<Layout, { kind: "split" }>;
+
+function Split({ node, inProject }: { node: SplitNode; inProject: Project }) {
+  const box = useRef<HTMLDivElement>(null);
+  /** While a divider is dragged, and until muxel has the new sizes. */
+  const [own, setOwn] = useState<number[] | null>(null);
+  useEffect(() => setOwn(null), [node.sizes.join()]);
+  const { parts, stacked } = node;
+  const sizes = own ?? parts.map((_, index) => node.sizes[index] ?? 1);
+  const resize = (to: number[]): void => run({ name: "resize", project: inProject.id, split: node.key, sizes: to });
+  const grab = (event: PointerEvent, index: number): void => {
+    const pixels = [...(box.current?.querySelectorAll<HTMLElement>(":scope > [data-part]") ?? [])].map(
+      (part) => (stacked ? part.offsetHeight : part.offsetWidth),
+    );
+    const least = parts.map((part) => smallest(part, stacked ? "height" : "width"));
+    dragDivider(event, pixels, least, index, stacked, setOwn, resize);
+  };
   return (
-    <div class={`flex size-full gap-1 ${node.stacked ? "flex-col" : ""}`}>
-      {node.parts.map((part, index) => (
-        <div
-          key={part.kind === "tabs" ? part.id : index}
-          class="min-h-0 min-w-0"
-          style={{ flex: `${node.sizes[index] ?? 1} 1 0` }}
-        >
-          <Node node={part} inProject={inProject} />
-        </div>
+    <div ref={box} class={`flex size-full ${stacked ? "flex-col" : ""}`}>
+      {parts.map((part, index) => (
+        <Fragment key={part.kind === "tabs" ? part.id : part.key}>
+          {index > 0 && (
+            <div
+              role="separator"
+              aria-orientation={stacked ? "horizontal" : "vertical"}
+              class={`flex-none touch-none rounded hover:bg-primary/60 ${stacked ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize"}`}
+              onPointerDown={(event) => grab(event, index - 1)}
+              onDblClick={() => resize(parts.map(() => 1))}
+            />
+          )}
+          <div
+            data-part
+            style={{
+              flex: `${sizes[index]} 1 0`,
+              minWidth: stacked ? "0" : `${smallest(part, "width")}px`,
+              minHeight: stacked ? `${smallest(part, "height")}px` : "0",
+            }}
+          >
+            <Node node={part} inProject={inProject} />
+          </div>
+        </Fragment>
       ))}
     </div>
   );
@@ -44,49 +142,117 @@ function Group({ tabs, inProject }: { tabs: Tabs; inProject: Project }) {
   const shown = findPane(inProject, frontOf(tabs));
   const active = shown !== null && focused.value === shown.id;
   const worktree = shown?.worktree;
+  const spot = drop.value?.group === tabs.id ? drop.value.spot : null;
+  const anchor = shown?.id ?? tabs.panes[0] ?? "";
   return (
     <section
-      class={`flex size-full flex-col overflow-hidden rounded-md border ${active ? "border-primary" : "border-border"}`}
+      data-group={tabs.id}
+      data-pane={anchor}
+      class={`relative flex size-full flex-col overflow-hidden rounded-md border ${active ? "border-primary" : "border-border"}`}
       style={worktree && !active ? { borderColor: worktree.color } : undefined}
       onPointerDownCapture={() => shown && !active && selectPane(inProject, shown.id)}
     >
-      <div
-        class={`flex h-7 flex-none items-stretch overflow-x-auto text-xs [scrollbar-width:none] ${active ? "bg-title-bar" : "bg-secondary"}`}
-        role="tablist"
-      >
-        {tabs.panes.map((id) => {
-          const pane = findPane(inProject, id);
-          return pane && <Tab key={id} pane={pane} inFront={pane === shown} inProject={inProject} />;
-        })}
+      <div class={`flex h-7 flex-none items-stretch text-xs ${active ? "bg-title-bar" : "bg-secondary"}`}>
+        <div class="flex min-w-0 overflow-x-auto [scrollbar-width:none]" role="tablist">
+          {tabs.panes.map((id, index) => {
+            const pane = findPane(inProject, id);
+            const before = spot?.kind === "tab" && spot.before === index;
+            return pane && <Tab key={id} pane={pane} inFront={pane === shown} inProject={inProject} before={before} />;
+          })}
+          {spot?.kind === "tab" && spot.before >= tabs.panes.length && <span class="w-0.5 flex-none bg-primary" />}
+        </div>
+        {/* What is left of the bar moves the whole group. */}
+        <span
+          class="min-w-4 flex-1 cursor-grab"
+          onPointerDown={(event) => dragPane(event, { pane: anchor, whole: true })}
+        />
         {worktree && (
-          <span class="ml-auto flex items-center px-2" style={{ color: worktree.color }}>
+          <button
+            type="button"
+            class="flex max-w-40 items-center truncate px-2"
+            style={{ color: worktree.color }}
+            onClick={(event) => openMenu(event, worktreeGroups(worktree, inProject), worktree.name)}
+          >
             {worktree.name}
-          </span>
+          </button>
+        )}
+        <IconButton
+          icon="plus.svg"
+          label={t("New tab")}
+          onClick={(event) => openMenu(event, [presetItems(inProject, anchor, "tab")])}
+        />
+        {inProject.layout?.kind === "split" && (
+          <IconButton
+            icon={maximized.value === tabs.id ? "minimize.svg" : "maximize.svg"}
+            label={maximized.value === tabs.id ? t("Show all panes") : t("Maximize")}
+            onClick={() => (maximized.value = maximized.value === tabs.id ? null : tabs.id)}
+          />
+        )}
+        {shown && (
+          <IconButton
+            icon="ellipsis-vertical.svg"
+            label={t("Pane menu")}
+            onClick={(event) => openMenu(event, paneGroups(shown, inProject), shown.title)}
+          />
         )}
       </div>
       <div class="min-h-0 flex-1">
         {shown && <PaneBody key={shown.id} pane={shown} active={active} />}
       </div>
+      {spot && spot.kind !== "tab" && (
+        <div class={`pointer-events-none absolute z-10 rounded bg-primary/30 ${covers[spot.kind]}`} />
+      )}
     </section>
   );
 }
 
-function Tab({ pane, inFront, inProject }: { pane: Pane; inFront: boolean; inProject: Project }) {
+/** The part of a pane that something dropped there would take. */
+const covers = {
+  middle: "inset-0 top-7",
+  left: "inset-y-0 left-0 w-1/2 top-7",
+  right: "inset-y-0 right-0 w-1/2 top-7",
+  above: "inset-x-0 top-7 h-1/2",
+  below: "inset-x-0 bottom-0 h-1/2",
+};
+
+function Tab(props: { pane: Pane; inFront: boolean; inProject: Project; before: boolean }) {
+  const { pane, inFront, inProject, before } = props;
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={inFront}
-      title={pane.title}
-      class={`flex max-w-48 min-w-0 flex-none items-center gap-1.5 px-2 ${inFront ? "bg-tab-active" : "text-muted-foreground hover:bg-muted"}`}
-      onClick={() => selectPane(inProject, pane.id)}
-    >
-      <Icon name={pane.icon} class={colorOf(statuses.value[pane.id])} />
-      {pane.worktree && (
-        <span class="size-1.5 flex-none rounded-full" style={{ background: pane.worktree.color }} />
-      )}
-      <span class="truncate">{pane.title}</span>
-    </button>
+    <>
+      {before && <span class="w-0.5 flex-none bg-primary" />}
+      <div
+        data-tab={pane.id}
+        class={`group flex max-w-48 min-w-0 flex-none items-center ${inFront ? "bg-tab-active" : "text-muted-foreground hover:bg-muted"}`}
+        onPointerDown={(event) => dragPane(event, { pane: pane.id, whole: false })}
+        onContextMenu={(event) => openMenu(event, paneGroups(pane, inProject), pane.title)}
+        // The middle button closes, as on the desktop.
+        onAuxClick={(event) => event.button === 1 && run({ name: "close", panes: [pane.id] })}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={inFront}
+          title={pane.title}
+          class="flex h-full min-w-0 items-center gap-1.5 pl-2"
+          onClick={() => selectPane(inProject, pane.id)}
+        >
+          <Icon name={pane.pinned ? "pin.svg" : pane.icon} class={colorOf(statuses.value[pane.id])} />
+          {pane.worktree && (
+            <span class="size-1.5 flex-none rounded-full" style={{ background: pane.worktree.color }} />
+          )}
+          <span class="truncate">{pane.title}</span>
+        </button>
+        <button
+          type="button"
+          aria-label={t("Close {name}", { name: pane.title })}
+          class="mx-0.5 grid size-5 flex-none place-items-center rounded opacity-0 group-hover:opacity-100 hover:bg-border focus-visible:opacity-100"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => run({ name: "close", panes: [pane.id] })}
+        >
+          <Icon name="close.svg" />
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -110,6 +276,7 @@ function TerminalView({ pane, active }: { pane: string; active: boolean }) {
   useEffect(() => {
     if (!link || !holder.current) return;
     const made = new PaneTerminal(pane, link, holder.current);
+    if (openedHere.delete(pane)) made.takeSize();
     setTerminal(made);
     return () => {
       if (typingIn.value === made) typingIn.value = null;
@@ -120,7 +287,7 @@ function TerminalView({ pane, active }: { pane: string; active: boolean }) {
     if (!terminal || !active) return;
     typingIn.value = terminal;
     // On a touch screen this would bring up the keyboard.
-    if (matchMedia("(pointer: fine)").matches) terminal.focus();
+    if (!matchMedia("(pointer: coarse)").matches) terminal.focus();
   }, [terminal, active]);
   const foreign = terminal?.foreign.value;
   return (
@@ -132,6 +299,7 @@ function TerminalView({ pane, active }: { pane: string; active: boolean }) {
           {t("This terminal has ended")}
         </div>
       )}
+      {terminal?.searching.value && <SearchBar terminal={terminal} />}
       {foreign && !terminal?.over.value && (
         <button
           type="button"
@@ -142,6 +310,39 @@ function TerminalView({ pane, active }: { pane: string; active: boolean }) {
           {foreign.cols}×{foreign.rows} · {t("Use my size")}
         </button>
       )}
+    </div>
+  );
+}
+
+function SearchBar({ terminal }: { terminal: PaneTerminal }) {
+  const [text, setText] = useState("");
+  const found = terminal.found.value;
+  return (
+    <div class="absolute top-2 right-2 z-10 flex items-center gap-1 rounded border border-border bg-secondary p-1 shadow-lg">
+      <input
+        ref={(field) => {
+          if (field && !text) field.focus();
+        }}
+        class="w-44 bg-transparent px-1.5 outline-none pointer-coarse:text-base"
+        placeholder={t("Search in the terminal")}
+        value={text}
+        onInput={({ currentTarget }) => {
+          setText(currentTarget.value);
+          terminal.find(currentTarget.value, true, true);
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === "Escape") terminal.endSearch();
+          // The newest is at the bottom, so on from there is up.
+          else if (event.key === "Enter") terminal.find(text, !event.shiftKey, false);
+        }}
+      />
+      <span class="min-w-10 text-right text-xs text-muted-foreground">
+        {text && (found?.of ? `${found.at}/${found.of}` : t("none"))}
+      </span>
+      <IconButton icon="arrow-up.svg" label={t("Previous match")} onClick={() => terminal.find(text, true, false)} />
+      <IconButton icon="arrow-down.svg" label={t("Next match")} onClick={() => terminal.find(text, false, false)} />
+      <IconButton icon="close.svg" label={t("Close")} onClick={() => terminal.endSearch()} />
     </div>
   );
 }

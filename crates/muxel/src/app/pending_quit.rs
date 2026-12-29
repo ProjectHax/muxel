@@ -42,6 +42,14 @@ pub(super) struct UnsavedQuestion {
 }
 
 impl UnsavedQuestion {
+    /// What is unsaved, for a browser's own dialog.
+    pub(super) fn names(&self) -> Vec<String> {
+        self.named
+            .iter()
+            .map(|unsaved| unsaved.name.clone())
+            .collect()
+    }
+
     pub(super) fn warning(&self) -> SharedString {
         if self.again {
             t("There are newer unsaved changes now. All of them will be lost.")

@@ -2635,6 +2635,7 @@ fn a_restart_that_finishes_leaves_the_keyboard_in_the_password_prompt() {
                 host: "build box".into(),
                 session: "session".into(),
                 killed: Ok(()),
+                asker: None,
             }
         });
         MuxelApp::complete_remote_restart(&main.app.downgrade(), completion, cx);

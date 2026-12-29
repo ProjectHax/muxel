@@ -1,16 +1,22 @@
 //! What browsers are shown of the app.
 
+use super::super::libraries_ui::active_loop_ids;
+use super::super::settings_shell::unnamed_or;
 use super::super::{
-    MuxelApp, color_status, done_is_read, instance_icon_path, project_text_color,
-    shown_terminal_status, worktree_color,
+    MuxelApp, NotifKind, color_status, done_is_read, instance_icon_path, preset_icon_path,
+    project_text_color, shown_terminal_status, worktree_color,
 };
+use crate::settings_view::DEFAULT_KEYBINDINGS;
 use crate::theme;
-use gpui::{App, Hsla, Rgba};
+use gpui::{App, Hsla, Rgba, SharedString};
 use gpui_component::ActiveTheme as _;
+use muxel_core::recoverable_close::CloseStage;
+use muxel_core::worktree::Worktree;
 use muxel_core::{InstanceKind, PaneNode, Project, SplitDirection};
 use muxel_terminal::AgentStatus;
 use muxel_web as web;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use uuid::Uuid;
 
 impl MuxelApp {
@@ -27,6 +33,9 @@ impl MuxelApp {
             web::State::Theme(self.web_theme(cx)),
             web::State::Projects(self.web_projects(cx)),
             web::State::Statuses(self.web_statuses(cx)),
+            web::State::Launcher(self.web_launcher()),
+            web::State::Notifications(self.web_notifications()),
+            web::State::Closing(self.web_closing()),
         ] {
             running.panel.publish(state);
         }
@@ -100,6 +109,14 @@ impl MuxelApp {
                     .into_iter()
                     .filter_map(|(_, iid)| self.web_pane(iid, cx))
                     .collect(),
+                kept: self
+                    .workspace
+                    .worktrees
+                    .iter()
+                    .filter(|worktree| worktree.project_id == project.id)
+                    .filter(|worktree| self.workspace.instances_using(worktree.id).is_empty())
+                    .map(web_worktree)
+                    .collect(),
             })
             .collect()
     }
@@ -126,11 +143,7 @@ impl MuxelApp {
                 InstanceKind::Diff => web::PaneKind::Diff,
                 InstanceKind::Browser => web::PaneKind::Browser,
             },
-            worktree: worktree.map(|worktree| web::Worktree {
-                id: worktree.id,
-                name: worktree.name.clone(),
-                color: css(worktree_color(worktree.color)),
-            }),
+            worktree: worktree.map(web_worktree),
             pinned: instance.pinned,
             run: self
                 .terminal_view(iid)
@@ -169,6 +182,127 @@ impl MuxelApp {
     }
 }
 
+impl MuxelApp {
+    fn web_launcher(&self) -> web::Launcher {
+        let icon = |path: SharedString| Some(path.trim_start_matches("icons/").to_string());
+        let running = active_loop_ids(&self.running_loops, true);
+        let engine = self.workflow_engine.as_ref();
+        web::Launcher {
+            presets: self
+                .presets
+                .iter()
+                .map(|preset| web::Launchable {
+                    id: preset.id,
+                    name: preset.name.clone(),
+                    icon: icon(preset_icon_path(preset)),
+                })
+                .collect(),
+            preset: self
+                .presets
+                .get(self.current_preset)
+                .map(|preset| preset.id),
+            place: if self.settings.new_agents_open_as_panes() {
+                web::Place::Right
+            } else {
+                web::Place::Tab
+            },
+            use_worktree: self.use_worktree,
+            runners: self
+                .runners
+                .iter()
+                .map(|runner| named(runner.id, &runner.name))
+                .collect(),
+            snippets: self
+                .snippets
+                .iter()
+                .map(|snippet| named(snippet.id, &snippet.name))
+                .collect(),
+            loops: self
+                .loops
+                .iter()
+                .map(|one| web::Scheduled {
+                    id: one.id,
+                    name: one.name.clone(),
+                    project: one.project_id,
+                    running: running.contains(&one.id),
+                })
+                .collect(),
+            workflows: self
+                .workflows
+                .iter()
+                .map(|one| web::Scheduled {
+                    id: one.id,
+                    name: unnamed_or(&one.name),
+                    project: one.project_id,
+                    running: engine.is_some_and(|engine| {
+                        engine.is_running(one.id) || engine.awaiting_head(one.id)
+                    }),
+                })
+                .collect(),
+            workflows_paused: engine.is_some_and(|engine| engine.paused()),
+            libraries: self.web_libraries(),
+            shortcuts: DEFAULT_KEYBINDINGS
+                .iter()
+                .map(|(action, ..)| (action.to_string(), self.effective_keystroke(action)))
+                .collect(),
+        }
+    }
+
+    fn web_notifications(&self) -> Vec<web::Notification> {
+        let newest_first = self.notifications.iter().rev();
+        newest_first
+            .map(|note| web::Notification {
+                id: note.id,
+                pane: note.instance,
+                kind: match note.kind {
+                    NotifKind::Blocked => web::NotificationKind::Blocked,
+                    NotifKind::Done => web::NotificationKind::Done,
+                    NotifKind::Success => web::NotificationKind::Success,
+                    NotifKind::Error => web::NotificationKind::Error,
+                },
+                title: note.title.clone(),
+                text: match &note.words {
+                    Some(words) => words.to_string(),
+                    None => note.subtitle.clone(),
+                },
+            })
+            .collect()
+    }
+
+    fn web_closing(&self) -> Vec<web::Closing> {
+        let now = Instant::now();
+        let newest_first = self.close_groups.iter().rev();
+        newest_first
+            .map(|group| {
+                let counts = group.stage() == CloseStage::CountingDown;
+                let left = group.countdown_remaining(now);
+                web::Closing {
+                    id: group.id,
+                    text: self.close_group_text(group).to_string(),
+                    seconds: counts.then(|| left.as_secs_f32().ceil() as u32),
+                    needs_decision: group.needs_decision && !group.undoing,
+                }
+            })
+            .collect()
+    }
+}
+
+fn web_worktree(worktree: &Worktree) -> web::Worktree {
+    web::Worktree {
+        id: worktree.id,
+        name: worktree.name.clone(),
+        color: css(worktree_color(worktree.color)),
+    }
+}
+
+fn named(id: Uuid, name: &str) -> web::Launchable {
+    web::Launchable {
+        id,
+        name: name.to_string(),
+        icon: None,
+    }
+}
+
 fn layout(node: &PaneNode) -> web::Layout {
     match node {
         PaneNode::Leaf(leaf) => web::Layout::Tabs {
@@ -181,6 +315,7 @@ fn layout(node: &PaneNode) -> web::Layout {
             sizes,
             children,
         } => web::Layout::Split {
+            key: node.split_key(),
             stacked: *direction == SplitDirection::Vertical,
             sizes: sizes.clone(),
             parts: children.iter().map(layout).collect(),
@@ -220,6 +355,7 @@ mod tests {
             children: vec![PaneNode::leaf(above), PaneNode::leaf(below)],
         };
         let Layout::Split {
+            key,
             stacked,
             sizes,
             parts,
@@ -228,6 +364,7 @@ mod tests {
             panic!("a split");
         };
         assert!(stacked);
+        assert_eq!(key, node.split_key());
         assert_eq!(sizes, [1.0, 2.0]);
         assert!(matches!(&parts[1], Layout::Tabs { panes, active: 0, .. } if panes == &[below]));
     }

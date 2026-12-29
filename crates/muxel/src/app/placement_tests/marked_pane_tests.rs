@@ -3731,6 +3731,7 @@ fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
                     host: "test host".into(),
                     session: "test session".into(),
                     killed: Ok(()),
+                    asker: None,
                 }
             });
             // As the restart does when it's asked for.

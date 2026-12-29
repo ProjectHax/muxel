@@ -83,14 +83,16 @@ impl MuxelApp {
         if let Some(RenameTarget::Instance(pane)) = &mut self.rename {
             noted.push(pane);
         }
-        match self.confirm.as_mut().map(|confirm| &mut confirm.action) {
-            Some(ConfirmAction::CloseBatch(panes)) => noted.extend(panes),
-            Some(ConfirmAction::SaveEditorBeforeClose { iid: pane, rest }) => {
-                noted.push(pane);
-                noted.extend(rest);
+        for confirm in self.confirm.iter_mut().chain(self.web.questions()) {
+            match &mut confirm.action {
+                ConfirmAction::CloseBatch(panes) => noted.extend(panes),
+                ConfirmAction::SaveEditorBeforeClose { iid: pane, rest } => {
+                    noted.push(pane);
+                    noted.extend(rest);
+                }
+                ConfirmAction::FileTooLarge(pane) => noted.push(pane),
+                _ => {}
             }
-            Some(ConfirmAction::FileTooLarge(pane)) => noted.push(pane),
-            _ => {}
         }
         for pane in noted {
             if *pane == iid {

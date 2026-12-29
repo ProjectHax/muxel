@@ -9,7 +9,7 @@ use crate::proto::{SessionState, SignedIn, WorkspaceEntry};
 use crate::room::Room;
 use crate::secrets::{self, Access, Attempts, Key};
 use crate::serve::{ANSWER_PROOF, NONCE, PATIENCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
-use crate::window::{Endpoint, read_endpoint};
+use crate::window::{Endpoint, FromBrowser, read_endpoint};
 use crate::{host, tls};
 use anyhow::{Context as _, Result};
 use axum::body::Body;
@@ -28,6 +28,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ const MAX_SIGNING_IN: usize = 2;
 /// How soon a live connection ends after its browser is signed out, and a new
 /// certificate is used.
 const RECHECK: Duration = Duration::from_secs(2);
+/// How long a new window gets to open a workspace before another one may be started.
+const OPENING: Duration = Duration::from_secs(20);
 /// How often to look for a renewed certificate or a new address of this computer.
 const RENEW_CHECK: Duration = Duration::from_secs(60);
 
@@ -57,6 +60,9 @@ struct Gate {
     tls: RwLock<Arc<ServerConfig>>,
     attempts: Mutex<Attempts>,
     signing_in: Arc<Semaphore>,
+    /// Workspaces that a window was asked to open, and when.
+    opening: Mutex<HashMap<Uuid, Instant>>,
+    app: async_channel::Sender<FromBrowser>,
     stop: Stop,
 }
 
@@ -64,6 +70,7 @@ struct Gate {
 pub(crate) async fn open(
     config: WebConfig,
     address: SocketAddr,
+    app: async_channel::Sender<FromBrowser>,
     stop: Stop,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
     let listener = TcpListener::bind(address).await?;
@@ -73,6 +80,8 @@ pub(crate) async fn open(
         config,
         attempts: Mutex::default(),
         signing_in: Arc::new(Semaphore::new(MAX_SIGNING_IN)),
+        opening: Mutex::default(),
+        app,
         stop,
     });
     let app = router(gate.clone());
@@ -91,6 +100,7 @@ fn router(gate: Arc<Gate>) -> Router {
         )
         .route("/api/sign-out", post(sign_out))
         .route("/api/workspaces", get(workspaces))
+        .route("/api/workspaces/{workspace}/open", post(open_workspace))
         .route("/w/{workspace}/{*path}", any(pass_on))
         .route("/certificate.crt", get(certificate))
         .fallback(get(page))
@@ -403,6 +413,39 @@ async fn workspaces(
         }
     });
     Json(futures::future::join_all(entries).await).into_response()
+}
+
+/// Have a muxel window open a workspace that none has open. It takes a while: the page
+/// looks at the list again until it is there.
+async fn open_workspace(
+    Shared(gate): Shared<Arc<Gate>>,
+    Extension(peer): Extension<Peer>,
+    Path(workspace): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    if access(&gate, peer, &headers, shown_key(&headers)) == Access::Refused {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let index = muxel_store::load_workspaces_index();
+    if !index.workspaces.iter().any(|known| known.id == workspace) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if window_of(workspace).await.is_ok() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    {
+        // Asked twice, it would open twice.
+        let mut opening = gate.opening.lock();
+        opening.retain(|_, asked| asked.elapsed() < OPENING);
+        if opening.contains_key(&workspace) {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        opening.insert(workspace, Instant::now());
+    }
+    match gate.app.send(FromBrowser::OpenWorkspace(workspace)).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 /// Headers of a browser's request that the other window hears about. Neither half

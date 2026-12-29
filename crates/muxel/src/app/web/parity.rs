@@ -25,16 +25,15 @@ const THIS_COMPUTERS_WINDOWS: &str = "is about windows on this computer's screen
 fn command(command: PaletteCommand) -> Web {
     use PaletteCommand::*;
     match command {
-        SplitRight | SplitDown | NewTab | ClosePane | RestartAgent | ClearScrollback => NotYet,
-        ToggleWorktree | FocusAttention | ToggleDashboard => NotYet,
-        ToggleSidebar => Has,
+        SplitRight | SplitDown | NewTab | ClosePane | RestartAgent | ClearScrollback => Has,
+        ToggleWorktree | FocusAttention | ToggleDashboard | ToggleSidebar => Has,
         OpenSettings => NotYet,
         OpenMemory | OpenAccomplishments | OpenReminders | ShowAllAccomplishments => NotYet,
         PopOutAccomplishments | PopOutChat => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         ReadAloud | ReadAloudRestart | ReadAloudStop | CopyRichText => NotYet,
         NewWindow => DesktopOnly(THIS_COMPUTERS_WINDOWS),
-        RunRunner(_) | SendSnippet(_) | RunWorkflow(_) => NotYet,
-        OpenWorkflows | NewWorkflow | ToggleWorkflowsPaused | OpenChat => NotYet,
+        RunRunner(_) | SendSnippet(_) | RunWorkflow(_) | ToggleWorkflowsPaused => Has,
+        OpenWorkflows | NewWorkflow | OpenChat => NotYet,
     }
 }
 
@@ -46,7 +45,8 @@ fn question(action: &ConfirmAction) -> Web {
         DeletePreset(_) | DeleteRunner(_) | DeleteSnippet(_) | DeleteLoop(_) => NotYet,
         DeleteWorkflow(_) | DiscardWorkflowEdits(_) | RemoveSharedWorkflow { .. } => NotYet,
         DeleteRemote(_) | DeleteIdentity(_) | ResyncLibrary(_) | RemoveSkill(_) => NotYet,
-        CloseBatch(_) | SaveEditorBeforeClose { .. } | FileTooLarge(_) => NotYet,
+        CloseBatch(_) | RunSharedTask(_) => Has,
+        SaveEditorBeforeClose { .. } | FileTooLarge(_) => NotYet,
         SwitchBranch { .. } | DiscardFilePath { .. } | StashPop(_) | StashDrop(_) => NotYet,
         DeleteWorktreeFromPanel { .. }
         | DiscardWorktreeChanges(_)
@@ -78,22 +78,23 @@ fn page(section: SettingsSection) -> Web {
 fn shortcut(action: &str) -> Option<Web> {
     let numbered = action.trim_end_matches(|c: char| c.is_ascii_digit());
     Some(match numbered {
-        "NewPane" | "NewTab" | "SplitRight" | "SplitDown" | "ClosePane" | "UndoClose" => NotYet,
-        "TabNext" | "TabPrev" | "FocusNext" | "FocusPrev" => NotYet,
-        "FocusLeft" | "FocusRight" | "FocusUp" | "FocusDown" => NotYet,
+        "NewPane" | "NewTab" | "SplitRight" | "SplitDown" | "ClosePane" | "UndoClose" => Has,
+        "TabNext" | "TabPrev" | "FocusNext" | "FocusPrev" => Has,
+        "FocusLeft" | "FocusRight" | "FocusUp" | "FocusDown" => Has,
         "ZoomIn" | "ZoomOut" | "ToggleFullScreen" => {
             DesktopOnly("the browser has its own zoom and fullscreen")
         }
-        "ToggleSidebar" | "ToggleDashboard" | "GlobalSearch" | "ShowKeys" => NotYet,
+        "ToggleSidebar" | "ToggleDashboard" | "GlobalSearch" | "ShowKeys" => Has,
         "ToggleSettings" => NotYet,
-        "FindInProject" | "SearchTerminal" | "ClearTerminal" | "FocusAttention" => NotYet,
-        "ToggleBroadcast" | "ToggleWorktree" => NotYet,
+        "SearchTerminal" | "ClearTerminal" | "FocusAttention" => Has,
+        "ToggleBroadcast" | "ToggleWorktree" => Has,
+        "FindInProject" => NotYet,
         "ToggleSpeechToText" | "HoldSpeechToText" => NotYet,
         "ReadAloud" | "ReadAloudRestart" | "ReadAloudStop" => NotYet,
         "ToggleDevConsole" => DesktopOnly("shows how the desktop window draws"),
         "NewWindow" => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         "SaveFile" | "SaveFileAs" => NotYet,
-        "JumpToTab" | "JumpToProject" | "NewAgent" => NotYet,
+        "JumpToTab" | "JumpToProject" | "NewAgent" => Has,
         _ => return None,
     })
 }

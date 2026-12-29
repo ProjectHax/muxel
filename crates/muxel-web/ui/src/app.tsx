@@ -1,15 +1,33 @@
 import { signal } from "@preact/signals";
-import { useEffect } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { launchGroups, paneGroups } from "./actions";
 import { ask, keep } from "./ask";
+import { Dashboard } from "./dashboard";
+import { Dialogs } from "./dialogs";
+import { ClosingNow } from "./feed";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
-import { PaneBody, Panes, useStarted } from "./panes";
-import { IconButton, Notice } from "./parts";
-import type { SessionState, WorkspaceEntry } from "./proto";
-import { connect, connection, disconnect, problem } from "./session";
+import { Menu, openMenu } from "./menu";
+import { Palette, paletteOpen } from "./palette";
+import { PaneBody, Panes, useSeen, useStarted } from "./panes";
+import { colorOf, Icon, IconButton, Notice } from "./parts";
+import type { Project, SessionState, WorkspaceEntry } from "./proto";
+import { drawer, narrow } from "./screen";
+import { connect, connection, disconnect, problem, report } from "./session";
+import { listenForShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar";
 import { SignIn } from "./sign-in";
-import { findPane, focused, groups, project, projects, selectPane, workspace } from "./store";
+import {
+  dashboard,
+  findPane,
+  focused,
+  groups,
+  project,
+  projects,
+  selectPane,
+  statuses,
+  workspace,
+} from "./store";
 
 /** What the page is doing before there is a workspace to show. */
 type Entry =
@@ -85,36 +103,62 @@ export function App() {
 }
 
 function Choose({ workspaces }: { workspaces: WorkspaceEntry[] }) {
+  const [opening, setOpening] = useState<string | null>(null);
+  const choose = async ({ id, open }: WorkspaceEntry): Promise<void> => {
+    if (open) return openWorkspace(id);
+    setOpening(id);
+    try {
+      if (await openThere(id)) return openWorkspace(id);
+      report(t("muxel couldn't open that workspace"));
+    } catch (error) {
+      report(error);
+    }
+    setOpening(null);
+  };
   return (
-    <main class="grid h-full place-items-center p-6">
+    <main class="grid h-full place-items-center overflow-y-auto p-6">
       <div class="w-full max-w-sm space-y-3">
         <h1 class="text-center text-lg font-semibold">{t("Choose a workspace")}</h1>
-        {workspaces.map(({ id, name, open }) => (
+        {workspaces.map((one) => (
           <button
-            key={id}
+            key={one.id}
             type="button"
-            disabled={!open}
-            class="flex w-full items-center justify-between rounded border border-border bg-secondary px-3 py-2.5 text-left enabled:hover:bg-muted disabled:opacity-60"
-            onClick={() => openWorkspace(id)}
+            disabled={opening !== null}
+            class="flex w-full items-center justify-between gap-2 rounded border border-border bg-secondary px-3 py-2.5 text-left enabled:hover:bg-muted disabled:opacity-60"
+            onClick={() => void choose(one)}
           >
-            <span class="truncate">{name}</span>
-            {!open && <span class="text-xs text-muted-foreground">{t("not open in muxel")}</span>}
+            <span class="truncate">{one.name}</span>
+            {!one.open && (
+              <span class="flex-none text-xs text-muted-foreground">
+                {opening === one.id ? t("Opening…") : t("Opens a muxel window")}
+              </span>
+            )}
           </button>
         ))}
+        {problem.value && <p role="alert">{problem.value}</p>}
       </div>
     </main>
   );
 }
 
-const drawer = signal(false);
-const narrow = signal(false);
-const isNarrow = matchMedia("(max-width: 767px), (pointer: coarse) and (max-height: 500px)");
-narrow.value = isNarrow.matches;
-isNarrow.addEventListener("change", ({ matches }) => (narrow.value = matches));
+/** Have muxel open a workspace in a new window, and wait for that. */
+async function openThere(id: string): Promise<boolean> {
+  const asked = await ask(`/api/workspaces/${id}/open`, { method: "POST" });
+  if (!asked.ok) return false;
+  for (let tries = 0; tries < 40; tries++) {
+    await new Promise((done) => setTimeout(done, 500));
+    const answer = await ask("/api/workspaces");
+    const now = answer.ok ? ((await answer.json()) as WorkspaceEntry[]) : [];
+    if (now.some((one) => one.id === id && one.open)) return true;
+  }
+  return false;
+}
 
 function Shell() {
   const link = connection.value?.link.value;
   useStarted(project.value);
+  useSeen();
+  useEffect(listenForShortcuts, []);
   return (
     <div class="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       <TitleBar />
@@ -126,6 +170,10 @@ function Shell() {
         </p>
       )}
       <div class="flex min-h-0 flex-1">{narrow.value ? <Phone /> : <Desk />}</div>
+      <ClosingNow />
+      <Palette />
+      <Menu />
+      <Dialogs />
       {problem.value && (
         <p
           class="fixed inset-x-4 bottom-16 z-20 mx-auto w-fit max-w-full rounded border border-danger bg-secondary px-3 py-2"
@@ -143,19 +191,38 @@ function TitleBar() {
   const pane = shown && findPane(shown, focused.value);
   return (
     <header class="flex h-10 flex-none items-center gap-2 border-b border-border bg-title-bar px-2">
-      {narrow.value && (
-        <IconButton
-          icon="menu.svg"
-          label={t("Projects")}
-          class="size-9"
-          onClick={() => (drawer.value = !drawer.value)}
-        />
-      )}
+      <IconButton
+        icon="menu.svg"
+        label={t("Projects")}
+        class={narrow.value ? "size-9" : ""}
+        onClick={() => (drawer.value = !drawer.value)}
+      />
       <span class="truncate font-medium">{shown?.name ?? workspace.value?.name ?? "muxel"}</span>
       <span class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
         {narrow.value ? pane?.title : workspace.value && `${workspace.value.name} · ${workspace.value.host}`}
       </span>
-      <IconButton icon="layout-dashboard.svg" label={t("Workspaces")} onClick={() => void chooseAnother()} />
+      {shown && (
+        <IconButton
+          icon="plus.svg"
+          label={t("New agent")}
+          onClick={(event) => openMenu(event, launchGroups(shown, focused.value), shown.name)}
+        />
+      )}
+      {narrow.value && shown && pane && (
+        <IconButton
+          icon="ellipsis-vertical.svg"
+          label={t("Pane menu")}
+          onClick={(event) => openMenu(event, paneGroups(pane, shown), pane.title)}
+        />
+      )}
+      <IconButton icon="search.svg" label={t("Search")} onClick={() => (paletteOpen.value = true)} />
+      <IconButton
+        icon="layout-dashboard.svg"
+        label={t("All agents")}
+        class={dashboard.value ? "bg-muted" : ""}
+        onClick={() => (dashboard.value = !dashboard.value)}
+      />
+      <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={() => void chooseAnother()} />
       {signedIn.value && (
         <button
           type="button"
@@ -173,11 +240,19 @@ function Desk() {
   const shown = project.value;
   return (
     <>
-      <div class="w-64 flex-none border-r border-border">
-        <Sidebar chosen={() => {}} />
-      </div>
+      {!drawer.value && (
+        <div class="w-64 flex-none border-r border-border">
+          <Sidebar chosen={() => {}} />
+        </div>
+      )}
       <main class="min-w-0 flex-1 p-1">
-        {shown ? <Panes key={shown.id} inProject={shown} /> : <Empty />}
+        {dashboard.value ? (
+          <Dashboard chosen={() => (dashboard.value = false)} />
+        ) : shown ? (
+          <Panes key={shown.id} inProject={shown} />
+        ) : (
+          <Empty />
+        )}
       </main>
     </>
   );
@@ -187,34 +262,22 @@ function Desk() {
 function Phone() {
   const shown = project.value;
   const pane = shown && findPane(shown, focused.value);
-  const all = shown ? groups(shown.layout).flatMap(({ panes }) => panes) : [];
-  const step = (by: number): void => {
-    const next = all[(all.indexOf(pane?.id ?? "") + by + all.length) % all.length];
-    if (shown && next) selectPane(shown, next);
-  };
   return (
     <>
       <main class="flex min-w-0 flex-1 flex-col">
         <div class="min-h-0 flex-1">
-          {pane ? <PaneBody key={pane.id} pane={pane} active /> : <Empty />}
+          {dashboard.value ? (
+            <Dashboard chosen={() => (dashboard.value = false)} />
+          ) : pane ? (
+            <PaneBody key={pane.id} pane={pane} active />
+          ) : shown ? (
+            <Panes inProject={shown} />
+          ) : (
+            <Empty />
+          )}
         </div>
         {pane?.kind === "terminal" && pane.run !== null && <KeyBar pane={pane.id} />}
-        {all.length > 1 && (
-          <div class="flex flex-none justify-between border-t border-border bg-title-bar px-1">
-            <IconButton
-              icon="chevron-left.svg"
-              label={t("Previous pane")}
-              class="size-10"
-              onClick={() => step(-1)}
-            />
-            <IconButton
-              icon="chevron-right.svg"
-              label={t("Next pane")}
-              class="size-10"
-              onClick={() => step(1)}
-            />
-          </div>
-        )}
+        {shown && !dashboard.value && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (
         <div class="fixed inset-0 z-10 flex pt-10">
@@ -230,6 +293,46 @@ function Phone() {
         </div>
       )}
     </>
+  );
+}
+
+/** Every pane of the project by name, in the order of the layout. */
+function PaneStrip({ inProject }: { inProject: Project }) {
+  const strip = useRef<HTMLDivElement>(null);
+  const all = groups(inProject.layout).flatMap(({ panes }) => panes);
+  useEffect(() => {
+    const chosen = strip.current?.querySelector("[aria-selected=true]");
+    chosen?.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [focused.value]);
+  if (all.length < 2) return null;
+  return (
+    <div
+      ref={strip}
+      role="tablist"
+      class="flex flex-none overflow-x-auto border-t border-border bg-title-bar [scrollbar-width:none]"
+    >
+      {all.map((id) => {
+        const pane = findPane(inProject, id);
+        const chosen = id === focused.value;
+        return (
+          pane && (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={chosen}
+              class={`flex h-10 max-w-40 flex-none items-center gap-1.5 border-t-2 px-3 text-xs ${chosen ? "border-primary bg-tab-active" : "border-transparent text-muted-foreground"}`}
+              onClick={() => selectPane(inProject, id)}
+            >
+              <Icon name={pane.icon} class={colorOf(statuses.value[id])} />
+              <span class="truncate" style={pane.worktree ? { color: pane.worktree.color } : undefined}>
+                {pane.title}
+              </span>
+            </button>
+          )
+        );
+      })}
+    </div>
   );
 }
 

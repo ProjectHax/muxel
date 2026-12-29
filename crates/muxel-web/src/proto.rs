@@ -79,6 +79,182 @@ pub enum Command {
     OpenProject {
         project: Uuid,
     },
+    /// Open a pane, and answer with its id. Without a `preset` it is another of
+    /// what runs in `beside`. In `worktree`, if there is one, or else as the
+    /// desktop decides.
+    NewPane {
+        project: Uuid,
+        beside: Option<Uuid>,
+        place: Place,
+        preset: Option<Uuid>,
+        worktree: Option<Uuid>,
+    },
+    /// Another pane like this one, in its worktree.
+    Duplicate {
+        pane: Uuid,
+    },
+    /// Close panes as the desktop does: with its questions, and time to undo.
+    Close {
+        panes: Vec<Uuid>,
+    },
+    /// Bring back what is closing.
+    UndoClose {
+        close: Uuid,
+    },
+    /// Close it now, without waiting any longer.
+    FinishClose {
+        close: Uuid,
+    },
+    Restart {
+        pane: Uuid,
+    },
+    ClearScrollback {
+        pane: Uuid,
+    },
+    TogglePin {
+        pane: Uuid,
+    },
+    /// Someone looked at it: it isn't news any more that it finished.
+    Seen {
+        pane: Uuid,
+    },
+    /// An empty name gives a pane its own title back.
+    Rename {
+        what: Named,
+        to: String,
+    },
+    /// Put one tab somewhere else in its project.
+    MoveTab {
+        pane: Uuid,
+        beside: Uuid,
+        to: Spot,
+    },
+    /// Move the whole group of tabs that `pane` is in, or swap the two groups.
+    MoveGroup {
+        pane: Uuid,
+        beside: Uuid,
+        to: Spot,
+    },
+    /// Give the split around these panes, one from each part, new proportions.
+    Resize {
+        project: Uuid,
+        split: String,
+        sizes: Vec<f32>,
+    },
+    RunRunner {
+        runner: Uuid,
+        project: Uuid,
+        beside: Option<Uuid>,
+        details: String,
+        worktree: Option<Uuid>,
+    },
+    RunSharedRunner {
+        shared: Shared,
+        project: Uuid,
+        beside: Option<Uuid>,
+        details: String,
+    },
+    SendSharedSnippet {
+        shared: Shared,
+        pane: Uuid,
+    },
+    RunSharedLoop {
+        shared: Shared,
+    },
+    SendSnippet {
+        snippet: Uuid,
+        pane: Uuid,
+    },
+    RunLoop {
+        id: Uuid,
+    },
+    RunWorkflow {
+        id: Uuid,
+    },
+    StopWorkflow {
+        id: Uuid,
+    },
+    PauseWorkflows {
+        paused: bool,
+    },
+    /// Type a line into several terminals and press Enter in each.
+    Broadcast {
+        panes: Vec<Uuid>,
+        text: String,
+    },
+    /// Whether new agents get a git worktree, as the desktop's toolbar has it.
+    UseWorktree {
+        on: bool,
+    },
+    DismissNotification {
+        id: Uuid,
+    },
+    ClearNotifications,
+    /// Answer the [`ToPage::Question`] with this `id`.
+    Answer {
+        id: Uuid,
+        choice: Choice,
+        /// Close without asking from now on.
+        stop_asking: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Place {
+    Tab,
+    Right,
+    Below,
+}
+
+/// Something in a shared library, which has a name there and no id.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Shared {
+    pub library: Uuid,
+    pub item: String,
+}
+
+/// Where something dragged goes, next to a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Spot {
+    /// Among its tabs, before the one with this number.
+    Tab {
+        before: usize,
+    },
+    /// With it: as its last tab, or, for a whole group, in its place.
+    Middle,
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+/// What a new name is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Named {
+    Pane(Uuid),
+    Project(Uuid),
+    Worktree(Uuid),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Choice {
+    Confirm,
+    /// The button between the two, such as "Don't Save".
+    Alternative,
+    Cancel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -116,11 +292,37 @@ pub enum ToPage {
     Done {
         id: u32,
         error: Option<String>,
+        /// The pane that came of it, to go to.
+        pane: Option<Uuid>,
+    },
+    /// Something this browser asked for needs an answer first. `None` takes the
+    /// question back.
+    Question {
+        question: Option<Question>,
     },
     /// The terminal behind `feed` is gone, or never was.
     Ended {
         feed: u32,
     },
+}
+
+/// What the desktop would ask in a dialog.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Question {
+    pub id: Uuid,
+    pub title: String,
+    pub message: String,
+    /// Labels with values, such as the fingerprints of two keys.
+    pub details: Vec<(String, String)>,
+    /// What would be lost with unsaved text in it.
+    pub unsaved: Vec<String>,
+    pub confirm: String,
+    /// Confirming it loses something.
+    pub destroys: bool,
+    pub alternative: Option<String>,
+    pub offers_stop_asking: bool,
 }
 
 /// One part of what the app shows. Each is sent whole when it changes.
@@ -133,6 +335,12 @@ pub enum State {
     Projects(Vec<Project>),
     /// By pane. Apart from the projects because it changes all the time.
     Statuses(BTreeMap<Uuid, PaneStatus>),
+    /// What can be started.
+    Launcher(Launcher),
+    /// Newest first.
+    Notifications(Vec<Notification>),
+    /// Panes on their way out that can still come back, newest first.
+    Closing(Vec<Closing>),
 }
 
 impl State {
@@ -142,6 +350,9 @@ impl State {
             Self::Theme(_) => "theme",
             Self::Projects(_) => "projects",
             Self::Statuses(_) => "statuses",
+            Self::Launcher(_) => "launcher",
+            Self::Notifications(_) => "notifications",
+            Self::Closing(_) => "closing",
         }
     }
 }
@@ -155,6 +366,100 @@ pub struct Workspace {
     /// The computer muxel runs on.
     pub host: String,
     pub version: String,
+}
+
+/// Everything that can be started, in the desktop's order.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Launcher {
+    pub presets: Vec<Launchable>,
+    /// The one selected in the desktop's toolbar.
+    pub preset: Option<Uuid>,
+    /// Where new agents open.
+    pub place: Place,
+    pub use_worktree: bool,
+    pub runners: Vec<Launchable>,
+    pub snippets: Vec<Launchable>,
+    pub loops: Vec<Scheduled>,
+    pub workflows: Vec<Scheduled>,
+    pub workflows_paused: bool,
+    pub libraries: Vec<Library>,
+    /// The desktop's shortcuts by action, as GPUI writes them: `ctrl-shift-p`.
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+/// A shared library, with what is in it.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Library {
+    pub id: Uuid,
+    pub name: String,
+    pub runners: Vec<LibraryItem>,
+    pub snippets: Vec<LibraryItem>,
+    pub loops: Vec<LibraryItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LibraryItem {
+    pub name: String,
+    /// Why it can't be used now.
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Launchable {
+    pub id: Uuid,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+/// A loop or a workflow.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Scheduled {
+    pub id: Uuid,
+    pub name: String,
+    pub project: Uuid,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Notification {
+    pub id: Uuid,
+    /// The pane it is about.
+    pub pane: Option<Uuid>,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NotificationKind {
+    Blocked,
+    Done,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Closing {
+    pub id: Uuid,
+    pub text: String,
+    /// Seconds left to undo it, while they run.
+    pub seconds: Option<u32>,
+    /// It waits for someone to say whether to close or keep.
+    pub needs_decision: bool,
 }
 
 /// The app's resolved colours and fonts, as CSS values.
@@ -195,6 +500,8 @@ pub struct Project {
     pub color: Option<String>,
     pub layout: Option<Layout>,
     pub panes: Vec<Pane>,
+    /// Those that no pane is in, kept for later.
+    pub kept: Vec<Worktree>,
 }
 
 /// How a project's panes are arranged.
@@ -215,6 +522,8 @@ pub enum Layout {
     },
     /// Beside each other, or below each other when `stacked`.
     Split {
+        /// Names it in [`Command::Resize`].
+        key: String,
         stacked: bool,
         sizes: Vec<f32>,
         parts: Vec<Layout>,
@@ -368,7 +677,13 @@ mod tests {
             FromPage,
             Command,
             Key,
+            Place,
+            Shared,
+            Spot,
+            Named,
+            Choice,
             ToPage,
+            Question,
             State,
             Workspace,
             Theme,
@@ -380,6 +695,14 @@ mod tests {
             PaneKind,
             PaneStatus,
             Status,
+            Launcher,
+            Launchable,
+            Library,
+            LibraryItem,
+            Scheduled,
+            Notification,
+            NotificationKind,
+            Closing,
             SessionState,
             SignedIn,
             WorkspaceEntry,

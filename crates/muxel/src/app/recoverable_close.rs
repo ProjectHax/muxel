@@ -304,7 +304,7 @@ impl MuxelApp {
             self.close_requests.insert(iid, token);
         }
         cx.notify();
-        let workspace = self.current_workspace;
+        let (workspace, asker) = (self.current_workspace, self.asker());
         cx.spawn(async move |this, cx| {
             let counts = close_probes::collect(
                 cx.background_executor().clone(),
@@ -331,7 +331,7 @@ impl MuxelApp {
                     return;
                 }
                 this.close_client_counts.extend(counts);
-                this.plan_close_request(current, cx);
+                this.on_behalf_of(asker, cx, |this, cx| this.plan_close_request(current, cx));
             });
         })
         .detach();
@@ -922,6 +922,7 @@ impl MuxelApp {
             .collect();
         if !leases.is_empty() {
             self.close_groups[index].undoing = true;
+            let asker = self.asker();
             cx.spawn(async move |this, cx| {
                 while leases.iter().any(RestartLease::is_in_flight) {
                     if !this
@@ -951,7 +952,7 @@ impl MuxelApp {
                 // if no other one takes the pane, so Undo can be tried again.
                 if waited.unwrap_or(false) {
                     Self::in_project_or_main(&this, pid, cx, |app, window, cx| {
-                        app.undo_close(gid, window, cx);
+                        app.on_behalf_of(asker, cx, |app, cx| app.undo_close(gid, window, cx));
                     });
                 }
             })
@@ -961,7 +962,9 @@ impl MuxelApp {
         }
         let (focus, restored) = self.release_close_group(index, cx);
         self.show_close_list = false;
-        if let Some(iid) = focus {
+        if let Some(iid) = focus
+            && self.asker().is_none()
+        {
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
                 && !self.in_own_window(pid)
             {
@@ -994,6 +997,13 @@ impl MuxelApp {
         }
         self.persist();
         cx.notify();
+    }
+
+    /// The project whose window brings close `gid` back.
+    pub(super) fn close_group_project(&self, gid: Uuid) -> Option<Uuid> {
+        let group = self.close_groups.iter().find(|group| group.id == gid)?;
+        let iid = self.close_group_focus(group)?;
+        Some(self.workspace.instance(iid)?.project_id)
     }
 
     /// The pane Undo focuses: the one that had focus, else the first it brings
@@ -1626,6 +1636,9 @@ impl MuxelApp {
                 // git couldn't say, the worktree is kept once its panes are gone.
                 continue;
             };
+            if self.keeps_for_browser(wid) {
+                continue;
+            }
             self.ask_about_worktree(WorktreeDispose {
                 close_rest: ids
                     .iter()
@@ -1682,6 +1695,13 @@ impl MuxelApp {
             return;
         };
         let Some(path) = editor.read(cx).path().map(Path::to_path_buf) else {
+            if self.asker().is_some() {
+                // The dialog for its name would open on the desktop.
+                let why = t("This file has no name yet. Save it in muxel on the desktop.");
+                self.add_event(NotifKind::Error, t("Save failed"), why);
+                cx.notify();
+                return;
+            }
             let dir = self
                 .workspace
                 .instance(iid)
@@ -1765,7 +1785,7 @@ impl MuxelApp {
             cx.notify();
             return;
         }
-        let since = self.kept_panes.len();
+        let (since, asker) = (self.kept_panes.len(), self.asker());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1823,7 +1843,9 @@ impl MuxelApp {
                             inst.editor_path = Some(saved_path);
                         }
                         this.persist();
-                        this.continue_close_request(rest, cx);
+                        this.on_behalf_of(asker, cx, |this, cx| {
+                            this.continue_close_request(rest, cx)
+                        });
                     }
                     Ok(None) => {
                         if !was_untitled {

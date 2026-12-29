@@ -14,7 +14,7 @@ impl MuxelApp {
             .web
             .browsers
             .values()
-            .map(|browser| match browser.address {
+            .map(|(browser, _)| match browser.address {
                 Some(address) => format!("{} · {address}", browser.name),
                 None => browser.name.clone(),
             })
@@ -54,8 +54,10 @@ impl MuxelApp {
             Button::new(SharedString::from(format!("own-size-{}", iid.simple())))
                 .ghost()
                 .xsmall()
-                .label(t("Use my size"))
-                .tooltip(t("This terminal has the size of a browser that uses it"))
+                .icon(Icon::empty().path("icons/scaling.svg"))
+                .tooltip(t(
+                    "This terminal has the size of a browser that uses it. Press to use the size of this pane.",
+                ))
                 .on_click(cx.listener(move |this, _e, _w, cx| {
                     if let Some(view) = this.terminal_view(iid) {
                         view.read(cx).session().release_size();

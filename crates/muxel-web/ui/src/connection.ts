@@ -3,7 +3,7 @@
 import { signal } from "@preact/signals";
 import { ask, live } from "./ask";
 import { t } from "./i18n";
-import type { Command, FromPage, State, ToPage } from "./proto";
+import type { Command, FromPage, Question, State, ToPage } from "./proto";
 
 /** Someone who wants to see what a terminal prints. */
 export interface Viewer {
@@ -41,12 +41,13 @@ export class Connection {
   private closed = false;
   private feeds = new Map<number, Feed>();
   private nextFeed = 1;
-  private asked = new Map<number, (error: string | null) => void>();
+  private asked = new Map<number, (error: string | null, pane: string | null) => void>();
   private nextAsk = 1;
 
   constructor(
     readonly workspace: string,
     private readonly show: (state: State) => void,
+    private readonly ask: (question: Question | null) => void,
   ) {
     this.open();
     // A phone that wakes up shouldn't sit out the rest of a pause.
@@ -62,14 +63,16 @@ export class Connection {
     this.socket?.close();
   }
 
-  /** Do something in the app. Rejects with a reason to show. */
-  run(command: Command): Promise<void> {
+  /** Do something in the app: the pane it opened, if any. Rejects with a reason to show. */
+  run(command: Command): Promise<string | null> {
     if (this.link.value !== "open") {
       return Promise.reject(new Error(t("Not connected to muxel")));
     }
     const id = this.nextAsk++;
     return new Promise((resolve, reject) => {
-      this.asked.set(id, (error) => (error === null ? resolve() : reject(new Error(error))));
+      this.asked.set(id, (error, pane) =>
+        error === null ? resolve(pane) : reject(new Error(error)),
+      );
       this.say({ kind: "do", id, command });
     });
   }
@@ -115,7 +118,9 @@ export class Connection {
     this.browser.value = null;
     const asked = [...this.asked.values()];
     this.asked.clear();
-    for (const answer of asked) answer(t("Lost the connection to muxel"));
+    for (const answer of asked) answer(t("Lost the connection to muxel"), null);
+    // muxel takes a question back when the browser that has it goes.
+    this.ask(null);
     for (const feed of this.feeds.values()) feed.unreported = 0;
     if (this.closed) return;
     this.link.value = "connecting";
@@ -146,9 +151,12 @@ export class Connection {
       case "done": {
         const answer = this.asked.get(message.id);
         this.asked.delete(message.id);
-        answer?.(message.error);
+        answer?.(message.error, message.pane);
         break;
       }
+      case "question":
+        this.ask(message.question);
+        break;
       case "ended":
         this.feeds.get(message.feed)?.viewer.ended();
         break;

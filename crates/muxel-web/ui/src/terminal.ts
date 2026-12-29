@@ -3,6 +3,7 @@
 
 import { effect, signal } from "@preact/signals";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
@@ -24,9 +25,13 @@ export class PaneTerminal implements Viewer {
   /** Its size isn't the one that fits here. */
   readonly foreign = signal<{ cols: number; rows: number } | null>(null);
   readonly over = signal(false);
+  /** The bar to search in is open, and what it found: which one of how many. */
+  readonly searching = signal(false);
+  readonly found = signal<{ at: number; of: number } | null>(null);
 
   private readonly terminal: Terminal;
   private readonly fit = new FitAddon();
+  private readonly finder = new SearchAddon();
   private readonly undo: (() => void)[] = [];
   private readonly holder: HTMLElement;
   /** This browser wants to decide the size, and whether muxel knows. */
@@ -54,6 +59,10 @@ export class PaneTerminal implements Viewer {
     answerNothing(this.terminal);
     useOurWidths(this.terminal);
     this.terminal.loadAddon(this.fit);
+    this.terminal.loadAddon(this.finder);
+    this.finder.onDidChangeResults(({ resultIndex, resultCount }) => {
+      this.found.value = { at: resultIndex + 1, of: resultCount };
+    });
     this.terminal.loadAddon(new WebLinksAddon((_event, uri) => openLink(uri)));
     this.terminal.open(holder);
     this.drawFast();
@@ -88,6 +97,40 @@ export class PaneTerminal implements Viewer {
 
   focus(): void {
     this.terminal.focus();
+  }
+
+  search(): void {
+    this.searching.value = true;
+  }
+
+  /** Go to the next place with `text`, or the one before. */
+  find(text: string, back: boolean, typing: boolean): void {
+    if (!text) {
+      this.finder.clearDecorations();
+      this.found.value = null;
+      return;
+    }
+    const ansi = theme.value?.terminal.ansi ?? [];
+    const [all, one] = [ansi[8] ?? "#666666", ansi[3] ?? "#c0a000"];
+    const options = {
+      incremental: typing,
+      decorations: {
+        matchBackground: all,
+        matchOverviewRuler: all,
+        activeMatchBackground: one,
+        activeMatchColorOverviewRuler: one,
+      },
+    };
+    if (back) this.finder.findPrevious(text, options);
+    else this.finder.findNext(text, options);
+  }
+
+  endSearch(): void {
+    this.searching.value = false;
+    this.found.value = null;
+    this.finder.clearDecorations();
+    this.terminal.clearSelection();
+    this.focus();
   }
 
   /** Make it fit here. The desktop then shows it in this size. */

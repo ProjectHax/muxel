@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_rustls::rustls;
 use tungstenite::Message;
@@ -77,6 +77,8 @@ fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 struct App {
     panel: Arc<Panel>,
     workspace: Uuid,
+    /// The workspaces that it was to open a window for.
+    opened: Arc<Mutex<Vec<Uuid>>>,
 }
 
 impl App {
@@ -94,11 +96,13 @@ impl App {
         let (panel, heard) = Panel::start(workspace, assets).unwrap();
         let panel = Arc::new(panel);
         let (app, name) = (Arc::downgrade(&panel), name.to_string());
+        let opened: Arc<Mutex<Vec<Uuid>>> = Arc::default();
+        let opens = opened.clone();
         std::thread::spawn(move || {
             while let Ok(said) = heard.recv_blocking() {
                 let Some(panel) = app.upgrade() else { return };
                 match said {
-                    FromBrowser::Joined(_) => panel.publish(State::Workspace(Workspace {
+                    FromBrowser::Joined(..) => panel.publish(State::Workspace(Workspace {
                         id: workspace,
                         name: name.clone(),
                         host: "here".into(),
@@ -120,15 +124,20 @@ impl App {
                     FromBrowser::Do {
                         command, answer, ..
                     } => match command {
-                        Command::Type { .. } => answer.done(),
+                        Command::Type { .. } => answer.done(None),
                         Command::Paste { .. } => answer.refused("no"),
                         _ => drop(answer),
                     },
+                    FromBrowser::OpenWorkspace(id) => opens.lock().unwrap().push(id),
                     FromBrowser::Left(_) | FromBrowser::StatusChanged => {}
                 }
             }
         });
-        Self { panel, workspace }
+        Self {
+            panel,
+            workspace,
+            opened,
+        }
     }
 
     fn listens(&self) {
@@ -421,8 +430,14 @@ fn a_browser_follows_the_app_and_is_never_buried() {
         socket.send(Message::text(ask)).unwrap();
         hear(&mut socket).into_text().unwrap().to_string()
     };
-    assert_eq!(done("type"), r#"{"kind":"done","id":5,"error":null}"#);
-    assert_eq!(done("paste"), r#"{"kind":"done","id":5,"error":"no"}"#);
+    assert_eq!(
+        done("type"),
+        r#"{"kind":"done","id":5,"error":null,"pane":null}"#
+    );
+    assert_eq!(
+        done("paste"),
+        r#"{"kind":"done","id":5,"error":"no","pane":null}"#
+    );
 
     let watch = format!(r#"{{"kind":"watch","feed":3,"pane":"{}"}}"#, Uuid::nil());
     socket.send(Message::text(watch)).unwrap();
@@ -619,4 +634,37 @@ fn there_is_only_one_crypto_provider() {
     let lock = std::fs::read_to_string(lock).unwrap();
     assert!(lock.contains("name = \"ring\""));
     assert!(!lock.contains("name = \"aws-lc-rs\""));
+}
+
+#[test]
+fn a_closed_workspace_is_opened_once_and_only_if_there_is_one() {
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let closed = Uuid::new_v4();
+    let index = muxel_core::WorkspacesIndex::default();
+    muxel_store::update_workspaces_index(&index, |index| {
+        index.workspaces.push(muxel_core::WorkspaceMeta {
+            id: closed,
+            name: "closed".into(),
+        });
+    })
+    .unwrap();
+    let (host, origin) = (home.host(), home.origin());
+    let open = |workspace: Uuid, origin: &str| {
+        let first = format!("POST /api/workspaces/{workspace}/open");
+        send(&home, &first, &[("Host", &host), ("Origin", origin)], "").status
+    };
+    assert_eq!(open(closed, "https://example.com"), 403);
+    assert_eq!(open(Uuid::new_v4(), &origin), 404);
+    assert_eq!(open(app.workspace, &origin), 204, "it is open already");
+    assert_eq!([open(closed, &origin), open(closed, &origin)], [202, 202]);
+    eventually("asked", || {
+        (!app.opened.lock().unwrap().is_empty()).then_some(())
+    });
+    assert_eq!(*app.opened.lock().unwrap(), [closed]);
+
+    // Not without the password.
+    muxel_web::set_password("right").unwrap();
+    eventually("shut", || (open(closed, &origin) == 401).then_some(()));
 }

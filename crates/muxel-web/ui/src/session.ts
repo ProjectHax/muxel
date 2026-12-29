@@ -2,14 +2,16 @@
 
 import { signal } from "@preact/signals";
 import { Connection } from "./connection";
-import type { Command, Key } from "./proto";
-import { clear, show } from "./store";
+import type { Command, Key, Question } from "./proto";
+import { clear, goTo, show } from "./store";
 
 export const connection = signal<Connection | null>(null);
+/** What muxel wants to know before it goes on with something asked for here. */
+export const question = signal<Question | null>(null);
 
 export function connect(workspace: string): void {
   disconnect();
-  connection.value = new Connection(workspace, show);
+  connection.value = new Connection(workspace, show, (asked) => (question.value = asked));
 }
 
 export function disconnect(): void {
@@ -29,7 +31,10 @@ export function report(error: unknown): void {
 
 /** Do something in the app, and tell the user if it can't be done. */
 export function run(command: Command): void {
-  connection.value?.run(command).catch(report);
+  connection.value
+    ?.run(command)
+    .then((pane) => pane && goTo(pane))
+    .catch(report);
 }
 
 /** Ctrl or Alt tapped on the phone's key bar, for the next key. */

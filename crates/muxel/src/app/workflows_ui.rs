@@ -721,7 +721,12 @@ impl MuxelApp {
     }
 
     /// Cut workflow `id`'s run short.
-    fn stop_workflow_run(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stop_workflow_run(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workflows_ui.confirm_stop = None;
         self.with_workflow_engine(window, cx, |engine, host, _| {
             engine.stop(host, id, InterruptReason::Stopped);

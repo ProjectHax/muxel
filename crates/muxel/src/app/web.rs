@@ -4,26 +4,30 @@
 //! A browser is one more viewer of the app that runs here. It has a selection of
 //! its own, so nothing it asks for may move the desktop's.
 
+mod act;
+mod ask;
 mod here;
 #[cfg(test)]
 mod parity;
 mod settings;
+mod shared;
 mod show;
 #[cfg(all(test, not(target_os = "macos"), unix))]
 mod tests;
 
 use super::{MuxelApp, SettingsSection};
 use crate::i18n::t;
-use gpui::{App, Context, Task, WeakEntity};
+use gpui::{Context, Task, WeakEntity};
 use muxel_core::web::WebConfig;
 use muxel_terminal::{KeyModifiers, TerminalSession, TerminalViewer, ViewerEvent};
-use muxel_web::{Browser, Command, FromBrowser, PaneEvent, PaneFeed, Panel};
-use std::collections::HashMap;
+use muxel_web::{Browser, Command, FromBrowser, PaneEvent, PaneFeed, Panel, Teller};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 pub(super) use settings::{Field, Opening};
+pub(super) use shared::SharedTask;
 
 /// How often browsers are brought up to date. Terminals don't wait for this.
 const SHOW_EVERY: Duration = Duration::from_millis(200);
@@ -39,7 +43,17 @@ pub(super) struct Web {
     /// Why it couldn't be read. The panel stays as it was meanwhile.
     unreadable: Option<String>,
     running: Option<Running>,
-    browsers: HashMap<Uuid, Browser>,
+    browsers: HashMap<Uuid, (Browser, Teller)>,
+    /// The browser that something is being done for, see [`ask`].
+    asker: Option<Uuid>,
+    asked: HashMap<Uuid, ask::Asked>,
+    /// The question that the asker had open when it said what to do.
+    open_question: Option<Uuid>,
+    /// Another question came up, though it may read the same.
+    pub(super) asks_anew: bool,
+    /// Worktrees whose last pane a browser closed. One with work in it is kept then,
+    /// for the question what to do with it is the desktop's.
+    pub(super) keep_worktrees: HashSet<Uuid>,
     page: settings::Page,
 }
 
@@ -126,8 +140,8 @@ impl MuxelApp {
 
     fn hear_browser(&mut self, said: FromBrowser, cx: &mut Context<Self>) {
         match said {
-            FromBrowser::Joined(browser) => {
-                self.web.browsers.insert(browser.id, browser);
+            FromBrowser::Joined(browser, teller) => {
+                self.web.browsers.insert(browser.id, (browser, teller));
                 self.show_browsers(cx);
                 self.keep_browsers_current(cx);
                 cx.notify();
@@ -151,19 +165,31 @@ impl MuxelApp {
                 browser,
                 command,
                 answer,
-            } => {
-                match self.do_for_browser(browser, command, cx) {
-                    Ok(()) => answer.done(),
-                    Err(why) => answer.refused(why),
+            } => match self.do_for_browser(browser, command, cx) {
+                Ok(done) => {
+                    match done {
+                        Ok(()) => answer.done(None),
+                        Err(why) => answer.refused(why),
+                    }
+                    self.show_browsers(cx);
                 }
-                self.show_browsers(cx);
+                Err(command) => self.act_for_browser(browser, command, answer, cx),
+            },
+            FromBrowser::OpenWorkspace(id) => {
+                // Without its panel, the new window would open for nobody.
+                if !muxel_store::workspace_in_use(id) {
+                    self.open_new_window(Some(id));
+                }
             }
             FromBrowser::StatusChanged => cx.notify(),
         }
     }
 
-    /// Its terminals get the size of their panes back.
-    fn browser_left(&mut self, browser: Uuid, cx: &App) {
+    /// Its terminals get the size of their panes back, and its question goes.
+    fn browser_left(&mut self, browser: Uuid, cx: &mut Context<Self>) {
+        if self.web.asked.contains_key(&browser) {
+            self.on_behalf_of(Some(browser), cx, |_, _| {});
+        }
         for (_, view) in self.terminal_views() {
             let session = view.read(cx).session();
             if session.held_size().is_some_and(|held| held.by == browser) {
@@ -188,14 +214,15 @@ impl MuxelApp {
         });
     }
 
+    /// Pass on what is for a terminal. Gives back a command that is about something else.
     fn do_for_browser(
         &mut self,
         browser: Uuid,
         command: Command,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<Result<(), String>, Command> {
         let session = |app: &Self, pane: Uuid| app.paste_session(pane, cx);
-        match command {
+        Ok(match command {
             Command::Type { pane, text } => write(session(self, pane), |to| to.viewer_typed(&text)),
             Command::Press { pane, key } => write(session(self, pane), |to| {
                 let modifiers = KeyModifiers {
@@ -225,13 +252,16 @@ impl MuxelApp {
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     // Not deferred: that stops for a project no window shows.
                     Self::in_project_or_main(&this, Some(project), cx, |app, window, cx| {
-                        app.ensure_project_terminals(project, window, cx);
+                        app.on_behalf_of(Some(browser), cx, |app, cx| {
+                            app.ensure_project_terminals(project, window, cx);
+                        });
                     });
                 })
                 .detach();
                 Ok(())
             }
-        }
+            other => return Err(other),
+        })
     }
 }
 

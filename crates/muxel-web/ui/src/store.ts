@@ -1,13 +1,27 @@
 // What muxel said it shows, and what this browser itself has selected.
 
 import { batch, computed, signal } from "@preact/signals";
-import type { Layout, Pane, PaneStatus, Project, State, Theme, Workspace } from "./proto";
+import type {
+  Closing,
+  Launcher,
+  Layout,
+  Notification,
+  Pane,
+  PaneStatus,
+  Project,
+  State,
+  Theme,
+  Workspace,
+} from "./proto";
 
 export const workspace = signal<Workspace | null>(null);
 export const theme = signal<Theme | null>(null);
 /** `null` until muxel has said. */
 export const projects = signal<Project[] | null>(null);
 export const statuses = signal<Record<string, PaneStatus>>({});
+export const launcher = signal<Launcher | null>(null);
+export const notifications = signal<Notification[]>([]);
+export const closing = signal<Closing[]>([]);
 
 const chosenProject = signal<string | null>(null);
 /** The pane chosen last in each project. */
@@ -30,9 +44,19 @@ export function show(state: State): void {
       break;
     case "projects":
       projects.value = state.value;
+      goToOpened();
       break;
     case "statuses":
       statuses.value = state.value as Record<string, PaneStatus>;
+      break;
+    case "launcher":
+      launcher.value = state.value;
+      break;
+    case "notifications":
+      notifications.value = state.value;
+      break;
+    case "closing":
+      closing.value = state.value;
       break;
   }
 }
@@ -54,6 +78,11 @@ export function front(tabs: Tabs, chosen: Record<string, string>): string | null
 
 export const frontOf = (tabs: Tabs): string | null => front(tabs, chosenTab.value);
 
+/** Every agent in every project, in place of the panes. */
+export const dashboard = signal(false);
+/** The group of tabs that has the project's whole space, by its id. */
+export const maximized = signal<string | null>(null);
+
 /** The pane that typing goes to. */
 export const focused = computed<string | null>(() => {
   const shown = project.value;
@@ -73,7 +102,29 @@ export function selectPane(inProject: Project, pane: string): void {
     chosenProject.value = inProject.id;
     chosenPane.value = { ...chosenPane.value, [inProject.id]: pane };
     if (group) chosenTab.value = { ...chosenTab.value, [group.id]: pane };
+    // Whatever hides it goes.
+    if (maximized.value !== group?.id) maximized.value = null;
+    dashboard.value = false;
   });
+}
+
+/** A pane that this browser opened, until muxel lists it. */
+let opened: string | null = null;
+
+export function goTo(pane: string): void {
+  opened = pane;
+  openedHere.add(pane);
+  goToOpened();
+}
+
+/** Panes that this browser opened and hasn't shown yet: they start in its size. */
+export const openedHere = new Set<string>();
+
+function goToOpened(): void {
+  const there = projects.value?.find(({ panes }) => panes.some(({ id }) => id === opened));
+  if (!opened || !there) return;
+  selectPane(there, opened);
+  opened = null;
 }
 
 export function findPane(inProject: Project, id: string | null): Pane | null {
@@ -86,5 +137,8 @@ export function clear(): void {
     workspace.value = null;
     projects.value = null;
     statuses.value = {};
+    launcher.value = null;
+    notifications.value = [];
+    closing.value = [];
   });
 }

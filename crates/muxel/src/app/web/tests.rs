@@ -1,13 +1,21 @@
 //! What a browser does to the app and is shown of it, with real terminals.
 
 use super::super::default_preset_tests::with_app;
-use super::super::{MuxelApp, diff_refresh_tests};
+use super::super::{ConfirmAction, DropZone, MuxelApp, diff_refresh_tests};
+use super::act::At;
 use super::feed;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{AppContext as _, Context, Window};
-use muxel_core::{Instance, PaneNode, Project, Settings, add_tab};
+use muxel_core::library::parse::parse_library;
+use muxel_core::worktree::Worktree;
+use muxel_core::{
+    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, Settings, SplitDirection,
+    SshAuth, add_tab, split,
+};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
-use muxel_web::{Command, Key, Layout, PaneEvent};
+use muxel_web::{
+    Browser, Choice, Command, Key, Layout, Named, PaneEvent, Place, Shared, Spot, Teller,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -100,7 +108,9 @@ fn a_browser_types_and_sees_what_comes_back() {
                 },
                 Command::Press { pane, key: enter },
             ] {
-                app.do_for_browser(Uuid::new_v4(), command, cx).unwrap();
+                app.do_for_browser(Uuid::new_v4(), command, cx)
+                    .unwrap()
+                    .unwrap();
             }
             feed
         });
@@ -134,7 +144,7 @@ fn a_pane_gets_its_size_back_when_the_browser_leaves() {
             cols: 41,
             rows: 17,
         };
-        app.do_for_browser(phone, size, cx).unwrap();
+        app.do_for_browser(phone, size, cx).unwrap().unwrap();
         assert_eq!(sized_by(app, pane, cx), Some(phone));
 
         // The phone's size isn't the pane's, which is what is saved.
@@ -158,7 +168,10 @@ fn a_pane_without_a_terminal_says_so() {
             text: "x".into(),
         };
         let refused = app.do_for_browser(Uuid::new_v4(), command, cx);
-        assert_eq!(refused.unwrap_err(), "This pane has no running terminal");
+        assert_eq!(
+            refused.unwrap().unwrap_err(),
+            "This pane has no running terminal"
+        );
     });
 }
 
@@ -179,7 +192,9 @@ fn a_project_opened_there_starts_without_showing_here() {
             app.workspace.add_instance(instance);
             app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(pane));
             let open = Command::OpenProject { project: pid };
-            app.do_for_browser(Uuid::new_v4(), open, cx).unwrap();
+            app.do_for_browser(Uuid::new_v4(), open, cx)
+                .unwrap()
+                .unwrap();
             (shown, pane)
         });
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -191,5 +206,432 @@ fn a_project_opened_there_starts_without_showing_here() {
         }
         let still = main.update(cx, |app, _, _| app.workspace.active_project);
         assert_eq!(still, shown);
+    });
+}
+
+/// Two panes side by side, the first of them focused, and a browser that has joined.
+fn beside_each_other(
+    app: &mut MuxelApp,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> (Uuid, [Uuid; 2], Uuid, Said) {
+    let pid = project(app);
+    let (one, _) = open(app, pid, window, cx);
+    let (two, _) = open(app, pid, window, cx);
+    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+    *layout = Some(PaneNode::leaf(one));
+    split(layout, one, SplitDirection::Horizontal, two);
+    app.active_instance = Some(one);
+    let (browser, said) = join(app);
+    (pid, [one, two], browser, said)
+}
+
+type Said = muxel_web::Told;
+
+fn join(app: &mut MuxelApp) -> (Uuid, Said) {
+    let id = Uuid::new_v4();
+    let browser = Browser {
+        id,
+        name: "Test".into(),
+        address: None,
+    };
+    let (teller, told) = Teller::pair();
+    app.web.browsers.insert(id, (browser, teller));
+    (id, told)
+}
+
+/// What the desktop is on, which nothing done for a browser may change.
+fn on(app: &MuxelApp) -> (Option<Uuid>, Option<Uuid>) {
+    (app.workspace.active_project, app.active_instance)
+}
+
+/// The tabs in front in project `pid` on the desktop.
+fn in_front(app: &MuxelApp, pid: Uuid) -> Vec<Uuid> {
+    let layout = app.workspace.project(pid).unwrap().layout.as_ref();
+    layout.unwrap().shown_tabs(None, None)
+}
+
+#[test]
+fn what_a_browser_does_leaves_the_desktop_where_it_was() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (pid, [one, two], browser, _said) = beside_each_other(app, window, cx);
+        let before = on(app);
+        app.maximized = Some(one);
+        app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.duplicate_instance(two, window, cx);
+        });
+        assert_eq!(in_front(app, pid), [one, two], "the copy is behind it");
+        app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.focus_instance(two, window, cx);
+            app.focus_relaunched(two, window, cx);
+            assert!(app.dock_tab_at(two, one, None, Some(DropZone::Center), window, cx));
+        });
+        assert_eq!(on(app), before);
+        assert_eq!(
+            in_front(app, pid)[0],
+            one,
+            "what is used here stays in front"
+        );
+        assert_eq!(app.maximized, Some(one));
+        let panes = app.workspace.project(pid).unwrap().instances();
+        assert_eq!(panes.len(), 3, "the copy opened");
+        assert_eq!(app.asker(), None);
+
+        // The desktop itself still can.
+        app.focus_instance(two, window, cx);
+        assert_eq!(app.active_instance, Some(two));
+    });
+}
+
+#[test]
+fn a_question_goes_to_the_browser_that_asked() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (_, [one, two], browser, mut said) = beside_each_other(app, window, cx);
+        let (other, mut heard_by_other) = join(app);
+        let ask = |app: &mut MuxelApp, pane, cx: &mut Context<MuxelApp>| {
+            let action = ConfirmAction::CloseBatch(vec![pane]);
+            app.request_confirm("Close terminals?", "busy", "Close", action, cx);
+        };
+        ask(app, one, cx);
+        app.on_behalf_of(Some(browser), cx, |app, cx| ask(app, two, cx));
+
+        // The desktop's own question is still the one it had.
+        let desktop = app.confirm.as_ref().map(|open| open.action.clone());
+        assert!(matches!(desktop, Some(ConfirmAction::CloseBatch(panes)) if panes == [one]));
+        let question = said.question().expect("it was asked");
+        assert_eq!(question.confirm, "Close");
+        assert!(question.offers_stop_asking);
+        assert!(heard_by_other.question().is_none());
+
+        // Another browser can't answer it, nor can this one answer something older.
+        for (who, id) in [(other, question.id), (browser, Uuid::new_v4())] {
+            let answered = app.on_behalf_of(Some(who), cx, |app, cx| {
+                app.take_answer(id, Choice::Confirm, false, window, cx)
+            });
+            assert!(answered.is_err());
+        }
+        let answered = app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.take_answer(question.id, Choice::Cancel, false, window, cx)
+        });
+        assert!(answered.is_ok());
+        assert!(app.workspace.instance(two).is_some());
+        assert!(app.confirm.is_some(), "the desktop's stays open");
+    });
+}
+
+#[test]
+fn the_same_question_about_something_else_needs_a_new_answer() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (_, panes, browser, mut said) = beside_each_other(app, window, cx);
+        let ids = panes.map(|pane| {
+            app.on_behalf_of(Some(browser), cx, |app, cx| {
+                let action = ConfirmAction::CloseBatch(vec![pane]);
+                app.request_confirm("Close terminals?", "busy", "Close", action, cx);
+            });
+            said.question().expect("it was asked").id
+        });
+        assert_ne!(ids[0], ids[1]);
+    });
+}
+
+#[test]
+fn a_question_goes_with_the_browser() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (_, [one, _], browser, _said) = beside_each_other(app, window, cx);
+        app.on_behalf_of(Some(browser), cx, |app, cx| {
+            let action = ConfirmAction::CloseBatch(vec![one]);
+            app.request_confirm("Close terminals?", "busy", "Close", action, cx);
+        });
+        app.web.browsers.remove(&browser);
+        app.browser_left(browser, cx);
+        assert!(app.web.asked.is_empty());
+        assert!(app.confirm.is_none());
+        assert!(app.workspace.instance(one).is_some());
+    });
+}
+
+/// Each thing a browser can do to panes, one after the other.
+#[test]
+fn nothing_a_browser_does_to_panes_moves_the_desktop() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (pid, [one, two], browser, _said) = beside_each_other(app, window, cx);
+        let (third, _) = open(app, pid, window, cx);
+        add_tab(
+            &mut app.workspace.project_mut(pid).unwrap().layout,
+            two,
+            third,
+        );
+        app.active_instance = Some(one);
+        let elsewhere = Project::new("Elsewhere", std::env::temp_dir());
+        let elsewhere = app.workspace.add_project(elsewhere);
+        app.workspace.active_project = Some(pid);
+        let cat = cat(app);
+        let before = on(app);
+        for place in [Place::Tab, Place::Right, Place::Below] {
+            for project in [pid, elsewhere] {
+                let at = At {
+                    project,
+                    beside: (project == pid).then_some(two),
+                    worktree: None,
+                };
+                let opened = app.on_behalf_of(Some(browser), cx, |app, cx| {
+                    app.web_new_pane(at, place, Some(cat), window, cx)
+                });
+                let pane = opened.unwrap().expect("it says which pane it opened");
+                assert_eq!(app.workspace.instance(pane).unwrap().project_id, project);
+                assert_eq!(on(app), before, "a new pane at {place:?}");
+            }
+        }
+        let to = "Another name".to_string();
+        let commands = [
+            Command::Rename {
+                what: Named::Pane(two),
+                to: to.clone(),
+            },
+            Command::Rename {
+                what: Named::Project(pid),
+                to: to.clone(),
+            },
+            Command::TogglePin { pane: third },
+            Command::Seen { pane: two },
+            Command::ClearScrollback { pane: two },
+            Command::MoveGroup {
+                pane: two,
+                beside: one,
+                to: Spot::Left,
+            },
+            Command::Broadcast {
+                panes: vec![one, two],
+                text: "hello".into(),
+            },
+            Command::Close { panes: vec![third] },
+            Command::ClearNotifications,
+        ];
+        for command in commands {
+            let what = format!("{command:?}");
+            let did = app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.act_without_window(command, cx)
+            });
+            assert_eq!(did, Ok(None), "{what}");
+            assert_eq!(on(app), before, "{what}");
+        }
+        assert_eq!(app.workspace.project(pid).unwrap().name, to);
+    });
+}
+
+/// Adding them up would give infinity, which a workspace file can't hold.
+#[test]
+fn a_browser_cannot_set_sizes_that_are_no_sizes() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (project, _, browser, _said) = beside_each_other(app, window, cx);
+        let mut resize = |sizes: [f32; 2]| {
+            let command = Command::Resize {
+                project,
+                split: "split".into(),
+                sizes: sizes.into(),
+            };
+            app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.act_without_window(command, cx)
+            })
+        };
+        for wrong in [f32::MAX, f32::INFINITY, f32::NAN, 0.0, -1.0] {
+            assert!(resize([wrong, 100.0]).is_err(), "{wrong}");
+        }
+        assert_eq!(resize([300.0, 100.0]), Ok(None));
+    });
+}
+
+/// Its box would take the keyboard from whoever is at the desktop.
+#[test]
+fn a_browser_does_not_open_the_password_box_on_the_desktop() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (pid, _, browser, _said) = beside_each_other(app, window, cx);
+        let mut host = RemoteHost::new("fixture", "127.0.0.1");
+        host.auth = SshAuth::Password;
+        app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+            host_id: host.id,
+            remote_root: "/srv/fixture".into(),
+        });
+        app.remotes.push(host);
+        app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.ensure_project_terminals(pid, window, cx)
+        });
+        assert!(app.password_prompt.is_none());
+        let said = app.notifications.last().map(|event| event.title.clone());
+        assert_eq!(said.as_deref(), Some("“fixture” needs its password"));
+
+        app.ensure_project_terminals(pid, window, cx);
+        assert!(app.password_prompt.is_some(), "the desktop is still asked");
+    });
+}
+
+/// The question what to do with the work is the desktop's, and would come up there.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_worktree_with_work_stays_when_a_browser_closes_its_last_pane() {
+    diff_refresh_tests::with_app(|cx, main, fx| {
+        let wt = diff_refresh_tests::worktree_of_a(cx, main, fx, Some("main"));
+        main.update(cx, |app, _, cx| {
+            let mut pane = Instance::shell(fx.pid);
+            pane.worktree_id = Some(wt.wid);
+            let iid = pane.id;
+            app.workspace.add_instance(pane);
+            let (browser, _said) = join(app);
+            let close = |app: &mut MuxelApp, asker, cx: &mut Context<MuxelApp>| {
+                app.on_behalf_of(asker, cx, |app, cx| {
+                    app.preflight_close_worktrees(vec![iid], cx)
+                })
+            };
+            assert_eq!(close(app, Some(browser), cx), Some(vec![iid]));
+            assert!(app.pending_worktree_dispose.is_empty());
+
+            // Its pane is closed for good later, with no browser asking.
+            app.workspace.instances.retain(|pane| pane.id != iid);
+            app.dispose_worktree_if_orphaned(wt.wid, cx);
+            assert!(app.pending_worktree_dispose.is_empty());
+            assert!(app.workspace.worktree(wt.wid).unwrap().detached, "kept");
+
+            // Closed on the desktop, it asks as ever.
+            let mut pane = Instance::shell(fx.pid);
+            (pane.id, pane.worktree_id) = (iid, Some(wt.wid));
+            app.workspace.add_instance(pane);
+            assert_eq!(close(app, None, cx), None);
+            assert_eq!(app.pending_worktree_dispose.len(), 1);
+            // Until that is answered, the browser is told so.
+            let again = app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.act_without_window(Command::Close { panes: vec![iid] }, cx)
+            });
+            assert!(again.is_err());
+        });
+        assert!(wt.path.exists());
+    });
+}
+
+/// A preset for a program that prints back what is typed in it.
+fn cat(app: &mut MuxelApp) -> Uuid {
+    let mut preset = AgentPreset::shell();
+    preset.name = "Cat".into();
+    preset.program = Some("/bin/cat".into());
+    let id = preset.id;
+    app.presets.push(preset);
+    id
+}
+
+#[test]
+fn a_shared_task_shows_what_it_does_before_it_runs() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (pid, [_, two], browser, mut said) = beside_each_other(app, window, cx);
+        cat(app);
+        let library = Uuid::new_v4();
+        let share = |app: &mut MuxelApp, prompt: &str| {
+            let text = format!(
+                "[[runners]]\nname = \"Review\"\npreset = \"Cat\"\nprompt = \"{prompt}\"\n\
+                 [[runners]]\nname = \"Lost\"\npreset = \"Nobody has this\"\nprompt = \"x\"\n\
+                 [[snippets]]\nname = \"Go on\"\ntext = \"continue\"\n"
+            );
+            let items = parse_library(&text).unwrap();
+            let _ = app
+                .library_hub
+                .set_cloud_library(library, "Team", Some(items));
+        };
+        share(app, "Look at it");
+        let shown = app.web_libraries();
+        assert_eq!((shown.len(), shown[0].name.as_str()), (1, "Team"));
+        assert_eq!(shown[0].runners[0].unavailable, None);
+        assert!(shown[0].runners[1].unavailable.is_some());
+        assert_eq!(shown[0].snippets[0].name, "Go on");
+
+        let at = At {
+            project: pid,
+            beside: Some(two),
+            worktree: None,
+        };
+        let shared = |item: &str| Shared {
+            library,
+            item: item.into(),
+        };
+        let run = |app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>| {
+            app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.web_run_shared(shared("Review"), at, String::new(), window, cx)
+            })
+        };
+        let panes = |app: &MuxelApp| app.workspace.project(pid).unwrap().instances().len();
+        let before = (on(app), panes(app));
+        assert_eq!(run(app, window, cx), Ok(None));
+        let question = said.question().expect("it was asked");
+        assert_eq!(question.details[0].1, "Look at it");
+        assert_eq!((on(app), panes(app)), before, "nothing runs yet");
+        assert!(app.confirm.is_none(), "the desktop isn't asked");
+
+        // The library changed while it was being read: it is shown again.
+        share(app, "Look at it closely");
+        let answer = |app: &mut MuxelApp, id, window: &mut Window, cx: &mut Context<MuxelApp>| {
+            app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.take_answer(id, Choice::Confirm, false, window, cx)
+            })
+        };
+        assert_eq!(answer(app, question.id, window, cx), Ok(None));
+        let question = said.question().expect("it was asked again");
+        assert_eq!(question.details[0].1, "Look at it closely");
+        assert_eq!(panes(app), before.1);
+
+        let opened = answer(app, question.id, window, cx).unwrap();
+        assert!(opened.is_some_and(|pane| app.workspace.instance(pane).is_some()));
+        assert_eq!((on(app), panes(app)), (before.0, before.1 + 1));
+
+        // It was read once: from now on it just runs.
+        assert!(run(app, window, cx).unwrap().is_some());
+        assert_eq!(panes(app), before.1 + 2);
+        let lost = app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.web_run_shared(shared("Lost"), at, String::new(), window, cx)
+        });
+        assert!(lost.is_err());
+    });
+}
+
+#[test]
+fn a_kept_worktree_is_shown_and_only_its_own_project_can_use_it() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let (pid, [one, _], browser, _said) = beside_each_other(app, window, cx);
+        let elsewhere = Project::new("Elsewhere", std::env::temp_dir());
+        let elsewhere = app.workspace.add_project(elsewhere);
+        let path = app.workspace.project(pid).unwrap().root_path.clone();
+        let worktree = Worktree {
+            id: Uuid::new_v4(),
+            project_id: pid,
+            name: "quiet-otter".into(),
+            path: path.clone(),
+            branch: "muxel/quiet".into(),
+            color: 0,
+            detached: true,
+            base: None,
+        };
+        let wid = worktree.id;
+        app.workspace.worktrees.push(worktree);
+        let kept = |app: &MuxelApp, cx: &Context<MuxelApp>| -> Vec<Uuid> {
+            let projects = app.web_projects(cx);
+            let there = projects.iter().find(|project| project.id == pid).unwrap();
+            there.kept.iter().map(|worktree| worktree.id).collect()
+        };
+        assert_eq!(kept(app, cx), [wid]);
+
+        let cat = cat(app);
+        let start = |app: &mut MuxelApp, project, window: &mut Window, cx: &mut Context<_>| {
+            let at = At {
+                project,
+                beside: (project == pid).then_some(one),
+                worktree: Some(wid),
+            };
+            app.on_behalf_of(Some(browser), cx, |app, cx| {
+                app.web_new_pane(at, Place::Right, Some(cat), window, cx)
+            })
+        };
+        assert!(start(app, elsewhere, window, cx).is_err());
+        let pane = start(app, pid, window, cx).unwrap().expect("it opened");
+        assert_eq!(app.workspace.instance(pane).unwrap().worktree_id, Some(wid));
+        assert!(kept(app, cx).is_empty(), "it is in use now");
     });
 }

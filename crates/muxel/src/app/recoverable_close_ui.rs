@@ -120,6 +120,21 @@ impl MuxelApp {
         }
     }
 
+    /// What is going on with one close, on its own.
+    pub(super) fn close_group_text(&self, group: &CloseGroup) -> SharedString {
+        if (group.checking || group.syncing()) && !group.undoing {
+            t("Checking before close…")
+        } else if group.needs_decision && !group.undoing {
+            self.close_decision_label(group)
+        } else {
+            tf(
+                "Closed {name}",
+                &[("name", self.close_group_name(group).as_ref())],
+            )
+            .into()
+        }
+    }
+
     /// Drop every close request still being checked. Late replies find no
     /// token and do nothing; terminals already counting down keep their Undo.
     pub(super) fn cancel_close_checks(&mut self, cx: &mut Context<Self>) {

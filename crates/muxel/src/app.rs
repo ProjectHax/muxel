@@ -6949,6 +6949,30 @@ impl DropZone {
     }
 }
 
+/// Type a snippet's `steps` into a terminal.
+fn type_snippet(session: &TerminalSession, steps: &[SnippetStep]) -> std::io::Result<()> {
+    let mut supplied_prompt = false;
+    for step in steps {
+        match step {
+            SnippetStep::Paste(text) => {
+                session.try_paste(text)?;
+                supplied_prompt |= !text.is_empty();
+            }
+            SnippetStep::Write(bytes) => {
+                if bytes.ends_with(b"\r") {
+                    if supplied_prompt || bytes.len() > 1 {
+                        session.mark_prompt_submitted();
+                    } else {
+                        session.mark_turn_submitted();
+                    }
+                }
+                session.write_input(bytes);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Classify a cursor `pos` within a pane body's `bounds` into a drop zone: the
 /// inner 35–65% on both axes is Center; otherwise the nearer edge wins.
 fn drop_zone(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> DropZone {
@@ -9192,6 +9216,8 @@ enum ConfirmAction {
     OpenWebPanel(web::Opening),
     /// Make another certificate for the web panel, which no device trusts yet.
     ReplaceWebCertificate,
+    /// Run a shared library's task for a browser. The desktop has a dialog for it.
+    RunSharedTask(Box<web::SharedTask>),
 }
 
 impl ConfirmAction {
@@ -12197,6 +12223,18 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.asker().is_some() {
+            // The box would take the keyboard from whoever is at the desktop.
+            let host = self.remotes.iter().find(|host| host.id == host_id);
+            let name = host.map_or_else(String::new, |host| host.name.clone());
+            self.add_event(
+                NotifKind::Error,
+                tf("“{host}” needs its password", &[("host", &name)]),
+                t("Connect to it in muxel on the desktop first."),
+            );
+            cx.notify();
+            return;
+        }
         if !self.is_main_window(window)
             && let Some(main) = self.main_window
         {
@@ -16723,6 +16761,10 @@ impl MuxelApp {
     /// Pane `iid` was launched again. If another window shows it, it has the keyboard there
     /// next, and whoever asked for that in `window` writes on where they were.
     fn focus_relaunched(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        // A browser goes there by itself.
+        if self.asker().is_some() {
+            return;
+        }
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         let another = pid
             .filter(|pid| self.window_showing(*pid).is_some() && !self.shows_project(*pid, window));
@@ -16756,10 +16798,6 @@ impl MuxelApp {
     /// `attend` take it as seen.
     fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
-        if attend {
-            // Deliberately selecting a pane clears its pending notification.
-            self.clear_notifications_for(iid);
-        }
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
@@ -16770,6 +16808,15 @@ impl MuxelApp {
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
         }
+        if attend {
+            self.attend_instance(iid, cx);
+        }
+    }
+
+    /// Someone looked at pane `iid`, here or in a browser.
+    fn attend_instance(&mut self, iid: Uuid, cx: &App) {
+        // Deliberately selecting a pane clears its pending notification.
+        self.clear_notifications_for(iid);
         let runtime_completion = self.terminals.get(&iid).is_some_and(|view| {
             let view = view.read(cx);
             view.status() == AgentStatus::Done && view.status_attributable()
@@ -16782,10 +16829,7 @@ impl MuxelApp {
                 .terminals
                 .get(&iid)
                 .is_some_and(|view| view.read(cx).has_visible_content());
-        if attend
-            && can_attend
-            && let Some(instance) = self.workspace.instance_mut(iid)
-        {
+        if can_attend && let Some(instance) = self.workspace.instance_mut(iid) {
             let now = chrono::Utc::now().timestamp_millis();
             if attend_agent_activity(
                 &mut instance.activity,
@@ -16796,7 +16840,7 @@ impl MuxelApp {
                 self.persist();
             }
         }
-        if attend && let Some(view) = self.terminals.get(&iid) {
+        if let Some(view) = self.terminals.get(&iid) {
             // Attendance clears notification emphasis, not lifecycle state.
             view.read(cx).session().clear_bell();
         }
@@ -16810,6 +16854,10 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A browser has a focused pane of its own.
+        if self.asker().is_some() {
+            return;
+        }
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
         self.bring_tab_forward(iid, attend, cx);
@@ -21343,7 +21391,8 @@ impl MuxelApp {
         {
             return;
         }
-        let (iid, shown) = (instance.id, self.shows_project(pid, window));
+        let for_browser = self.asker().is_some();
+        let (iid, shown) = (instance.id, !for_browser && self.shows_project(pid, window));
         self.place_and_spawn_with_focus(
             pid,
             instance,
@@ -21354,7 +21403,7 @@ impl MuxelApp {
             window,
             cx,
         );
-        if shown {
+        if shown || for_browser {
             return;
         }
         if self.workspace.instance(iid).is_some() {
@@ -21533,6 +21582,7 @@ impl MuxelApp {
             tf("{title} starts once it's there.", &[("title", &title)]),
         );
         cx.notify();
+        let asker = self.asker();
         cx.spawn(async move |this, cx| {
             Self::in_project_or_main(&this, Some(pid), cx, |this, window, cx| {
                 pane.keyboard = window.focused(cx);
@@ -21544,7 +21594,9 @@ impl MuxelApp {
                 .spawn(async move { integrations::create_worktree_on_host(&host, &dir, &branch) })
                 .await;
             Self::in_project_or_main(&this, Some(pid), cx, |this, window, cx| {
-                this.open_waiting_pane(pane, made, window, cx)
+                this.on_behalf_of(asker, cx, |this, cx| {
+                    this.open_waiting_pane(pane, made, window, cx)
+                })
             });
         })
         .detach();
@@ -23494,7 +23546,7 @@ impl MuxelApp {
                 .and_then(|layout| layout.tab_group(max))
                 .is_some_and(|group| !group.contains(&iid))
         });
-        if hidden {
+        if hidden && self.asker().is_none() {
             self.maximized = None;
         }
         if focus == OpenFocus::Background {
@@ -26107,6 +26159,12 @@ impl MuxelApp {
         match self.worktree_question(w) {
             Ok((_, work)) if work.is_none() => {
                 self.remove_landed_worktree_unasked(w, work.submodules, cx);
+            }
+            Ok((_, work)) if self.web.keep_worktrees.remove(&w.id) => {
+                let project = self.workspace.project(w.project_id);
+                let root = project.map(|p| p.root_path.clone()).unwrap_or_default();
+                self.note_worktree_kept(&w.name, &root, Ok(work));
+                self.keep_worktree(w.id, cx);
             }
             Ok((question, _)) => self.ask_about_worktree(question),
             Err(error) => {
@@ -30747,6 +30805,9 @@ impl MuxelApp {
     /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
     /// nothing, and isn't the active one.
     fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+        if self.asker().is_some() {
+            return;
+        }
         let Some(target) = self.window_showing(pid) else {
             return;
         };
@@ -31030,6 +31091,10 @@ impl MuxelApp {
             details,
             action,
         });
+        if self.asker().is_some() {
+            self.web.asks_anew = true;
+            return;
+        }
         if let Some(iid) = self.confirm_popout_iid()
             && let Some(popout) = self.popouts.get(&iid)
         {
@@ -31316,6 +31381,7 @@ impl MuxelApp {
             ConfirmAction::RemoveSkill(key) => self.skills_remove(key, cx),
             ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
             ConfirmAction::ReplaceWebCertificate => self.replace_web_certificate(cx),
+            ConfirmAction::RunSharedTask(task) => self.confirm_shared_task(*task, window, cx),
         }
         self.go_on_in_the_next_pane(typing);
         cx.notify();
@@ -31419,6 +31485,7 @@ impl MuxelApp {
             return true;
         }
         let file = change.known_hosts_file.clone();
+        let asker = self.asker();
         cx.spawn(async move |this, cx| {
             // The old fingerprint isn't in ssh's error output (only file:line) —
             // look it up so the dialog can show stored vs presented like iOS.
@@ -31470,24 +31537,26 @@ impl MuxelApp {
                 if let (Some(f), Some(l)) = (&change.known_hosts_file, change.known_hosts_line) {
                     details.push((t("known_hosts"), format!("{f}:{l}").into()));
                 }
-                this.request_confirm_with_details(
-                    t("Host key changed"),
-                    tf(
-                        "“{host}” presented a different host key than the one stored in \
+                this.on_behalf_of(asker, cx, |this, cx| {
+                    this.request_confirm_with_details(
+                        t("Host key changed"),
+                        tf(
+                            "“{host}” presented a different host key than the one stored in \
                          known_hosts. This can mean the server was reinstalled — or that \
                          something is intercepting the connection (man-in-the-middle). \
                          Only trust the new key if you know why it changed.",
-                        &[("host", &entry)],
-                    ),
-                    t("Trust new key"),
-                    details,
-                    ConfirmAction::TrustHostKey {
-                        entry: entry.clone(),
-                        file,
-                        retry,
-                    },
-                    cx,
-                );
+                            &[("host", &entry)],
+                        ),
+                        t("Trust new key"),
+                        details,
+                        ConfirmAction::TrustHostKey {
+                            entry: entry.clone(),
+                            file,
+                            retry,
+                        },
+                        cx,
+                    );
+                });
             });
         })
         .detach();
@@ -31556,7 +31625,8 @@ impl MuxelApp {
     }
 
     fn redock_for_restart(&mut self, iid: Uuid, cx: &mut Context<Self>) {
-        self.redock_and_close(iid, true, cx);
+        // A browser that asked for it types there, not here.
+        self.redock_and_close(iid, self.asker().is_none(), cx);
     }
 
     fn redock_and_close(&mut self, iid: Uuid, typing: bool, cx: &mut Context<Self>) {
@@ -31740,7 +31810,7 @@ impl MuxelApp {
             .flatten();
         let host_name = host.name.clone();
         let label = session.to_string();
-        let workspace = self.current_workspace;
+        let (workspace, asker) = (self.current_workspace, self.asker());
         let Some(lease) = self.terminal_restarts.lease(iid) else {
             return;
         };
@@ -31841,6 +31911,7 @@ impl MuxelApp {
                     host: host_name,
                     session: label,
                     killed,
+                    asker,
                 },
                 cx,
             );
@@ -32027,52 +32098,55 @@ impl MuxelApp {
             host: host_name,
             session: label,
             killed,
+            asker,
         } = completion;
         let failure = killed
             .as_ref()
             .err()
             .map(|error| format!("{label}: {error:#}"));
         let completed = Self::in_project_or_main(this, Some(project), cx, |this, window, cx| {
-            if this.current_workspace != workspace {
-                return;
-            }
-            let same_binding = this.terminal_restarts.owner_generation(iid) == owner_generation;
-            if !this.terminal_restarts.finish(iid, restart)
-                || !same_binding
-                || this.workspace.instance(iid).is_none()
-            {
-                return; // closed or rebound while the kill was in flight
-            }
-            if let Err(e) = killed {
-                this.fail_restart(
-                    iid,
-                    tf(
-                        "Couldn't restart on “{host}”",
-                        &[("host", &host_name.to_string())],
-                    ),
-                    &format!("{label}: {e:#}"),
-                );
-                cx.notify();
-                return;
-            }
-            this.forget_ended_session(iid);
-            // The host has ended the old agent, which the launch below can't check.
-            this.retire_control_startup(iid);
-            // A project restore may have reattached the old session meanwhile.
-            this.redock_for_restart(iid, cx);
-            if let Some(view) = this.terminals.remove(&iid) {
-                view.read(cx).session().kill();
-            }
-            if this.restart_preparing {
-                let reason = muxel_core::TerminalLaunchReason::Recovery;
-                if let Some(token) = this.reserve_admitted_spawn(iid, reason, window, cx) {
-                    this.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
+            this.on_behalf_of(asker, cx, |this, cx| {
+                if this.current_workspace != workspace {
+                    return;
                 }
-            } else {
-                this.spawn_terminal(iid, window, cx);
-            }
-            this.focus_launched(iid, true, window, cx);
-            cx.notify();
+                let same_binding = this.terminal_restarts.owner_generation(iid) == owner_generation;
+                if !this.terminal_restarts.finish(iid, restart)
+                    || !same_binding
+                    || this.workspace.instance(iid).is_none()
+                {
+                    return; // closed or rebound while the kill was in flight
+                }
+                if let Err(e) = killed {
+                    this.fail_restart(
+                        iid,
+                        tf(
+                            "Couldn't restart on “{host}”",
+                            &[("host", &host_name.to_string())],
+                        ),
+                        &format!("{label}: {e:#}"),
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.forget_ended_session(iid);
+                // The host has ended the old agent, which the launch below can't check.
+                this.retire_control_startup(iid);
+                // A project restore may have reattached the old session meanwhile.
+                this.redock_for_restart(iid, cx);
+                if let Some(view) = this.terminals.remove(&iid) {
+                    view.read(cx).session().kill();
+                }
+                if this.restart_preparing {
+                    let reason = muxel_core::TerminalLaunchReason::Recovery;
+                    if let Some(token) = this.reserve_admitted_spawn(iid, reason, window, cx) {
+                        this.spawn_reserved_terminal_deferred(iid, token, reason, window, cx);
+                    }
+                } else {
+                    this.spawn_terminal(iid, window, cx);
+                }
+                this.focus_launched(iid, true, window, cx);
+                cx.notify();
+            })
         });
         if completed.is_none() {
             // The old restore entry may already have been consumed while the
@@ -32173,7 +32247,9 @@ impl MuxelApp {
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
-        self.go_on_in_new_pane(new_iid, window, cx);
+        if self.asker().is_none() {
+            self.go_on_in_new_pane(new_iid, window, cx);
+        }
         self.persist();
         cx.notify();
     }
@@ -32419,32 +32495,14 @@ impl MuxelApp {
         let Some(session) = self.paste_session(iid, cx) else {
             return;
         };
-        let mut supplied_prompt = false;
-        for step in steps {
-            match step {
-                SnippetStep::Paste(text) => {
-                    if let Err(error) = session.try_paste(text) {
-                        self.add_event(
-                            NotifKind::Error,
-                            t("Couldn't paste this text"),
-                            error.to_string(),
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    supplied_prompt |= !text.is_empty();
-                }
-                SnippetStep::Write(bytes) => {
-                    if bytes.ends_with(b"\r") {
-                        if supplied_prompt || bytes.len() > 1 {
-                            session.mark_prompt_submitted();
-                        } else {
-                            session.mark_turn_submitted();
-                        }
-                    }
-                    session.write_input(bytes);
-                }
-            }
+        if let Err(error) = type_snippet(&session, steps) {
+            self.add_event(
+                NotifKind::Error,
+                t("Couldn't paste this text"),
+                error.to_string(),
+            );
+            cx.notify();
+            return;
         }
         self.speak_to(iid, cx);
         self.focus_resource(iid, OpenFocus::Focus, window, cx);
@@ -32762,6 +32820,10 @@ impl MuxelApp {
     fn speak_to(&mut self, iid: Uuid, cx: &App) {
         let kind = self.workspace.instance(iid).map(|instance| instance.kind);
         if self.stt_state != SttState::Recording || kind != Some(InstanceKind::Terminal) {
+            return;
+        }
+        // Whoever dictates is at the desktop.
+        if self.asker().is_some() {
             return;
         }
         // One that starts, or stands in for a program that couldn't, isn't the one meant.
@@ -34221,25 +34283,9 @@ impl MuxelApp {
         self.rename_origin = None;
         let value = self.rename_input.read(cx).value().trim().to_string();
         match target {
-            RenameTarget::Instance(iid) => {
-                if let Some(inst) = self.workspace.instance_mut(iid) {
-                    inst.custom_name = (!value.is_empty()).then_some(value);
-                }
-            }
-            RenameTarget::Project(pid) => {
-                if let Some(p) = self.workspace.project_mut(pid)
-                    && !value.is_empty()
-                {
-                    p.name = value;
-                }
-            }
-            RenameTarget::Worktree(wid) => {
-                if let Some(w) = self.workspace.worktree_mut(wid)
-                    && !value.is_empty()
-                {
-                    w.name = value;
-                }
-            }
+            RenameTarget::Instance(iid) => self.name_instance(iid, value),
+            RenameTarget::Project(pid) => self.name_project(pid, value),
+            RenameTarget::Worktree(wid) => self.name_worktree(wid, value),
             RenameTarget::File(old) => {
                 if !value.is_empty() {
                     self.rename_file_on_disk(&old, &value, cx);
@@ -34252,6 +34298,29 @@ impl MuxelApp {
         }
         self.persist();
         cx.notify();
+    }
+
+    /// Without a name it has the title its program gives it.
+    fn name_instance(&mut self, iid: Uuid, name: String) {
+        if let Some(inst) = self.workspace.instance_mut(iid) {
+            inst.custom_name = (!name.is_empty()).then_some(name);
+        }
+    }
+
+    fn name_project(&mut self, pid: Uuid, name: String) {
+        if let Some(project) = self.workspace.project_mut(pid)
+            && !name.is_empty()
+        {
+            project.name = name;
+        }
+    }
+
+    fn name_worktree(&mut self, wid: Uuid, name: String) {
+        if let Some(worktree) = self.workspace.worktree_mut(wid)
+            && !name.is_empty()
+        {
+            worktree.name = name;
+        }
     }
 
     /// Give `old` the name `typed` on disk, then remap the browser file list,
@@ -34847,12 +34916,23 @@ impl MuxelApp {
             .filter(|(a, _)| *a == tgt_anchor)
             .map(|(_, z)| z);
         self.pane_drop = None;
+        self.dock_pane_at(src_anchor, tgt_anchor, zone, cx);
+    }
 
+    /// Move `src_anchor`'s pane to the `zone` of `tgt_anchor`'s, or swap the two. Whether
+    /// that changed anything.
+    fn dock_pane_at(
+        &mut self,
+        src_anchor: Uuid,
+        tgt_anchor: Uuid,
+        zone: Option<DropZone>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(pid) = self.workspace.instance(src_anchor).map(|i| i.project_id) else {
-            return;
+            return false;
         };
         if self.workspace.instance(tgt_anchor).map(|i| i.project_id) != Some(pid) {
-            return;
+            return false;
         }
         let ok = self.workspace.project_mut(pid).is_some_and(|p| {
             match zone.and_then(|z| z.to_split()) {
@@ -34866,6 +34946,7 @@ impl MuxelApp {
             self.persist();
             cx.notify();
         }
+        ok
     }
 
     /// Re-order the pane holding `anchor` so pinned tabs form the leftmost block
@@ -34998,11 +35079,25 @@ impl MuxelApp {
         let zone = self.pane_drop.filter(|(a, _)| *a == anchor).map(|(_, z)| z);
         self.tab_drop = None;
         self.pane_drop = None;
+        self.dock_tab_at(dragged, anchor, drop_gap, zone, window, cx);
+    }
+
+    /// Move tab `dragged` into gap `drop_gap` of the strip that `anchor` is in, or else to
+    /// the `zone` of that pane. Whether that changed anything.
+    fn dock_tab_at(
+        &mut self,
+        dragged: Uuid,
+        anchor: Uuid,
+        drop_gap: Option<usize>,
+        zone: Option<DropZone>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(pid) = self.workspace.instance(dragged).map(|i| i.project_id) else {
-            return;
+            return false;
         };
         if self.workspace.instance(anchor).map(|i| i.project_id) != Some(pid) {
-            return;
+            return false;
         }
         let dragged_pinned = self.tab_is_pinned(dragged);
         let moved = if let Some(gap) = drop_gap {
@@ -35032,6 +35127,7 @@ impl MuxelApp {
             self.persist();
             cx.notify();
         }
+        moved
     }
 
     /// Record dragged split sizes into the active project's layout + persist, so

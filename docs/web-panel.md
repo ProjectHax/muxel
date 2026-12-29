@@ -45,6 +45,37 @@ the same tables.
 Whoever used a pane last decides its size. A browser takes it with `TakeSize`; typing
 or clicking in the pane on the desktop takes it back, and so does the browser leaving.
 
+## Doing things for a browser
+
+A command (`app/web/act.rs`) goes through the same code as the desktop's own button.
+Two things keep the browser and the desktop apart, and both hang on
+`MuxelApp::on_behalf_of`:
+
+- **Focus.** While `asker()` is set, nothing may move the desktop's focus, active
+  project or windows. The functions that would (`focus_instance_with_reason`,
+  `speak_to`, `place_and_spawn` and a few more) look at it. Work that goes on later
+  has to keep `asker()` from before and do the rest in `on_behalf_of` again.
+- **Questions.** Each browser has its own place for an open question, which takes the
+  place of the desktop's while the app acts for it. So `request_confirm` asks whoever
+  started it, and `run_confirm` acts on the answer. An answer names the question it is
+  for; one that changed meanwhile is asked again.
+
+What has no question of its own there yet is not asked on the desktop instead, where it
+would take the keyboard: a worktree with work in it is kept (`keeps_for_browser`), and
+an SSH password or a name for an untitled file is refused with a note in the
+notifications.
+
+A task from a shared library shows its prompt before its first run, and again when it
+changed. On the desktop that is a dialog of its own, for a browser it is
+`ConfirmAction::RunSharedTask`.
+
+A command that opens a pane answers with its id, and the browser goes there. That pane
+starts in the browser's size.
+
+The gate itself can open a workspace that no window has: `POST
+/api/workspaces/{id}/open`, for ids in the list of workspaces only. The page then asks
+for that list until the new window is there.
+
 ## Security
 
 Whoever can use the panel can run commands as the user. So:
@@ -85,8 +116,8 @@ npm ci --ignore-scripts
 npm run check && npm test && npm run build
 ```
 
-A debug build of muxel reads `dist` from disk, so reloading the browser is enough. CI
-builds the page again and fails when `dist` differs. After a change to `proto.rs`, or an
+muxel has `dist` built in, debug builds too, so build muxel again to see it. CI builds
+the page again and fails when `dist` differs. After a change to `proto.rs`, or an
 update of the `unicode-width` crate, generate the TypeScript side again:
 
 ```sh

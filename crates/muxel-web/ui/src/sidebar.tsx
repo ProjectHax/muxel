@@ -1,7 +1,11 @@
 import { signal } from "@preact/signals";
+import { Fragment } from "preact";
+import { paneGroups, projectGroups, worktreeGroups } from "./actions";
+import { Notifications } from "./feed";
 import { t } from "./i18n";
-import { colorOf, Icon } from "./parts";
-import type { Pane, Project } from "./proto";
+import { openMenu } from "./menu";
+import { colorOf, Icon, IconButton } from "./parts";
+import type { Pane, Project, Worktree } from "./proto";
 import { focused, project, projects, selectPane, selectProject, statuses } from "./store";
 
 const collapsed = signal<ReadonlySet<string>>(new Set());
@@ -16,6 +20,7 @@ function toggle(id: string): void {
 export function Sidebar({ chosen }: { chosen(): void }) {
   return (
     <nav class="h-full overflow-y-auto bg-sidebar pb-4 text-sidebar-foreground" aria-label={t("Projects")}>
+      <Notifications chosen={chosen} />
       <h2 class="px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
       {projects.value?.map((entry) => (
         <ProjectRows key={entry.id} entry={entry} chosen={chosen} />
@@ -28,10 +33,12 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
   const open = !collapsed.value.has(entry.id);
   const active = project.value?.id === entry.id;
   const color = entry.color ? { color: entry.color } : undefined;
+  const menu = () => projectGroups(entry, active ? focused.value : null);
   return (
     <section>
       <div
-        class={`mx-1 flex items-center gap-1 rounded px-1 ${active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"}`}
+        onContextMenu={(event) => openMenu(event, menu(), entry.name)}
+        class={`group mx-1 flex items-center gap-1 rounded px-1 ${active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"}`}
       >
         <button
           type="button"
@@ -54,12 +61,50 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
           </span>
           {entry.remote && <span class="truncate text-xs text-muted-foreground">{entry.remote}</span>}
         </button>
+        <IconButton
+          icon="plus.svg"
+          label={t("New agent")}
+          class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:size-9 pointer-coarse:opacity-100"
+          onClick={(event) => openMenu(event, menu(), entry.name)}
+        />
       </div>
       {open &&
-        entry.panes.map((pane) => (
-          <PaneRow key={pane.id} pane={pane} inProject={entry} chosen={chosen} />
+        entry.panes.map((pane, index) => {
+          const { worktree } = pane;
+          // They come sorted by it.
+          const first = worktree && worktree.id !== entry.panes[index - 1]?.worktree?.id;
+          return (
+            <Fragment key={pane.id}>
+              {first && <WorktreeRow worktree={worktree} inProject={entry} />}
+              <PaneRow pane={pane} inProject={entry} chosen={chosen} />
+            </Fragment>
+          );
+        })}
+      {open &&
+        entry.kept.map((worktree) => (
+          <WorktreeRow key={worktree.id} worktree={worktree} inProject={entry} kept />
         ))}
     </section>
+  );
+}
+
+function WorktreeRow(props: { worktree: Worktree; inProject: Project; kept?: boolean }) {
+  const { worktree, inProject, kept } = props;
+  return (
+    <button
+      type="button"
+      class="mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded py-1 pr-1 pl-3 text-left text-xs hover:bg-sidebar-accent/50 pointer-coarse:py-2.5"
+      title={kept ? t("A worktree that was kept. Press to start something in it.") : t("Worktree")}
+      onClick={(event) => openMenu(event, worktreeGroups(worktree, inProject), worktree.name)}
+    >
+      <span class="mx-1 size-1.5 flex-none rounded-full" style={{ background: worktree.color }} />
+      <span class="min-w-0 flex-1 truncate" style={{ color: worktree.color }}>
+        {worktree.name}
+      </span>
+      {kept && (
+        <span class="flex-none rounded border border-border px-1.5 text-muted-foreground">{t("kept")}</span>
+      )}
+    </button>
   );
 }
 
@@ -72,19 +117,13 @@ function PaneRow(props: { pane: Pane; inProject: Project; chosen(): void }) {
       type="button"
       class={`mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded py-1 pr-1 pl-5 text-left text-xs pointer-coarse:py-2.5 pointer-coarse:text-sm ${active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"}`}
       aria-current={active}
+      onContextMenu={(event) => openMenu(event, paneGroups(pane, inProject), pane.title)}
       onClick={() => {
         selectPane(inProject, pane.id);
         chosen();
       }}
     >
       <Icon name={pane.icon} class={`text-sm ${colorOf(status)}`} />
-      {pane.worktree && (
-        <span
-          class="size-1.5 flex-none rounded-full"
-          style={{ background: pane.worktree.color }}
-          title={pane.worktree.name}
-        />
-      )}
       <span class="min-w-0 flex-1 truncate">{pane.title}</span>
       {status && (
         <span class="flex-none rounded border border-border px-1.5 text-xs">{status.label}</span>

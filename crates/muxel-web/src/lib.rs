@@ -30,4 +30,4 @@ pub use secrets::{
     SessionInfo, has_password, remove_password, sessions, set_password, sign_out_all,
 };
 pub use tls::{authority_certificate, authority_fingerprint, reset_authority};
-pub use window::{Answer, Assets, Browser, FromBrowser, PaneEvent, PaneFeed};
+pub use window::{Answer, Assets, Browser, FromBrowser, PaneEvent, PaneFeed, Teller, Told};

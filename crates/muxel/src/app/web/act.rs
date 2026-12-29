@@ -1,0 +1,432 @@
+//! What a browser may do to panes, projects and what is saved to run in them.
+//!
+//! Everything goes through what the desktop's own buttons use. See
+//! [`MuxelApp::on_behalf_of`] for why none of it moves the desktop's focus.
+
+use super::super::libraries_ui::active_loop_ids;
+use super::super::{
+    AskedFor, DropZone, MuxelApp, PlacementMode, SnippetStep, WorktreeChoice, snippet_send_action,
+};
+use super::ask::Did;
+use crate::i18n::t;
+use gpui::{Context, SharedString, Window};
+use muxel_core::{InstanceKind, Runner, SplitDirection};
+use muxel_web::{Answer, Command, Named, Place, Spot};
+use uuid::Uuid;
+
+/// Where a new pane goes.
+#[derive(Clone, Copy)]
+pub(super) struct At {
+    pub(super) project: Uuid,
+    pub(super) beside: Option<Uuid>,
+    pub(super) worktree: Option<Uuid>,
+}
+
+/// Adding up what a browser sends must not end in infinity, which can't be saved.
+const MOST_PIXELS: f32 = 100_000.0;
+
+/// The longest name a browser can give something.
+const LONGEST_NAME: usize = 200;
+
+impl MuxelApp {
+    /// Do what isn't about a terminal's input, and answer.
+    pub(super) fn act_for_browser(
+        &mut self,
+        browser: Uuid,
+        command: Command,
+        answer: Answer,
+        cx: &mut Context<Self>,
+    ) {
+        let project_of =
+            |app: &Self, pane: Uuid| app.workspace.instance(pane).map(|i| i.project_id);
+        match command {
+            Command::NewPane {
+                project,
+                beside,
+                place,
+                preset,
+                worktree,
+            } => {
+                let at = At {
+                    project,
+                    beside,
+                    worktree,
+                };
+                self.do_in_window(
+                    browser,
+                    Some(project),
+                    answer,
+                    cx,
+                    move |app, window, cx| app.web_new_pane(at, place, preset, window, cx),
+                );
+            }
+            Command::Duplicate { pane } => {
+                let pid = project_of(self, pane);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.known_pane(pane)?;
+                    app.opening(pid, cx, |app, cx| app.duplicate_instance(pane, window, cx))
+                });
+            }
+            Command::Restart { pane } => {
+                let pid = project_of(self, pane);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.known_pane(pane)?;
+                    app.restart_agent(pane, window, cx);
+                    Ok(None)
+                });
+            }
+            Command::MoveTab { pane, beside, to } => {
+                let pid = project_of(self, pane);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.known_pane(pane)?;
+                    app.known_pane(beside)?;
+                    let gap = match to {
+                        // Unpinned tabs stay behind the pinned ones.
+                        Spot::Tab { before } if app.tab_is_pinned(pane) => Some(before),
+                        Spot::Tab { before } => Some(before.max(app.pinned_count_in_pane(beside))),
+                        _ => None,
+                    };
+                    app.dock_tab_at(pane, beside, gap, Some(zone(to)), window, cx);
+                    Ok(None)
+                });
+            }
+            Command::RunRunner {
+                runner,
+                project,
+                beside,
+                details,
+                worktree,
+            } => {
+                let at = At {
+                    project,
+                    beside,
+                    worktree,
+                };
+                self.do_in_window(
+                    browser,
+                    Some(project),
+                    answer,
+                    cx,
+                    move |app, window, cx| app.web_run_runner(runner, at, details, window, cx),
+                );
+            }
+            Command::RunSharedRunner {
+                shared,
+                project,
+                beside,
+                details,
+            } => {
+                let at = At {
+                    project,
+                    beside,
+                    worktree: None,
+                };
+                self.do_in_window(
+                    browser,
+                    Some(project),
+                    answer,
+                    cx,
+                    move |app, window, cx| app.web_run_shared(shared, at, details, window, cx),
+                );
+            }
+            Command::RunSharedLoop { shared } => {
+                let pid = self.shared_loop_project(&shared);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_run_shared_loop(shared, window, cx)
+                });
+            }
+            Command::RunLoop { id } => {
+                let pid = self.loops.iter().find(|l| l.id == id).map(|l| l.project_id);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    if active_loop_ids(&app.running_loops, true).contains(&id) {
+                        return Err(t("It is still running").to_string());
+                    }
+                    app.opening(pid, cx, |app, cx| app.run_loop_now(id, window, cx))
+                });
+            }
+            Command::RunWorkflow { id } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.run_workflow_now(id, window, cx);
+                    Ok(None)
+                });
+            }
+            Command::StopWorkflow { id } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.stop_workflow_run(id, window, cx);
+                    Ok(None)
+                });
+            }
+            Command::UndoClose { close } => {
+                let pid = self.close_group_project(close);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    if !app.close_groups.iter().any(|group| group.id == close) {
+                        return Err(t("It is closed for good").to_string());
+                    }
+                    app.undo_close(close, window, cx);
+                    Ok(None)
+                });
+            }
+            Command::Answer {
+                id,
+                choice,
+                stop_asking,
+            } => self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                app.take_answer(id, choice, stop_asking, window, cx)
+            }),
+            command => {
+                let did = self.on_behalf_of(Some(browser), cx, |app, cx| {
+                    app.act_without_window(command, cx)
+                });
+                match did {
+                    Ok(pane) => answer.done(pane),
+                    Err(why) => answer.refused(why),
+                }
+                self.show_browsers(cx);
+            }
+        }
+    }
+
+    pub(super) fn act_without_window(&mut self, command: Command, cx: &mut Context<Self>) -> Did {
+        match command {
+            Command::Close { panes } => {
+                let asked = &self.pending_worktree_dispose;
+                if panes
+                    .iter()
+                    .any(|pane| asked.iter().any(|d| d.close_after.contains(pane)))
+                {
+                    let why = t("The desktop has a question open about this worktree");
+                    return Err(why.to_string());
+                }
+                let there = panes
+                    .into_iter()
+                    .filter(|pane| self.known_pane(*pane).is_ok());
+                self.request_recoverable_close(there.collect(), cx);
+            }
+            Command::FinishClose { close } => self.finalize_close_group(close, cx),
+            Command::ClearScrollback { pane } => {
+                self.known_pane(pane)?;
+                self.clear_terminal_scrollback(pane, cx);
+            }
+            Command::TogglePin { pane } => {
+                self.known_pane(pane)?;
+                self.toggle_pin(pane, cx);
+            }
+            Command::Seen { pane } => {
+                self.known_pane(pane)?;
+                self.attend_instance(pane, cx);
+                cx.notify();
+            }
+            Command::Rename { what, to } => {
+                let name: String = to.trim().chars().take(LONGEST_NAME).collect();
+                match what {
+                    Named::Pane(iid) => self.name_instance(iid, name),
+                    Named::Project(pid) => self.name_project(pid, name),
+                    Named::Worktree(wid) => self.name_worktree(wid, name),
+                }
+                self.persist();
+                cx.notify();
+            }
+            Command::MoveGroup { pane, beside, to } => {
+                self.dock_pane_at(pane, beside, Some(zone(to)), cx);
+            }
+            Command::Resize {
+                project,
+                split,
+                sizes,
+            } => {
+                if !sizes.iter().all(|size| *size > 0.0 && *size <= MOST_PIXELS) {
+                    return Err(t("Those sizes can't be used").to_string());
+                }
+                let panes = self.workspace.project(project).map(|p| p.instances());
+                let panes = panes.unwrap_or_default();
+                self.update_split_sizes(project, SharedString::from(split), sizes, panes, cx);
+                cx.notify();
+            }
+            Command::SendSnippet { snippet, pane } => return self.web_snippet(snippet, pane, cx),
+            Command::SendSharedSnippet { shared, pane } => {
+                return self.web_send_shared(shared, pane, cx);
+            }
+            Command::PauseWorkflows { paused } => self.set_workflows_paused(paused, cx),
+            Command::Broadcast { panes, text } => return self.web_broadcast(&panes, &text, cx),
+            Command::UseWorktree { on } => {
+                if self.use_worktree != on {
+                    self.toggle_worktree(cx);
+                }
+            }
+            Command::DismissNotification { id } => self.dismiss_notification(id, cx),
+            Command::ClearNotifications => self.clear_notifications(cx),
+            _ => return Err(t("The web panel can't do that").to_string()),
+        }
+        Ok(None)
+    }
+
+    fn known_pane(&self, pane: Uuid) -> Result<(), String> {
+        let there = self.workspace.instance(pane).is_some() && !self.is_closing(pane);
+        there
+            .then_some(())
+            .ok_or_else(|| t("That pane is closed").to_string())
+    }
+
+    /// The pane that `open` adds to project `pid`.
+    pub(super) fn opening(
+        &mut self,
+        pid: Option<Uuid>,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) -> Did {
+        let panes = |app: &Self| {
+            let project = pid.and_then(|pid| app.workspace.project(pid));
+            project.map(|p| p.instances()).unwrap_or_default()
+        };
+        let before = panes(self);
+        open(self, cx);
+        Ok(panes(self).into_iter().find(|pane| !before.contains(pane)))
+    }
+
+    /// The worktree that a new pane was asked for in.
+    pub(super) fn web_worktree(&self, at: &At) -> Result<Option<WorktreeChoice>, String> {
+        let Some(wid) = at.worktree else {
+            return Ok(None);
+        };
+        let there = self.workspace.worktree(wid);
+        match there.is_some_and(|worktree| worktree.project_id == at.project) {
+            true => Ok(Some(WorktreeChoice::Resume(wid))),
+            false => Err(t("That worktree is gone").to_string()),
+        }
+    }
+
+    pub(super) fn web_new_pane(
+        &mut self,
+        at: At,
+        place: Place,
+        preset: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Did {
+        let worktree = self.web_worktree(&at)?;
+        let (pid, beside) = (at.project, at.beside);
+        let gone = || t("That project is closed").to_string();
+        let project = self.workspace.project(pid).ok_or_else(gone)?;
+        let preset = match preset {
+            Some(id) => self.presets.iter().find(|preset| preset.id == id),
+            None => beside
+                .and_then(|pane| self.preset_index_for_instance(pane))
+                .or(Some(self.current_preset))
+                .and_then(|index| self.presets.get(index)),
+        };
+        let preset = preset
+            .cloned()
+            .ok_or_else(|| t("That agent preset no longer exists").to_string())?;
+        if preset.kind == muxel_core::PresetKind::Browser {
+            return Err(t("The web panel can't open browser panes yet").to_string());
+        }
+        let layout = project.layout.as_ref();
+        let target = beside
+            .filter(|pane| layout.is_some_and(|l| l.leaf_containing(*pane).is_some()))
+            .or_else(|| project.preferred_instance());
+        let instance = self.instance_from_preset(pid, &preset);
+        let placement = match place {
+            Place::Tab => PlacementMode::Tab,
+            Place::Right => PlacementMode::Split(SplitDirection::Horizontal),
+            Place::Below => PlacementMode::Split(SplitDirection::Vertical),
+        };
+        self.opening(Some(pid), cx, |app, cx| {
+            app.place_and_spawn(pid, instance, placement, target, worktree, window, cx)
+        })
+    }
+
+    fn web_run_runner(
+        &mut self,
+        id: Uuid,
+        at: At,
+        details: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Did {
+        let runner = self.runners.iter().find(|runner| runner.id == id);
+        let runner = runner
+            .cloned()
+            .ok_or_else(|| t("That task no longer exists").to_string())?;
+        self.web_start_runner(runner, at, details, window, cx)
+    }
+
+    pub(super) fn web_start_runner(
+        &mut self,
+        mut runner: Runner,
+        at: At,
+        details: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Did {
+        let worktree = self.web_worktree(&at)?;
+        let (pid, beside) = (at.project, at.beside);
+        let project = self.workspace.project(pid);
+        let project = project.ok_or_else(|| t("That project is closed").to_string())?;
+        let layout = project.layout.as_ref();
+        let target = beside
+            .filter(|pane| layout.is_some_and(|l| l.leaf_containing(*pane).is_some()))
+            .or_else(|| project.preferred_instance());
+        let asked = AskedFor {
+            project: pid,
+            agent: self.current_preset_id(),
+        };
+        runner.preset_id = runner.preset_id.or(asked.agent);
+        self.opening(Some(pid), cx, |app, cx| {
+            app.run_runner_inner(runner, details, pid, target, worktree, window, cx);
+        })
+    }
+
+    fn web_snippet(&mut self, id: Uuid, pane: Uuid, cx: &mut Context<Self>) -> Did {
+        let snippet = self.snippets.iter().find(|snippet| snippet.id == id);
+        let snippet = snippet.ok_or_else(|| t("That snippet no longer exists").to_string())?;
+        let steps = snippet_send_action(&snippet.text, snippet.submit);
+        self.type_steps(pane, &steps, cx)
+    }
+
+    fn web_broadcast(&mut self, panes: &[Uuid], text: &str, cx: &mut Context<Self>) -> Did {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let steps = snippet_send_action(text, true);
+        let mut missed = 0;
+        for pane in panes {
+            let terminal = self.workspace.instance(*pane).map(|i| i.kind);
+            if terminal != Some(InstanceKind::Terminal)
+                || self.type_steps(*pane, &steps, cx).is_err()
+            {
+                missed += 1;
+            }
+        }
+        match missed {
+            0 => Ok(None),
+            _ => Err(crate::i18n::tn(
+                "{n} pane didn't get it",
+                "{n} panes didn't get it",
+                missed,
+                &[("n", &missed.to_string())],
+            )),
+        }
+    }
+
+    pub(super) fn type_steps(
+        &mut self,
+        pane: Uuid,
+        steps: &[SnippetStep],
+        cx: &mut Context<Self>,
+    ) -> Did {
+        let session = self.paste_session(pane, cx);
+        let session = session.ok_or_else(|| t("This pane has no running terminal").to_string())?;
+        super::super::type_snippet(&session, steps).map_err(|error| error.to_string())?;
+        Ok(None)
+    }
+}
+
+fn zone(spot: Spot) -> DropZone {
+    match spot {
+        Spot::Tab { .. } | Spot::Middle => DropZone::Center,
+        Spot::Left => DropZone::Left,
+        Spot::Right => DropZone::Right,
+        Spot::Above => DropZone::Top,
+        Spot::Below => DropZone::Bottom,
+    }
+}

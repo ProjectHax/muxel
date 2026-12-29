@@ -134,6 +134,7 @@ fn pending_secondary_restart(
                 host: "test host".into(),
                 session: "test session".into(),
                 killed: Ok(()),
+                asker: None,
             }
         })
         .unwrap();

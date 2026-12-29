@@ -212,7 +212,7 @@ async fn own_port(
         }
     };
     let (_stopper, stop) = stopper();
-    let gate = match gate::open(config.clone(), address, stop).await {
+    let gate = match gate::open(config.clone(), address, shared.app.clone(), stop).await {
         Ok(gate) => gate,
         Err(error) => {
             shared.set_role(Role::Problem(why_not(&error, address.port())));

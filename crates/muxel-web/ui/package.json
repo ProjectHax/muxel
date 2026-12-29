@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
+    "@xterm/addon-search": "0.16.0",
     "@xterm/headless": "6.0.0",
     "tailwindcss": "4.3.5",
     "typescript": "7.1.2",

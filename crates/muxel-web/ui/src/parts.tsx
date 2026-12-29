@@ -1,6 +1,6 @@
 // Small pieces that the views share.
 
-import type { CSSProperties, JSX } from "preact";
+import type { ComponentChildren, CSSProperties } from "preact";
 import type { PaneStatus, Status } from "./proto";
 import { connection } from "./session";
 
@@ -14,7 +14,7 @@ export function Icon({ name, class: className = "" }: { name: string; class?: st
   );
 }
 
-export function IconButton(props: { icon: string; label: string; class?: string; onClick(): void }) {
+export function IconButton(props: { icon: string; label: string; class?: string; onClick(event: MouseEvent): void }) {
   return (
     <button
       type="button"
@@ -41,7 +41,7 @@ export function colorOf(status: PaneStatus | undefined): string {
   return `${statusColor[status.status]} ${status.seen ? "opacity-45" : ""}`;
 }
 
-export function Notice({ title, children }: { title: string; children?: JSX.Element | string }) {
+export function Notice({ title, children }: { title: string; children?: ComponentChildren }) {
   return (
     <div class="grid h-full place-items-center p-6 text-center">
       <div class="max-w-sm space-y-2">

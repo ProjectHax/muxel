@@ -1,7 +1,7 @@
 //! The server for the workspace this window has open, on a loopback port that
 //! only another muxel window knows how to use.
 
-use crate::proto::{Command, Frame, FromPage, State, ToPage};
+use crate::proto::{Command, Frame, FromPage, Question, State, ToPage};
 use crate::secrets::random_token;
 use crate::serve::{ANSWER_PROOF, NONCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
 use anyhow::{Context as _, Result};
@@ -43,7 +43,8 @@ pub struct Browser {
 
 /// What the app hears.
 pub enum FromBrowser {
-    Joined(Browser),
+    /// With what to say to this browser alone.
+    Joined(Browser, Teller),
     Left(Uuid),
     /// Wants to see a terminal. Dropping `answer` says that there is none.
     Watch {
@@ -56,6 +57,8 @@ pub enum FromBrowser {
         command: Command,
         answer: Answer,
     },
+    /// Open a muxel window with this workspace, which none has open.
+    OpenWorkspace(Uuid),
     /// [`crate::Panel::status`] says something else now.
     StatusChanged,
 }
@@ -73,6 +76,38 @@ pub enum PaneEvent {
     Output(Arc<[u8]>),
 }
 
+/// Says something to one browser. What all of them see is published instead.
+pub struct Teller(mpsc::UnboundedSender<ToPage>);
+
+impl Teller {
+    pub fn ask(&self, question: Option<Question>) {
+        let _ = self.0.send(ToPage::Question { question });
+    }
+}
+
+/// What a [`Teller`] said, for tests of the app.
+pub struct Told(mpsc::UnboundedReceiver<ToPage>);
+
+impl Teller {
+    pub fn pair() -> (Self, Told) {
+        let (say, said) = mpsc::unbounded_channel();
+        (Self(say), Told(said))
+    }
+}
+
+impl Told {
+    /// The latest question, if there was news of one.
+    pub fn question(&mut self) -> Option<Question> {
+        let mut latest = None;
+        while let Ok(said) = self.0.try_recv() {
+            if let ToPage::Question { question } = said {
+                latest = question;
+            }
+        }
+        latest
+    }
+}
+
 /// Says how a command went, once. Dropped without a word, it says that muxel
 /// couldn't.
 pub struct Answer {
@@ -81,18 +116,23 @@ pub struct Answer {
 }
 
 impl Answer {
-    pub fn done(self) {
-        self.say(None);
+    /// `pane` is one it opened.
+    pub fn done(self, pane: Option<Uuid>) {
+        self.say(None, pane);
     }
 
     /// `why` is shown to the user.
     pub fn refused(self, why: impl Into<String>) {
-        self.say(Some(why.into()));
+        self.say(Some(why.into()), None);
     }
 
-    fn say(mut self, error: Option<String>) {
+    fn say(mut self, error: Option<String>, pane: Option<Uuid>) {
         if let Some(to) = self.to.take() {
-            let _ = to.send(ToPage::Done { id: self.id, error });
+            let _ = to.send(ToPage::Done {
+                id: self.id,
+                error,
+                pane,
+            });
         }
     }
 }
@@ -103,6 +143,7 @@ impl Drop for Answer {
             let _ = to.send(ToPage::Done {
                 id: self.id,
                 error: Some("muxel couldn't do that".into()),
+                pane: None,
             });
         }
     }
@@ -408,12 +449,13 @@ impl Window {
             window: self.clone(),
             browser: id,
         };
-        if self.app.send(FromBrowser::Joined(browser)).await.is_err() {
+        let (say, said) = mpsc::unbounded_channel();
+        let _ = say.send(ToPage::Hello { browser: id });
+        let joined = FromBrowser::Joined(browser, Teller(say.clone()));
+        if self.app.send(joined).await.is_err() {
             return;
         }
         let (sink, source) = socket.split();
-        let (say, said) = mpsc::unbounded_channel();
-        let _ = say.send(ToPage::Hello { browser: id });
         let (print, printed) = mpsc::channel(4);
         tokio::select! {
             () = self.read(source, id, say, print) => {}

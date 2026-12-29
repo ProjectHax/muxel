@@ -84,6 +84,8 @@ pub(super) struct RemoteRestartCompletion {
     pub host: String,
     pub session: String,
     pub killed: anyhow::Result<()>,
+    /// The browser that asked for it, if the desktop didn't.
+    pub asker: Option<Uuid>,
 }
 
 impl PendingRestarts {

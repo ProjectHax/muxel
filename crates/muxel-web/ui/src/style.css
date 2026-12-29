@@ -84,3 +84,12 @@
 .xterm-viewport {
   overscroll-behavior: contain;
 }
+
+/* While something is dragged, nothing under the pointer may take part. */
+.dragging {
+  user-select: none;
+}
+
+.dragging .xterm {
+  pointer-events: none;
+}

@@ -3005,6 +3005,19 @@ feature is added or changed, update the matching entry here in the same change**
   tabs and splits, and live terminals with colors, links, mouse and scrollback, in
   muxel's own theme. You can type, paste and click in every terminal. More of the
   desktop's features follow; until then it is marked **Preview**.
+- **Running agents from there** — open agents, tabs and splits, in a new git worktree or
+  one that was kept; duplicate, restart, rename, pin and close panes, with the same
+  countdown and **Undo** as on the desktop; drag tabs and panes to another place, and
+  drag the dividers. Run tasks, snippets, loops and workflows, also those from shared
+  libraries, stop or pause workflows, and send one message to the agents you pick.
+  Questions such as "Close terminals?" are asked in the browser that caused them.
+  Closing the last pane of a worktree there never deletes work: a worktree that still
+  has some is kept. An SSH host whose password isn't saved has to be connected on the
+  desktop first.
+- **Finding your way** — a palette finds panes and commands, a view shows every agent in
+  every project, the bell lists notifications, and a terminal can be searched. The
+  desktop's keyboard shortcuts work there too, as you have set them, except those a
+  browser keeps for itself. Ctrl+? lists them.
 - **A view of its own** — a browser picks its own project and pane, so using it never
   moves the desktop's focus. Opening a project there starts its panes, as it does on
   the desktop.
@@ -3025,11 +3038,12 @@ feature is added or changed, update the matching entry here in the same change**
   lists the browsers that are signed in, with **Sign everyone out**.
 - **HTTPS** — always on, with a certificate muxel makes or your own files. A device
   stops warning about muxel's certificate once it is installed there from
-  `/certificate.crt`; Settings shows its fingerprint to compare first. **Also allow plain HTTP** answers HTTP on the same port; without
-  it, HTTP requests are sent on to HTTPS.
+  `/certificate.crt`; Settings shows its fingerprint to compare first. **Also allow
+  plain HTTP** answers HTTP on the same port; without it, HTTP requests are sent on to
+  HTTPS.
 - **Several windows** — every muxel window shares the one port. The panel lists
-  every workspace and can open those that a muxel window has open. When the window that
-  had the port closes, another one takes over.
+  every workspace; choosing one that isn't open opens a muxel window for it on the
+  computer. When the window that had the port closes, another one takes over.
 - **Who is connected** — a globe in the desktop's title bar shows while a browser has
   the workspace open, and names it.
 
