@@ -157,6 +157,14 @@ function Sections({ at }: { at: Section | null }) {
           <SmallButton onClick={showUpdate}>{t("Updates")}</SmallButton>
         </p>
       )}
+      <a
+        class="block px-2 py-1 text-xs text-muted-foreground underline hover:text-foreground pointer-coarse:py-3"
+        href="/licenses.txt"
+        target="_blank"
+        rel="noreferrer"
+      >
+        {t("Open-source licenses")}
+      </a>
     </nav>
   );
 }

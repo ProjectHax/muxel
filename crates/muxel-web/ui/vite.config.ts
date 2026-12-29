@@ -1,10 +1,11 @@
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
+import { licenses } from "./licenses.ts";
 
 // The result is committed, so that building muxel never needs Node. CI builds it
 // again and compares, which only works if nothing about the machine gets in.
 export default defineConfig({
-  plugins: [tailwindcss()],
+  plugins: [tailwindcss(), licenses()],
   oxc: { jsx: { importSource: "preact" } },
   build: {
     outDir: "../dist",

@@ -3061,6 +3061,7 @@ feature is added or changed, update the matching entry here in the same change**
   options. A save is refused if the same thing was changed on the desktop meanwhile, and
   what you typed stays. muxel's own preferences, the panel's settings, outside control
   and the Cloud account can only be changed on the desktop.
+  The licenses of the open-source software in the page are linked below its sections.
 - **Projects and workspaces from there** — add a project from a folder of the muxel
   computer or of an SSH host, import agents that run outside muxel, and create, open and
   delete workspaces.

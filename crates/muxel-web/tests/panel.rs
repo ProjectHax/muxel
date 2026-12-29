@@ -442,6 +442,22 @@ fn the_page_gets_muxels_words_before_anybody_signs_in() {
 }
 
 #[test]
+fn anybody_can_read_the_licenses_of_what_is_in_the_page() {
+    let home = Home::new(|_| {});
+    muxel_web::set_password("right").unwrap();
+    let app = App::start("one");
+    app.listens();
+    let found = send(&home, "GET /licenses.txt", &[("Host", &home.host())], "");
+    assert_eq!(found.status, 200);
+    assert_eq!(found.headers["content-type"], "text/plain; charset=utf-8");
+    let text = String::from_utf8(found.body).unwrap();
+    // A script, what only makes styles, and what another package has inside it.
+    for name in ["\npreact ", "\ntailwindcss ", "Microsoft Corporation"] {
+        assert!(text.contains(name), "{name:?} is missing");
+    }
+}
+
+#[test]
 fn a_password_keeps_everything_but_the_page_shut() {
     let home = Home::new(|_| {});
     muxel_web::set_password("right").unwrap();

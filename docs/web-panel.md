@@ -247,8 +247,12 @@ MUXEL_WRITE_TYPES=1 cargo test -p muxel-web
 ```
 
 Everything bundled must have a permissive licence, since muxel is also sold under a
-commercial one. `aws-lc-rs` must stay out of `Cargo.lock`: rustls panics when two
-crypto providers are compiled in, and muxel uses `ring`.
+commercial one. The build stops at any other (`ui/licenses.ts`), and writes the notices
+that those licences ask for to `dist/licenses.txt`. The page links to it at the end of
+Settings. Code copied into `ui/src` by hand isn't in there by itself.
+
+`aws-lc-rs` must stay out of `Cargo.lock`: rustls panics when two crypto providers are
+compiled in, and muxel uses `ring`.
 
 `app/web/parity.rs` lists every palette command, confirmation, settings page and
 shortcut, and whether the panel has it. A new one doesn't compile, or fails a test,
