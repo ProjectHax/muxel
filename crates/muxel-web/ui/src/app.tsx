@@ -17,7 +17,7 @@ import { Hotbar, viewRows } from "./hotbar";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
 import { AccomplishmentsView, MemoryView, RemindersView, showRinging } from "./logs";
-import { DialogButton, Menu, openMenu } from "./menu";
+import { DialogButton, type Item, Menu, openMenu } from "./menu";
 import { newProject } from "./new-project";
 import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
@@ -223,7 +223,7 @@ function TitleBar() {
       />
       <span class="truncate font-medium">{shown?.name ?? workspace.value?.name ?? "muxel"}</span>
       <span class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-        {narrow.value ? pane?.title : workspace.value && `${workspace.value.name} · ${workspace.value.host}`}
+        {narrow.value ? (openView()?.label ?? pane?.title) : workspace.value && `${workspace.value.name} · ${workspace.value.host}`}
       </span>
       {shown && (
         <IconButton
@@ -233,7 +233,7 @@ function TitleBar() {
           onClick={(event) => openMenu(event, launchGroups(shown, focused.value), shown.name)}
         />
       )}
-      {narrow.value && shown && pane && (
+      {narrow.value && view.value === "panes" && shown && pane && (
         <IconButton
           icon="ellipsis-vertical.svg"
           label={t("Pane menu")}
@@ -317,6 +317,10 @@ function drawerItems(): ReturnType<typeof viewRows> {
   ];
 }
 
+/** The one that is in the place of the panes. */
+const openView = (): Item | undefined =>
+  drawerItems().find(({ open }) => open);
+
 function Desk() {
   const shown = project.value;
   return (
@@ -378,7 +382,8 @@ function Middle({ children }: { children: ComponentChildren }) {
   }
 }
 
-/** One pane at a time, with the sidebar in a drawer. */
+/** One pane at a time, with the sidebar in a drawer. The tabs are there in every view, as the way
+    back to the panes. */
 function Phone() {
   const shown = project.value;
   const pane = shown && findPane(shown, focused.value);
@@ -412,7 +417,7 @@ function Phone() {
               <Composer key={pane.id} pane={pane} />
             </>
           )}
-        {view.value === "panes" && shown && !keyboardUp.value && <PaneStrip inProject={shown} />}
+        {shown && !keyboardUp.value && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (
         <div class="over-page z-10 flex pt-[calc(3rem+env(safe-area-inset-top))]">
@@ -452,7 +457,8 @@ function PaneStrip({ inProject }: { inProject: Project }) {
     const chosen = strip.current?.querySelector("[aria-selected=true]");
     chosen?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [focused.value]);
-  if (all.length < 2) return null;
+  const inView = view.value !== "panes";
+  if (all.length < (inView ? 1 : 2)) return null;
   return (
     <div
       ref={strip}
@@ -461,7 +467,7 @@ function PaneStrip({ inProject }: { inProject: Project }) {
     >
       {all.map((id) => {
         const pane = findPane(inProject, id);
-        const chosen = id === focused.value;
+        const chosen = id === focused.value && !inView;
         return (
           pane && (
             <button

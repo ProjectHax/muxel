@@ -116,9 +116,10 @@ function TextPane({ pane, active, inProject, opened }: Props & { opened: Opened 
   const shownPath = path === null ? null : within(inProject.path, path);
   const dirty = code.dirty.value;
   const theirs = code.theirs.value;
+  const reads = showsRaw && !code.writing.value && !dirty && !gone;
   return (
     <div class="flex size-full flex-col bg-background">
-      <div class="flex h-7 flex-none items-center gap-1 border-b border-border pl-2 text-xs pointer-coarse:h-10">
+      <div class="flex h-7 flex-none items-center gap-1 border-b border-border px-1 pl-2 text-xs pointer-coarse:h-11">
         <span class="min-w-0 flex-1 truncate text-muted-foreground" title={path ?? undefined}>
           {shownPath ?? t("Not saved yet")}
         </span>
@@ -129,14 +130,18 @@ function TextPane({ pane, active, inProject, opened }: Props & { opened: Opened 
         {inProject.remote && (
           <IconButton icon="refresh.svg" label={t("Reload")} onClick={() => touched.value++} />
         )}
-        <button
-          type="button"
-          disabled={!dirty && path !== null && !gone}
-          class="mr-1 rounded px-2 py-0.5 enabled:bg-primary enabled:text-primary-foreground disabled:text-muted-foreground pointer-coarse:py-2"
-          onClick={save}
-        >
-          {t("Save")}
-        </button>
+        {reads ? (
+          <Small act={() => code.write()}>{t("Edit")}</Small>
+        ) : (
+          <button
+            type="button"
+            disabled={!dirty && path !== null && !gone}
+            class="rounded px-2 py-0.5 enabled:bg-primary enabled:text-primary-foreground disabled:text-muted-foreground pointer-coarse:px-3 pointer-coarse:py-2"
+            onClick={save}
+          >
+            {t("Save")}
+          </button>
+        )}
       </div>
       {theirs && (
         <Bar text={t("This file changed since you began to edit it.")}>
@@ -212,7 +217,7 @@ function Small({ act, children }: { act(): void; children: ComponentChildren }) 
   return (
     <button
       type="button"
-      class="flex-none rounded bg-muted px-2 py-0.5 text-xs text-foreground hover:opacity-90 pointer-coarse:py-2"
+      class="flex-none rounded bg-muted px-2 py-0.5 text-xs text-foreground hover:opacity-90 pointer-coarse:px-3 pointer-coarse:py-2"
       onClick={act}
     >
       {children}

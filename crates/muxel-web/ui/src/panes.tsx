@@ -172,7 +172,7 @@ function Group({ tabs, inProject }: { tabs: Tabs; inProject: Project }) {
       style={worktree && !active ? { borderColor: worktree.color } : undefined}
       onPointerDownCapture={() => shown && !active && selectPane(inProject, shown.id)}
     >
-      <div class={`flex h-7 flex-none items-stretch text-xs ${active ? "bg-title-bar" : "bg-secondary"}`}>
+      <div class={`flex h-7 flex-none items-stretch text-xs pointer-coarse:h-9 ${active ? "bg-title-bar" : "bg-secondary"}`}>
         <div class="flex min-w-0 overflow-x-auto [scrollbar-width:none]" role="tablist">
           {tabs.panes.map((id, index) => {
             const pane = findPane(inProject, id);
@@ -252,10 +252,10 @@ function Auto({ pane, inProject }: { pane: Pane; inProject: Project }) {
 
 /** The part of a pane that something dropped there would take. */
 const covers = {
-  middle: "inset-0 top-7",
-  left: "inset-y-0 left-0 w-1/2 top-7",
-  right: "inset-y-0 right-0 w-1/2 top-7",
-  above: "inset-x-0 top-7 h-1/2",
+  middle: "inset-0 top-7 pointer-coarse:top-9",
+  left: "inset-y-0 left-0 w-1/2 top-7 pointer-coarse:top-9",
+  right: "inset-y-0 right-0 w-1/2 top-7 pointer-coarse:top-9",
+  above: "inset-x-0 top-7 h-1/2 pointer-coarse:top-9",
   below: "inset-x-0 bottom-0 h-1/2",
 };
 

@@ -21,8 +21,12 @@ function toggle(id: string): void {
 /** `chosen` is called after a pane was, to close the drawer on a phone. */
 export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: (Item & { open?: boolean })[] }) {
   return (
-    <nav class="flex h-full flex-col bg-sidebar text-sidebar-foreground" aria-label={t("Projects")}>
-      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4">
+    // On a phone that lies on its side there is only room for all of it by scrolling.
+    <nav
+      class="flex h-full flex-col bg-sidebar text-sidebar-foreground short:overflow-y-auto short:overscroll-contain"
+      aria-label={t("Projects")}
+    >
+      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4 short:flex-none short:overflow-visible">
         <Notifications chosen={chosen} />
         <div class="flex items-center justify-between pt-2 pr-1.5 pl-3">
           <h2 class="text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
@@ -80,7 +84,7 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
       >
         <button
           type="button"
-          class="grid size-6 flex-none place-items-center"
+          class="grid size-6 flex-none place-items-center pointer-coarse:size-9"
           aria-expanded={open}
           aria-label={open ? t("Collapse") : t("Expand")}
           onClick={() => toggle(entry.id)}
@@ -89,7 +93,7 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
         </button>
         <button
           type="button"
-          class="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left"
+          class="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left pointer-coarse:py-2"
           title={entry.path}
           onClick={() => selectProject(entry.id)}
         >

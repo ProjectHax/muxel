@@ -23,6 +23,7 @@
 }
 
 @theme inline {
+  --font-mono: var(--mx-mono, ui-monospace), ui-monospace, Menlo, Consolas, monospace;
   --color-*: initial;
   --color-background: var(--mx-background);
   --color-foreground: var(--mx-foreground);
@@ -209,6 +210,8 @@
       border: 1px solid var(--mx-border);
       padding: 0.3em 0.7em;
       text-align: left;
+      /* A table that is too wide scrolls, rather than having a letter to a line. */
+      overflow-wrap: break-word;
     }
     th {
       background: var(--mx-secondary);
@@ -256,6 +259,8 @@
   touch-action: auto;
 }
 
+@custom-variant short (@media (max-height: 30rem));
+
 /* Over all of the page that a phone's keyboard leaves free (see screen.ts). */
 @utility over-page {
   position: fixed;
@@ -267,9 +272,11 @@
   input,
   textarea,
   select,
-  .cm-editor:has([contenteditable="true"]),
   .xterm .xterm-helper-textarea {
     font-size: 16px !important;
+  }
+  .cm-editor:has([contenteditable="true"]) {
+    font-size: max(16px, var(--code-size, 13px)) !important;
   }
 }
 

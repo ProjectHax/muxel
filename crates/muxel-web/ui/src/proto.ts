@@ -150,7 +150,7 @@ export type Theme = { dark: boolean,
 /**
  * By name: `background`, `sidebar`, `border` and so on.
  */
-colors: { [key in string]: string }, terminal: TerminalColors, monoFont: string, monoSize: number, };
+colors: { [key in string]: string }, terminal: TerminalColors, monoFont: string, };
 
 export type TerminalColors = { background: string, foreground: string, cursor: string, selection: string, 
 /**

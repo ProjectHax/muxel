@@ -3013,9 +3013,13 @@ feature is added or changed, update the matching entry here in the same change**
 - **On a phone** — one pane at a time, in the phone's own width, so that nothing is cut
   off; the desktop takes the size back with a click or a key. A message field below the
   terminal corrects and dictates like any other, and a row of keys has what a phone's
-  keyboard lacks. Swiping sideways goes to the next pane, and two fingers change the size
-  of the text, which the phone remembers. The page keeps above the keyboard. Added to the
-  home screen it opens full screen, as an app of its own.
+  keyboard lacks. Swiping sideways goes to the next pane, and the tabs at the bottom lead
+  back to the panes from every view. Files open for reading, with **Edit** to type in them.
+  The page keeps above the keyboard. Added to the home screen it opens full screen, as an
+  app of its own.
+- **Text size on each device** — the page's Settings → **This browser** has the size of the
+  text in terminals, files and diffs, and two fingers on a terminal change it too. Each
+  device keeps its own, whatever size and zoom the desktop has.
 - **Answering agents from a phone** — while an agent waits with a question, its choices
   are buttons over the terminal: permission requests with the command they are about,
   questions with what the agent says about each choice, several to tick with **Submit**,

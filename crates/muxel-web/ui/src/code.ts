@@ -16,15 +16,15 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { classHighlighter } from "@lezer/highlight";
-import { signal } from "@preact/signals";
+import { effect, signal } from "@preact/signals";
 import { difference, type Known, lineEnd, whatNow } from "./draft";
 import { look } from "./look";
 import { markUnsaved } from "./open";
-import { narrow } from "./screen";
+import { narrow, textSize } from "./screen";
 import { nameOf } from "./tree";
 
 const looks = EditorView.theme({
-  "&": { height: "100%", fontSize: "13px", backgroundColor: "var(--mx-background)" },
+  "&": { height: "100%", fontSize: "var(--code-size, 13px)", backgroundColor: "var(--mx-background)" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "var(--mx-mono, ui-monospace), Menlo, Consolas, monospace", lineHeight: "1.5" },
   ".cm-content": { caretColor: "var(--mx-foreground)" },
@@ -67,6 +67,9 @@ export class Code {
   readonly dirty = signal(false);
   /** What someone else wrote while there are edits here. */
   readonly theirs = signal<Known | null>(null);
+  /** With fingers a file is there to be read first: scrolling through it must not bring up the
+      keyboard, and an iPhone needs larger letters for what is typed in. */
+  readonly writing = signal(true);
   /** Goes up with every edit. */
   readonly edits = signal(0);
   private known: Known;
@@ -75,6 +78,7 @@ export class Code {
   private view: EditorView | null = null;
   private scrolled: ReturnType<EditorView["scrollSnapshot"]> | null = null;
   private readonly language = new Compartment();
+  private readonly editable = new Compartment();
   private spoken: Extension = [];
   private saving = false;
 
@@ -84,6 +88,7 @@ export class Code {
     known: Known,
   ) {
     this.known = known;
+    this.writing.value = !known.text || !matchMedia("(pointer: coarse)").matches;
     this.state = this.stateOf(known.text);
     this.saved = this.state.doc;
     void this.learn();
@@ -101,7 +106,11 @@ export class Code {
       scrollTo: this.scrolled ?? undefined,
     });
     this.view = view;
+    const stop = effect(() => {
+      if (textSize.value) view.requestMeasure();
+    });
     return () => {
+      stop();
       this.state = view.state;
       this.scrolled = view.scrollSnapshot();
       view.destroy();
@@ -111,6 +120,14 @@ export class Code {
 
   focus(): void {
     this.view?.focus();
+  }
+
+  write(): void {
+    this.writing.value = true;
+    const effects = this.editable.reconfigure(EditorView.editable.of(true));
+    if (this.view) this.view.dispatch({ effects });
+    else this.state = this.state.update({ effects }).state;
+    this.focus();
   }
 
   search(): void {
@@ -248,6 +265,7 @@ export class Code {
         keymap.of([...defaultKeymap, ...searchKeymap, ...historyKeymap, indentWithTab]),
         narrow.value ? EditorView.lineWrapping : [],
         this.language.of(this.spoken),
+        this.editable.of(EditorView.editable.of(this.writing.peek())),
         looks,
         EditorView.updateListener.of(({ docChanged }) => docChanged && this.edited()),
       ],

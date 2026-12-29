@@ -14,7 +14,7 @@ import { look } from "./look";
 import { openFile } from "./open";
 import { openPage } from "./preview";
 import type { LinkTo } from "./proto";
-import { byFinger, narrow, resizeText, textSize } from "./screen";
+import { narrow, resizeText, textSize } from "./screen";
 import { press, run, type } from "./session";
 import { goBeside, projects, statuses, theme } from "./store";
 import { terminalTheme } from "./theme";
@@ -75,7 +75,7 @@ export class PaneTerminal implements Viewer {
       cursorInactiveStyle: "outline",
       drawBoldTextInBrightColors: false,
       fontFamily: fontFamily(),
-      fontSize: theme.value?.monoSize ?? 14,
+      fontSize: textSize.value,
       linkHandler: { activate: (_event, uri) => openLink(uri) },
       macOptionIsMeta: false,
       scrollback: 10_000,
@@ -119,14 +119,15 @@ export class PaneTerminal implements Viewer {
         scroll: (pixels, at) => this.drag(pixels, at),
         aside: (by) => narrow.value && goBeside(pane, by),
         pinch: () => {
-          const size = this.usualSize();
-          return (times) => resizeText(size, times);
+          const size = textSize.value;
+          return (times) => resizeText(size * times);
         },
       }),
       effect(() => {
         if (!theme.value) return;
+        const size = textSize.value;
         // Between two fingers it shows at once.
-        if (textSize.value && this.claim !== "none") this.terminal.options.fontSize = this.usualSize();
+        if (this.claim !== "none") this.terminal.options.fontSize = size;
         this.paint();
         this.terminal.options.fontFamily = fontFamily();
         this.arrangeSoon();
@@ -392,10 +393,6 @@ export class PaneTerminal implements Viewer {
     });
   }
 
-  private usualSize(): number {
-    return (byFinger.value && textSize.value) || (theme.value?.monoSize ?? 14);
-  }
-
   private arrangeSoon(): void {
     clearTimeout(this.settle);
     this.settle = setTimeout(() => this.arrange(), SETTLE);
@@ -403,7 +400,7 @@ export class PaneTerminal implements Viewer {
 
   /** Ask for the size that fits here, or make the size it has fit. */
   private arrange(): void {
-    const font = this.usualSize();
+    const font = textSize.value;
     this.terminal.options.fontSize = font;
     const fits = this.fit.proposeDimensions();
     if (!fits || !this.holder.offsetWidth) return;

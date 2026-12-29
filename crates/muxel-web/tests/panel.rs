@@ -458,6 +458,32 @@ fn anybody_can_read_the_licenses_of_what_is_in_the_page() {
 }
 
 #[test]
+fn a_devices_text_size_is_kept_for_longer_than_safari_would() {
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let host = home.host();
+    let set = |path: &str, cookie: &str| {
+        let reply = send(&home, path, &[("Host", &host), ("Cookie", cookie)], "");
+        assert_eq!(reply.status, 200);
+        reply.headers.get("set-cookie").cloned()
+    };
+    assert_eq!(
+        set("GET /", "a=1; muxel-text-size=12.5").as_deref(),
+        Some("muxel-text-size=12.5; Path=/; Max-Age=34560000; SameSite=Strict")
+    );
+    for odd in [
+        "a=1",
+        "muxel-text-size=",
+        "muxel-text-size=9e9",
+        "muxel-text-size=NaN",
+    ] {
+        assert_eq!(set("GET /", odd), None, "{odd}");
+    }
+    assert_eq!(set("GET /licenses.txt", "muxel-text-size=12"), None);
+}
+
+#[test]
 fn a_password_keeps_everything_but_the_page_shut() {
     let home = Home::new(|_| {});
     muxel_web::set_password("right").unwrap();

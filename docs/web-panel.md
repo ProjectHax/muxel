@@ -44,6 +44,15 @@ the same tables.
 
 Whoever used a pane last decides its size. A browser takes it with `TakeSize`; typing
 or clicking in the pane on the desktop takes it back, and so does the browser leaving.
+Until a browser takes it, the pane has the other screen's size, and its letters are only as
+large as it takes to fit.
+
+**The size of the letters** is each device's own (`ui/src/letters.ts`): 13 px, 11 px on a
+phone, or what was chosen there in Settings or with two fingers. It is for terminals, files
+and diffs, which have it as `--code-size`. The desktop's size and zoom are never sent, for
+they are for its own screen. It is kept in the cookie `muxel-text-size`, which the server
+sets once more with the page, because Safari forgets what a script has set after a week.
+Relayed pages don't get it (`cookies_for_page`).
 
 A phone shows one pane, and takes its size when that is opened, when the page comes back
 to the front and after a lost connection (`TerminalView` in `ui/src/panes.tsx`).
@@ -52,6 +61,8 @@ to the front and after a lost connection (`TerminalView` in `ui/src/panes.tsx`).
 `ui/src/screen.ts` turns that into `--free`, `--free-top` and `--free-below`. Whatever is
 `fixed` has to use them (`over-page` in `ui/src/style.css`), or it ends up behind the keys.
 A text field with letters under 16 px makes an iPhone zoom in, also xterm.js's hidden one.
+A file is therefore opened for reading on a touch screen, with the device's letters, and
+**Edit** makes it a field with larger ones (`Code.writing`).
 xterm.js gives its layers a `z-index`, so what holds a terminal is `isolate`; without that
 they take the touches meant for the buttons over it. A page's swipe needs `touch-action`
 on the element that scrolls, or the browser takes it for its way back.

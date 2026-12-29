@@ -93,7 +93,6 @@ impl MuxelApp {
                 ansi: palette.ansi.map(solid).to_vec(),
             },
             mono_font: self.settings.font_family.clone(),
-            mono_size: self.settings.font_size * self.settings.zoom,
         }
     }
 

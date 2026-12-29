@@ -1,7 +1,8 @@
 // How much room there is.
 
-import { signal } from "@preact/signals";
+import { computed, effect, signal } from "@preact/signals";
 import { freeOf } from "./free";
+import { chosenIn, cookieFor, possible } from "./letters";
 
 const isNarrow = matchMedia("(max-width: 767px), (pointer: coarse) and (max-height: 500px)");
 
@@ -11,31 +12,20 @@ const isTouched = matchMedia("(pointer: coarse)");
 /** Used with a finger. */
 export const byFinger = signal(isTouched.matches);
 isTouched.addEventListener("change", ({ matches }) => (byFinger.value = matches));
-const TEXT_SIZE = "muxel-text-size";
-/** How large the letters in terminals are on a touch screen, once two fingers have changed it. */
-export const textSize = signal<number | null>(rememberedSize());
-
-function rememberedSize(): number | null {
-  try {
-    return Number(localStorage.getItem(TEXT_SIZE)) || null;
-  } catch {
-    return null;
-  }
-}
+/** How large the letters in terminals and code are, if that was chosen on this device. */
+export const chosenSize = signal(chosenIn(document.cookie));
+/** Small enough on a phone for the lines that agents write. */
+export const usualSize = computed(() => (narrow.value ? 11 : 13));
+export const textSize = computed(() => chosenSize.value ?? usualSize.value);
+effect(() => document.documentElement.style.setProperty("--code-size", `${textSize.value}px`));
 
 let kept = 0;
-/** Two fingers are so many times as far apart as when `usual` letters were right. */
-export function resizeText(from: number, times: number): void {
-  // Halves of a pixel are the smallest steps that look different.
-  textSize.value = Math.max(7, Math.min(28, Math.round(from * times * 2) / 2));
+/** Nothing goes back to the usual size. */
+export function resizeText(to: number | null): void {
+  chosenSize.value = to === null ? null : possible(to);
+  // Two fingers change it many times on their way.
   clearTimeout(kept);
-  kept = window.setTimeout(() => {
-    try {
-      localStorage.setItem(TEXT_SIZE, String(textSize.value));
-    } catch {
-      // It is only for as long as the page is open then.
-    }
-  }, 500);
+  kept = window.setTimeout(() => (document.cookie = cookieFor(chosenSize.value)), 300);
 }
 
 /** A phone's keyboard is up. */

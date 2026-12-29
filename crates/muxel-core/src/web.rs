@@ -540,12 +540,17 @@ fn is_panel_cookie(cookie: &str) -> bool {
     let cookie = cookie.trim_start_matches(|c: char| c == '=' || c.is_whitespace());
     let name = cookie.split('=').next().unwrap_or_default().trim();
     let name = name.strip_prefix("__Host-").unwrap_or(name);
-    name.strip_prefix(PANEL_COOKIE)
-        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    name == TEXT_SIZE_COOKIE
+        || name
+            .strip_prefix(PANEL_COOKIE)
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What the name of the panel's cookie starts with, before its port.
 pub const PANEL_COOKIE: &str = "muxel-";
+
+/// How large a device wants the letters in terminals. Its page sets it.
+pub const TEXT_SIZE_COOKIE: &str = "muxel-text-size";
 
 /// A page's own policy for what may be on it, without who may show it in a frame:
 /// that is the panel's to say for a page it relays.
@@ -915,7 +920,9 @@ mod tests {
     #[test]
     fn a_relayed_page_never_has_the_panels_cookies() {
         assert_eq!(
-            cookies_for_page("a=1; __Host-muxel-8722=secret; muxel-8722=x;muxel-theme=dark"),
+            cookies_for_page(
+                "a=1; __Host-muxel-8722=secret; muxel-8722=x; muxel-text-size=12;muxel-theme=dark"
+            ),
             Some("a=1; muxel-theme=dark".into())
         );
         assert_eq!(cookies_for_page("muxel-8722=x"), None);

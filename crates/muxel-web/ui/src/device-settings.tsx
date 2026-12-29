@@ -3,9 +3,11 @@
 import { useState } from "preact/hooks";
 import { allowNotes, canNotify, ring } from "./alerts";
 import { isSecure, notes, readsNew, sounds } from "./device";
-import { Group, Row, Segments, Switch } from "./forms";
+import { Group, Row, Segments, Stepper, Switch } from "./forms";
 import { t } from "./i18n";
+import { LARGEST, SMALLEST } from "./letters";
 import { SmallButton } from "./parts";
+import { chosenSize, resizeText, textSize, usualSize } from "./screen";
 
 export function DeviceSettings() {
   const [refused, setRefused] = useState(() => canNotify() && Notification.permission === "denied");
@@ -21,6 +23,23 @@ export function DeviceSettings() {
       <p class="text-xs text-muted-foreground">
         {t("These are for this browser alone. What muxel alerts about, and how loudly, is set on the desktop.")}
       </p>
+      <Group title={t("Text")}>
+        <Row
+          label={t("Terminals and code")}
+          desc={t("How large the text is, on this device alone. Two fingers on a terminal change it too.")}
+        >
+          {chosenSize.value !== null && (
+            <SmallButton onClick={() => resizeText(null)}>{t("Back to {size}", { size: String(usualSize.value) })}</SmallButton>
+          )}
+          <Stepper value={textSize.value} least={SMALLEST} most={LARGEST} set={resizeText} />
+        </Row>
+        <p
+          class="overflow-hidden rounded-b-md bg-terminal px-3 py-2 font-mono text-(length:--code-size) leading-tight whitespace-pre"
+          aria-hidden="true"
+        >
+          {"$ cargo test --workspace\ntest result: ok. 128 passed"}
+        </p>
+      </Group>
       <Group title={t("Alerts")}>
         <Row label={t("Sounds")} desc={t("Ring here when an agent finishes or waits for you, and for reminders.")}>
           <SmallButton onClick={() => void ring("done", true)}>{t("Play one")}</SmallButton>

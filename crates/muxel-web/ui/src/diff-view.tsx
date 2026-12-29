@@ -50,7 +50,7 @@ export function DiffText({ text }: { text: string }) {
   if (!all) return <Notice title={t("No changes")} />;
   let left = MOST_LINES;
   return (
-    <div class="h-full overflow-auto font-mono text-xs leading-5 select-text">
+    <div class="h-full overflow-auto font-mono text-(length:--code-size) leading-[1.6] select-text">
       {files.map((file, index) => {
         const lines = file.lines.slice(0, Math.max(0, left));
         left -= file.lines.length;

@@ -15,15 +15,18 @@ export function Icon({ name, class: className = "" }: { name: string; class?: st
 }
 
 export function IconButton(props: { icon: string; label: string; class?: string; onClick(event: MouseEvent): void }) {
+  // Fingers need more than a mouse, unless a place has sizes of its own.
+  const own = props.class ?? "";
+  const size = /(^| )size-/.test(own) ? "" : own.includes("pointer-coarse:size-") ? "size-7" : "size-7 pointer-coarse:size-9";
   return (
     <button
       type="button"
       title={props.label}
       aria-label={props.label}
-      class={`grid size-7 flex-none place-items-center rounded hover:bg-muted ${props.class ?? ""}`}
+      class={`grid ${size} flex-none place-items-center rounded hover:bg-muted ${own}`}
       onClick={props.onClick}
     >
-      <Icon name={props.icon} class={props.class?.includes("text-") ? "" : "text-base"} />
+      <Icon name={props.icon} class={own.includes("text-") ? "" : "text-base"} />
     </button>
   );
 }

@@ -872,7 +872,6 @@ pub struct Theme {
     pub colors: BTreeMap<String, String>,
     pub terminal: TerminalColors,
     pub mono_font: String,
-    pub mono_size: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

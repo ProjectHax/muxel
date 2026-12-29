@@ -100,7 +100,7 @@ export function Hotbar() {
   const name = project.value?.name;
   return (
     <nav
-      class="flex h-9 flex-none items-center gap-1 border-t border-border bg-sidebar px-2"
+      class="flex h-9 flex-none items-center gap-1 border-t border-border bg-sidebar px-2 pointer-coarse:h-12"
       aria-label={t("Views")}
     >
       {views().map((entry) => {
@@ -122,7 +122,7 @@ export function Hotbar() {
               aria-label={entry.label}
               disabled={off}
               title={off ? t("Select a project first") : showing ? t("Back to panes") : entry.title}
-              class={`flex items-center gap-1.5 rounded px-2 py-1 text-xs ${color}`}
+              class={`flex items-center gap-1.5 rounded px-2 py-1 text-xs pointer-coarse:px-3 pointer-coarse:py-2.5 ${color}`}
               onClick={() => toggleView(entry.view)}
             >
               <Icon name={entry.icon} class="text-sm" />

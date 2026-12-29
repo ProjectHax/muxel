@@ -42,7 +42,7 @@ export function ChangesPanel({ inProject, close }: { inProject: Project; close()
         {known && (
           <button
             type="button"
-            class="flex min-w-0 items-center gap-1 rounded px-1.5 py-1 hover:bg-sidebar-accent"
+            class="flex min-w-0 items-center gap-1 rounded px-1.5 py-1 hover:bg-sidebar-accent pointer-coarse:px-2.5 pointer-coarse:py-2.5"
             title={t("Git")}
             onClick={(event) => openMenu(event, gitGroups(inProject), inProject.name)}
           >

@@ -27,22 +27,25 @@ export function Row(props: {
 }) {
   const id = useId();
   const { label, desc, warn, stacked, children } = props;
+  // Beside each other only where the row has the room, however wide the page is.
   return (
-    <div
-      class={`flex flex-col gap-2 px-3 py-2.5 ${stacked ? "" : "md:flex-row md:items-center md:justify-between md:gap-4"}`}
-    >
-      <div class="min-w-0">
-        <label for={id}>{label}</label>
-        {desc && <p class="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
-        {warn && (
-          <p class="mt-0.5 text-xs text-warning" role="alert">
-            {warn}
-          </p>
-        )}
+    <div class="@container">
+      <div
+        class={`flex flex-col gap-2 px-3 py-2.5 ${stacked ? "" : "@lg:flex-row @lg:items-center @lg:justify-between @lg:gap-4"}`}
+      >
+        <div class="min-w-0">
+          <label for={id}>{label}</label>
+          {desc && <p class="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
+          {warn && (
+            <p class="mt-0.5 text-xs text-warning" role="alert">
+              {warn}
+            </p>
+          )}
+        </div>
+        <Labelled.Provider value={id}>
+          <div class={stacked ? "" : "flex min-w-0 flex-none items-center gap-2 @lg:w-72 @lg:justify-end"}>{children}</div>
+        </Labelled.Provider>
       </div>
-      <Labelled.Provider value={id}>
-        <div class={stacked ? "" : "flex min-w-0 flex-none items-center gap-2 md:w-72 md:justify-end"}>{children}</div>
-      </Labelled.Provider>
     </div>
   );
 }
@@ -220,14 +223,14 @@ export function Select(props: {
   );
 }
 
-export function Stepper(props: { value: number; most: number; set(value: number): void }) {
-  const { value, most, set } = props;
+export function Stepper(props: { value: number; least?: number; most: number; set(value: number): void }) {
+  const { value, least = 0, most, set } = props;
   const step = (label: string, sign: string, to: number) => (
     <button
       type="button"
       aria-label={label}
-      disabled={to < 0 || to > most}
-      class="size-7 rounded border border-border enabled:hover:bg-muted disabled:opacity-40 pointer-coarse:size-10"
+      disabled={to < least || to > most}
+      class="size-7 rounded border border-border bg-background enabled:hover:bg-muted disabled:opacity-40 pointer-coarse:size-10"
       onClick={() => set(to)}
     >
       {sign}
@@ -236,7 +239,7 @@ export function Stepper(props: { value: number; most: number; set(value: number)
   return (
     <div class="flex items-center gap-2">
       {step(t("Less"), "−", value - 1)}
-      <output id={useContext(Labelled)} class="w-6 text-center tabular-nums">
+      <output id={useContext(Labelled)} class="min-w-6 text-center tabular-nums">
         {value}
       </output>
       {step(t("More"), "+", value + 1)}

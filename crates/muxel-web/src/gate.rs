@@ -29,8 +29,8 @@ use futures::StreamExt as _;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use muxel_core::web::{
-    LocalPage, Network, PANEL_COOKIE, RELAY_PORTS, WebConfig, host_is_ours, may_connect,
-    origin_is_ours,
+    LocalPage, Network, PANEL_COOKIE, RELAY_PORTS, TEXT_SIZE_COOKIE, WebConfig, host_is_ours,
+    may_connect, origin_is_ours,
 };
 use muxel_store::web as files;
 use parking_lot::{Mutex, RwLock};
@@ -375,16 +375,35 @@ fn shown_key(headers: &HeaderMap) -> Key<'_> {
     Key::Shown(headers.get(KEY).and_then(|key| key.to_str().ok()))
 }
 
-pub(crate) fn access(gate: &Gate, peer: Peer, headers: &HeaderMap, key: Key) -> Access {
-    let name = cookie_name(gate, peer);
-    let tokens: Vec<&str> = headers
+/// What a browser has in its cookies of that name.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         // Any page on this computer can add one with letters that aren't ASCII.
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
         .filter_map(|cookie| std::str::from_utf8(cookie).ok()?.trim().split_once('='))
-        .filter_map(|(cookie, value)| (cookie == name).then_some(value))
-        .collect();
+        .filter_map(move |(cookie, value)| (cookie == name).then_some(value))
+}
+
+/// As long as browsers keep a cookie at most.
+const KEPT_SECONDS: u64 = 400 * 24 * 60 * 60;
+
+/// The page's own cookie with the size of a device's letters, set once more from here:
+/// Safari forgets one that a page has set after seven days.
+fn text_size_again(headers: &HeaderMap) -> Option<HeaderValue> {
+    let size: f32 = cookies(headers, TEXT_SIZE_COOKIE).next()?.parse().ok()?;
+    let kept = format!("Path=/; Max-Age={KEPT_SECONDS}; SameSite=Strict");
+    let cookie = format!("{TEXT_SIZE_COOKIE}={size}; {kept}");
+    (1.0..100.0)
+        .contains(&size)
+        .then(|| cookie.parse().ok())
+        .flatten()
+}
+
+pub(crate) fn access(gate: &Gate, peer: Peer, headers: &HeaderMap, key: Key) -> Access {
+    let name = cookie_name(gate, peer);
+    let tokens: Vec<&str> = cookies(headers, &name).collect();
     let open = gate.config.listen_on(false).is_ok();
     secrets::access(&tokens, key, peer.tls, open)
 }
@@ -472,7 +491,7 @@ async fn sign_in(
     match checked.await {
         Ok(Ok(Some(secrets::SignedIn { token, key }))) => {
             gate.attempts.lock().succeeded(peer.address);
-            let cookie = set_cookie(&gate, peer, &token, 400 * 24 * 60 * 60);
+            let cookie = set_cookie(&gate, peer, &token, KEPT_SECONDS);
             ([(header::SET_COOKIE, cookie)], Json(SignedIn { key })).into_response()
         }
         Ok(Ok(None)) => StatusCode::UNAUTHORIZED.into_response(),
@@ -861,7 +880,13 @@ async fn page(uri: Uri, headers: HeaderMap) -> Response {
     } else {
         "no-cache"
     };
-    part(kind, caching, data, &headers)
+    let mut response = part(kind, caching, data, &headers);
+    if name == "index.html"
+        && let Some(cookie) = text_size_again(&headers)
+    {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// `data`, unless the browser has it already.
