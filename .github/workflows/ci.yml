@@ -33,6 +33,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lint muxel without default features
         run: cargo clippy -p muxel --no-default-features --all-targets -- -D warnings
+      - name: The licenses of the Rust packages are listed
+        run: python3 scripts/licenses.py --check
       # The web panel's page is committed as built, so that cargo, Nix and the
       # releases never need Node. This builds it again and compares.
       - uses: actions/setup-node@v5

@@ -27,6 +27,8 @@ Cargo workspace; the main crates (they depend downward only):
 - `crates/muxel-web` — the web panel's server and its page (`ui/`, TypeScript; built
   into `dist`, which is committed). No GPUI. Read `docs/web-panel.md` before changing
   it, above all its security rules.
+- `crates/ztracing` — a few lines in place of Zed's GPL-licensed crate of that name,
+  which `gpui` asks for; see its `lib.rs`.
 - `crates/muxel` — the GPUI application (`app.rs`, the large `MuxelApp` entity):
   window, sidebar, toolbar, pane rendering, settings UI (`settings_view.rs`),
   editor (`editor.rs`), git/tmux side effects (`integrations.rs`), and embedded
@@ -127,6 +129,14 @@ Unit tests can't see the UI, so for anything visual:
   Git Bash). Agent login/config and project-local files retain their usual paths.
 - State each visual behavior that needs a human's eyes — the harness can build and
   smoke-test, but can't see colors/layout.
+
+## Licenses of dependencies
+
+muxel is also sold under a commercial license, so a dependency must be permissively
+licensed. After any change to `Cargo.lock` other than muxel's own version, run
+`python3 scripts/licenses.py`, which refuses other licenses and writes
+`crates/muxel/assets/licenses.txt`. CI fails when that file is out of date. The web
+panel's page has its own list, written by its build.
 
 ## Features doc
 

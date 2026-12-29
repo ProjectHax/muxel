@@ -23,6 +23,7 @@ mod filetree;
 mod i18n;
 mod integrations;
 mod libraries;
+mod licenses;
 mod new_window;
 mod pane_scope;
 mod power;
@@ -213,6 +214,7 @@ fn cli_info(first_arg: Option<&str>) -> Option<Cow<'static, str>> {
     match first_arg? {
         "--version" | "-V" => Some(Cow::Owned(format!("muxel {version}"))),
         "--update-channel" => Some(Cow::Borrowed(update::CHANNEL_LABEL)),
+        "--licenses" => Some(Cow::Owned(licenses::text())),
         "--help" | "-h" => Some(Cow::Owned(format!(
             "muxel {version} — a multi-agent terminal multiplexer\n\
              \n\
@@ -221,6 +223,7 @@ fn cli_info(first_arg: Option<&str>) -> Option<Cow<'static, str>> {
              muxel ctl <command>    control the running muxel (`muxel ctl help`)\n       \
              muxel --version        print the version and exit\n       \
              muxel --update-channel print the compiled update channel and exit\n       \
+             muxel --licenses       print the licenses of the software in muxel and exit\n       \
              muxel --help           print this help and exit"
         ))),
         _ => None,
@@ -578,6 +581,8 @@ mod cli_info_tests {
             assert!(text.starts_with(&version), "{text}");
             assert!(text.contains("muxel ctl <command>"), "{text}");
         }
+        let licenses = cli_info(Some("--licenses")).unwrap();
+        assert!(licenses.starts_with("muxel contains this software"));
     }
 
     #[test]

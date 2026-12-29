@@ -29,3 +29,9 @@ lifts the GPL's source-disclosure requirements for the licensee.
 
 - Email: **licensing@projecthax.com**
 - Web: **https://muxel.sh**
+
+## Software by others
+
+muxel includes open-source packages under licenses of their own, which neither of the
+above changes. Their notices are part of the program: **Open-source licenses** in
+Settings, or `muxel --licenses`.

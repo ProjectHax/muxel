@@ -28,6 +28,7 @@ mod widths;
 mod window;
 
 pub use files::{Contents, FileOf, UploadTo, version};
+pub use gate::page_licenses;
 pub use host::{addresses, hostname};
 pub use panel::{Panel, PanelStatus, Problem, Role, Words, urls};
 pub use proto::*;

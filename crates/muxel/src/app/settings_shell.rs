@@ -929,6 +929,21 @@ impl MuxelApp {
                 items = items.child(row);
             }
         }
+        let hover = pal.text;
+        items = items.child(
+            div()
+                .id("settings-licenses")
+                .w(item_w)
+                .px_2()
+                .pt_4()
+                .text_xs()
+                .text_color(pal.dim)
+                .underline()
+                .cursor_pointer()
+                .hover(move |style| style.text_color(hover))
+                .on_click(|_e, _w, cx| crate::licenses::open(cx))
+                .child(t("Open-source licenses")),
+        );
 
         v_flex()
             .w(nav_w)

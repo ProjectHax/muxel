@@ -823,6 +823,12 @@ fn part_of_page(name: &str) -> Option<Cow<'static, [u8]>> {
     Page::get(name).map(|file| file.data)
 }
 
+/// The licenses of the packages that are in the page.
+pub fn page_licenses() -> String {
+    let text = part_of_page("licenses.txt").unwrap_or_default();
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// What the page says, in muxel's language.
 async fn words(Shared(gate): Shared<Arc<Gate>>, headers: HeaderMap) -> Response {
     let words = (gate.words)().into_bytes();

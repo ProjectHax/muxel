@@ -3455,6 +3455,9 @@ feature is added or changed, update the matching entry here in the same change**
   question shows even when muxel is minimized to the tray.
 - **Desktop integration** — app icon and a `.desktop` launcher entry (also the
   notification icon).
+- **Licenses of what is in muxel** — **Open-source licenses** below the sections of
+  Settings opens the notices of every package muxel is made of, the web panel's page
+  included. `muxel --licenses` prints them.
 - **`muxel --version` and `--help`** — print the version (`-V`) or a short usage
   and exit, without opening a window, so asking the binary for its version never
   starts a second muxel that would take over the running one's `muxel ctl`
