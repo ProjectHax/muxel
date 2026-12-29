@@ -1,10 +1,12 @@
 import { signal } from "@preact/signals";
 import { Fragment } from "preact";
+import { useState } from "preact/hooks";
 import { paneGroups, projectGroups, worktreeGroups } from "./actions";
 import { gitGroups } from "./git";
 import { Notifications } from "./feed";
+import type { ViewRow } from "./hotbar";
 import { t } from "./i18n";
-import { type Item, openMenu } from "./menu";
+import { openMenu } from "./menu";
 import { newProject } from "./new-project";
 import { colorOf, Icon, IconButton } from "./parts";
 import type { Pane, Project, Worktree } from "./proto";
@@ -19,14 +21,11 @@ function toggle(id: string): void {
 }
 
 /** `chosen` is called after a pane was, to close the drawer on a phone. */
-export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: (Item & { open?: boolean })[] }) {
+export function Sidebar({ chosen, views }: { chosen(): void; views?: { rows: ViewRow[]; settings: ViewRow } }) {
   return (
-    // On a phone that lies on its side there is only room for all of it by scrolling.
-    <nav
-      class="flex h-full flex-col bg-sidebar text-sidebar-foreground short:overflow-y-auto short:overscroll-contain"
-      aria-label={t("Projects")}
-    >
-      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4 short:flex-none short:overflow-visible">
+    <nav class="flex h-full flex-col bg-sidebar text-sidebar-foreground" aria-label={t("Projects")}>
+      {/* No padding below: with all the views on a low screen this has to give up every pixel. */}
+      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain after:block after:h-4">
         <Notifications chosen={chosen} />
         <div class="flex items-center justify-between pt-2 pr-1.5 pl-3">
           <h2 class="text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
@@ -44,29 +43,66 @@ export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: (Item 
           <ProjectRows key={entry.id} entry={entry} chosen={chosen} />
         ))}
       </div>
-      {views.length > 0 && (
-        // In reach however many projects there are, and the last one over the whole width.
-        <div class="grid flex-none grid-cols-[minmax(0,max-content)_minmax(0,1fr)] border-t border-border pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
-          {views.map(({ label, icon, mark, open, disabled, act }, index) => (
-            <button
-              key={label}
-              type="button"
-              aria-current={open ? "page" : undefined}
-              disabled={disabled}
-              class={`flex min-w-0 items-center gap-2 px-2.5 py-2.5 text-left active:bg-sidebar-accent disabled:opacity-40 ${open ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"} ${index === views.length - 1 ? "col-span-2 mt-1 border-t border-border" : ""}`}
-              onClick={() => {
-                chosen();
-                act();
-              }}
-            >
-              {icon && <Icon name={icon} class="text-base" />}
-              <span class="min-w-0 truncate">{label}</span>
-              {mark && <span class="text-xs text-muted-foreground">{mark}</span>}
-            </button>
+      {views && <Views {...views} chosen={chosen} />}
+    </nav>
+  );
+}
+
+/** Below the projects, in reach however many there are. The views are folded away each time the menu
+    opens, which leaves the room to the projects. */
+function Views({ rows, settings, chosen }: { rows: ViewRow[]; settings: ViewRow; chosen(): void }) {
+  const [unfolded, setUnfolded] = useState(false);
+  const waiting = rows.reduce((sum, { alerts }) => sum + (alerts ?? 0), 0);
+  return (
+    // All of it on a phone that lies on its side takes scrolling, but not for the last row.
+    <div class="flex max-h-full flex-none flex-col border-t border-border pb-[env(safe-area-inset-bottom)]">
+      {unfolded && (
+        <div
+          id="menu-views"
+          class="grid min-h-0 grid-cols-[minmax(0,max-content)_minmax(0,1fr)] overflow-y-auto overscroll-contain border-b border-border py-1"
+        >
+          {rows.map((row) => (
+            <ViewLine key={row.label} row={row} chosen={chosen} />
           ))}
         </div>
       )}
-    </nav>
+      <div class="flex flex-none">
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-3 text-left hover:bg-sidebar-accent/50 active:bg-sidebar-accent"
+          aria-expanded={unfolded}
+          aria-controls="menu-views"
+          onClick={() => setUnfolded(!unfolded)}
+        >
+          <Icon name={unfolded ? "chevron-down.svg" : "chevron-up.svg"} class="text-base" />
+          <span class="min-w-0 truncate">{t("Views")}</span>
+          {!unfolded && waiting > 0 && (
+            <span class="flex-none rounded bg-warning px-1.5 text-xs text-primary-foreground">{waiting}</span>
+          )}
+        </button>
+        <ViewLine row={settings} chosen={chosen} class="border-l border-border pr-3.5" />
+      </div>
+    </div>
+  );
+}
+
+function ViewLine(props: { row: ViewRow; chosen(): void; class?: string }) {
+  const { label, icon, mark, open, disabled, act } = props.row;
+  return (
+    <button
+      type="button"
+      aria-current={open ? "page" : undefined}
+      disabled={disabled}
+      class={`flex min-w-0 items-center gap-2 px-2.5 py-2.5 text-left active:bg-sidebar-accent disabled:opacity-40 ${open ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"} ${props.class ?? ""}`}
+      onClick={() => {
+        props.chosen();
+        act();
+      }}
+    >
+      {icon && <Icon name={icon} class="text-base" />}
+      <span class="min-w-0 truncate">{label}</span>
+      {mark && <span class="text-xs text-muted-foreground">{mark}</span>}
+    </button>
   );
 }
 

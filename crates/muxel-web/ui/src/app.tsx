@@ -13,11 +13,11 @@ import { confirm, Dialogs } from "./dialogs";
 import { drafts } from "./drafts";
 import { Corner } from "./feed";
 import { FilesPanel } from "./files";
-import { Hotbar, viewRows } from "./hotbar";
+import { Hotbar, type ViewRow, viewRows } from "./hotbar";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
 import { AccomplishmentsView, MemoryView, RemindersView, showRinging } from "./logs";
-import { DialogButton, type Item, Menu, openMenu } from "./menu";
+import { DialogButton, Menu, openMenu } from "./menu";
 import { newProject } from "./new-project";
 import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
@@ -300,8 +300,8 @@ function ViewButton({ icon, label, to }: { icon: string; label: string; to: View
 }
 
 /** What a phone's title bar has no room for. */
-function drawerItems(): ReturnType<typeof viewRows> {
-  return [
+function drawerItems(): { rows: ViewRow[]; settings: ViewRow } {
+  const rows: ViewRow[] = [
     ...viewRows(),
     {
       label: t("Web page…"),
@@ -313,13 +313,16 @@ function drawerItems(): ReturnType<typeof viewRows> {
     },
     { label: t("Workspaces"), icon: "folder-open.svg", act: switchWorkspace },
     ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: leaveMuxel }] : []),
-    { label: t("Settings"), icon: "settings.svg", open: view.value === "settings", act: () => toggleView("settings") },
   ];
+  const open = view.value === "settings";
+  return { rows, settings: { label: t("Settings"), icon: "settings.svg", open, act: () => toggleView("settings") } };
 }
 
 /** The one that is in the place of the panes. */
-const openView = (): Item | undefined =>
-  drawerItems().find(({ open }) => open);
+function openView(): ViewRow | undefined {
+  const { rows, settings } = drawerItems();
+  return [...rows, settings].find(({ open }) => open);
+}
 
 function Desk() {
   const shown = project.value;
@@ -420,13 +423,14 @@ function Phone() {
         {shown && !keyboardUp.value && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (
-        <div class="over-page z-10 flex pt-[calc(3rem+env(safe-area-inset-top))]">
-          <div class="w-80 max-w-[90%] border-r border-border shadow-xl">
+        // The title bar above it stays in use: its button closes the menu again.
+        <div class="over-page pointer-events-none z-10 flex pt-[calc(3rem+env(safe-area-inset-top))]">
+          <div class="pointer-events-auto w-80 max-w-[90%] border-r border-border shadow-xl">
             <Sidebar chosen={() => (drawer.value = false)} views={drawerItems()} />
           </div>
           <button
             type="button"
-            class="flex-1 bg-background/60"
+            class="pointer-events-auto flex-1 bg-background/60"
             aria-label={t("Close")}
             onClick={() => (drawer.value = false)}
           />

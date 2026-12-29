@@ -84,13 +84,22 @@ function tasks(): Entry[] {
   ];
 }
 
-/** The same as rows, for a phone's menu. `open` is for the one that is shown. */
-export const viewRows = (): (Item & { open?: boolean })[] =>
+/** One in a phone's menu. */
+export interface ViewRow extends Item {
+  /** It is the one that is shown. */
+  open?: boolean;
+  /** How many things in it wait for the user. */
+  alerts?: number;
+}
+
+/** The same as rows, for a phone's menu. */
+export const viewRows = (): ViewRow[] =>
   views().map((entry) => ({
     label: entry.label,
     icon: entry.icon,
     mark: String(entry.alerts || entry.count || ""),
     open: view.value === entry.view,
+    alerts: entry.alerts,
     disabled: entry.ofProject && !project.value,
     act: () => toggleView(entry.view),
   }));

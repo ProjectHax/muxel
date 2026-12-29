@@ -7,6 +7,7 @@ import { RingingCard } from "./logs";
 import { Icon, IconButton } from "./parts";
 import type { Closing, Notification, NotificationKind } from "./proto";
 import { connection, run } from "./session";
+import { drawer, narrow } from "./screen";
 import { closing, notifications, projects, selectPane } from "./store";
 import { SpeechStatus } from "./voice-buttons";
 
@@ -101,9 +102,14 @@ function Outcome({ note }: { note: Notification }) {
 export function Corner() {
   const me = connection.value?.browser.value;
   const mine = notifications.value.filter(({ id, browser }) => me && browser === me && !read.value.has(id));
+  // A phone's menu says which reminders are due, and its last row has to stay in reach.
+  const menu = narrow.value && drawer.value;
+  const bottom = menu
+    ? "bottom-[calc(3.5rem+env(safe-area-inset-bottom)+var(--free-below,0px))]"
+    : "bottom-[calc(0.75rem+var(--free-below,0px))]";
   return (
-    <div class="fixed right-3 bottom-[calc(0.75rem+var(--free-below,0px))] z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
-      <RingingCard />
+    <div class={`fixed right-3 ${bottom} z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1`} role="status">
+      {!menu && <RingingCard />}
       <SpeechStatus />
       {mine.slice(0, 3).map((note) => (
         <Outcome key={note.id} note={note} />

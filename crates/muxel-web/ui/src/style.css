@@ -259,8 +259,6 @@
   touch-action: auto;
 }
 
-@custom-variant short (@media (max-height: 30rem));
-
 /* Over all of the page that a phone's keyboard leaves free (see screen.ts). */
 @utility over-page {
   position: fixed;

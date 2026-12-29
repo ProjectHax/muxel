@@ -3014,9 +3014,10 @@ feature is added or changed, update the matching entry here in the same change**
   off; the desktop takes the size back with a click or a key. A message field below the
   terminal corrects and dictates like any other, and a row of keys has what a phone's
   keyboard lacks. Swiping sideways goes to the next pane, and the tabs at the bottom lead
-  back to the panes from every view. Files open for reading, with **Edit** to type in them.
-  The page keeps above the keyboard. Added to the home screen it opens full screen, as an
-  app of its own.
+  back to the panes from every view. The menu shows the projects; **Views** at its bottom
+  unfolds the dashboard, changes, memory and the others. Files open for reading, with
+  **Edit** to type in them. The page keeps above the keyboard. Added to the home screen it
+  opens full screen, as an app of its own.
 - **Text size on each device** — the page's Settings → **This browser** has the size of the
   text in terminals, files and diffs, and two fingers on a terminal change it too. Each
   device keeps its own, whatever size and zoom the desktop has.
