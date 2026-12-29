@@ -6,9 +6,11 @@
 //! are merged into rectangles, to keep per-frame draw calls low.
 
 use crate::colors::{TerminalPalette, brighten};
+use crate::listener::MuxelListener;
 use crate::profile::{self, PaintMode};
 use crate::session::{CachedRect, CachedRun, PaintDrawList, PaintMetrics, TerminalSession};
 use crate::view::TerminalMouseMode;
+use alacritty_terminal::Term;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -1191,7 +1193,6 @@ fn link_at_inner(
     scope: LinkScope,
     executor: &gpui::BackgroundExecutor,
 ) -> LinkHit {
-    use crate::session::HoveredLink;
     session.with_term(|term| {
         let grid = term.grid();
         let off = grid.display_offset() as i32;
@@ -1202,8 +1203,90 @@ fn link_at_inner(
         let cols = cols.min(grid.columns() as u16);
         let rows = rows.min(grid.screen_lines() as u16);
         let (point, _side) = grid_point(local, cell_width, line_height, cols, rows, off);
-        let columns = grid.columns();
+        link_in_cell(session, term, point, scope, executor)
+    })
+}
 
+/// A link in a row of a terminal, for a viewer that draws the terminal itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowLink {
+    /// Its columns are `[start, end)`.
+    pub start: usize,
+    pub end: usize,
+    /// An `http(s)://` address or a `file://` one, as [`crate::OpenLink`] has it.
+    pub url: String,
+}
+
+/// The links in row `line`, counted from the top of the screen, so that history has
+/// negative numbers. None if the row doesn't read `text` any more. A file on an SSH host
+/// is only among them once the host has said that it is there, which it is asked now.
+pub fn links_in_row(
+    session: &TerminalSession,
+    line: i32,
+    text: &str,
+    executor: &gpui::BackgroundExecutor,
+) -> Vec<RowLink> {
+    session.with_term(|term| {
+        let grid = term.grid();
+        let line = Line(line);
+        if line < grid.topmost_line() || line > grid.bottommost_line() {
+            return Vec::new();
+        }
+        let cells = &grid[line];
+        let columns = grid.columns();
+        let mut reads = String::new();
+        for cell in (0..columns).map(|column| &cells[Column(column)]) {
+            // The second half of a wide character.
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                reads.push(cell.c);
+                reads.extend(cell.zerowidth().into_iter().flatten());
+            }
+        }
+        if reads.trim_end() != text.trim_end() {
+            return Vec::new();
+        }
+        let mut links = Vec::new();
+        let mut column = 0;
+        let mut in_word = false;
+        while column < columns {
+            // Trying the start of each word is enough: whatever is a link starts there.
+            let c = cells[Column(column)].c;
+            let word = c.is_alphanumeric() || matches!(c, '.' | '/' | '~' | '_' | '#' | '@' | '-');
+            let starts = word && !in_word;
+            in_word = word;
+            let tried = starts.then(|| {
+                let point = GridPoint::new(line, Column(column));
+                link_in_cell(session, term, point, LinkScope::WithIssues, executor)
+            });
+            match tried {
+                Some(LinkHit::Found(link)) if link.end > column => {
+                    column = link.end;
+                    in_word = false;
+                    links.push(RowLink {
+                        start: link.start,
+                        end: link.end,
+                        url: link.url,
+                    });
+                }
+                _ => column += 1,
+            }
+        }
+        links
+    })
+}
+
+/// [`link_at`] for one cell.
+fn link_in_cell(
+    session: &TerminalSession,
+    term: &Term<MuxelListener>,
+    point: GridPoint,
+    scope: LinkScope,
+    executor: &gpui::BackgroundExecutor,
+) -> LinkHit {
+    use crate::session::HoveredLink;
+    let grid = term.grid();
+    let columns = grid.columns();
+    {
         // OSC 8 hyperlink: underline the contiguous run of cells carrying the
         // same URI (the hyperlink id/uri, not the visible text, is the link).
         // Agents sometimes put a bare relative path in the URI; resolve those
@@ -1512,7 +1595,7 @@ fn link_at_inner(
             Some((path, url)) => LinkHit::PendingRemote { path, url },
             None => LinkHit::None,
         }
-    })
+    }
 }
 
 /// Re-hit-test the pointer on `ModifiersChangedEvent` (registered on
@@ -2660,7 +2743,7 @@ mod ime_focus_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        LinkScope, TerminalInputHandler, build_draw_list, cursor_paint_spec, link_at,
+        LinkScope, TerminalInputHandler, build_draw_list, cursor_paint_spec, link_at, links_in_row,
         preedit_prefix_cells, utf16_offset_to_byte_index, utf16_slice,
     };
     use crate::colors::TerminalPalette;
@@ -3073,6 +3156,30 @@ mod tests {
         let hit = link_at(&session, pointer, cell, cell, 60, 6, scope, &executor);
         session.kill();
         hit.map(|hit| hit.url)
+    }
+
+    #[test]
+    fn a_rows_links_are_found_for_a_viewer_elsewhere() {
+        let cx = TestAppContext::single();
+        let executor = cx.background_executor.clone();
+        let root = std::env::temp_dir().join(format!("muxel-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.md"), "").unwrap();
+        let (session, _receiver) = TerminalSession::spawn(quiet_spec(&root), 60, 6).expect("spawn");
+        let text = "see http://localhost:3000/a 日本 notes.md:12";
+        session.process_output(format!("\x1b[2J\x1b[H{text}\r\n").as_bytes());
+        let found = links_in_row(&session, 0, text, &executor);
+        let columns: Vec<_> = found.iter().map(|link| (link.start, link.end)).collect();
+        assert_eq!(columns, [(4, 27), (33, 44)]);
+        assert_eq!(found[0].url, "http://localhost:3000/a");
+        assert!(found[1].url.starts_with("file://") && found[1].url.ends_with("notes.md#L12"));
+        // Something else was printed there since, or there is no such row.
+        assert!(links_in_row(&session, 0, "see something else", &executor).is_empty());
+        for line in [-1, 6, i32::MAX, i32::MIN] {
+            assert!(links_in_row(&session, line, "", &executor).is_empty());
+        }
+        session.kill();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

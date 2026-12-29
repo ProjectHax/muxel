@@ -238,6 +238,6 @@
   user-select: none;
 }
 
-.dragging .xterm {
+.dragging :is(.xterm, iframe) {
   pointer-events: none;
 }

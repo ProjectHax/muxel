@@ -1308,7 +1308,8 @@ impl MuxelApp {
         if chime {
             self.ring_alert(AlertSound::Task);
         }
-        if self.settings.task_notify {
+        let notes = self.settings.task_notify;
+        if notes || chime {
             let summary = match titles.len() {
                 1 => t("New task").to_string(),
                 n => tf("{count} new tasks", &[("count", &n.to_string())]),
@@ -1320,7 +1321,16 @@ impl MuxelApp {
                     &[("count", &(titles.len() - 3).to_string())],
                 ));
             }
-            notify_with(summary, body.join("\n"), None, chime);
+            let body = body.join("\n");
+            let note = muxel_web::Note {
+                title: summary.clone(),
+                text: body.clone(),
+                pane: None,
+            };
+            self.tell_browsers(notes.then_some(note), chime.then_some(AlertSound::Task));
+            if notes {
+                notify_with(summary, body, None, chime);
+            }
         }
     }
 

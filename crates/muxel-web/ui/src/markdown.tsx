@@ -9,7 +9,9 @@ import { type ComponentChildren, h } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { headingId, targetOf } from "./links";
 import { useFile } from "./look";
+import { isLocal } from "./local";
 import { openFile } from "./open";
+import { openPage } from "./preview";
 
 const plain = new Set(
   ("abbr b blockquote br caption cite code dd del details dfn div dl dt em figcaption figure h1 h2 h3 h4 h5 h6 hr i ins " +
@@ -74,7 +76,17 @@ function Link(props: { href: string; title: string | null; from: From; children:
   if (!target) return <span title={href}>{children}</span>;
   if (target.kind === "web") {
     return (
-      <a href={target.url} title={title ?? undefined} target="_blank" rel="noreferrer">
+      <a
+        href={target.url}
+        title={title ?? undefined}
+        target="_blank"
+        rel="noreferrer"
+        onClick={(event) => {
+          if (!isLocal(target.url)) return;
+          event.preventDefault();
+          openPage(target.url);
+        }}
+      >
         {children}
       </a>
     );

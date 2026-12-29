@@ -7,6 +7,7 @@ import { discard, drafts, edit, itemsOf, useContent } from "./drafts";
 import { openDiff } from "./git";
 import { Switch } from "./forms";
 import { t } from "./i18n";
+import { webLink } from "./local";
 import { look, useLook } from "./look";
 import { closeDialog, Dialog, dialog } from "./menu";
 import { Icon, IconButton, Notice, SmallButton } from "./parts";
@@ -260,7 +261,7 @@ function Links({ changes, pullRequest }: { changes: Repo | null; pullRequest: st
       {changes && <SmallButton onClick={() => openDiff(changes)}>{t("View changes")}</SmallButton>}
       {pullRequest && (
         <a
-          href={pullRequest}
+          href={webLink(pullRequest)}
           target="_blank"
           rel="noreferrer"
           class="rounded bg-muted px-2 py-1 text-xs hover:opacity-90 pointer-coarse:px-3 pointer-coarse:py-2.5"

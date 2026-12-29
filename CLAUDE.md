@@ -58,7 +58,8 @@ you change those Rust contracts, update the matching Swift port. See `ios/README
   deleted presets and edited fields survive the upgrade.
 - **Web panel parity** — a new palette command, `ConfirmAction`, settings section or
   shortcut needs an entry in `crates/muxel/src/app/web/parity.rs`: the panel has it,
-  doesn't yet, or leaves it to the desktop for a reason.
+  or leaves it to the desktop for a reason. Anything else a user can do goes in the
+  table in `docs/web-panel.md`.
 - **GPUI patterns** — render builds an element tree with `div()…`; handlers use
   `cx.listener(|this, ev, window, cx| …)`; the terminal is a custom `Element`
   (manual layout/paint). Mouse `on_drag_move` fires for all listeners — guard with

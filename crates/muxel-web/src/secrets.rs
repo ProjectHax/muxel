@@ -153,7 +153,7 @@ impl Session {
 }
 
 /// Whether somebody may use the panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Access {
     /// There is no password to ask for.
     Open,
@@ -171,9 +171,11 @@ pub(crate) enum Key<'a> {
     NotNeeded,
 }
 
-/// What `token`, from a browser's cookie, allows together with `key`. Anything
-/// unreadable refuses.
-pub(crate) fn access(token: Option<&str>, key: Key, tls: bool) -> Access {
+/// What one of `tokens`, from a browser's cookies, allows together with `key`: a page on
+/// another port can add cookies of the same name. `open` is whether the user said that
+/// anybody may do without, for the file with the password can be gone. Anything unreadable
+/// refuses.
+pub(crate) fn access(tokens: &[&str], key: Key, tls: bool, open: bool) -> Access {
     let secrets = match load() {
         Ok(secrets) => secrets,
         Err(error) => {
@@ -182,11 +184,9 @@ pub(crate) fn access(token: Option<&str>, key: Key, tls: bool) -> Access {
         }
     };
     if secrets.password.is_none() {
-        return Access::Open;
+        return if open { Access::Open } else { Access::Refused };
     }
-    let Some(token) = token.map(hash_token) else {
-        return Access::Refused;
-    };
+    let tokens: Vec<String> = tokens.iter().map(|token| hash_token(token)).collect();
     let key = match key {
         Key::Shown(None) => return Access::Refused,
         Key::Shown(Some(key)) => Some(hash_token(key)),
@@ -196,7 +196,10 @@ pub(crate) fn access(token: Option<&str>, key: Key, tls: bool) -> Access {
     let found = secrets
         .sessions
         .iter()
-        .find(|session| bool::from(session.token.as_bytes().ct_eq(token.as_bytes())))
+        .find(|session| {
+            let is_its = |token: &String| session.token.as_bytes().ct_eq(token.as_bytes()).into();
+            tokens.iter().any(is_its)
+        })
         .filter(|session| session.is_current(now) && session.tls == tls)
         .filter(|session| {
             key.is_none_or(|key| bool::from(session.key.as_bytes().ct_eq(key.as_bytes())))
@@ -346,11 +349,12 @@ mod tests {
     };
 
     fn nobody() -> Access {
-        access(None, Key::Shown(None), true)
+        access(&[], Key::Shown(None), true, true)
     }
 
     fn with(session: &SignedIn) -> Access {
-        access(Some(&session.token), Key::Shown(Some(&session.key)), true)
+        let tokens = ["another", &session.token];
+        access(&tokens, Key::Shown(Some(&session.key)), true, true)
     }
 
     fn isolated() -> (muxel_store::test_support::TestRoot, std::path::PathBuf) {
@@ -362,6 +366,9 @@ mod tests {
     fn a_password_lets_in_only_who_knows_it() {
         let (_guard, root) = isolated();
         assert_eq!(nobody(), Access::Open);
+        // Unless that isn't what the user wanted.
+        let refused = access(&[], Key::Shown(None), true, false);
+        assert_eq!(refused, Access::Refused);
         set_password("correct horse").unwrap();
         assert!(has_password().unwrap());
         assert_eq!(nobody(), Access::Refused);
@@ -370,7 +377,7 @@ mod tests {
         let session = session.unwrap().unwrap();
         let let_in = with(&session);
         assert!(matches!(let_in, Access::SignedIn(_)));
-        assert_eq!(access(Some("0"), Key::NotNeeded, true), Access::Refused);
+        assert_eq!(access(&["0"], Key::NotNeeded, true, true), Access::Refused);
         assert_eq!(sessions().unwrap()[0].browser, "Firefox");
         // The file holds neither of them.
         let file = std::fs::read_to_string(root.join("data/web/secrets.json")).unwrap();
@@ -390,17 +397,19 @@ mod tests {
         let (_guard, root) = isolated();
         set_password("x").unwrap();
         let SignedIn { token, key } = sign_in("x", "", PEER).unwrap().unwrap();
-        let (token, key) = (Some(&*token), Some(&*key));
-        for wrong in [None, token, Some("")] {
-            assert_eq!(access(token, Key::Shown(wrong), true), Access::Refused);
+        let tokens = [&*token];
+        for wrong in [None, Some(&*token), Some("")] {
+            let refused = access(&tokens, Key::Shown(wrong), true, true);
+            assert_eq!(refused, Access::Refused);
         }
         assert!(matches!(
-            access(token, Key::NotNeeded, true),
+            access(&tokens, Key::NotNeeded, true, true),
             Access::SignedIn(_)
         ));
         // Nor does a session count over HTTP that was made over HTTPS, or the
         // other way round.
-        assert_eq!(access(token, Key::Shown(key), false), Access::Refused);
+        let refused = access(&tokens, Key::Shown(Some(&key)), false, true);
+        assert_eq!(refused, Access::Refused);
         std::fs::remove_dir_all(root).unwrap();
     }
 

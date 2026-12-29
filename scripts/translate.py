@@ -3,8 +3,8 @@
 scripts/translate.py — muxel i18n catalog generator.
 
 Extract English UI strings from the Rust source (the `t("…")`, `tf("…", …)`, and
-`tn("…", "…", …)` calls) and translate them into per-language JSON catalogs under
-crates/muxel/assets/i18n/ via an LLM CLI (claude/sonnet by default; opencode too).
+`tn("…", "…", …)` calls) and the web panel's page (its `t("…")` calls), and
+translate them into per-language JSON catalogs under crates/muxel/assets/i18n/ via an LLM CLI (claude/sonnet by default; opencode too).
 
 Usage:
   python3 scripts/translate.py                 # extract en.json + translate all langs
@@ -82,7 +82,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _unescape(s: str) -> str:
-    """Turn a Rust string-literal body into the text rustc compiles it to — the
+    """Turn a Rust or TypeScript string-literal body into the text it stands for — the
     catalog key `t()` looks up at runtime. Beyond the simple escapes (\\" -> ",
     \\n -> newline): `\\u{201c}` and `\\x41` are characters, and a backslash ending a
     line continues the string, dropping the line break and the next line's
@@ -103,6 +103,9 @@ def _unescape(s: str) -> str:
             end = s.index("}", i + 3)
             out.append(chr(int(s[i + 3 : end].replace("_", ""), 16)))
             i = end + 1
+        elif esc == "u":  # JavaScript's other way to write it
+            out.append(chr(int(s[i + 2 : i + 6], 16)))
+            i += 6
         elif esc == "x":
             out.append(chr(int(s[i + 2 : i + 4], 16)))
             i += 4
@@ -123,6 +126,9 @@ def extract_keys(repo_root: Path) -> list[str]:
         for m in _TN_RE.finditer(text):
             keys.add(_unescape(m.group(1)))
             keys.add(_unescape(m.group(2)))
+    for ts in repo_root.glob("crates/muxel-web/ui/src/**/*.ts*"):
+        for m in _T_RE.finditer(ts.read_text(encoding="utf-8")):
+            keys.add(_unescape(m.group(1)))
     return sorted(keys)
 
 

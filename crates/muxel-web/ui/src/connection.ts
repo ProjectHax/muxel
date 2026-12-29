@@ -14,6 +14,9 @@ export interface Viewer {
   ended(): void;
 }
 
+/** What muxel says for this browser to ring, show or read. */
+export type News = Extract<ToPage, { kind: "notify" | "chime" | "replied" }>;
+
 export type Link = "connecting" | "open" | "signedOut" | "notOpen";
 
 /** What a frame from muxel starts with, and how long that is. */
@@ -48,6 +51,7 @@ export class Connection {
     readonly workspace: string,
     private readonly show: (state: State) => void,
     private readonly ask: (question: Question | null) => void,
+    private readonly tell: (news: News) => void,
   ) {
     this.open();
     // A phone that wakes up shouldn't sit out the rest of a pause.
@@ -159,6 +163,11 @@ export class Connection {
         break;
       case "ended":
         this.feeds.get(message.feed)?.viewer.ended();
+        break;
+      case "notify":
+      case "chime":
+      case "replied":
+        this.tell(message);
         break;
     }
   }

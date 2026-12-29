@@ -356,6 +356,19 @@ fn play_stream(
     Ok(played)
 }
 
+/// `text` in the voice of `cfg`, as mono samples at [`muxel_core::tts::SPEECH_RATE`], for
+/// speakers elsewhere. The system's voice only speaks here, so that is an error.
+pub(crate) fn render(text: &str, cfg: &VoiceConfig) -> Result<Vec<f32>> {
+    let (audio_tx, audio) = std::sync::mpsc::channel();
+    produce(&[text.to_string()], 0, cfg, &audio_tx)?;
+    drop(audio_tx);
+    let samples: Vec<f32> = audio.into_iter().flat_map(|(_, part)| part).collect();
+    if samples.is_empty() {
+        bail!("there is nothing to hear");
+    }
+    Ok(samples)
+}
+
 /// Play one finished clip of mono audio (at `rate`), blocking until it has
 /// played or `stop` is raised. Alert sounds (`crate::sound`) share speech's
 /// output path rather than opening their own.

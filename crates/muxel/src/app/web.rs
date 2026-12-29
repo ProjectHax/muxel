@@ -5,6 +5,7 @@
 //! its own, so nothing it asks for may move the desktop's.
 
 mod act;
+mod alerts;
 mod ask;
 mod chat;
 #[cfg(all(test, not(target_os = "macos"), unix))]
@@ -34,6 +35,10 @@ mod tasks;
 mod tasks_tests;
 #[cfg(all(test, not(target_os = "macos"), unix))]
 mod tests;
+mod updates;
+mod voice;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod voice_tests;
 mod workflows;
 #[cfg(all(test, not(target_os = "macos"), unix))]
 mod workflows_tests;
@@ -85,6 +90,10 @@ pub(super) struct Web {
     looked: logs::Looked,
     chat_files: chat::ChatFiles,
     outsiders: import::Outsiders,
+    /// By browser, what it has been told of.
+    hears: HashMap<Uuid, alerts::Hears>,
+    /// Panes that were seen to be done before the tick took note of it.
+    seen_early: HashSet<Uuid>,
     typed: String,
 }
 
@@ -121,7 +130,7 @@ impl MuxelApp {
         let Some(workspace) = workspace else { return };
         let assets = cx.asset_source().clone();
         let assets = Arc::new(move |path: &str| Some(assets.load(path).ok()??.into_owned()));
-        match Panel::start(workspace, assets) {
+        match Panel::start(workspace, assets, Arc::new(crate::i18n::catalog_json)) {
             Ok((panel, heard)) => {
                 let hears = cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     while let Ok(said) = heard.recv().await {
@@ -226,6 +235,14 @@ impl MuxelApp {
                 bytes,
                 answer,
             } => self.take_upload(browser, to, &name, bytes, answer, cx),
+            FromBrowser::Sound { sound, answer } => self.sound_for_browser(sound, answer, cx),
+            FromBrowser::Speak { text, answer } => self.speak_for_browser(text, answer, cx),
+            FromBrowser::Dictated {
+                browser,
+                pane,
+                said,
+                answer,
+            } => self.dictated_in_browser(browser, pane, said, answer, cx),
             FromBrowser::OpenWorkspace(id) => {
                 // Without its panel, the new window would open for nobody.
                 if !muxel_store::workspace_in_use(id) {
@@ -247,6 +264,7 @@ impl MuxelApp {
         self.web.found_skills.forget(browser);
         self.web.chat_files.forget(browser);
         self.web.outsiders.forget(browser);
+        self.web.hears.remove(&browser);
         if self.web.asked.contains_key(&browser) {
             self.on_behalf_of(Some(browser), cx, |_, _| {});
         }

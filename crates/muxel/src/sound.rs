@@ -128,21 +128,20 @@ pub fn play(clip: Clip, gain: f32, stop: Arc<AtomicBool>) {
     spawn(move || clip, gain, stop);
 }
 
+/// `sound` as it is heard: the user's `file` if it decodes, else the built-in chime.
+pub fn load(sound: AlertSound, file: Option<PathBuf>) -> Clip {
+    file.and_then(|path| {
+        decode(&path)
+            .map_err(|e| log::warn!("alert sound {}: {e:#}", path.display()))
+            .ok()
+    })
+    .unwrap_or_else(|| Clip::chime(sound))
+}
+
 /// Ring `sound`: the user's `file` if it decodes, else the built-in chime.
 /// Loads and plays on its own thread.
 pub fn ring(sound: AlertSound, file: Option<PathBuf>, gain: f32, stop: Arc<AtomicBool>) {
-    spawn(
-        move || {
-            file.and_then(|path| {
-                decode(&path)
-                    .map_err(|e| log::warn!("alert sound {}: {e:#}", path.display()))
-                    .ok()
-            })
-            .unwrap_or_else(|| Clip::chime(sound))
-        },
-        gain,
-        stop,
-    );
+    spawn(move || load(sound, file), gain, stop);
 }
 
 /// Ring `sound` over and over, `gap` apart, until `stop` is raised (a due

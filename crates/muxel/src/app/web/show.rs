@@ -12,7 +12,7 @@ use gpui::{App, Hsla, Rgba, SharedString};
 use gpui_component::ActiveTheme as _;
 use muxel_core::recoverable_close::CloseStage;
 use muxel_core::worktree::Worktree;
-use muxel_core::{InstanceKind, PaneNode, Project, SplitDirection};
+use muxel_core::{InstanceKind, PaneNode, PresetKind, Project, SplitDirection};
 use muxel_terminal::AgentStatus;
 use muxel_web as web;
 use std::collections::BTreeMap;
@@ -38,6 +38,7 @@ impl MuxelApp {
             web::State::Closing(self.web_closing()),
             web::State::Repos(self.web_repos()),
             web::State::Alarm(self.web_alarm()),
+            web::State::Update(self.web_update()),
         ] {
             running.panel.publish(state);
         }
@@ -119,6 +120,12 @@ impl MuxelApp {
                     .filter(|worktree| self.workspace.instances_using(worktree.id).is_empty())
                     .map(web_worktree)
                     .collect(),
+                startup: project.startup.len(),
+                unreachable: self
+                    .remote_connect_failed
+                    .get(&project.id)
+                    .filter(|_| !self.project_has_live_panes(project.id))
+                    .cloned(),
             })
             .collect()
     }
@@ -150,6 +157,10 @@ impl MuxelApp {
             run: self
                 .terminal_view(iid)
                 .map(|view| view.read(cx).session().id),
+            url: instance
+                .browser_url
+                .clone()
+                .filter(|_| instance.kind == InstanceKind::Browser),
         })
     }
 
@@ -177,6 +188,11 @@ impl MuxelApp {
                     cols,
                     rows,
                     sized_by: view.session().held_size().map(|held| held.by),
+                    auto: web::Auto {
+                        on: self.auto_continue_on(iid),
+                        message: self.continue_message_for(iid),
+                        own: self.has_own_continue_message(iid),
+                    },
                 };
                 Some((iid, shown))
             })
@@ -197,6 +213,7 @@ impl MuxelApp {
                     id: preset.id,
                     name: preset.name.clone(),
                     icon: icon(preset_icon_path(preset)),
+                    url: (preset.kind == PresetKind::Browser).then(|| preset.url.clone()),
                 })
                 .collect(),
             preset: self
@@ -209,6 +226,7 @@ impl MuxelApp {
                 web::Place::Tab
             },
             use_worktree: self.use_worktree,
+            use_tmux: self.tmux_available.then_some(self.use_tmux),
             runners: self
                 .runners
                 .iter()
@@ -326,6 +344,7 @@ fn named(id: Uuid, name: &str) -> web::Launchable {
         id,
         name: name.to_string(),
         icon: None,
+        url: None,
     }
 }
 

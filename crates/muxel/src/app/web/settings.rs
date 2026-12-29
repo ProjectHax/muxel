@@ -86,6 +86,11 @@ fn problem_text(problem: &Problem) -> SharedString {
             &[("port", &port.to_string())],
         )
         .into(),
+        Problem::PortHadPages(port) => tf(
+            "Port {port} has shown web pages of this computer, which a browser may still have open. Choose another one.",
+            &[("port", &port.to_string())],
+        )
+        .into(),
         Problem::NoSuchAddress => t("This computer doesn't have that address."),
         Problem::Other(why) => why.clone().into(),
     }
@@ -395,7 +400,7 @@ impl MuxelApp {
         let running = ok.is_some();
         let mut rows = vec![
             Row::narrow(
-                t("Web panel (Preview)"),
+                t("Web panel"),
                 form.switch(
                     "web-on",
                     on || page.asking,
@@ -404,7 +409,7 @@ impl MuxelApp {
                 ),
             )
             .desc(t(
-                "This workspace in a browser, on this computer or another device. Some things still work only here.",
+                "This workspace in a browser, on this computer or another device.",
             ))
             .keywords("remote control phone browser https http server")
             .ok(ok)
@@ -510,7 +515,11 @@ impl MuxelApp {
             rows.push(Row::new(t("IP address"), form.input(&ui.web_address)));
         }
         rows.extend([
-            Row::new(t("Port"), form.input(&ui.web_port)).keywords("bind"),
+            Row::new(t("Port"), form.input(&ui.web_port))
+                .desc(t(
+                    "The eight ports after it are for web pages of this computer. Let all of them through your firewall.",
+                ))
+                .keywords("bind firewall"),
             Row::new(t("Other names"), form.input(&ui.web_hostnames)).desc(t(
                 "Names you open the panel by, besides this computer's own. Requests for any other name are refused.",
             ))
@@ -532,7 +541,7 @@ impl MuxelApp {
             ))
             .warn(config.allow_http.then(|| {
                 t(
-                    "Over HTTP, others on the network can read the password and everything the panel shows.",
+                    "Over HTTP, others on the network can read the password and everything the panel shows. While muxel is closed, another program on this computer can take the port and get into the panel through a page that is still open.",
                 )
             }))
             .keywords("https tls ssl"),

@@ -2,6 +2,7 @@ import { type Signal, signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef } from "preact/hooks";
 import { launchGroups, paneGroups } from "./actions";
+import { heard, listenForNotes, ringForReminders, sayWhatIsSeen } from "./alerts";
 import { ask, keep } from "./ask";
 import { ChangesPanel } from "./changes";
 import { ChatView } from "./chat";
@@ -21,14 +22,16 @@ import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
 import { PaneBody, Panes, useSeen, useStarted } from "./panes";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
+import { openPage, PreviewPanel, previewing } from "./preview";
 import type { Project, SessionState, WorkspaceEntry } from "./proto";
 import { changesOpen, drawer, filesOpen, narrow } from "./screen";
 import { Settings } from "./settings";
 import { Side } from "./side";
-import { connect, connection, disconnect, problem } from "./session";
+import { connect, connection, disconnect, listenForNews, problem, report } from "./session";
 import { listenForShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar";
 import { SignIn } from "./sign-in";
+import { allowSound } from "./sound";
 import {
   alarm,
   findPane,
@@ -44,6 +47,8 @@ import {
   workspace,
 } from "./store";
 import { TasksView } from "./tasks";
+import { UpdateButton } from "./updates";
+import { MicButton } from "./voice-buttons";
 import { WorkflowsView } from "./workflows";
 
 /** What the page is doing before there is a workspace to show. */
@@ -137,8 +142,29 @@ function leave(go: string, done: () => Promise<void>): void {
   });
 }
 
+/** The muxel that this page was loaded for, until another version takes its place. */
+let loadedFor: string | null = null;
+
+/** After an update of muxel, the page is another one too. */
+function useCurrent(): void {
+  const version = workspace.value?.version;
+  useEffect(() => {
+    if (!version) return;
+    loadedFor ??= version;
+    if (version === loadedFor) return;
+    if (somethingTyped()) return report(t("muxel was updated. Save what you typed, then reload the page."));
+    location.reload();
+  }, [version]);
+}
+
 function Shell() {
   const link = connection.value?.link.value;
+  useCurrent();
+  useEffect(() => {
+    listenForNews(heard);
+    const stop = [allowSound(), sayWhatIsSeen(), ringForReminders(), listenForNotes()];
+    return () => stop.forEach((one) => one());
+  }, []);
   useStarted(project.value);
   useSeen();
   useEffect(listenForShortcuts, []);
@@ -219,6 +245,8 @@ function TitleBar() {
           {alarm.value.ringing.length}
         </button>
       )}
+      <UpdateButton />
+      {!narrow.value && shown && <MicButton to={pane?.kind === "terminal" ? { pane: pane.id } : null} />}
       <IconButton icon="search.svg" label={t("Search")} onClick={() => (paletteOpen.value = true)} />
       {!narrow.value && (
         <>
@@ -228,6 +256,12 @@ function TitleBar() {
               <Toggle icon="diff.svg" label={t("Changes")} what={changesOpen} />
             </>
           )}
+          <IconButton
+            icon="globe.svg"
+            label={t("Web page")}
+            class={previewing.value !== null ? "bg-muted" : ""}
+            onClick={() => (previewing.value === null ? openPage("") : (previewing.value = null))}
+          />
           <ViewButton icon="settings.svg" label={t("Settings")} to="settings" />
           <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={switchWorkspace} />
           {signedIn.value && (
@@ -261,6 +295,14 @@ function ViewButton({ icon, label, to }: { icon: string; label: string; to: View
 function drawerItems(): Item[] {
   return [
     ...viewRows(),
+    {
+      label: t("Web page…"),
+      icon: "globe.svg",
+      act: () => {
+        view.value = "panes";
+        openPage("");
+      },
+    },
     { label: t("Settings"), icon: "settings.svg", act: () => toggleView("settings") },
     { label: t("Workspaces"), icon: "folder-open.svg", act: switchWorkspace },
     ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: leaveMuxel }] : []),
@@ -287,6 +329,11 @@ function Desk() {
       {shown && changesOpen.value && view.value !== "changes" && (
         <Side name="changes" at="right" usual={300}>
           <ChangesPanel inProject={shown} close={() => (changesOpen.value = false)} />
+        </Side>
+      )}
+      {previewing.value !== null && (
+        <Side name="preview" at="right" usual={480}>
+          <PreviewPanel />
         </Side>
       )}
     </>
@@ -330,7 +377,12 @@ function Phone() {
   return (
     <>
       <main class="flex min-w-0 flex-1 flex-col">
-        <div class="min-h-0 flex-1">
+        {previewing.value !== null && (
+          <div class="min-h-0 flex-1">
+            <PreviewPanel />
+          </div>
+        )}
+        <div class={previewing.value !== null ? "hidden" : "min-h-0 flex-1"}>
           <Middle>
             {pane ? (
               <PaneBody key={pane.id} pane={pane} active inProject={shown} />
@@ -341,7 +393,10 @@ function Phone() {
             )}
           </Middle>
         </div>
-        {view.value === "panes" && pane?.kind === "terminal" && pane.run !== null && <KeyBar pane={pane.id} />}
+        {previewing.value === null &&
+          view.value === "panes" &&
+          pane?.kind === "terminal" &&
+          pane.run !== null && <KeyBar pane={pane.id} />}
         {view.value === "panes" && shown && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (

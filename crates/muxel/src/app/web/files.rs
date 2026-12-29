@@ -377,6 +377,13 @@ impl MuxelApp {
         if let Ask::Importable { project } = ask {
             return self.web_importable(browser, project, cx);
         }
+        if let Ask::Reply { pane } = ask {
+            return self.web_reply(pane, cx);
+        }
+        if let Ask::Links { pane, line, text } = ask {
+            let links = self.web_links(pane, line, &text, cx)?;
+            return Ok(Wanted::new(move || Ok(Told::Links(web::Links { links }))));
+        }
         if ask == Ask::Tasks {
             let tasks = self.web_tasks()?;
             return Ok(Wanted::new(move || Ok(Told::Tasks(tasks))));
@@ -434,6 +441,47 @@ impl MuxelApp {
             }
             _ => Err(t("The web panel can't do that").to_string()),
         }
+    }
+
+    /// The links in a row of the terminal in `pane`, if it still reads `text`.
+    pub(super) fn web_links(
+        &self,
+        pane: Uuid,
+        line: i32,
+        text: &str,
+        cx: &gpui::App,
+    ) -> Result<Vec<web::Link>, String> {
+        let session = self.paste_session(pane, cx);
+        let session = session.ok_or_else(|| t("This pane has no running terminal").to_string())?;
+        let host = self
+            .workspace
+            .instance(pane)
+            .and_then(|instance| self.workspace.project(instance.project_id))
+            .and_then(|project| self.host_os(project));
+        let found = muxel_terminal::links_in_row(&session, line, text, cx.background_executor());
+        let links = found.into_iter().filter_map(|link| {
+            let to = if link.url.starts_with("http://") || link.url.starts_with("https://") {
+                web::LinkTo::Page { url: link.url }
+            } else if let Some(os) = host {
+                let file = muxel_terminal::remote_file_target_from_uri(&link.url, os)?;
+                web::LinkTo::File {
+                    path: file.path,
+                    line: file.line,
+                }
+            } else {
+                let file = muxel_terminal::file_target_from_uri(&link.url)?;
+                web::LinkTo::File {
+                    path: file.path.to_string_lossy().into_owned(),
+                    line: file.line,
+                }
+            };
+            Some(web::Link {
+                start: link.start,
+                end: link.end,
+                to,
+            })
+        });
+        Ok(links.collect())
     }
 
     fn web_files(&self, pid: Uuid) -> Result<Look, String> {

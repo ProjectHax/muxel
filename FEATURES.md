@@ -2997,20 +2997,22 @@ feature is added or changed, update the matching entry here in the same change**
   half of one, and what you type during an upload stays unsaved. Open-in-terminal
   opens a remote shell in that directory.
 
-## Web panel (Preview)
+## Web panel
 
 - **muxel in a browser** — Settings → Remote → **Web panel** serves the open workspace
   to a browser on this computer, or on another device such as a phone. It is off by
   default. It shows the sidebar with its projects, worktrees, panes and their status,
   tabs and splits, and live terminals with colors, links, mouse and scrollback, in
-  muxel's own theme. You can type, paste and click in every terminal. It is marked
-  **Preview** until it also reads aloud, takes dictation and shows browser panes.
+  muxel's own theme and language. You can type, paste and click in every terminal, and a
+  click on a file, a page or an issue that one names opens it.
 - **Running agents from there** — open agents, tabs and splits, in a new git worktree or
   one that was kept; duplicate, restart, rename, pin and close panes, with the same
   countdown and **Undo** as on the desktop; drag tabs and panes to another place, and
-  drag the dividers. Run tasks, snippets, loops and workflows, also those from shared
-  libraries, stop or pause workflows, and send one message to the agents you pick.
-  Questions such as "Close terminals?" are asked in the browser that caused them.
+  drag the dividers. Switch **Auto** on for an agent, with a message of its own if you
+  like, and save or launch a project's startup agents. Run tasks, snippets, loops and
+  workflows, also those from shared libraries, stop or pause workflows, and send one
+  message to the agents you pick. Questions such as "Close terminals?" are asked in the
+  browser that caused them.
   Closing the last pane of a worktree there never deletes work: a worktree that still
   has some is kept. The password of an SSH host is asked for there as well.
 - **Git from there** — the project's git menu, a **Changes** panel with the changed files
@@ -3041,6 +3043,28 @@ feature is added or changed, update the matching entry here in the same change**
 - **Projects and workspaces from there** — add a project from a folder of the muxel
   computer or of an SSH host, import agents that run outside muxel, and create, open and
   delete workspaces.
+- **Web pages of this computer from there** — a page that is served on the computer muxel
+  runs on, such as a site an agent works on at `localhost:3000`, opens beside the panes
+  on whatever device you are using: from a link, a browser pane, the globe in the
+  toolbar, or by its address. muxel passes it on at one of the eight ports above the
+  panel's own, to signed-in browsers only, live reload included. Any other site opens in
+  a tab of its own. Only `http://` pages work, and one that calls a second local server
+  by its full `localhost` address can't reach it from another device.
+- **Alerts there** — each browser can ring when an agent finishes or waits for you, for
+  reminders and for new tasks, with muxel's own sounds, and show them as the system's
+  notifications while you look at something else. It knows which pane you are looking at
+  there, so only the others are news. Both are switched on for each browser in its
+  Settings → **This browser**.
+- **Dictation and reading aloud there** — the microphone in the toolbar, or on the
+  phone's key bar, takes what you say in the browser and types it to the agent in front,
+  or into a chat; the speech recognition is the one that the desktop has set. An agent's
+  last reply can be read aloud from the browser's speakers, paused and gone on with, or
+  read by itself when it is done. It uses the voice set on the desktop; the **System**
+  voice is the browser's own there. Browsers only allow the microphone and
+  notifications over HTTPS or on the computer itself.
+- **Updates from there** — the page says when a new muxel is out, shows what changed,
+  downloads it and restarts muxel, after a question if that interrupts something. The
+  page comes back by itself.
 - **Finding your way** — a palette finds panes, files and commands, a view shows every agent in
   every project, the bell lists notifications, and a terminal can be searched. The
   desktop's keyboard shortcuts work there too, as you have set them, except those a
@@ -3057,7 +3081,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Address and port** — it listens on this computer only (`127.0.0.1`, port 8722)
   until you choose all networks, one of this computer's addresses, or an address you
   type. Other names it is opened by can be added; requests for any other name are
-  refused.
+  refused. A firewall must also let the next eight ports through (8723 to 8730) for
+  web pages of this computer.
 - **Password** — turning the panel on asks for one, which you can skip. Repeated wrong
   guesses are slowed down. Without a password, opening the panel to a network needs an
   extra confirmation. A password keeps out other people and devices, not programs that

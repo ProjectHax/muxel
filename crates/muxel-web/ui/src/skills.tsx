@@ -5,6 +5,7 @@ import { confirm } from "./dialogs";
 import { content } from "./drafts";
 import { Check, Group, Select, TextField } from "./forms";
 import { t } from "./i18n";
+import { webLink } from "./local";
 import { type AnswerTo, look } from "./look";
 import { DialogButton } from "./menu";
 import { Icon } from "./parts";
@@ -228,7 +229,7 @@ function Installed(props: {
         <p class="text-xs text-muted-foreground">
           {from.filter(Boolean).join(" · ")}{" "}
           {skill.sourcePage && (
-            <a class="text-primary underline" href={skill.sourcePage} target="_blank" rel="noreferrer">
+            <a class="text-primary underline" href={webLink(skill.sourcePage)} target="_blank" rel="noreferrer">
               {t("Open its page")}
             </a>
           )}

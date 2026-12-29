@@ -1,9 +1,10 @@
 //! What a browser brings into muxel from outside: agents, and whole workspaces.
 
 use super::files_tests::{There, with_browser};
+use super::tests::open;
 use muxel_core::import::{ImportCandidate, ImportSource};
 use muxel_core::tmux::SessionTarget;
-use muxel_core::{AgentPreset, WorkspaceMeta};
+use muxel_core::{AgentPreset, PaneNode, WorkspaceMeta};
 use muxel_web::{Ask, Command, FoundAs, Outsider};
 use uuid::Uuid;
 
@@ -33,6 +34,57 @@ impl There<'_> {
             outsider: found.id,
         })
     }
+}
+
+#[test]
+fn a_browser_keeps_an_agent_going_and_starts_the_same_ones_again() {
+    with_browser(|mut there| {
+        let project = there.fx.pid;
+        let pane = there.main.update(there.cx, |app, window, cx| {
+            let (pane, _) = open(app, project, window, cx);
+            let layout = &mut app.workspace.project_mut(project).unwrap().layout;
+            *layout = Some(PaneNode::leaf(pane));
+            pane
+        });
+        let auto = |there: &mut There| {
+            let main = there.main;
+            main.update(there.cx, |app, _, cx| {
+                app.web_statuses(cx)[&pane].auto.clone()
+            })
+        };
+        let usual = auto(&mut there);
+        assert!(!usual.on && !usual.own && !usual.message.is_empty());
+        there.act(Command::AutoContinue { pane, on: true });
+        there.act(Command::AutoContinue { pane, on: true });
+        let text = "go on".to_string();
+        there.act(Command::AutoMessage { pane, text });
+        let changed = auto(&mut there);
+        assert!(changed.on && changed.own);
+        assert_eq!(changed.message, "go on");
+        there.act(Command::AutoContinue { pane, on: false });
+        let text = String::new();
+        there.act(Command::AutoMessage { pane, text });
+        assert_eq!(auto(&mut there), usual);
+
+        there.act(Command::SaveStartup { project });
+        let state = |there: &mut There| {
+            let main = there.main;
+            main.update(there.cx, |app, _, cx| {
+                let shown = app.web_projects(cx);
+                let shown = shown.iter().find(|one| one.id == project).unwrap();
+                assert_eq!(shown.unreachable, None);
+                (
+                    shown.startup,
+                    shown.panes.len(),
+                    app.workspace.active_project,
+                )
+            })
+        };
+        let (saved, panes, desktops) = state(&mut there);
+        assert_eq!((saved, panes), (1, 1));
+        assert!(there.act(Command::LaunchStartup { project }).is_some());
+        assert_eq!(state(&mut there), (1, 2, desktops));
+    });
 }
 
 #[test]

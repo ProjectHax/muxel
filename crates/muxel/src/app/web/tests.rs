@@ -27,9 +27,21 @@ pub(super) fn open(
     window: &mut Window,
     cx: &mut Context<MuxelApp>,
 ) -> (Uuid, Arc<TerminalSession>) {
+    open_as(app, pid, None, window, cx)
+}
+
+/// `agent` is the one that muxel takes it for, and whose reports it believes.
+pub(super) fn open_as(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    agent: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
     let instance = Instance::shell(pid);
     let iid = instance.id;
-    let spec = CommandSpec::program("/bin/cat", Vec::new());
+    let spec =
+        CommandSpec::program("/bin/cat", Vec::new()).with_status_program(agent.map(str::to_string));
     let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
     let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
     app.workspace.add_instance(instance);

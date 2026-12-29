@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ask } from "./ask";
 import { t } from "./i18n";
-import type { Ask, Refusal, Told } from "./proto";
+import type { Ask, Refusal, Sound, Told } from "./proto";
 import { connection, touched } from "./session";
 
 export type AnswerTo<Q extends Ask> = Extract<Told, { about: Q["about"] }>;
@@ -64,6 +64,17 @@ export async function upload(
 ): Promise<void> {
   await answerOf(ask(url("upload", { ...to, name }), { method: "POST", body: data }));
 }
+
+/** What one of muxel's alerts sounds like. */
+export const fetchSound = async (sound: Sound): Promise<Blob> => (await answerOf(ask(url(`sound/${sound}`)))).blob();
+
+/** `text` in muxel's voice. */
+export const fetchSpeech = async (text: string): Promise<Blob> =>
+  (await answerOf(ask(url("speech"), { method: "POST", body: text }))).blob();
+
+/** What was said, in words. For a pane muxel types them itself, and there are none here. */
+export const dictate = async (said: Blob, pane: string | null): Promise<string> =>
+  (await answerOf(ask(url("dictate", pane === null ? {} : { pane }), { method: "POST", body: said }))).text();
 
 export interface Seen<Q extends Ask> {
   told: AnswerTo<Q> | null;

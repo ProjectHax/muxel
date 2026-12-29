@@ -7,9 +7,11 @@ import { importInto } from "./import-agents";
 import { type Item, submenu } from "./menu";
 import { switchOn } from "./libraries";
 import { openFile, unsaved } from "./open";
+import { openPage } from "./preview";
 import type { Pane, Place, Project, Repo, Shared, Worktree } from "./proto";
 import { changesOpen, filesOpen, narrow } from "./screen";
 import { run } from "./session";
+import { readState, restartReading, stopReading, toggleReading } from "./reading";
 import { openSettings } from "./settings";
 import { groups, launcher, repos, selectProject, statuses, view } from "./store";
 import { pickFiles } from "./upload";
@@ -20,7 +22,13 @@ export const newPane = (
   place: Place,
   preset: string | null,
   worktree: string | null = null,
-): void => run({ name: "newPane", project, beside, place, preset, worktree });
+): void => {
+  const known = launcher.value;
+  // Pages open here, each its own way, and not in a pane.
+  const url = known?.presets.find(({ id }) => id === (preset ?? known.preset))?.url ?? null;
+  if (url !== null) openPage(url);
+  else run({ name: "newPane", project, beside, place, preset, worktree });
+};
 
 /** Close them, unless that would lose something typed here. */
 export function closePanes(panes: string[]): void {
@@ -86,7 +94,60 @@ export function launchGroups(inProject: Project, beside: string | null): Item[][
         mark: known.useWorktree ? "✓" : "",
         act: () => run({ name: "useWorktree", on: !known.useWorktree }),
       },
+      ...(known.useTmux === null
+        ? []
+        : [
+            {
+              label: t("New agents run in tmux"),
+              icon: "square-terminal.svg",
+              mark: known.useTmux ? "✓" : "",
+              act: () => run({ name: "useTmux", on: !known.useTmux }),
+            },
+          ]),
     ],
+  ];
+}
+
+/** What can be done with an agent's last reply, or with the reading of it. */
+function readItems(pane: string): Item[] {
+  const state = readState(pane);
+  const label = { idle: t("Read the last reply aloud"), playing: t("Pause reading"), paused: t("Go on reading") }[state];
+  return [
+    { label, icon: state === "playing" ? "pause.svg" : "volume-2.svg", act: () => toggleReading(pane) },
+    ...(state === "idle"
+      ? []
+      : [
+          { label: t("Read from the start"), icon: "refresh.svg", act: () => restartReading(pane) },
+          { label: t("Stop reading"), icon: "circle-stop.svg", act: () => stopReading(pane) },
+        ]),
+  ];
+}
+
+export const toggleAuto = (pane: string, on: boolean): void => run({ name: "autoContinue", pane, on });
+
+/** Keep an agent going that stops with work left, and what is typed to it for that. */
+function autoItems(pane: string): Item[] {
+  const auto = statuses.value[pane]?.auto;
+  if (!auto) return [];
+  return [
+    {
+      label: t("Auto-continue"),
+      icon: "play.svg",
+      mark: auto.on ? "✓" : "",
+      act: () => toggleAuto(pane, !auto.on),
+    },
+    {
+      label: t("Auto-continue message…"),
+      icon: "message-square.svg",
+      act: () =>
+        askFor({
+          title: t("Auto-continue message"),
+          value: auto.message,
+          hint: t("Empty for the one from Settings"),
+          go: t("Save"),
+          done: (text) => run({ name: "autoMessage", pane, text }),
+        }),
+    },
   ];
 }
 
@@ -123,6 +184,8 @@ export function paneGroups(pane: Pane, inProject: Project): Item[][] {
         ? [{ label: t("Attach files…"), icon: "paperclip.svg", act: () => pickFiles({ pane: pane.id }) }]
         : []),
     ],
+    pane.run ? readItems(pane.id) : [],
+    pane.run ? autoItems(pane.id) : [],
     snippets.map(({ id, name }) => ({
       label: name,
       icon: "message-square.svg",
@@ -180,6 +243,7 @@ export function viewItems(inProject: Project): Item[] {
     { label: t("Files"), icon: "files.svg", act: () => show("files") },
     { label: t("Changes"), icon: "diff.svg", act: () => show("changes") },
     { label: t("Memory"), icon: "star.svg", act: () => (view.value = "memory") },
+    { label: t("Web page…"), icon: "globe.svg", act: () => openPage("") },
     {
       label: t("Open file…"),
       icon: "file.svg",
@@ -217,6 +281,33 @@ export function projectGroups(inProject: Project, beside: string | null): Item[]
         act: () => sendToAll(inProject),
       },
       { label: t("Import…"), icon: "plus.svg", act: () => importInto(inProject) },
+      ...(inProject.startup
+        ? [
+            {
+              label: t("Launch startup agents"),
+              icon: "play.svg",
+              act: () => run({ name: "launchStartup", project: inProject.id }),
+            },
+          ]
+        : []),
+      ...(inProject.panes.some(({ kind }) => kind === "terminal")
+        ? [
+            {
+              label: t("Save panes as startup"),
+              icon: "star.svg",
+              act: () => run({ name: "saveStartup", project: inProject.id }),
+            },
+          ]
+        : []),
+      ...(inProject.remote === null
+        ? []
+        : [
+            {
+              label: t("Reconnect"),
+              icon: "refresh.svg",
+              act: () => run({ name: "reconnect", project: inProject.id }),
+            },
+          ]),
       {
         label: t("Rename"),
         icon: "pencil.svg",
@@ -236,7 +327,7 @@ export function worktreeGroups(worktree: Worktree, inProject: Project): Item[][]
   const known = launcher.value;
   const beside = inProject.panes.find(({ worktree }) => worktree?.id === id)?.id ?? null;
   return [
-    (known?.presets ?? []).map((preset) => ({
+    (known?.presets ?? []).filter(({ url }) => url === null).map((preset) => ({
       label: t("New {name} here", { name: preset.name }),
       icon: preset.icon,
       act: () => newPane(inProject.id, beside, "right", preset.id, id),

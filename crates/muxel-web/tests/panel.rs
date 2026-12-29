@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use tokio_rustls::rustls;
 use tungstenite::Message;
 
+#[path = "panel/relay.rs"]
+mod relay;
+
 /// Its own storage, and a free port.
 struct Home {
     _root: TestRoot,
@@ -23,17 +26,22 @@ struct Home {
     port: u16,
 }
 
+/// One with room above it for pages of this computer.
+fn free_port() -> u16 {
+    loop {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port < 65_000 {
+            return port;
+        }
+    }
+}
+
 impl Home {
     fn new(change: impl FnOnce(&mut WebConfig)) -> Self {
         let dir = std::env::temp_dir().join(format!("muxel-web-{}", Uuid::new_v4()));
         let root = muxel_store::test_support::set_root(dir.clone());
-        let port = loop {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            if port < 65_000 {
-                break port;
-            }
-        };
+        let port = free_port();
         let mut config = WebConfig {
             enabled: true,
             allow_http: true,
@@ -96,7 +104,8 @@ impl App {
         })
         .unwrap();
         let assets = Arc::new(|name: &str| (name == "icons/x.svg").then(|| b"<svg/>".to_vec()));
-        let (panel, heard) = Panel::start(workspace, assets).unwrap();
+        let words = Arc::new(|| r#"{"lang":"de","words":{"Close":"Schließen"}}"#.to_string());
+        let (panel, heard) = Panel::start(workspace, assets, words).unwrap();
         let panel = Arc::new(panel);
         let (app, name) = (Arc::downgrade(&panel), name.to_string());
         let opened: Arc<Mutex<Vec<Uuid>>> = Arc::default();
@@ -167,6 +176,17 @@ impl App {
                         let open = gone == workspace;
                         let _ = answer.send((!open).then_some(()).ok_or_else(|| "open".into()));
                     }
+                    FromBrowser::Sound { answer, .. } => {
+                        let _ = answer.send(Ok(b"RIFF".to_vec()));
+                    }
+                    FromBrowser::Speak { text, answer } => {
+                        let _ = answer.send(Ok(text.into_bytes()));
+                    }
+                    FromBrowser::Dictated {
+                        pane, said, answer, ..
+                    } => {
+                        let _ = answer.send(Ok(format!("{} for {pane:?}", said.len())));
+                    }
                     FromBrowser::Left(_) | FromBrowser::StatusChanged => {}
                 }
             }
@@ -179,9 +199,14 @@ impl App {
     }
 
     fn listens(&self) {
-        eventually("listening", || {
-            matches!(self.panel.status().role, Role::Listening(_)).then_some(())
-        });
+        let start = Instant::now();
+        loop {
+            match self.panel.status().role {
+                Role::Listening(_) => return,
+                role if start.elapsed() > Duration::from_secs(20) => panic!("it is {role:?}"),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
     }
 }
 
@@ -359,6 +384,55 @@ fn a_projects_files_are_sent_as_bytes_and_never_as_pages() {
     let path = to(&format!("upload?project={id}&name=x"));
     let without = send(&home, &format!("POST {path}"), &ours[..1], "x");
     assert_eq!(without.status, 403);
+}
+
+#[test]
+fn sound_goes_both_ways() {
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let (host, origin) = (home.host(), home.origin());
+    let ours = [("Host", &*host), ("Origin", &*origin)];
+    let to = |what: &str| format!("/w/{}/{what}", app.workspace);
+    let rung = send(&home, &format!("GET {}", to("sound/blocked")), &ours, "");
+    assert_eq!((rung.status, &*rung.body), (200, &b"RIFF"[..]));
+    assert_eq!(rung.headers["content-type"], "audio/wav");
+    let other = send(&home, &format!("GET {}", to("sound/siren")), &ours, "");
+    assert_eq!(other.status, 400);
+    let spoken = send(&home, &format!("POST {}", to("speech")), &ours, "Hello.");
+    assert_eq!((spoken.status, &*spoken.body), (200, &b"Hello."[..]));
+    let long = "a".repeat(20_000);
+    assert_eq!(
+        send(&home, &format!("POST {}", to("speech")), &ours, &long).status,
+        413
+    );
+    let words = send(&home, &format!("POST {}", to("dictate")), &ours, "0123");
+    assert_eq!((words.status, &*words.body), (200, &b"4 for None"[..]));
+    // Only the panel's own page may use the microphone's way in.
+    assert_eq!(
+        send(
+            &home,
+            &format!("POST {}", to("dictate")),
+            &ours[..1],
+            "0123"
+        )
+        .status,
+        403
+    );
+}
+
+#[test]
+fn the_page_gets_muxels_words_before_anybody_signs_in() {
+    let home = Home::new(|_| {});
+    muxel_web::set_password("right").unwrap();
+    let app = App::start("one");
+    app.listens();
+    let host = home.host();
+    let words = send(&home, "GET /words.json", &[("Host", &host)], "");
+    assert_eq!(words.status, 200);
+    assert!(words.body.starts_with(br#"{"lang":"de","words":"#));
+    let known = [("Host", &*host), ("If-None-Match", &*words.headers["etag"])];
+    assert_eq!(send(&home, "GET /words.json", &known, "").status, 304);
 }
 
 #[test]
@@ -605,6 +679,45 @@ fn connections_that_stall_leave_room_for_others() {
         answer.starts_with("HTTP/1.1 200").then_some(())
     });
     drop(stalled);
+}
+
+#[test]
+fn who_may_not_come_in_is_told_so_before_they_said_everything() {
+    let home = Home::new(|_| {});
+    muxel_web::set_password("x").unwrap();
+    let app = App::start("one");
+    app.listens();
+    for path in ["/api/relay", "/api/workspaces"] {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, home.port)).unwrap();
+        // Less than the server waits for somebody.
+        let limit = Some(Duration::from_secs(5));
+        stream.set_read_timeout(limit).unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: 100\r\n\r\n",
+            home.host(),
+            home.origin()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = [0; 12];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 401", "{path}");
+    }
+}
+
+#[test]
+fn another_pages_cookies_do_not_shut_a_browser_out() {
+    let home = Home::new(|_| {});
+    muxel_web::set_password("x").unwrap();
+    let app = App::start("one");
+    app.listens();
+    let (cookie, key) = session(&sign_in(&home, "x"));
+    let name = cookie.split_once('=').unwrap().0;
+    let all = format!("a=\u{fc}; {name}=not it; {cookie}");
+    let host = home.host();
+    let headers = [("Host", &*host), ("Cookie", &*all), ("X-Muxel-Key", &*key)];
+    let list = send(&home, "GET /api/workspaces", &headers, "");
+    assert_eq!(list.status, 200);
 }
 
 #[test]

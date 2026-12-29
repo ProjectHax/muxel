@@ -10,6 +10,7 @@ mod import;
 mod logs;
 mod skills;
 mod tasks;
+mod voice;
 mod workflows;
 
 pub use chat::*;
@@ -18,6 +19,7 @@ pub use import::*;
 pub use logs::*;
 pub use skills::*;
 pub use tasks::*;
+pub use voice::*;
 pub use workflows::*;
 
 use muxel_core::SavedKind;
@@ -137,6 +139,15 @@ pub enum Command {
     Seen {
         pane: Uuid,
     },
+    /// This is what somebody looks at in this browser from now on, or nothing. It isn't
+    /// alerted about that.
+    LookAt {
+        pane: Option<Uuid>,
+    },
+    CheckForUpdates,
+    DownloadUpdate,
+    /// Into the update that was downloaded.
+    RestartMuxel,
     /// An empty name gives a pane its own title back.
     Rename {
         what: Named,
@@ -241,6 +252,31 @@ pub enum Command {
     /// Whether new agents get a git worktree, as the desktop's toolbar has it.
     UseWorktree {
         on: bool,
+    },
+    /// The same for tmux.
+    UseTmux {
+        on: bool,
+    },
+    /// Whether an agent is kept going when it stops with work left.
+    AutoContinue {
+        pane: Uuid,
+        on: bool,
+    },
+    /// What is typed to it for that. Without any it is the one from the desktop's Settings.
+    AutoMessage {
+        pane: Uuid,
+        text: String,
+    },
+    /// Keep a list of the agents that a project has open, to start them all again.
+    SaveStartup {
+        project: Uuid,
+    },
+    LaunchStartup {
+        project: Uuid,
+    },
+    /// Try to reach a project's SSH host again.
+    Reconnect {
+        project: Uuid,
     },
     DismissNotification {
         id: Uuid,
@@ -607,6 +643,18 @@ pub enum ToPage {
     Ended {
         feed: u32,
     },
+    /// Something to notify the user of, if they want that here.
+    Notify {
+        note: Note,
+    },
+    /// The same for sounds.
+    Chime {
+        sound: Sound,
+    },
+    /// The agent in `pane` has finished, and what it said can be read aloud.
+    Replied {
+        pane: Uuid,
+    },
 }
 
 /// What the desktop would ask in a dialog.
@@ -648,6 +696,7 @@ pub enum State {
     Closing(Vec<Closing>),
     Repos(Repos),
     Alarm(Alarm),
+    Update(Update),
 }
 
 impl State {
@@ -662,6 +711,7 @@ impl State {
             Self::Closing(_) => "closing",
             Self::Repos(_) => "repos",
             Self::Alarm(_) => "alarm",
+            Self::Update(_) => "update",
         }
     }
 }
@@ -709,6 +759,8 @@ pub struct Launcher {
     /// Where new agents open.
     pub place: Place,
     pub use_worktree: bool,
+    /// Nothing where there is no tmux.
+    pub use_tmux: Option<bool>,
     pub runners: Vec<Launchable>,
     pub snippets: Vec<Launchable>,
     pub loops: Vec<Scheduled>,
@@ -751,6 +803,8 @@ pub struct Launchable {
     pub id: Uuid,
     pub name: String,
     pub icon: Option<String>,
+    /// It is a web page and not a program.
+    pub url: Option<String>,
 }
 
 /// A loop or a workflow.
@@ -840,6 +894,10 @@ pub struct Project {
     pub panes: Vec<Pane>,
     /// Those that no pane is in, kept for later.
     pub kept: Vec<Worktree>,
+    /// How many agents are on its list of those to start together.
+    pub startup: usize,
+    /// Why its SSH host can't be reached, if that is why it has nothing to show.
+    pub unreachable: Option<String>,
 }
 
 /// How a project's panes are arranged.
@@ -882,6 +940,8 @@ pub struct Pane {
     /// Its terminal. Another one each time the program is started again, and none
     /// when none runs.
     pub run: Option<Uuid>,
+    /// The page in it.
+    pub url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -917,6 +977,18 @@ pub struct PaneStatus {
     pub rows: u16,
     /// The browser whose size it has, if it isn't the desktop's.
     pub sized_by: Option<Uuid>,
+    pub auto: Auto,
+}
+
+/// How an agent is kept going when it stops with work left.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Auto {
+    pub on: bool,
+    /// What is typed to it.
+    pub message: String,
+    /// The message is this pane's own.
+    pub own: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -963,6 +1035,18 @@ pub enum Ask {
     /// The file in an editor pane.
     Open {
         pane: Uuid,
+    },
+    /// What an agent said last, to read it aloud.
+    Reply {
+        pane: Uuid,
+    },
+    /// Files, pages and issues that a row of a terminal names. Rows are counted from the
+    /// top of the screen, so those above it are negative. `text` is what the page has
+    /// there: if muxel has something else by now, there are none.
+    Links {
+        pane: Uuid,
+        line: i32,
+        text: String,
     },
     /// Write the file of an editor pane.
     Save {
@@ -1111,6 +1195,8 @@ pub enum Told {
     Files(Files),
     Find(Found),
     Open(Opened),
+    Reply(SpokenReply),
+    Links(Links),
     Save(Saved),
     Html(Html),
     Content(Box<Content>),
@@ -1303,6 +1389,25 @@ pub struct WorkspaceEntry {
     pub current: bool,
 }
 
+/// What `POST /api/relay` is asked with.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct WantedPage {
+    /// Of a server on the computer muxel runs on.
+    pub url: String,
+}
+
+/// Where the browser finds that page: the same host as the panel's, at `port`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RelayedPage {
+    pub port: u16,
+    /// The path, and whatever comes after it.
+    pub rest: String,
+    /// Something listens there now.
+    pub answers: bool,
+}
+
 /// What `POST /api/workspaces` makes one of. It answers with its [`WorkspaceEntry`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -1378,6 +1483,7 @@ mod tests {
             };
         }
         declare!(
+            Auto,
             FromPage,
             Command,
             Key,
@@ -1544,6 +1650,16 @@ mod tests {
             WorkflowPin,
             SessionState,
             SignedIn,
+            WantedPage,
+            RelayedPage,
+            Note,
+            Sound,
+            SpokenReply,
+            Links,
+            Link,
+            LinkTo,
+            Update,
+            UpdateStep,
             WorkspaceEntry,
             WorkspaceName,
         );

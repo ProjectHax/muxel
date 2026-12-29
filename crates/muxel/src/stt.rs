@@ -354,6 +354,56 @@ fn quiet_whisper_logging() {
     ONCE.call_once(whisper_rs::install_logging_hooks);
 }
 
+/// Turns speech into text the way the settings say.
+pub struct Recognizer {
+    pub engine: SttEngine,
+    pub model: String,
+    pub language: String,
+    pub provider_url: String,
+    pub provider_model: String,
+    pub models_dir: Option<PathBuf>,
+}
+
+impl Recognizer {
+    /// The words in `audio`, mono samples at 16 kHz. Stops where it can once
+    /// `interrupted`.
+    pub fn words(&self, audio: &[f32], interrupted: impl Fn() -> bool) -> Result<String> {
+        if audio.len() < (muxel_core::stt::WHISPER_RATE / 5) as usize {
+            bail!("no speech captured");
+        }
+        match self.engine {
+            SttEngine::Local => {
+                // Before the download: no point fetching a model this
+                // CPU can't run (and running it would SIGILL).
+                check_local_transcription_cpu()?;
+                let dir = self.models_dir.as_ref().context("no data directory")?;
+                let path = ensure_model(&self.model, dir, &interrupted)?;
+                if interrupted() {
+                    bail!("dictation interrupted");
+                }
+                transcribe_local(audio, &path, &self.language)
+            }
+            SttEngine::Provider => {
+                let api_key = crate::secrets::get_stt_api_key().unwrap_or_default();
+                if api_key.is_empty() {
+                    bail!("set a provider API key in Settings → Dictation");
+                }
+                let wav = muxel_core::stt::encode_wav_16k_mono(audio);
+                if interrupted() {
+                    bail!("dictation interrupted");
+                }
+                transcribe_provider(
+                    &wav,
+                    &self.provider_url,
+                    &api_key,
+                    &self.provider_model,
+                    &self.language,
+                )
+            }
+        }
+    }
+}
+
 /// Check local transcription is built in and the CPU supports the instruction-set
 /// extensions compiled into whisper.cpp. Release builds target a portable baseline
 /// (`GGML_NATIVE=OFF` in .cargo/config.toml: AVX2/FMA/F16C/BMI2 on x86_64), so this

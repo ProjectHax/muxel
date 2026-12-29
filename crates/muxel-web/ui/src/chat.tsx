@@ -15,6 +15,7 @@ import type { Attachment, ChatCli, ChatEntry, ChatMessage, ChatModel, ChatNow, C
 import { narrow } from "./screen";
 import { connection, report, run, touched } from "./session";
 import { hasFiles } from "./upload";
+import { MicButton } from "./voice-buttons";
 
 /** A file for the next message. */
 interface Draft {
@@ -516,6 +517,9 @@ function pick(): void {
   field.click();
 }
 
+/** What was dictated goes after what is typed. */
+const addWords = (words: string): void => void (typed.value = [typed.value.trimEnd(), words].filter(Boolean).join(" "));
+
 function Composer(props: { all: Chats; cli: ChatCli; picks: ChatPicks; running: boolean }) {
   const { all, cli, picks, running } = props;
   const [sending, setSending] = useState(false);
@@ -683,6 +687,7 @@ function Composer(props: { all: Chats; cli: ChatCli; picks: ChatPicks; running: 
               class="pointer-coarse:size-9"
               onClick={pick}
             />
+            <MicButton to={{ take: addWords }} class="pointer-coarse:size-9" />
             <IconButton
               icon="refresh.svg"
               label={cli.error ? t("The models couldn't be listed: {error}", { error: cli.error }) : t("List the models again")}

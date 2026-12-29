@@ -109,6 +109,58 @@ desktop's: `Ask::Open` gives the text with a version, and `Ask::Save` says which
 text was made from. If the file holds something else by then, nothing is written and the
 page shows the choice between the two.
 
+## Pages of this computer
+
+`muxel-web/src/relay.rs` passes on what a program on this computer serves for it alone.
+`POST /api/relay` with such an address answers with a port, one of the eight right above
+the panel's. The page shows `https://{same host}:{that port}/…` in a frame. Which page a
+port is for is only ever said over the panel's API, never by a request to the port. The
+one that nobody used for the longest time makes room for a ninth.
+
+The pages themselves aren't changed. A link in one that spells out `http://localhost:…`
+goes past the relay, so it works only in a browser on this computer.
+
+- To the browser, another port is another origin: the page in the frame can't read the
+  panel or its storage. It is the same *site*, though, so it shares the panel's cookies
+  and `SameSite` doesn't keep it out. That is why half a session isn't enough for
+  anything, why the relay takes those cookies out both ways, and why one relayed page may
+  only have links to another.
+- What an origin has stored, cached or still open stays with it when something else gets
+  the port. `web/ports.json` (`ports.rs`) remembers what each port was for: a page gets the
+  port it had, a port of a page never becomes the panel's nor the other way round, and one
+  goes to another page only when there is none left that no page has had. The browser is
+  then told to clear it first. Nothing relayed is cached. When the panel moves to another
+  port, every browser is signed out.
+- It connects only to loopback addresses, checked on the address and not on the name,
+  and refuses the panel's own ports.
+- Every request needs a session's cookie. Requests that another site makes are refused,
+  and so are changes and WebSockets whose `Origin` isn't this port's. Browsers say where a
+  request is from only over HTTPS or on this computer; over plain HTTP from another device
+  only the cookie being `SameSite=Strict` stops another site's reads, and nothing does
+  without a password.
+- `Host`, `Origin` and `Referer` become those the server expects, and `Location` and
+  cookies those of the port. Its rules for who may frame it are replaced by "the panel".
+- A service worker is refused. It would go on answering when the port is another page's.
+
+## Sound and speech
+
+The browser has the speakers and the microphone, muxel decides everything else.
+
+- A browser says which pane it looks at (`LookAt`), and `app/web/alerts.rs` has an
+  `AlertGate` for each. It sends `Chime` and `Notify`; whether to ring or show them is
+  that browser's own setting, in its storage. `GET /w/…/sound/{sound}` has the sound.
+- `Ask::Reply` has an agent's last reply in pieces. With a voice of muxel's, each piece
+  goes to `POST /w/…/speech` for a WAV; with the system's, the browser reads it.
+- `POST /w/…/dictate` takes what was said as plain samples (one channel, 16 kHz, 16
+  bits). The words are typed into the pane by muxel, so they pass the same checks as on
+  the desktop, or are given back for a text field.
+
+## Words
+
+The page asks `/words.json` for muxel's language before it shows anything. What it says
+is always `t("…")` with the English in place, which `scripts/translate.py` collects
+along with the app's. A test fails for anything else in `t(`.
+
 ## Security
 
 Whoever can use the panel can run commands as the user. So:
@@ -118,10 +170,14 @@ Whoever can use the panel can run commands as the user. So:
 - Everything but a plain read, and every WebSocket, must have this panel's own
   `Origin`. A panel without a password is safe from other websites only because of
   these two, so nothing may be let past them.
-- A session has two halves, and both must be shown for anything but an icon. Browsers
+- A session has two halves, and both must be shown for anything but an icon or a relayed
+  page. Browsers
   send the cookie to every port of a computer, so other programs on it may see that
   one. The page keeps the key in its own storage, which only this address and port
   can read, and sends it as `X-Muxel-Key`, or as `?key=` for the live connection.
+- Nobody can hold a connection for good: a request has ten seconds to arrive, what is sent
+  has a minute to be taken, and each address has only so many places. Read a request's body
+  only after checking who sends it.
 - The password is stored as an Argon2id hash, and sessions as hashes of their two
   halves. Guessing is slowed down for each address. Changing the password ends
   every session, and connections that are open are checked again every two seconds.
@@ -164,4 +220,35 @@ crypto providers are compiled in, and muxel uses `ring`.
 
 `app/web/parity.rs` lists every palette command, confirmation, settings page and
 shortcut, and whether the panel has it. A new one doesn't compile, or fails a test,
-until it is in there. The panel is called a Preview while anything is `NotYet`.
+until it is in there.
+
+## What the panel has of each part of `FEATURES.md`
+
+A change to one of these belongs in the panel too, or in the last column.
+
+| Section | In the panel | Only on the desktop |
+|---|---|---|
+| Panes & layout | Splits, dividers, dragging, swapping, maximizing, the bar of views. The size of a terminal is that of whoever used it last | The border style of panes |
+| Tabs | All of it | |
+| Pop-out windows | Panes in them are listed and used like others | Putting a pane in a window of its own and back |
+| Agents | Presets, launching, importing, restarting, sending to all of them, dictation, reading aloud, memory, accomplishments, reminders | The spoken wake command, choosing voices and speech recognition |
+| Skills | All of it | |
+| Agent status | Labels, colors, the next one that needs you, auto-continue with a message for each pane | The default message of auto-continue |
+| Git worktrees | All of it. Closing the last pane keeps a worktree with work in it, for the question what to do with it is the desktop's | |
+| Runners, Snippets, Loops | Running and editing, shared ones too | |
+| Workflows | Cards, runs, reviews, the editor | |
+| Chat | All of it, with dictation | A window of its own, preferences |
+| Team libraries | Adding, syncing, sharing, copying | |
+| Cloud sync & teams, Tasks | Tasks, and what the team is working on | The account, teams, what is synced, exporting |
+| Built-in browser | Pages of this computer beside the panes; other sites in a tab of their own | Pages that are in a pane of the layout |
+| Notifications | The list; sounds and the system's notifications for each browser | Which alerts there are, their sounds and volume, the tray, the developer console |
+| Outside control | | All of it |
+| Terminal | Colors, mouse, links, searching, history, pasting pictures and files | Fonts and other preferences |
+| Editor & tools | Files, diffs, Markdown, pictures, PDFs, finding in files | Showing an HTML file as a page: it would run with the panel's rights |
+| Sidebar & projects | Adding, renaming, ordering, colors, git, startup agents | Projects on other monitors, full screen, showing a file in the file manager |
+| Remote development | Hosts, identities, remote projects, scanning a host, reconnecting, passwords and changed host keys | |
+| iOS companion | | It connects over SSH |
+| Workspaces & persistence | Making, opening, switching and deleting | |
+| Settings & theming | What the user made: agents, tasks, hosts and so on; the desktop's theme and shortcuts | muxel's preferences and the panel's own settings |
+| Localization | The desktop's language | Choosing it |
+| Platform & distribution | Updating | Installing tmux, session diagnostics |

@@ -4,7 +4,7 @@ use crate::proto::State;
 use crate::secrets;
 use crate::serve::{Stop, Stopper, stopper};
 use crate::window::{Assets, FromBrowser, Window};
-use crate::{gate, host};
+use crate::{gate, host, ports};
 use anyhow::Result;
 use muxel_core::web::{ConfigProblem, WebConfig};
 use muxel_store::web as files;
@@ -20,6 +20,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How long to leave a port alone that something else has.
 const RETRY_PORT: Duration = Duration::from_secs(5);
 
+/// muxel's language and what it calls things in that, as JSON for the page: `lang`, and
+/// `words` by their English.
+pub type Words = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// The panel's part in this window. Dropping it closes every connection.
 pub struct Panel {
     shared: Arc<PanelState>,
@@ -31,6 +35,7 @@ struct PanelState {
     window: Arc<Window>,
     role: Mutex<Role>,
     app: async_channel::Sender<FromBrowser>,
+    words: Words,
     look: Notify,
 }
 
@@ -57,6 +62,8 @@ pub enum Problem {
     Config(ConfigProblem),
     /// Another program has the port.
     PortInUse(u16),
+    /// A page of this computer was relayed there, and browsers may still have it.
+    PortHadPages(u16),
     /// The address isn't one of this computer's.
     NoSuchAddress,
     Other(String),
@@ -68,6 +75,7 @@ impl Panel {
     pub fn start(
         workspace: Uuid,
         assets: Assets,
+        words: Words,
     ) -> Result<(Self, async_channel::Receiver<FromBrowser>)> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -79,6 +87,7 @@ impl Panel {
             window: Window::new(assets, app.clone()),
             role: Mutex::new(Role::Off),
             app,
+            words,
             look: Notify::new(),
         });
         let (stopper, stop) = stopper();
@@ -155,15 +164,13 @@ async fn keep_open(shared: &Arc<PanelState>, workspace: Uuid) {
         let on = matches!(&settings, Ok((config, _)) if config.enabled);
         if on && window.is_none() {
             let (stopper, stop) = stopper();
-            let (listening, shared) = (
-                shared.window.clone().listen(workspace, stop),
-                shared.clone(),
-            );
-            tokio::spawn(async move {
-                if let Err(error) = listening.await {
-                    shared.set_role(Role::Problem(Problem::Other(format!("{error:#}"))));
-                }
-            });
+            // Before the port is open: a browser would find the workspace closed, and ask
+            // for another window with it.
+            if let Err(error) = shared.window.clone().listen(workspace, stop).await {
+                shared.set_role(Role::Problem(Problem::Other(format!("{error:#}"))));
+                tokio::time::sleep(RETRY_PORT).await;
+                continue;
+            }
             window = Some(stopper);
         } else if !on {
             window = None;
@@ -211,14 +218,37 @@ async fn own_port(
             return RETRY_PORT;
         }
     };
+    match ports::had_page(address.port()) {
+        Ok(false) => {}
+        Ok(true) => {
+            shared.set_role(Role::Problem(Problem::PortHadPages(address.port())));
+            return RETRY_PORT;
+        }
+        Err(error) => {
+            shared.set_role(Role::Problem(Problem::Other(format!("{error:#}"))));
+            return RETRY_PORT;
+        }
+    }
     let (_stopper, stop) = stopper();
-    let gate = match gate::open(config.clone(), address, shared.app.clone(), stop).await {
+    let gate = match gate::open(
+        config.clone(),
+        address,
+        shared.app.clone(),
+        shared.words.clone(),
+        stop,
+    )
+    .await
+    {
         Ok(gate) => gate,
         Err(error) => {
             shared.set_role(Role::Problem(why_not(&error, address.port())));
             return RETRY_PORT;
         }
     };
+    if let Err(error) = ports::panel_is_at(address.port()) {
+        shared.set_role(Role::Problem(Problem::Other(format!("{error:#}"))));
+        return RETRY_PORT;
+    }
     shared.set_role(Role::Listening(address));
     let changed = async {
         loop {

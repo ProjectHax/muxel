@@ -13,8 +13,9 @@ import { openFile } from "./open";
 import { Icon } from "./parts";
 import { run } from "./session";
 import { settingsItems } from "./settings";
-import { findPane, focused, launcher, project, projects, selectPane, statuses, view } from "./store";
+import { findPane, focused, launcher, project, projects, selectPane, statuses, update, view } from "./store";
 import { folderOf, nameOf } from "./tree";
+import { showUpdate } from "./updates";
 import { blankWorkflow } from "./workflows";
 
 export const paletteOpen = signal(false);
@@ -71,6 +72,7 @@ function everything(): Item[] {
       ? [{ label: t("Tasks"), icon: "list-checks.svg", act: () => (view.value = "tasks") }]
       : []),
     ...settingsItems(),
+    ...(update.value ? [{ label: t("muxel updates"), icon: "arrow-up.svg", act: showUpdate }] : []),
   ];
 }
 

@@ -1967,6 +1967,8 @@ struct SampleEffect {
     /// The notification to raise: an unattended transition into Blocked or
     /// Done that isn't restored state.
     notify: Option<NotifKind>,
+    /// The same, attended or not: a browser may be looking at something else.
+    news: Option<NotifKind>,
     /// A new completion, for auto-read.
     completed: bool,
     /// Provider-owned completion even if a later clear or exit changed the
@@ -2068,11 +2070,12 @@ fn apply_status_sample(
             && is_restored_transition(false, status, restored_state));
     effect.program_completion = completion_pulse && !restored;
     effect.completed = (changed && status == AgentStatus::Done || completion_pulse) && !restored;
-    effect.notify = if completion_pulse && status == AgentStatus::Done && !attended && !restored {
+    effect.news = if completion_pulse && status == AgentStatus::Done && !restored {
         Some(NotifKind::Done)
     } else {
-        notify.filter(|_| !attended && !restored)
+        notify.filter(|_| !restored)
     };
+    effect.notify = effect.news.filter(|_| !attended);
     effect
 }
 
@@ -9221,6 +9224,9 @@ enum ConfirmAction {
     /// Remove a skill (by folder name) from every agent on the Skills page's
     /// machine and scope.
     RemoveSkill(String),
+    /// Restart into the update, from a browser, though that interrupts these. The desktop
+    /// has its quit dialog for this.
+    RestartForUpdate(Vec<String>),
     /// Let other devices use the web panel without a password.
     OpenWebPanel(web::Opening),
     /// Make another certificate for the web panel, which no device trusts yet.
@@ -19655,13 +19661,16 @@ impl MuxelApp {
             // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
             // is said below.
             let failed = self.program_failed(iid, cx);
-            if effect.completed && !failed && self.auto_read_wanted(iid, pane_active, cx) {
-                to_read_aloud.push(iid);
+            if effect.completed && !failed {
+                if self.auto_read_wanted(iid, pane_active, cx) {
+                    to_read_aloud.push(iid);
+                }
+                self.tell_browsers_of_reply(iid, cx);
             }
             self.raise_alert(
                 iid,
                 status,
-                effect.notify.filter(|_| !failed),
+                effect.news.filter(|_| !failed),
                 attended,
                 &mut alert_states,
                 alert_now,
@@ -19948,6 +19957,12 @@ impl MuxelApp {
                     .retain(|id, _| self.notifications.iter().any(|n| n.id == *id));
                 self.crash_entries
                     .insert(entry, (self.current_workspace, iid));
+                let crashed = muxel_web::Note {
+                    title: tf("{title} exited unexpectedly", &[("title", &title)]),
+                    text: project.clone(),
+                    pane: Some(iid),
+                };
+                self.tell_browsers(Some(crashed), None);
                 if self.notifications_enabled
                     && !self.window_active
                     && !self.popout_in_front(iid, cx)
@@ -19972,6 +19987,8 @@ impl MuxelApp {
         {
             self.ring_alert(sound);
         }
+        self.ring_browsers(&alert_states, alert_now);
+        dirty |= self.attend_what_browsers_saw(cx);
         // Read at most once per tick, and only when a remote pane wants back in.
         let mut lid_shut = None;
         for (iid, title, session) in to_reattach {
@@ -20326,8 +20343,22 @@ impl MuxelApp {
             return;
         };
         let typed = self.auto_message_input.read(cx).value().to_string();
+        self.set_auto_message(iid, &typed, cx);
+    }
+
+    /// Whether auto-continue types a message to pane `iid` that isn't the one from Settings.
+    fn has_own_continue_message(&self, iid: Uuid) -> bool {
+        autopilot::has_own_auto_continue_message(
+            self.workspace
+                .instance(iid)
+                .and_then(|inst| inst.auto_continue_message.as_deref()),
+            &self.settings.auto_continue_message,
+        )
+    }
+
+    fn set_auto_message(&mut self, iid: Uuid, typed: &str, cx: &mut Context<Self>) {
         let message =
-            autopilot::pane_auto_continue_message(&typed, &self.settings.auto_continue_message);
+            autopilot::pane_auto_continue_message(typed, &self.settings.auto_continue_message);
         if let Some(inst) = self.workspace.instance_mut(iid)
             && inst.auto_continue_message != message
         {
@@ -21884,7 +21915,7 @@ impl MuxelApp {
 
     /// Snapshot the project's open terminal agents (preset + worktree flag) as its
     /// saved startup set.
-    fn save_project_startup(&mut self, pid: Uuid, _window: &mut Window, cx: &mut Context<Self>) {
+    fn save_project_startup(&mut self, pid: Uuid, cx: &mut Context<Self>) {
         let agents: Vec<StartupAgent> = self
             .workspace
             .project(pid)
@@ -21931,7 +21962,10 @@ impl MuxelApp {
         if startup.is_empty() {
             return;
         }
-        self.select_project(pid, window, cx);
+        // A browser goes there by itself.
+        if self.asker().is_none() {
+            self.select_project(pid, window, cx);
+        }
         let mut target = self
             .workspace
             .project(pid)
@@ -31465,6 +31499,11 @@ impl MuxelApp {
             }
             ConfirmAction::ResyncLibrary(id) => self.confirm_library_resync(id, cx),
             ConfirmAction::RemoveSkill(key) => self.skills_remove(key, cx),
+            ConfirmAction::RestartForUpdate(rows) => {
+                if let Err(why) = self.web_restart(Some(&rows), cx) {
+                    self.add_event(NotifKind::Error, t("Update failed"), why);
+                }
+            }
             ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
             ConfirmAction::ReplaceWebCertificate => self.replace_web_certificate(cx),
             ConfirmAction::RunSharedTask(task) => self.confirm_shared_task(*task, window, cx),
@@ -32963,22 +33002,16 @@ impl MuxelApp {
         let target = agent.as_ref().and_then(|agent| self.prompt_of(agent, cx));
         let wake_targets = self.wake_targets(cx);
         let workspace = self.current_workspace;
-        let engine = self.settings.stt_engine;
-        let model = self.settings.stt_model.clone();
-        let language = self.settings.stt_language.clone();
-        let provider_url = self.settings.stt_provider_url.clone();
-        let provider_model = self.settings.stt_provider_model.clone();
+        let recognizer = self.recognizer();
         let autosubmit = self.settings.stt_autosubmit;
         let wake_command = self.settings.stt_wake_command;
         let wake_phrase = self.settings.stt_wake_phrase.clone();
-        let api_key = crate::secrets::get_stt_api_key().unwrap_or_default();
-        let models_dir = muxel_store::models_dir();
 
         // "Downloading model…" only when the local model isn't cached yet.
-        let downloading = engine == muxel_core::SttEngine::Local
-            && crate::stt::engine_available(engine)
-            && models_dir.as_ref().is_none_or(|d| {
-                !d.join(muxel_core::stt::whisper_model_filename(&model))
+        let downloading = recognizer.engine == muxel_core::SttEngine::Local
+            && crate::stt::engine_available(recognizer.engine)
+            && recognizer.models_dir.as_ref().is_none_or(|d| {
+                !d.join(muxel_core::stt::whisper_model_filename(&recognizer.model))
                     .is_file()
             });
         self.stt_state = SttState::Busy(if downloading {
@@ -33009,41 +33042,7 @@ impl MuxelApp {
                         anyhow::bail!("dictation interrupted");
                     }
                     let audio = muxel_core::stt::resample_to_16k_mono(&samples, rate, channels);
-                    if audio.len() < (muxel_core::stt::WHISPER_RATE / 5) as usize {
-                        anyhow::bail!("no speech captured");
-                    }
-                    match engine {
-                        muxel_core::SttEngine::Local => {
-                            // Before the download: no point fetching a model this
-                            // CPU can't run (and running it would SIGILL).
-                            crate::stt::check_local_transcription_cpu()?;
-                            let dir =
-                                models_dir.ok_or_else(|| anyhow::anyhow!("no data directory"))?;
-                            let path = crate::stt::ensure_model(&model, &dir, || {
-                                transcribing.interrupted()
-                            })?;
-                            if transcribing.interrupted() {
-                                anyhow::bail!("dictation interrupted");
-                            }
-                            crate::stt::transcribe_local(&audio, &path, &language)
-                        }
-                        muxel_core::SttEngine::Provider => {
-                            if api_key.is_empty() {
-                                anyhow::bail!("set a provider API key in Settings → Dictation");
-                            }
-                            let wav = muxel_core::stt::encode_wav_16k_mono(&audio);
-                            if transcribing.interrupted() {
-                                anyhow::bail!("dictation interrupted");
-                            }
-                            crate::stt::transcribe_provider(
-                                &wav,
-                                &provider_url,
-                                &api_key,
-                                &provider_model,
-                                &language,
-                            )
-                        }
-                    }
+                    recognizer.words(&audio, || transcribing.interrupted())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -33107,6 +33106,17 @@ impl MuxelApp {
             });
         })
         .detach();
+    }
+
+    fn recognizer(&self) -> crate::stt::Recognizer {
+        crate::stt::Recognizer {
+            engine: self.settings.stt_engine,
+            model: self.settings.stt_model.clone(),
+            language: self.settings.stt_language.clone(),
+            provider_url: self.settings.stt_provider_url.clone(),
+            provider_model: self.settings.stt_provider_model.clone(),
+            models_dir: muxel_store::models_dir(),
+        }
     }
 
     /// Snapshot the voice settings for one utterance. The provider URL and key
@@ -33480,8 +33490,11 @@ impl MuxelApp {
             }
             // Any exit reads as Done. A crash or a lost connection is no finish,
             // and the tick has said what it was.
-            let notify = effect.notify.filter(|_| !failed);
-            self.raise_alert(iid, status, notify, attended, alert_states, alert_now);
+            let news = effect.news.filter(|_| !failed);
+            if effect.completed && !failed {
+                self.tell_browsers_of_reply(iid, cx);
+            }
+            self.raise_alert(iid, status, news, attended, alert_states, alert_now);
         }
         updates.redraw |= updates.persist;
         updates
@@ -33489,12 +33502,13 @@ impl MuxelApp {
 
     /// Alert about one status sample of pane `iid`, docked or popped out: its card,
     /// the desktop notification and the chime. `states` collects each agent pane's
-    /// present alert state, for the sound gate.
+    /// present alert state, for the sound gate. `news` is what it would alert about if
+    /// it weren't `attended` here. Browsers have their own idea of that.
     fn raise_alert(
         &mut self,
         iid: Uuid,
         status: AgentStatus,
-        notify: Option<NotifKind>,
+        news: Option<NotifKind>,
         attended: bool,
         states: &mut HashMap<Uuid, Option<AlertSound>>,
         now: Instant,
@@ -33502,7 +33516,7 @@ impl MuxelApp {
         // A workflow run's own panes finish a turn at every step, and the
         // workflow reports once when it ends: their Done alerts are dropped.
         // Their Blocked alerts go through as for any other pane.
-        let alert = notify.filter(|kind| {
+        let news = news.filter(|kind| {
             *kind != NotifKind::Done
                 || !self
                     .workflow_engine
@@ -33514,6 +33528,8 @@ impl MuxelApp {
             .workspace
             .instance(iid)
             .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
+        self.tell_browsers_of_pane(iid, news, agent, now);
+        let alert = news.filter(|_| !attended);
         let chime = alert
             .and_then(notif_alert_sound)
             .filter(|sound| agent && sound.enabled(&self.settings));
@@ -33721,6 +33737,16 @@ impl MuxelApp {
     /// Whether an agent that just finished in `iid` should be read out, per the
     /// auto-read setting. Shells never are: every command they run "finishes".
     fn auto_read_wanted(&self, iid: Uuid, focused: bool, cx: &App) -> bool {
+        let wanted = match self.settings.read_aloud_auto {
+            muxel_core::ReadAloudAuto::Off => false,
+            muxel_core::ReadAloudAuto::Focused => focused,
+            muxel_core::ReadAloudAuto::All => true,
+        };
+        wanted && self.can_auto_read(iid, cx)
+    }
+
+    /// Whether what `iid` said last can be read out without anybody asking for it.
+    fn can_auto_read(&self, iid: Uuid, cx: &App) -> bool {
         let program = self
             .workspace
             .instance(iid)
@@ -33735,11 +33761,6 @@ impl MuxelApp {
         muxel_core::readaloud::is_agent_program(program)
             && !by_tmux_title
             && !self.reply_out_of_sight(iid, cx)
-            && match self.settings.read_aloud_auto {
-                muxel_core::ReadAloudAuto::Off => false,
-                muxel_core::ReadAloudAuto::Focused => focused,
-                muxel_core::ReadAloudAuto::All => true,
-            }
     }
 
     /// Whether tmux has something else in front of the agent, or the agent has left its session.
@@ -36458,12 +36479,7 @@ impl MuxelApp {
                         let message = self.continue_message_for(iid);
                         // "Auto*": on, and typing this pane's own message rather
                         // than the default from Settings.
-                        let own_message = autopilot::has_own_auto_continue_message(
-                            self.workspace
-                                .instance(iid)
-                                .and_then(|inst| inst.auto_continue_message.as_deref()),
-                            &self.settings.auto_continue_message,
-                        );
+                        let own_message = self.has_own_continue_message(iid);
                         let label = if on && own_message {
                             SharedString::from(format!("{}*", t("Auto")))
                         } else {
@@ -39150,8 +39166,8 @@ impl MuxelApp {
                                         .icon(IconName::Star)
                                         .on_click(window.listener_for(
                                             &entity,
-                                            move |this, _, window, cx| {
-                                                this.save_project_startup(pid, window, cx)
+                                            move |this, _, _, cx| {
+                                                this.save_project_startup(pid, cx)
                                             },
                                         )),
                                 )

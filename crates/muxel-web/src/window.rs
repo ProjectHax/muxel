@@ -2,9 +2,10 @@
 //! only another muxel window knows how to use.
 
 use crate::files::{self as project_files, Contents, FileOf, UploadTo};
-use crate::proto::{Ask, Command, Frame, FromPage, Question, State, ToPage, Told};
+use crate::proto::{Ask, Command, Frame, FromPage, Note, Question, Sound, State, ToPage, Told};
 use crate::secrets::random_token;
 use crate::serve::{ANSWER_PROOF, NONCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
+use crate::spoken;
 use anyhow::{Context as _, Result};
 use axum::Router;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -84,6 +85,24 @@ pub enum FromBrowser {
         bytes: Vec<u8>,
         answer: Reply<()>,
     },
+    /// What an alert sounds like, as a WAV.
+    Sound {
+        sound: Sound,
+        answer: Reply<Vec<u8>>,
+    },
+    /// Say this in muxel's voice, as a WAV.
+    Speak {
+        text: String,
+        answer: Reply<Vec<u8>>,
+    },
+    /// Somebody spoke: one channel of 16,000 samples a second, two bytes each. The words
+    /// are for `pane`, or else to be given back.
+    Dictated {
+        browser: Option<Uuid>,
+        pane: Option<Uuid>,
+        said: Vec<u8>,
+        answer: Reply<String>,
+    },
     /// Open a muxel window with this workspace, which none has open.
     OpenWorkspace(Uuid),
     /// List a new workspace.
@@ -119,6 +138,19 @@ impl Teller {
     pub fn ask(&self, question: Option<Question>) {
         let _ = self.0.send(ToPage::Question { question });
     }
+
+    pub fn notify(&self, note: Note) {
+        let _ = self.0.send(ToPage::Notify { note });
+    }
+
+    pub fn chime(&self, sound: Sound) {
+        let _ = self.0.send(ToPage::Chime { sound });
+    }
+
+    /// The agent in `pane` has finished.
+    pub fn replied(&self, pane: Uuid) {
+        let _ = self.0.send(ToPage::Replied { pane });
+    }
 }
 
 /// What a [`Teller`] said, for tests of the app.
@@ -132,6 +164,11 @@ impl Teller {
 }
 
 impl Overheard {
+    /// Everything since the last time.
+    pub fn all(&mut self) -> Vec<ToPage> {
+        std::iter::from_fn(|| self.0.try_recv().ok()).collect()
+    }
+
     /// The latest question, if there was news of one.
     pub fn question(&mut self) -> Option<Question> {
         let mut latest = None;
@@ -304,7 +341,7 @@ impl Window {
         self.browsers.load(Ordering::Relaxed)
     }
 
-    /// Answer for `workspace` until `stop`.
+    /// Answer for `workspace` until `stop`. It does once this returns.
     pub(crate) async fn listen(self: Arc<Self>, workspace: Uuid, mut stop: Stop) -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let endpoint = Endpoint {
@@ -322,41 +359,46 @@ impl Window {
             .route("/live", get(live))
             .route("/icons/{*name}", get(icon))
             .merge(project_files::routes())
+            .merge(spoken::routes())
             .with_state((self, stop.clone()))
             .layer(from_fn_with_state(
                 Arc::<str>::from(&*file.token),
                 only_muxel,
             ));
-        // Any user of this computer can connect, though not get further than that.
-        let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
-            let accepted = tokio::select! {
-                accepted = async {
-                    let place = room.clone().acquire_owned().await;
-                    listener.accept().await.map(|(stream, from)| (stream, from, place))
-                } => accepted,
-                () = stop.stopped() => return Ok(()),
-            };
-            match accepted {
-                Ok((stream, from, place)) => {
-                    let _ = stream.set_nodelay(true);
-                    let peer = Peer {
-                        address: from.ip(),
-                        tls: false,
-                    };
-                    let served = serve(stream, app.clone(), peer, stop.clone());
-                    tokio::spawn(async move {
-                        let _place = place;
-                        served.await;
-                    });
-                }
-                // Out of file handles, most likely.
-                Err(error) => {
-                    log::warn!("web panel: {error}");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::spawn(async move {
+            let _file = file;
+            // Any user of this computer can connect, though not get further than that.
+            let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+            loop {
+                let accepted = tokio::select! {
+                    accepted = async {
+                        let place = room.clone().acquire_owned().await;
+                        listener.accept().await.map(|(stream, from)| (stream, from, place))
+                    } => accepted,
+                    () = stop.stopped() => return,
+                };
+                match accepted {
+                    Ok((stream, from, place)) => {
+                        let _ = stream.set_nodelay(true);
+                        let peer = Peer {
+                            address: from.ip(),
+                            tls: false,
+                        };
+                        let served = serve(stream, app.clone(), peer, stop.clone());
+                        tokio::spawn(async move {
+                            let _place = place;
+                            served.await;
+                        });
+                    }
+                    // Out of file handles, most likely.
+                    Err(error) => {
+                        log::warn!("web panel: {error}");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                 }
             }
-        }
+        });
+        Ok(())
     }
 }
 

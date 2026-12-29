@@ -5,6 +5,8 @@ import { Icon } from "./parts";
 import type { Key } from "./proto";
 import { held, press, report, run } from "./session";
 import { pickFiles } from "./upload";
+import { toggleDictation } from "./dictation";
+import { MicIcon, micLabel } from "./voice-buttons";
 
 /** The keys that a phone's keyboard hasn't got. */
 export function KeyBar({ pane }: { pane: string }) {
@@ -37,6 +39,9 @@ export function KeyBar({ pane }: { pane: string }) {
       {key("^C", t("Interrupt"), { key: "c", ctrl: true })}
       <BarKey label={t("Paste")} onPress={() => paste(pane)}>
         {t("paste")}
+      </BarKey>
+      <BarKey label={micLabel()} onPress={() => toggleDictation({ pane })}>
+        <MicIcon />
       </BarKey>
       <BarKey label={t("Attach files")} onPress={() => pickFiles({ pane })}>
         <Icon name="paperclip.svg" />

@@ -1,8 +1,7 @@
 //! What the web panel has of everything the desktop does.
 //!
 //! The lists here are matched exhaustively, so a new command, question, settings
-//! page or shortcut doesn't pass the tests until somebody decided about it. The
-//! panel is a Preview until nothing is [`Web::NotYet`].
+//! page or shortcut doesn't pass the tests until somebody decided about it.
 
 use super::super::{ConfirmAction, PaletteCommand};
 use crate::settings_view::{DEFAULT_KEYBINDINGS, SettingsSection};
@@ -11,12 +10,10 @@ use crate::settings_view::{DEFAULT_KEYBINDINGS, SettingsSection};
 enum Web {
     /// The panel does it too.
     Has,
-    /// Still to come.
-    NotYet,
     /// Stays on the desktop, and why.
     DesktopOnly(&'static str),
 }
-use Web::{DesktopOnly, Has, NotYet};
+use Web::{DesktopOnly, Has};
 
 const PREFERENCES: &str = "muxel's own preferences are changed on the desktop";
 const THIS_COMPUTERS_WINDOWS: &str = "is about windows on this computer's screen";
@@ -30,7 +27,7 @@ fn command(command: PaletteCommand) -> Web {
         OpenSettings => Has,
         OpenMemory | OpenAccomplishments | OpenReminders | ShowAllAccomplishments => Has,
         PopOutAccomplishments | PopOutChat => DesktopOnly(THIS_COMPUTERS_WINDOWS),
-        ReadAloud | ReadAloudRestart | ReadAloudStop => NotYet,
+        ReadAloud | ReadAloudRestart | ReadAloudStop => Has,
         NewWindow => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         RunRunner(_) | SendSnippet(_) | RunWorkflow(_) | ToggleWorkflowsPaused => Has,
         CopyRichText => Has,
@@ -58,7 +55,7 @@ fn question(action: &ConfirmAction) -> Web {
         | DiscardWorktree(_)
         | DiscardAskedWorktree(_)
         | RemoveMergedWorktree { .. } => Has,
-        TrustHostKey { .. } | GiveHostPassword { .. } => Has,
+        TrustHostKey { .. } | GiveHostPassword { .. } | RestartForUpdate(_) => Has,
         OpenWebPanel(_) | ReplaceWebCertificate => {
             DesktopOnly("a browser must not be able to open the panel further")
         }
@@ -93,8 +90,8 @@ fn shortcut(action: &str) -> Option<Web> {
         "ToggleSettings" => Has,
         "SearchTerminal" | "ClearTerminal" | "FocusAttention" => Has,
         "ToggleBroadcast" | "ToggleWorktree" => Has,
-        "ToggleSpeechToText" | "HoldSpeechToText" => NotYet,
-        "ReadAloud" | "ReadAloudRestart" | "ReadAloudStop" => NotYet,
+        "ToggleSpeechToText" | "HoldSpeechToText" => Has,
+        "ReadAloud" | "ReadAloudRestart" | "ReadAloudStop" => Has,
         "ToggleDevConsole" => DesktopOnly("shows how the desktop window draws"),
         "NewWindow" => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         "FindInProject" | "SaveFile" | "SaveFileAs" => Has,

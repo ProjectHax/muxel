@@ -1,7 +1,7 @@
 // The connection of this page, and what can be said over it from anywhere.
 
 import { signal } from "@preact/signals";
-import { Connection } from "./connection";
+import { Connection, type News } from "./connection";
 import type { Command, Key, Question } from "./proto";
 import { content, drafts } from "./drafts";
 import { clear, goTo, show } from "./store";
@@ -10,9 +10,18 @@ export const connection = signal<Connection | null>(null);
 /** What muxel wants to know before it goes on with something asked for here. */
 export const question = signal<Question | null>(null);
 
+/** What this browser alerts about, once something listens for that. */
+let hear: (news: News) => void = () => {};
+export const listenForNews = (heard: (news: News) => void): void => void (hear = heard);
+
 export function connect(workspace: string): void {
   disconnect();
-  connection.value = new Connection(workspace, show, (asked) => (question.value = asked));
+  connection.value = new Connection(
+    workspace,
+    show,
+    (asked) => (question.value = asked),
+    (news) => hear(news),
+  );
 }
 
 export function disconnect(): void {

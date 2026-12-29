@@ -6,14 +6,18 @@
 //! everyone), the certificate to trust, and signing in.
 
 use crate::files::{no_answer, refused};
-use crate::proto::{SessionState, SignedIn, WorkspaceEntry, WorkspaceName};
+use crate::panel::Words;
+use crate::proto::{
+    RelayedPage, SessionState, SignedIn, WantedPage, WorkspaceEntry, WorkspaceName,
+};
+use crate::relay::{self, Relay};
 use crate::room::Room;
 use crate::secrets::{self, Access, Attempts, Key};
 use crate::serve::{ANSWER_PROOF, NONCE, PATIENCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
 use crate::window::{Endpoint, FromBrowser, read_endpoint, reply};
 use crate::{host, tls};
 use anyhow::{Context as _, Result};
-use axum::body::Body;
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{DefaultBodyLimit, FromRequest as _, Path, Request, State as Shared};
 use axum::http::uri::PathAndQuery;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -21,16 +25,19 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
+use futures::StreamExt as _;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use muxel_core::web::{WebConfig, host_is_ours, origin_is_ours};
+use muxel_core::web::{
+    LocalPage, PANEL_COOKIE, RELAY_PORTS, WebConfig, host_is_ours, origin_is_ours,
+};
 use muxel_store::web as files;
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq as _;
@@ -55,8 +62,10 @@ const OPENING: Duration = Duration::from_secs(20);
 /// How often to look for a renewed certificate or a new address of this computer.
 const RENEW_CHECK: Duration = Duration::from_secs(60);
 
-struct Gate {
-    config: WebConfig,
+pub(crate) struct Gate {
+    pub(crate) config: WebConfig,
+    /// What it listens on.
+    pub(crate) address: IpAddr,
     names: Vec<String>,
     tls: RwLock<Arc<ServerConfig>>,
     attempts: Mutex<Attempts>,
@@ -64,7 +73,17 @@ struct Gate {
     /// Workspaces that a window was asked to open, and when.
     opening: Mutex<HashMap<Uuid, Instant>>,
     app: async_channel::Sender<FromBrowser>,
-    stop: Stop,
+    words: Words,
+    relay: Relay,
+    pub(crate) stop: Stop,
+}
+
+/// A port that is listened on: the panel's own, or one for a page that it relays.
+#[derive(Clone)]
+pub(crate) struct Door {
+    pub(crate) gate: Arc<Gate>,
+    pub(crate) port: u16,
+    pub(crate) stop: Stop,
 }
 
 /// Listen on `address` until `stop`. Returns once it listens, with what serves.
@@ -72,23 +91,32 @@ pub(crate) async fn open(
     config: WebConfig,
     address: SocketAddr,
     app: async_channel::Sender<FromBrowser>,
+    words: Words,
     stop: Stop,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
     let listener = TcpListener::bind(address).await?;
     let gate = Arc::new(Gate {
         names: host::names(&config.hostnames),
         tls: RwLock::new(tls::server_config(&config)?),
+        address: address.ip(),
         config,
         attempts: Mutex::default(),
         signing_in: Arc::new(Semaphore::new(MAX_SIGNING_IN)),
         opening: Mutex::default(),
         app,
-        stop,
+        words,
+        relay: Relay::default(),
+        stop: stop.clone(),
     });
     let app = router(gate.clone());
+    let door = Door {
+        port: gate.config.port,
+        gate: gate.clone(),
+        stop,
+    };
     Ok(async move {
-        tokio::spawn(keep_certificate_current(gate.clone()));
-        accept(listener, gate, app).await;
+        tokio::spawn(keep_certificate_current(gate));
+        accept(listener, door, app).await;
     })
 }
 
@@ -108,6 +136,11 @@ fn router(gate: Arc<Gate>) -> Router {
         )
         .route("/api/workspaces/{workspace}", delete(delete_workspace))
         .route("/api/workspaces/{workspace}/open", post(open_workspace))
+        .route(
+            "/api/relay",
+            post(relay_page).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/words.json", get(words))
         .route("/w/{workspace}/{*path}", any(pass_on))
         .route("/certificate.crt", get(certificate))
         .fallback(get(page))
@@ -137,9 +170,10 @@ async fn keep_certificate_current(gate: Arc<Gate>) {
     }
 }
 
-async fn accept(listener: TcpListener, gate: Arc<Gate>, app: Router) {
+/// Answer with `app` whoever comes to `door`, until it is to stop.
+pub(crate) async fn accept(listener: TcpListener, door: Door, app: Router) {
     let room = Room::new();
-    let mut stop = gate.stop.clone();
+    let mut stop = door.stop.clone();
     loop {
         let accepted = tokio::select! {
             accepted = async {
@@ -153,10 +187,10 @@ async fn accept(listener: TcpListener, gate: Arc<Gate>, app: Router) {
                 let Some(place) = room.give(place, from.ip()) else {
                     continue;
                 };
-                let (gate, app) = (gate.clone(), app.clone());
+                let (door, app) = (door.clone(), app.clone());
                 tokio::spawn(async move {
                     let _place = place;
-                    connection(stream, from, gate, app).await;
+                    connection(stream, from, door, app).await;
                 });
             }
             (_, Err(error)) => {
@@ -171,7 +205,8 @@ async fn accept(listener: TcpListener, gate: Arc<Gate>, app: Router) {
 /// and an HTTP request never does.
 const TLS_HANDSHAKE: u8 = 0x16;
 
-async fn connection(stream: TcpStream, from: SocketAddr, gate: Arc<Gate>, app: Router) {
+async fn connection(stream: TcpStream, from: SocketAddr, door: Door, app: Router) {
+    let Door { gate, stop, .. } = &door;
     let _ = stream.set_nodelay(true);
     let mut first = [0u8];
     let peeked = tokio::time::timeout(PATIENCE, stream.peek(&mut first)).await;
@@ -187,23 +222,23 @@ async fn connection(stream: TcpStream, from: SocketAddr, gate: Arc<Gate>, app: R
         match tokio::time::timeout(PATIENCE, acceptor.accept(stream)).await {
             Ok(Ok(stream)) => {
                 peer.tls = true;
-                serve(stream, app, peer, gate.stop.clone()).await;
+                serve(stream, app, peer, stop.clone()).await;
             }
             // Browsers do this each time they show the certificate warning.
             Ok(Err(error)) => log::debug!("web panel: {error}"),
             Err(_) => {}
         }
     } else if gate.config.allow_http {
-        serve(stream, app, peer, gate.stop.clone()).await;
+        serve(stream, app, peer, stop.clone()).await;
     } else {
-        let stop = gate.stop.clone();
-        let app = Router::new().fallback(to_https).with_state(gate);
+        let stop = stop.clone();
+        let app = Router::new().fallback(to_https).with_state(door);
         serve(stream, app, peer, stop).await;
     }
 }
 
-async fn to_https(Shared(gate): Shared<Arc<Gate>>, uri: Uri, headers: HeaderMap) -> Response {
-    let Some(host) = our_host(&gate, &headers) else {
+async fn to_https(Shared(door): Shared<Door>, uri: Uri, headers: HeaderMap) -> Response {
+    let Some(host) = our_host(&door.gate, &headers, door.port) else {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     };
     let path = uri.path_and_query().map_or("/", PathAndQuery::as_str);
@@ -215,11 +250,19 @@ async fn to_https(Shared(gate): Shared<Arc<Gate>>, uri: Uri, headers: HeaderMap)
         .into_response()
 }
 
-/// The `Host` a request names, if it is the panel's.
-fn our_host<'a>(gate: &Gate, headers: &'a HeaderMap) -> Option<&'a str> {
+/// The `Host` a request names, if it is the panel's at `port`.
+pub(crate) fn our_host<'a>(gate: &Gate, headers: &'a HeaderMap, port: u16) -> Option<&'a str> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = hosts.next()?.to_str().ok()?;
-    (hosts.next().is_none() && host_is_ours(host, gate.config.port, &gate.names)).then_some(host)
+    (hosts.next().is_none() && host_is_ours(host, port, &gate.names)).then_some(host)
+}
+
+/// `host` without its port, as an address has it.
+pub(crate) fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
 }
 
 /// What every request has to pass, and what every answer carries.
@@ -230,7 +273,7 @@ async fn guard(
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    let Some(host) = our_host(&gate, headers).map(str::to_string) else {
+    let Some(host) = our_host(&gate, headers, gate.config.port).map(str::to_string) else {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     };
     let header = |name: HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
@@ -252,11 +295,19 @@ async fn guard(
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return response;
     }
-    let live = if peer.tls { "wss" } else { "ws" };
+    let (scheme, live) = match peer.tls {
+        true => ("https", "wss"),
+        false => ("http", "ws"),
+    };
+    let name = without_port(&host);
+    // Only pages that muxel relays, which are sites of their own.
+    let relayed: String = (1..=RELAY_PORTS)
+        .map(|above| format!(" {scheme}://{name}:{}", gate.config.port + above))
+        .collect();
     let policy = format!(
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' blob: data:; font-src 'self'; media-src 'self' blob:; \
-         connect-src 'self' {live}://{host}; frame-src blob:; manifest-src 'self'; \
+         connect-src 'self' {live}://{host}; frame-src blob:{relayed}; manifest-src 'self'; \
          worker-src 'self'; \
          base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
@@ -287,10 +338,10 @@ async fn guard(
 
 /// The cookie with half of a browser's session. Cookies ignore the port, so its
 /// name has it, for two muxels on one computer. Over HTTPS the prefix makes browsers
-/// refuse one that anything but this server set.
+/// refuse one that was set over HTTP, or for only some of the paths here.
 fn cookie_name(gate: &Gate, peer: Peer) -> String {
     let prefix = if peer.tls { "__Host-" } else { "" };
-    format!("{prefix}muxel-{}", gate.config.port)
+    format!("{prefix}{PANEL_COOKIE}{}", gate.config.port)
 }
 
 /// The header with the other half; a live connection has it in its address.
@@ -300,16 +351,41 @@ fn shown_key(headers: &HeaderMap) -> Key<'_> {
     Key::Shown(headers.get(KEY).and_then(|key| key.to_str().ok()))
 }
 
-fn access(gate: &Gate, peer: Peer, headers: &HeaderMap, key: Key) -> Access {
+pub(crate) fn access(gate: &Gate, peer: Peer, headers: &HeaderMap, key: Key) -> Access {
     let name = cookie_name(gate, peer);
-    let token = headers
+    let tokens: Vec<&str> = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|cookies| cookies.split(';'))
-        .filter_map(|cookie| cookie.trim().split_once('='))
-        .find_map(|(cookie, value)| (cookie == name).then_some(value));
-    secrets::access(token, key, peer.tls)
+        // Any page on this computer can add one with letters that aren't ASCII.
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|cookie| std::str::from_utf8(cookie).ok()?.trim().split_once('='))
+        .filter_map(|(cookie, value)| (cookie == name).then_some(value))
+        .collect();
+    let open = gate.config.listen_on(false).is_ok();
+    secrets::access(&tokens, key, peer.tls, open)
+}
+
+/// What a browser that may use the panel sends along. Nothing is read for one that may
+/// not, and nobody is waited for: whoever never sends the rest would keep their place for
+/// good.
+async fn told<T: serde::de::DeserializeOwned>(
+    gate: &Gate,
+    peer: Peer,
+    request: Request,
+) -> Result<T, Response> {
+    let headers = request.headers();
+    if access(gate, peer, headers, shown_key(headers)) == Access::Refused {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    said(request).await
+}
+
+async fn said<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Response> {
+    match tokio::time::timeout(PATIENCE, Json::<T>::from_request(request, &())).await {
+        Ok(Ok(Json(said))) => Ok(said),
+        Ok(Err(refused)) => Err(refused.into_response()),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+    }
 }
 
 fn set_cookie(gate: &Gate, peer: Peer, value: &str, seconds: u64) -> String {
@@ -348,12 +424,9 @@ async fn sign_in(
         .and_then(|agent| agent.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    // Somebody who never sends the rest would keep their place for good.
-    let body = Json::<SignIn>::from_request(request, &());
-    let password = match tokio::time::timeout(PATIENCE, body).await {
-        Ok(Ok(Json(SignIn { password }))) => password,
-        Ok(Err(refused)) => return refused.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    let password = match said(request).await {
+        Ok(SignIn { password }) => password,
+        Err(refused) => return refused,
     };
     let begun = gate.attempts.lock().begin(peer.address, Instant::now());
     if let Err(wait) = begun {
@@ -426,12 +499,12 @@ async fn workspaces(
 async fn new_workspace(
     Shared(gate): Shared<Arc<Gate>>,
     Extension(peer): Extension<Peer>,
-    headers: HeaderMap,
-    Json(WorkspaceName { name }): Json<WorkspaceName>,
+    request: Request,
 ) -> Response {
-    if access(&gate, peer, &headers, shown_key(&headers)) == Access::Refused {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let name = match told(&gate, peer, request).await {
+        Ok(WorkspaceName { name }) => name,
+        Err(refused) => return refused,
+    };
     let (answer, answered) = reply();
     let asked = FromBrowser::NewWorkspace {
         name: name.clone(),
@@ -506,6 +579,34 @@ async fn open_workspace(
     match gate.app.send(FromBrowser::OpenWorkspace(workspace)).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Give a page of this computer a port where the browser can get at it.
+async fn relay_page(
+    Shared(gate): Shared<Arc<Gate>>,
+    Extension(peer): Extension<Peer>,
+    request: Request,
+) -> Response {
+    let url = match told(&gate, peer, request).await {
+        Ok(WantedPage { url }) => url,
+        Err(refused) => return refused,
+    };
+    let Some(page) = LocalPage::parse(&url) else {
+        return refused("muxel only relays http:// pages of the computer it runs on".into());
+    };
+    let own = gate.config.port..=gate.config.port + RELAY_PORTS;
+    if own.contains(&page.port) {
+        return refused("That is the web panel itself".into());
+    }
+    match gate.relay.port_for(&gate, &page).await {
+        Ok(port) => Json(RelayedPage {
+            port,
+            answers: relay::answers(&page).await,
+            rest: page.rest,
+        })
+        .into_response(),
+        Err(error) => refused(format!("{error:#}")),
     }
 }
 
@@ -589,12 +690,22 @@ async fn pass_on(
                 () = stop.stopped() => {}
             }
         });
+        return response;
     }
-    response
+    response.map(|body| while_allowed(body, access))
+}
+
+/// `body`, for as long as a browser let in with `access` may stay.
+pub(crate) fn while_allowed(body: Body, access: Access) -> Body {
+    if body.is_end_stream() {
+        return body;
+    }
+    let rest = body.into_data_stream();
+    Body::from_stream(rest.take_until(Box::pin(signed_out(access))))
 }
 
 /// Returns when a browser let in with `access` no longer may be.
-async fn signed_out(access: Access) {
+pub(crate) async fn signed_out(access: Access) {
     loop {
         tokio::time::sleep(RECHECK).await;
         if !secrets::still_allowed(access) {
@@ -688,6 +799,12 @@ fn part_of_page(name: &str) -> Option<Cow<'static, [u8]>> {
     Page::get(name).map(|file| file.data)
 }
 
+/// What the page says, in muxel's language.
+async fn words(Shared(gate): Shared<Arc<Gate>>, headers: HeaderMap) -> Response {
+    let words = (gate.words)().into_bytes();
+    part("application/json", "no-cache", words.into(), &headers)
+}
+
 async fn page(uri: Uri, headers: HeaderMap) -> Response {
     let name = match uri.path().trim_start_matches('/') {
         "" => "index.html",
@@ -713,6 +830,16 @@ async fn page(uri: Uri, headers: HeaderMap) -> Response {
     } else {
         "no-cache"
     };
+    part(kind, caching, data, &headers)
+}
+
+/// `data`, unless the browser has it already.
+fn part(
+    kind: &'static str,
+    caching: &'static str,
+    data: Cow<'static, [u8]>,
+    headers: &HeaderMap,
+) -> Response {
     let tag = format!("\"{}\"", &hex::encode(Sha256::digest(&data))[..32]);
     let seen = headers.get(header::IF_NONE_MATCH);
     let caching = [

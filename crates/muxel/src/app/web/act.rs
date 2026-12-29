@@ -164,6 +164,21 @@ impl MuxelApp {
                     app.opening(pid, cx, |app, cx| app.run_loop_now(id, window, cx))
                 });
             }
+            Command::LaunchStartup { project } => {
+                let pid = Some(project);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.opening(pid, cx, |app, cx| {
+                        app.launch_project_startup(project, window, cx)
+                    })
+                });
+            }
+            Command::Reconnect { project } => {
+                let pid = Some(project);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.reconnect_project(project, window, cx);
+                    Ok(None)
+                });
+            }
             Command::RunWorkflow { id } => {
                 self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
                     app.run_workflow_now(id, window, cx);
@@ -301,9 +316,13 @@ impl MuxelApp {
             }
             Command::Seen { pane } => {
                 self.known_pane(pane)?;
-                self.attend_instance(pane, cx);
+                self.web_saw(pane, cx);
                 cx.notify();
             }
+            Command::LookAt { pane } => self.web_looks_at(pane),
+            Command::CheckForUpdates => self.check_for_updates(cx),
+            Command::DownloadUpdate => self.start_update_download(cx),
+            Command::RestartMuxel => return self.web_restart(None, cx),
             Command::Rename { what, to } => {
                 let name: String = to.trim().chars().take(LONGEST_NAME).collect();
                 match what {
@@ -358,6 +377,22 @@ impl MuxelApp {
                     self.toggle_worktree(cx);
                 }
             }
+            Command::UseTmux { on } => {
+                if self.use_tmux != on {
+                    self.toggle_tmux(cx);
+                }
+            }
+            Command::AutoContinue { pane, on } => {
+                self.known_pane(pane)?;
+                if self.auto_continue_on(pane) != on {
+                    self.toggle_auto_continue(pane, cx);
+                }
+            }
+            Command::AutoMessage { pane, text } => {
+                self.known_pane(pane)?;
+                self.set_auto_message(pane, &text, cx);
+            }
+            Command::SaveStartup { project } => self.save_project_startup(project, cx),
             Command::RenameFile { project, path, to } => {
                 return self.web_rename_file(project, &path, &to, cx);
             }
@@ -424,7 +459,7 @@ impl MuxelApp {
         Ok(None)
     }
 
-    fn known_pane(&self, pane: Uuid) -> Result<(), String> {
+    pub(super) fn known_pane(&self, pane: Uuid) -> Result<(), String> {
         let there = self.workspace.instance(pane).is_some() && !self.is_closing(pane);
         there
             .then_some(())
@@ -494,8 +529,9 @@ impl MuxelApp {
         let preset = preset
             .cloned()
             .ok_or_else(|| t("That agent preset no longer exists").to_string())?;
+        // The page shows those itself.
         if preset.kind == muxel_core::PresetKind::Browser {
-            return Err(t("The web panel can't open browser panes yet").to_string());
+            return Err(t("That preset opens a web page, not an agent").to_string());
         }
         let instance = self.instance_from_preset(pid, &preset);
         let placement = match place {

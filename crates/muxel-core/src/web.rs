@@ -252,11 +252,148 @@ pub fn browser_name(user_agent: &str) -> String {
     }
 }
 
+/// A page that a program on this computer serves for this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPage {
+    /// The name in its address, which some servers tell their sites apart by.
+    pub host: String,
+    pub port: u16,
+    /// What comes after that: `/`, or `/docs?page=2#top`.
+    pub rest: String,
+}
+
+impl LocalPage {
+    /// `url`, if it is one of those. Only `http`: a certificate for `localhost` is one
+    /// that nobody vouches for.
+    pub fn parse(url: &str) -> Option<Self> {
+        let url = url.trim();
+        let (scheme, after) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let (authority, rest) = after.split_at(end);
+        let Authority { host, port } = Authority::parse(authority)?;
+        let slash = if rest.starts_with('/') { "" } else { "/" };
+        let page = Self {
+            host,
+            port: port.unwrap_or(80),
+            rest: format!("{slash}{rest}"),
+        };
+        let clean = page.rest.bytes().all(|b| b.is_ascii_graphic());
+        (page.port != 0 && clean && !page.addresses().is_empty()).then_some(page)
+    }
+
+    /// Where it may be listening, or nothing if that is another computer.
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        let here = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+        match self.host.parse::<IpAddr>() {
+            // What a server says that listens on all of them.
+            Ok(all) if all.is_unspecified() => here.to_vec(),
+            Ok(one) if may_relay_to(one) => vec![one],
+            Ok(_) => Vec::new(),
+            Err(_) if self.host == "localhost" || self.host.ends_with(".localhost") => {
+                here.to_vec()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The host and port, as its address has them.
+    pub fn authority(&self) -> String {
+        let host = match self.host.parse::<IpAddr>() {
+            Ok(all) if all.is_unspecified() => "localhost".to_string(),
+            Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
+            _ => self.host.clone(),
+        };
+        match self.port {
+            80 => host,
+            port => format!("{host}:{port}"),
+        }
+    }
+
+    /// The rest of `url`, if that is an address of the same server.
+    pub fn same_server<'a>(&self, url: &'a str) -> Option<&'a str> {
+        let there = Self::parse(url)?;
+        let same = there.port == self.port
+            && (there.host == self.host || (self.is_plain() && there.is_plain()));
+        if !same {
+            return None;
+        }
+        let after = url.trim().split_once("://")?.1;
+        Some(&after[after.find(['/', '?', '#']).unwrap_or(after.len())..])
+    }
+
+    /// Not a name of its own, such as `shop.localhost`.
+    fn is_plain(&self) -> bool {
+        self.host == "localhost" || self.host.parse::<IpAddr>().is_ok()
+    }
+}
+
+/// The cookies of a request without the panel's own, for a page that it relays. A
+/// browser sends those to every port of a computer.
+pub fn cookies_for_page(cookies: &str) -> Option<String> {
+    let kept: Vec<&str> = cookies
+        .split(';')
+        .map(str::trim)
+        .filter(|cookie| !cookie.is_empty() && !is_panel_cookie(cookie))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
+/// A cookie that a relayed page sets, as one of the address it is relayed at. Nothing
+/// for one that would replace the panel's own.
+pub fn cookie_from_page(cookie: &str, tls: bool) -> Option<String> {
+    if is_panel_cookie(cookie.trim()) {
+        return None;
+    }
+    let mut parts = cookie.split(';').map(str::trim);
+    let mut kept = vec![parts.next()?];
+    kept.extend(parts.filter(|part| {
+        let name = part.split('=').next().unwrap_or_default().trim();
+        // `localhost` isn't the browser's name for this computer, and without HTTPS it
+        // would drop one that wants that.
+        !(part.is_empty()
+            || name.eq_ignore_ascii_case("domain")
+            || (!tls && name.eq_ignore_ascii_case("secure")))
+    }));
+    Some(kept.join("; "))
+}
+
+/// Of the panel on any port, for there can be two.
+fn is_panel_cookie(cookie: &str) -> bool {
+    // A browser sends one without a name as its value alone, which then looks like one
+    // that has a name.
+    let cookie = cookie.trim_start_matches(|c: char| c == '=' || c.is_whitespace());
+    let name = cookie.split('=').next().unwrap_or_default().trim();
+    let name = name.strip_prefix("__Host-").unwrap_or(name);
+    name.strip_prefix(PANEL_COOKIE)
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What the name of the panel's cookie starts with, before its port.
+pub const PANEL_COOKIE: &str = "muxel-";
+
+/// A page's own policy for what may be on it, without who may show it in a frame:
+/// that is the panel's to say for a page it relays.
+pub fn policy_for_frame(policy: &str) -> Option<String> {
+    let kept: Vec<&str> = policy
+        .split(';')
+        .map(str::trim)
+        .filter(|rule| {
+            let name = rule.split_whitespace().next().unwrap_or_default();
+            !(name.is_empty() || name.eq_ignore_ascii_case("frame-ancestors"))
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigProblem, WebConfig, WithoutPassword, browser_name, host_is_ours, may_relay_to,
-        origin_is_ours, sign_in_delay, source,
+        ConfigProblem, LocalPage, WebConfig, WithoutPassword, browser_name, cookie_from_page,
+        cookies_for_page, host_is_ours, may_relay_to, origin_is_ours, policy_for_frame,
+        sign_in_delay, source,
     };
     use std::time::Duration;
 
@@ -423,5 +560,88 @@ mod tests {
             assert_eq!(browser_name(user_agent), name, "{user_agent}");
         }
         assert_eq!(browser_name(&"x".repeat(500)).len(), 40);
+    }
+
+    #[test]
+    fn only_pages_of_this_computer_are_relayed() {
+        let page = |url: &str| LocalPage::parse(url).map(|page| (page.authority(), page.rest));
+        let is = |authority: &str, rest: &str| Some((authority.to_string(), rest.to_string()));
+        assert_eq!(page("http://localhost:5173"), is("localhost:5173", "/"));
+        assert_eq!(
+            page("HTTP://LocalHost:3000/a?b#c"),
+            is("localhost:3000", "/a?b#c")
+        );
+        assert_eq!(page("http://127.0.0.1?x=1"), is("127.0.0.1", "/?x=1"));
+        assert_eq!(page("http://[::1]:8080/"), is("[::1]:8080", "/"));
+        assert_eq!(page("http://0.0.0.0:4000/x"), is("localhost:4000", "/x"));
+        assert_eq!(
+            page("http://shop.localhost:4000"),
+            is("shop.localhost:4000", "/")
+        );
+        for elsewhere in [
+            "https://localhost:3000",
+            "http://example.com",
+            "http://192.168.1.4:3000",
+            "http://169.254.169.254/latest",
+            "http://localhost.example.com",
+            "http://user@localhost:3000",
+            "http://localhost:0",
+            "http://localhost:99999",
+            "http://localhost:3000/a\r\nX-Other: 1",
+            "file:///etc/passwd",
+            "localhost:3000",
+            "",
+        ] {
+            assert_eq!(page(elsewhere), None, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn an_address_of_the_same_server_is_known() {
+        let page = LocalPage::parse("http://localhost:3000/").unwrap();
+        assert_eq!(
+            page.same_server("http://localhost:3000/in?a#b"),
+            Some("/in?a#b")
+        );
+        assert_eq!(page.same_server("http://127.0.0.1:3000"), Some(""));
+        assert_eq!(page.same_server("http://localhost:3001/"), None);
+        assert_eq!(page.same_server("http://shop.localhost:3000/"), None);
+        assert_eq!(page.same_server("https://example.com/"), None);
+        let named = LocalPage::parse("http://shop.localhost:3000/").unwrap();
+        assert_eq!(named.same_server("http://localhost:3000/"), None);
+        assert_eq!(
+            named.same_server("http://shop.localhost:3000/x"),
+            Some("/x")
+        );
+    }
+
+    #[test]
+    fn a_relayed_page_never_has_the_panels_cookies() {
+        assert_eq!(
+            cookies_for_page("a=1; __Host-muxel-8722=secret; muxel-8722=x;muxel-theme=dark"),
+            Some("a=1; muxel-theme=dark".into())
+        );
+        assert_eq!(cookies_for_page("muxel-8722=x"), None);
+        assert_eq!(cookies_for_page(""), None);
+        assert_eq!(cookie_from_page("__Host-muxel-8722=x; Path=/", true), None);
+        assert_eq!(cookie_from_page(" muxel-9000 = x", true), None);
+        assert_eq!(cookie_from_page("= muxel-8722=x; Path=/", true), None);
+        assert_eq!(
+            cookie_from_page("id=1; Domain=localhost; Path=/; Secure; HttpOnly", true),
+            Some("id=1; Path=/; Secure; HttpOnly".into())
+        );
+        assert_eq!(
+            cookie_from_page("id=1; domain=localhost; secure", false),
+            Some("id=1".into())
+        );
+    }
+
+    #[test]
+    fn a_page_doesnt_say_who_may_frame_it() {
+        assert_eq!(
+            policy_for_frame("default-src 'self'; Frame-Ancestors 'none'; img-src *"),
+            Some("default-src 'self'; img-src *".into())
+        );
+        assert_eq!(policy_for_frame("frame-ancestors 'none'"), None);
     }
 }

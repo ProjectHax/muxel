@@ -13,6 +13,7 @@ import type {
   Repos,
   State,
   Theme,
+  Update,
   Workspace,
 } from "./proto";
 
@@ -29,6 +30,7 @@ export const repos = signal<Repos>(noRepos);
 
 const noAlarm: Alarm = { sounding: false, ringing: [] };
 export const alarm = signal<Alarm>(noAlarm);
+export const update = signal<Update | null>(null);
 
 const chosenProject = signal<string | null>(null);
 /** The pane chosen last in each project. */
@@ -70,6 +72,9 @@ export function show(state: State): void {
       break;
     case "alarm":
       alarm.value = state.value;
+      break;
+    case "update":
+      update.value = state.value;
       break;
   }
 }
@@ -170,5 +175,6 @@ export function clear(): void {
     closing.value = [];
     repos.value = noRepos;
     alarm.value = noAlarm;
+    update.value = null;
   });
 }

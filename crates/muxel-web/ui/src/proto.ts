@@ -1,8 +1,18 @@
 // Written by `MUXEL_WRITE_TYPES=1 cargo test -p muxel-web` from src/proto.rs.
 
+export type Auto = { on: boolean, 
+/**
+ * What is typed to it.
+ */
+message: string, 
+/**
+ * The message is this pane's own.
+ */
+own: boolean, };
+
 export type FromPage = { "kind": "watch", feed: number, pane: string, } | { "kind": "unwatch", feed: number, } | { "kind": "drew", feed: number, bytes: number, } | { "kind": "do", id: number, command: Command, };
 
-export type Command = { "name": "type", pane: string, text: string, } | { "name": "press", pane: string, key: Key, } | { "name": "paste", pane: string, text: string, } | { "name": "mouse", pane: string, report: string, } | { "name": "takeSize", pane: string, cols: number, rows: number, } | { "name": "openProject", project: string, } | { "name": "newPane", project: string, beside: string | null, place: Place, preset: string | null, worktree: string | null, } | { "name": "duplicate", pane: string, } | { "name": "close", panes: Array<string>, } | { "name": "undoClose", close: string, } | { "name": "finishClose", close: string, } | { "name": "restart", pane: string, } | { "name": "clearScrollback", pane: string, } | { "name": "togglePin", pane: string, } | { "name": "seen", pane: string, } | { "name": "rename", what: Named, to: string, } | { "name": "moveTab", pane: string, beside: string, to: Spot, } | { "name": "moveGroup", pane: string, beside: string, to: Spot, } | { "name": "resize", project: string, split: string, sizes: Array<number>, } | { "name": "runRunner", runner: string, project: string, beside: string | null, details: string, worktree: string | null, } | { "name": "runSharedRunner", shared: Shared, project: string, beside: string | null, details: string, } | { "name": "sendSharedSnippet", shared: Shared, pane: string, } | { "name": "runSharedLoop", shared: Shared, } | { "name": "sendSnippet", snippet: string, pane: string, } | { "name": "runLoop", id: string, } | { "name": "runWorkflow", id: string, } | { "name": "stopWorkflow", id: string, } | { "name": "pauseWorkflows", paused: boolean, } | { "name": "switchWorkflow", id: string, on: boolean, } | { "name": "dismissWorkflow", id: string, } | { "name": "switchOnTeamWorkflow", of: TeamItem, 
+export type Command = { "name": "type", pane: string, text: string, } | { "name": "press", pane: string, key: Key, } | { "name": "paste", pane: string, text: string, } | { "name": "mouse", pane: string, report: string, } | { "name": "takeSize", pane: string, cols: number, rows: number, } | { "name": "openProject", project: string, } | { "name": "newPane", project: string, beside: string | null, place: Place, preset: string | null, worktree: string | null, } | { "name": "duplicate", pane: string, } | { "name": "close", panes: Array<string>, } | { "name": "undoClose", close: string, } | { "name": "finishClose", close: string, } | { "name": "restart", pane: string, } | { "name": "clearScrollback", pane: string, } | { "name": "togglePin", pane: string, } | { "name": "seen", pane: string, } | { "name": "lookAt", pane: string | null, } | { "name": "checkForUpdates" } | { "name": "downloadUpdate" } | { "name": "restartMuxel" } | { "name": "rename", what: Named, to: string, } | { "name": "moveTab", pane: string, beside: string, to: Spot, } | { "name": "moveGroup", pane: string, beside: string, to: Spot, } | { "name": "resize", project: string, split: string, sizes: Array<number>, } | { "name": "runRunner", runner: string, project: string, beside: string | null, details: string, worktree: string | null, } | { "name": "runSharedRunner", shared: Shared, project: string, beside: string | null, details: string, } | { "name": "sendSharedSnippet", shared: Shared, pane: string, } | { "name": "runSharedLoop", shared: Shared, } | { "name": "sendSnippet", snippet: string, pane: string, } | { "name": "runLoop", id: string, } | { "name": "runWorkflow", id: string, } | { "name": "stopWorkflow", id: string, } | { "name": "pauseWorkflows", paused: boolean, } | { "name": "switchWorkflow", id: string, on: boolean, } | { "name": "dismissWorkflow", id: string, } | { "name": "switchOnTeamWorkflow", of: TeamItem, 
 /**
  * Nothing for one that is as it was when it was switched off.
  */
@@ -10,7 +20,7 @@ picks: TeamPicks | null, } | { "name": "switchOffTeamWorkflow", of: TeamItem, } 
 /**
  * What it is about.
  */
-project: string | null, title: string, toTeam: boolean, } | { "name": "task", task: string, act: TaskAct, } | { "name": "startTask", task: string, project: string | null, beside: string | null, } | { "name": "broadcast", panes: Array<string>, text: string, } | { "name": "useWorktree", on: boolean, } | { "name": "dismissNotification", id: string, } | { "name": "clearNotifications" } | { "name": "openFile", at: Repo, path: string, beside: string | null, } | { "name": "openDiff", at: Repo, beside: string | null, } | { "name": "openShell", project: string, folder: string, beside: string | null, } | { "name": "newItem", project: string, folder: string, path: string, isFolder: boolean, } | { "name": "renameFile", project: string, path: string, to: string, } | { "name": "addToGit", project: string, path: string, } | { "name": "stage", at: Repo, path: string, } | { "name": "unstage", at: Repo, path: string, } | { "name": "discardFile", at: Repo, path: string, 
+project: string | null, title: string, toTeam: boolean, } | { "name": "task", task: string, act: TaskAct, } | { "name": "startTask", task: string, project: string | null, beside: string | null, } | { "name": "broadcast", panes: Array<string>, text: string, } | { "name": "useWorktree", on: boolean, } | { "name": "useTmux", on: boolean, } | { "name": "autoContinue", pane: string, on: boolean, } | { "name": "autoMessage", pane: string, text: string, } | { "name": "saveStartup", project: string, } | { "name": "launchStartup", project: string, } | { "name": "reconnect", project: string, } | { "name": "dismissNotification", id: string, } | { "name": "clearNotifications" } | { "name": "openFile", at: Repo, path: string, beside: string | null, } | { "name": "openDiff", at: Repo, beside: string | null, } | { "name": "openShell", project: string, folder: string, beside: string | null, } | { "name": "newItem", project: string, folder: string, path: string, isFolder: boolean, } | { "name": "renameFile", project: string, path: string, to: string, } | { "name": "addToGit", project: string, path: string, } | { "name": "stage", at: Repo, path: string, } | { "name": "unstage", at: Repo, path: string, } | { "name": "discardFile", at: Repo, path: string, 
 /**
  * Where the list with it was read. A project's file isn't touched without.
  */
@@ -88,7 +98,7 @@ export type ToPage = { "kind": "hello", browser: string, } | { "kind": "state" }
 /**
  * The pane that came of it, to go to.
  */
-pane: string | null, } | { "kind": "question", question: Question | null, } | { "kind": "ended", feed: number, };
+pane: string | null, } | { "kind": "question", question: Question | null, } | { "kind": "ended", feed: number, } | { "kind": "notify", note: Note, } | { "kind": "chime", sound: Sound, } | { "kind": "replied", pane: string, };
 
 export type Question = { id: string, title: string, message: string, 
 /**
@@ -108,7 +118,7 @@ destroys: boolean, alternative: string | null, offersStopAsking: boolean,
  */
 password: boolean, };
 
-export type State = { "topic": "workspace", "value": Workspace } | { "topic": "theme", "value": Theme } | { "topic": "projects", "value": Array<Project> } | { "topic": "statuses", "value": { [key in string]: PaneStatus } } | { "topic": "launcher", "value": Launcher } | { "topic": "notifications", "value": Array<Notification> } | { "topic": "closing", "value": Array<Closing> } | { "topic": "repos", "value": Repos } | { "topic": "alarm", "value": Alarm };
+export type State = { "topic": "workspace", "value": Workspace } | { "topic": "theme", "value": Theme } | { "topic": "projects", "value": Array<Project> } | { "topic": "statuses", "value": { [key in string]: PaneStatus } } | { "topic": "launcher", "value": Launcher } | { "topic": "notifications", "value": Array<Notification> } | { "topic": "closing", "value": Array<Closing> } | { "topic": "repos", "value": Repos } | { "topic": "alarm", "value": Alarm } | { "topic": "update", "value": Update };
 
 export type Workspace = { id: string, name: string, 
 /**
@@ -140,7 +150,15 @@ color: string | null, layout: Layout | null, panes: Array<Pane>,
 /**
  * Those that no pane is in, kept for later.
  */
-kept: Array<Worktree>, };
+kept: Array<Worktree>, 
+/**
+ * How many agents are on its list of those to start together.
+ */
+startup: number, 
+/**
+ * Why its SSH host can't be reached, if that is why it has nothing to show.
+ */
+unreachable: string | null, };
 
 export type Layout = { "kind": "tabs", id: string, panes: Array<string>, active: number, } | { "kind": "split", 
 /**
@@ -157,7 +175,11 @@ icon: string, kind: PaneKind, worktree: Worktree | null, pinned: boolean,
  * Its terminal. Another one each time the program is started again, and none
  * when none runs.
  */
-run: string | null, };
+run: string | null, 
+/**
+ * The page in it.
+ */
+url: string | null, };
 
 export type Worktree = { id: string, name: string, color: string, };
 
@@ -179,7 +201,7 @@ label: string, cols: number, rows: number,
 /**
  * The browser whose size it has, if it isn't the desktop's.
  */
-sizedBy: string | null, };
+sizedBy: string | null, auto: Auto, };
 
 export type Status = "working" | "idle" | "blocked" | "done";
 
@@ -191,7 +213,11 @@ preset: string | null,
 /**
  * Where new agents open.
  */
-place: Place, useWorktree: boolean, runners: Array<Launchable>, snippets: Array<Launchable>, loops: Array<Scheduled>, workflows: Array<Scheduled>, workflowsPaused: boolean, 
+place: Place, useWorktree: boolean, 
+/**
+ * Nothing where there is no tmux.
+ */
+useTmux: boolean | null, runners: Array<Launchable>, snippets: Array<Launchable>, loops: Array<Scheduled>, workflows: Array<Scheduled>, workflowsPaused: boolean, 
 /**
  * How many workflows need somebody.
  */
@@ -205,7 +231,11 @@ tasks: number | null, libraries: Array<Library>,
  */
 shortcuts: { [key in string]: string }, };
 
-export type Launchable = { id: string, name: string, icon: string | null, };
+export type Launchable = { id: string, name: string, icon: string | null, 
+/**
+ * It is a web page and not a program.
+ */
+url: string | null, };
 
 export type Library = { id: string, name: string, runners: Array<LibraryItem>, snippets: Array<LibraryItem>, loops: Array<LibraryItem>, };
 
@@ -263,7 +293,7 @@ export type Branches = {
  */
 current: string | null, all: Array<string>, };
 
-export type Ask = { "about": "changes", at: Repo, } | { "about": "worktrees", project: string, } | { "about": "diff", of: DiffOf, } | { "about": "files", project: string, } | { "about": "find", project: string, text: string, } | { "about": "open", pane: string, } | { "about": "save", pane: string, text: string, 
+export type Ask = { "about": "changes", at: Repo, } | { "about": "worktrees", project: string, } | { "about": "diff", of: DiffOf, } | { "about": "files", project: string, } | { "about": "find", project: string, text: string, } | { "about": "open", pane: string, } | { "about": "reply", pane: string, } | { "about": "links", pane: string, line: number, text: string, } | { "about": "save", pane: string, text: string, 
 /**
  * The [`Opened::version`] that `text` was made from. Anything else that is
  * there by now stays.
@@ -292,7 +322,7 @@ files: Array<string>, } | { "about": "verifyFolder", host: string, folder: strin
 
 export type DiffOf = { "kind": "file", at: Repo, path: string, } | { "kind": "commits", worktree: string, base: string, path: string, was: string | null, } | { "kind": "pane", pane: string, };
 
-export type Told = { "about": "changes" } & Changes | { "about": "worktrees" } & Worktrees | { "about": "diff" } & Diff | { "about": "files" } & Files | { "about": "find" } & Found | { "about": "open" } & Opened | { "about": "save" } & Saved | { "about": "html" } & Html | { "about": "content" } & Content | { "about": "password" } & Password | { "about": "testHost" } | { "about": "verifyFolder" } | { "about": "memory" } & Memory | { "about": "editMemory" } & Memory | { "about": "accomplishments" } & Accomplishments | { "about": "reminders" } & Reminders | { "about": "tasks" } & Tasks | { "about": "workflows" } & Workflows | { "about": "workflowRuns" } & WorkflowRuns | { "about": "newWorkflow" } & NewWorkflow | { "about": "teamWorkflow" } & TeamWorkflow | { "about": "chats" } & Chats | { "about": "chat" } & ChatNow | { "about": "findChats" } & FoundChats | { "about": "sendChat" } & SentChat | { "about": "findProjects" } & FoundProjects | { "about": "importable" } & Importable | { "about": "folders" } & Folders | { "about": "makeFolder" } & Folders | { "about": "sharedLoop" } & SharedLoop | { "about": "skills" } & Skills | { "about": "findSkills" } & FoundSkills | { "about": "skillUpdates" } & SkillUpdates | { "about": "changeSkills" } & SkillsChanged | { "about": "gitCommand" } & GitOutput | { "about": "pullRequest" } & PullRequest;
+export type Told = { "about": "changes" } & Changes | { "about": "worktrees" } & Worktrees | { "about": "diff" } & Diff | { "about": "files" } & Files | { "about": "find" } & Found | { "about": "open" } & Opened | { "about": "reply" } & SpokenReply | { "about": "links" } & Links | { "about": "save" } & Saved | { "about": "html" } & Html | { "about": "content" } & Content | { "about": "password" } & Password | { "about": "testHost" } | { "about": "verifyFolder" } | { "about": "memory" } & Memory | { "about": "editMemory" } & Memory | { "about": "accomplishments" } & Accomplishments | { "about": "reminders" } & Reminders | { "about": "tasks" } & Tasks | { "about": "workflows" } & Workflows | { "about": "workflowRuns" } & WorkflowRuns | { "about": "newWorkflow" } & NewWorkflow | { "about": "teamWorkflow" } & TeamWorkflow | { "about": "chats" } & Chats | { "about": "chat" } & ChatNow | { "about": "findChats" } & FoundChats | { "about": "sendChat" } & SentChat | { "about": "findProjects" } & FoundProjects | { "about": "importable" } & Importable | { "about": "folders" } & Folders | { "about": "makeFolder" } & Folders | { "about": "sharedLoop" } & SharedLoop | { "about": "skills" } & Skills | { "about": "findSkills" } & FoundSkills | { "about": "skillUpdates" } & SkillUpdates | { "about": "changeSkills" } & SkillsChanged | { "about": "gitCommand" } & GitOutput | { "about": "pullRequest" } & PullRequest;
 
 export type Refusal = { why: string, };
 
@@ -1527,6 +1557,75 @@ export type SignedIn = {
  * To be shown with every request. Unlike the cookie, only this page has it.
  */
 key: string, };
+
+export type WantedPage = { 
+/**
+ * Of a server on the computer muxel runs on.
+ */
+url: string, };
+
+export type RelayedPage = { port: number, 
+/**
+ * The path, and whatever comes after it.
+ */
+rest: string, 
+/**
+ * Something listens there now.
+ */
+answers: boolean, };
+
+export type Note = { title: string, text: string, 
+/**
+ * The pane it is about, to go to.
+ */
+pane: string | null, };
+
+export type Sound = "done" | "blocked" | "reminder" | "task";
+
+export type SpokenReply = { pieces: Array<string>, 
+/**
+ * muxel has a voice for it: each piece goes to `POST /w/…/speech` for a WAV.
+ * Without one, and where that fails, the browser's own voice reads it.
+ */
+byMuxel: boolean, 
+/**
+ * How fast the browser's own voice reads. 1 is its usual pace.
+ */
+rate: number, };
+
+export type Links = { links: Array<Link>, };
+
+export type Link = { 
+/**
+ * Its first column.
+ */
+start: number, 
+/**
+ * The column after its last.
+ */
+end: number, to: LinkTo, };
+
+export type LinkTo = { "kind": "page", url: string, } | { "kind": "file", path: string, line: number | null, };
+
+export type Update = { 
+/**
+ * The version that runs.
+ */
+version: string, step: UpdateStep, };
+
+export type UpdateStep = { "is": "off" } | { "is": "idle" } | { "is": "checking" } | { "is": "upToDate" } | { "is": "available", version: string, 
+/**
+ * Markdown, and perhaps none.
+ */
+notes: string, 
+/**
+ * What to run instead, where muxel can't replace itself.
+ */
+byHand: string | null, } | { "is": "downloading" } | { "is": "ready", error: string | null, } | { "is": "restarting", 
+/**
+ * What it waits for.
+ */
+text: string, } | { "is": "failed", why: string, };
 
 export type WorkspaceEntry = { id: string, name: string, 
 /**

@@ -1522,7 +1522,14 @@ impl MuxelApp {
         if chime {
             self.ring_alert(AlertSound::Blocked);
         }
-        if self.settings.workflow_notify {
+        let notes = self.settings.workflow_notify;
+        let note = notes.then(|| muxel_web::Note {
+            title: title.clone(),
+            text: body.clone(),
+            pane: focus,
+        });
+        self.tell_browsers(note, chime.then_some(AlertSound::Blocked));
+        if notes {
             notify_with(title, body, focus, chime);
         }
     }

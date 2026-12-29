@@ -3,11 +3,13 @@
 
 import { effect, signal } from "@preact/signals";
 import { closePanes, newPane, presetItems, sendToAll, show } from "./actions";
+import { dictation, finishDictation, startDictation, toggleDictation } from "./dictation";
 import { t } from "./i18n";
 import { isMac } from "./keys";
 import { paletteOpen } from "./palette";
 import { editing } from "./open";
 import { typingIn } from "./panes";
+import { readingNow, restartReading, stopReading, toggleReading } from "./reading";
 import { drawer } from "./screen";
 import { run } from "./session";
 import {
@@ -28,7 +30,7 @@ import { parse, pressed, type Shortcut, written } from "./shortcut";
 export const keysOpen = signal(false);
 
 /** What each action does here, with its name for the list. */
-const actions: Record<string, { label: () => string; act(number: number): void }> = {
+const actions: Record<string, { label: () => string; act(number: number): void; release?(): void }> = {
   GlobalSearch: { label: () => t("Search panes and commands"), act: () => toggle(paletteOpen) },
   SplitRight: { label: () => t("Split right"), act: () => split("right") },
   SplitDown: { label: () => t("Split down"), act: () => split("below") },
@@ -70,11 +72,40 @@ const actions: Record<string, { label: () => string; act(number: number): void }
   ToggleSidebar: { label: () => t("Sidebar"), act: () => toggle(drawer) },
   ToggleDashboard: { label: () => t("All agents"), act: () => toggleView("dashboard") },
   ToggleSettings: { label: () => t("Settings"), act: () => toggleView("settings") },
+  ToggleSpeechToText: {
+    label: () => t("Dictate"),
+    act: () => focused.value && toggleDictation({ pane: focused.value }),
+  },
+  HoldSpeechToText: {
+    label: () => t("Dictate while held"),
+    act: () => focused.value && void startDictation({ pane: focused.value }),
+    release: () => dictation.value.is !== "transcribing" && finishDictation(),
+  },
+  ReadAloud: { label: () => t("Read the last reply aloud"), act: () => reads(toggleReading) },
+  ReadAloudRestart: { label: () => t("Read from the start"), act: () => reads(restartReading) },
+  ReadAloudStop: { label: () => t("Stop reading"), act: () => stopReading(focused.value) },
   ShowKeys: { label: () => t("Keyboard shortcuts"), act: () => toggle(keysOpen) },
 };
 
 /** On a Mac, Command is free for this where Ctrl+Shift is far to reach. */
 const EXTRA: [string, string][] = isMac ? [["GlobalSearch", "cmd-k"]] : [];
+
+/** What is read now, or else the pane in front. */
+function reads(act: (pane: string) => void): void {
+  const pane = readingNow() ?? focused.value;
+  if (pane) act(pane);
+}
+
+/** What to do once this key is let go. */
+let holding: { code: string; release(): void } | null = null;
+
+function letGo(event?: KeyboardEvent): void {
+  if (event && event.code !== holding?.code) return;
+  holding?.release();
+  holding = null;
+}
+// The key isn't seen going up in another window.
+const left = (): void => letGo();
 
 let known: { action: string; number: number; shortcut: Shortcut }[] = [];
 
@@ -109,9 +140,13 @@ export function listenForShortcuts(): () => void {
     });
   });
   addEventListener("keydown", heard, { capture: true });
+  addEventListener("keyup", letGo, { capture: true });
+  addEventListener("blur", left);
   return () => {
     stop();
     removeEventListener("keydown", heard, { capture: true });
+    removeEventListener("keyup", letGo, { capture: true });
+    removeEventListener("blur", left);
   };
 }
 
@@ -127,7 +162,10 @@ function heard(event: KeyboardEvent): void {
   if (!found) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  if (!event.repeat) actions[found.action]?.act(found.number);
+  if (event.repeat) return;
+  const action = actions[found.action];
+  action?.act(found.number);
+  if (action?.release) holding = { code: event.code, release: action.release };
 }
 
 function toggle(what: { value: boolean }): void {

@@ -7,7 +7,7 @@
 //! bundled under `assets/i18n/<lang>.json` (embedded like themes) and can be
 //! switched at runtime. Regenerate them with `scripts/translate.py`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{OnceLock, RwLock};
 
 use gpui::{Action, SharedString};
@@ -83,6 +83,21 @@ pub fn tf(template: &'static str, args: &[(&str, &str)]) -> String {
 // TODO(i18n-v2): real per-locale plural rules (e.g. `icu_plurals`).
 pub fn tn(one: &'static str, other: &'static str, n: usize, args: &[(&str, &str)]) -> String {
     tf(if n == 1 { one } else { other }, args)
+}
+
+/// The active language and its catalog, for the web panel's page.
+pub fn catalog_json() -> String {
+    let catalog = CATALOG.get().and_then(|lock| lock.read().ok());
+    let (lang, words) = match &catalog {
+        // In an order of their own, so that the same words are the same text. The page has
+        // the English itself.
+        Some(now) => {
+            let differ = now.entries.iter().filter(|(english, word)| english != word);
+            (now.lang.as_str(), differ.collect::<BTreeMap<_, _>>())
+        }
+        None => ("en", BTreeMap::new()),
+    };
+    serde_json::json!({ "lang": lang, "words": words }).to_string()
 }
 
 /// `(BCP-47 tag, native display name)` for the language picker. Display names are

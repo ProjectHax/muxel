@@ -15,10 +15,13 @@ mod files;
 mod gate;
 mod host;
 mod panel;
+mod ports;
 mod proto;
+mod relay;
 mod room;
 mod secrets;
 mod serve;
+mod spoken;
 mod tls;
 #[cfg(test)]
 mod widths;
@@ -26,7 +29,7 @@ mod window;
 
 pub use files::{Contents, FileOf, UploadTo, version};
 pub use host::{addresses, hostname};
-pub use panel::{Panel, PanelStatus, Problem, Role, urls};
+pub use panel::{Panel, PanelStatus, Problem, Role, Words, urls};
 pub use proto::*;
 pub use secrets::{
     SessionInfo, has_password, remove_password, sessions, set_password, sign_out_all,

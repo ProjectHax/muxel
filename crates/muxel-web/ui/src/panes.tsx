@@ -1,13 +1,14 @@
 import { signal } from "@preact/signals";
 import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { closePanes, launchGroups, paneGroups, presetItems, worktreeGroups } from "./actions";
+import { closePanes, launchGroups, paneGroups, presetItems, toggleAuto, worktreeGroups } from "./actions";
 import { DiffPane } from "./diff-view";
 import { dragDivider, dragPane, drop, smallest } from "./drag";
 import { t } from "./i18n";
 import { later } from "./later";
 import { openMenu } from "./menu";
 import { unsaved } from "./open";
+import { BrowserPane } from "./preview";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Layout, Pane, Project } from "./proto";
 import { connection, run } from "./session";
@@ -53,6 +54,20 @@ export function useSeen(): void {
 }
 
 export function Panes({ inProject }: { inProject: Project }) {
+  if (inProject.unreachable !== null) {
+    return (
+      <Notice title={t("Couldn't connect to “{name}”", { name: inProject.remote ?? "" })}>
+        <p class="max-w-xl text-muted-foreground">{inProject.unreachable}</p>
+        <button
+          type="button"
+          class="mt-2 rounded bg-primary px-3 py-1.5 text-primary-foreground hover:opacity-90"
+          onClick={() => run({ name: "reconnect", project: inProject.id })}
+        >
+          {t("Reconnect")}
+        </button>
+      </Notice>
+    );
+  }
   if (!inProject.layout) {
     return (
       <Notice title={t("No panes are open in this project")}>
@@ -172,13 +187,14 @@ function Group({ tabs, inProject }: { tabs: Tabs; inProject: Project }) {
         {worktree && (
           <button
             type="button"
-            class="flex max-w-40 items-center truncate px-2"
+            class="flex max-w-40 min-w-0 items-center px-2"
             style={{ color: worktree.color }}
             onClick={(event) => openMenu(event, worktreeGroups(worktree, inProject), worktree.name)}
           >
-            {worktree.name}
+            <span class="truncate">{worktree.name}</span>
           </button>
         )}
+        {shown?.run && <Auto pane={shown} inProject={inProject} />}
         <IconButton
           icon="plus.svg"
           label={t("New tab")}
@@ -206,6 +222,29 @@ function Group({ tabs, inProject }: { tabs: Tabs; inProject: Project }) {
         <div class={`pointer-events-none absolute z-10 rounded bg-primary/30 ${covers[spot.kind]}`} />
       )}
     </section>
+  );
+}
+
+/** Whether the agent is kept going when it stops with work left. */
+function Auto({ pane, inProject }: { pane: Pane; inProject: Project }) {
+  const auto = statuses.value[pane.id]?.auto;
+  if (!auto) return null;
+  const what = auto.on
+    ? t("Auto-continue is on: types “{message}” when the agent stops with tasks left", { message: auto.message })
+    : t("Auto-continue: type “{message}” whenever the agent stops with tasks left", { message: auto.message });
+  return (
+    <button
+      type="button"
+      title={what}
+      aria-label={t("Auto-continue")}
+      aria-pressed={auto.on}
+      class={`flex-none px-1.5 ${auto.on ? "bg-primary/20 text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+      onClick={() => toggleAuto(pane.id, !auto.on)}
+      onContextMenu={(event) => openMenu(event, paneGroups(pane, inProject), pane.title)}
+    >
+      {t("Auto")}
+      {auto.on && auto.own && "*"}
+    </button>
   );
 }
 
@@ -272,9 +311,7 @@ const EditorPane = later(async () => (await import("./editor")).default);
 export function PaneBody({ pane, active, inProject }: { pane: Pane; active: boolean; inProject: Project }) {
   if (pane.kind === "editor") return <EditorPane pane={pane} active={active} inProject={inProject} />;
   if (pane.kind === "diff") return <DiffPane pane={pane.id} />;
-  if (pane.kind === "browser") {
-    return <Notice title={t("The web panel can't show this kind of pane yet")} />;
-  }
+  if (pane.kind === "browser") return <BrowserPane pane={pane.id} url={pane.url ?? ""} />;
   if (pane.run === null) return <Notice title={t("Nothing is running in this pane")} />;
   // A program that was started again is another terminal.
   return <TerminalView key={pane.run} pane={pane.id} active={active} />;

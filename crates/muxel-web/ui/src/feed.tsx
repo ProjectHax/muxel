@@ -8,6 +8,7 @@ import { Icon, IconButton } from "./parts";
 import type { Closing, Notification, NotificationKind } from "./proto";
 import { connection, run } from "./session";
 import { closing, notifications, projects, selectPane } from "./store";
+import { SpeechStatus } from "./voice-buttons";
 
 const color: Record<NotificationKind, string> = {
   blocked: "text-warning",
@@ -103,6 +104,7 @@ export function Corner() {
   return (
     <div class="fixed right-3 bottom-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
       <RingingCard />
+      <SpeechStatus />
       {mine.slice(0, 3).map((note) => (
         <Outcome key={note.id} note={note} />
       ))}

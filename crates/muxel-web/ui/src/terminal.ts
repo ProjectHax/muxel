@@ -6,12 +6,16 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
+import { type ILink, Terminal } from "@xterm/xterm";
 import { answerNothing, useOurWidths } from "./answers";
 import type { Connection, Viewer } from "./connection";
 import { isMac, meaning } from "./keys";
+import { look } from "./look";
+import { openFile } from "./open";
+import { openPage } from "./preview";
+import type { LinkTo } from "./proto";
 import { press, run, type } from "./session";
-import { statuses, theme } from "./store";
+import { projects, statuses, theme } from "./store";
 import { terminalTheme } from "./theme";
 import { hasFiles, sendFiles } from "./upload";
 
@@ -64,6 +68,10 @@ export class PaneTerminal implements Viewer {
     this.finder.onDidChangeResults(({ resultIndex, resultCount }) => {
       this.found.value = { at: resultIndex + 1, of: resultCount };
     });
+    this.terminal.registerLinkProvider({
+      provideLinks: (row, found) => void this.links(row).then(found, () => found(undefined)),
+    });
+    // For what goes on in the next row, and while muxel can't be asked.
     this.terminal.loadAddon(new WebLinksAddon((_event, uri) => openLink(uri)));
     this.terminal.open(holder);
     this.drawFast();
@@ -162,6 +170,26 @@ export class PaneTerminal implements Viewer {
 
   ended(): void {
     this.over.value = true;
+  }
+
+  /** Files, pages and issues in a row, which muxel finds as it does on the desktop. */
+  private async links(row: number): Promise<ILink[] | undefined> {
+    const buffer = this.terminal.buffer.active;
+    const text = buffer.getLine(row - 1)?.translateToString(true) ?? "";
+    if (!text.trim()) return undefined;
+    const line = row - 1 - buffer.baseY;
+    const { links } = await look({ about: "links", pane: this.pane, line, text });
+    return links.map(({ start, end, to }) => ({
+      text: to.kind === "page" ? to.url : to.path,
+      range: { start: { x: start + 1, y: row }, end: { x: end, y: row } },
+      activate: () => this.follow(to),
+    }));
+  }
+
+  private follow(to: LinkTo): void {
+    if (to.kind === "page") return openLink(to.url);
+    const inProject = projects.value?.find(({ panes }) => panes.some(({ id }) => id === this.pane));
+    if (inProject) openFile({ kind: "project", id: inProject.id }, to.path, to.line);
   }
 
   private listen(name: string, heard: (event: Event) => void): void {
@@ -278,5 +306,5 @@ function fontFamily(): string {
 }
 
 function openLink(uri: string): void {
-  if (/^https?:\/\//i.test(uri)) window.open(uri, "_blank", "noopener,noreferrer");
+  if (/^https?:\/\//i.test(uri)) openPage(uri);
 }

@@ -3,6 +3,7 @@
 import { batch, signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { DeviceSettings } from "./device-settings";
 import { confirm } from "./dialogs";
 import { content, discard, drafts, edit, type ItemOf, itemsOf, newId, save, useContent } from "./drafts";
 import {
@@ -19,17 +20,18 @@ import {
 import { t } from "./i18n";
 import { Libraries } from "./libraries";
 import type { Item } from "./menu";
-import { Icon, Notice } from "./parts";
+import { Icon, Notice, SmallButton } from "./parts";
 import { ProjectList } from "./project-settings";
 import type { SavedItem, SavedKind } from "./proto";
 import { narrow } from "./screen";
 import { report, run } from "./session";
 import { SkillsPage } from "./skills";
-import { launcher, project, projects, view } from "./store";
+import { launcher, project, projects, update, view } from "./store";
+import { showUpdate } from "./updates";
 
 /** Kinds with a form here. A workflow has a view of its own. */
 type Listed = Exclude<SavedKind, "workflow">;
-export type Section = Listed | "skill" | "library" | "project";
+export type Section = Listed | "skill" | "library" | "project" | "browser";
 
 const section = signal<Section | null>(null);
 /** The item that is open, by section. */
@@ -71,12 +73,14 @@ const about = (at: Section): About =>
     host: { title: t("Hosts"), icon: "network.svg", text: t("SSH hosts, for projects on other computers.") },
     identity: { title: t("Identities"), icon: "circle-user.svg", text: t("Logins that several hosts can share.") },
     project: { title: t("Projects"), icon: "folder.svg", text: t("Each project of this workspace.") },
+    browser: { title: t("This browser"), icon: "globe.svg", text: t("Alerts and speech in this browser.") },
   })[at];
 
 const groups = (): [string, Section[]][] => [
   [t("Agents and automation"), ["preset", "skill", "runner", "snippet", "loop", "library"]],
   [t("Remote"), ["host", "identity"]],
   [t("Workspace"), ["project"]],
+  [t("On this device"), ["browser"]],
 ];
 
 /** Each page of it, to find by name. */
@@ -93,6 +97,7 @@ export const settingsItems = (): Item[] =>
 function count(at: Section): number | null {
   switch (at) {
     case "skill":
+    case "browser":
       return null;
     case "library":
       return content.value?.libraries.length ?? null;
@@ -146,6 +151,12 @@ function Sections({ at }: { at: Section | null }) {
       <p class="px-2 py-1 text-xs text-muted-foreground">
         {t("muxel's own preferences are in Settings on the desktop.")}
       </p>
+      {update.value && (
+        <p class="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
+          <span class="flex-1">muxel {update.value.version}</span>
+          <SmallButton onClick={showUpdate}>{t("Updates")}</SmallButton>
+        </p>
+      )}
     </nav>
   );
 }
@@ -155,6 +166,8 @@ function Page({ at }: { at: Section }) {
   switch (at) {
     case "skill":
       return <Whole at={at} back={back} body={<SkillsPage />} />;
+    case "browser":
+      return <Whole at={at} back={back} body={<DeviceSettings />} />;
     case "library":
       return <Libraries at={chosen.value.library ?? null} choose={(id) => choose("library", id)} back={back} />;
     case "project":
