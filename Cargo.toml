@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray", "crates/muxel-web"]
+members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray", "crates/muxel-web", "crates/ztracing"]
 exclude = ["vendor/portable-pty"]
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
+
+# gpui is Apache-licensed but asks for this GPL-licensed crate of Zed's; see its lib.rs.
+[patch."https://github.com/zed-industries/zed"]
+ztracing = { path = "crates/ztracing" }
 
 [workspace.package]
 version = "0.4.6"
