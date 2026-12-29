@@ -2,17 +2,16 @@
 // Ctrl+T and Ctrl+Shift+W: those never get here, and the same things are in menus.
 
 import { effect, signal } from "@preact/signals";
-import { closePanes, newPane, presetItems, sendToAll } from "./actions";
+import { closePanes, newPane, presetItems, sendToAll, show } from "./actions";
 import { t } from "./i18n";
 import { isMac } from "./keys";
 import { paletteOpen } from "./palette";
 import { editing } from "./open";
 import { typingIn } from "./panes";
-import { drawer, filesOpen } from "./screen";
+import { drawer } from "./screen";
 import { run } from "./session";
 import {
   closing,
-  dashboard,
   findPane,
   focused,
   groups,
@@ -22,6 +21,7 @@ import {
   selectPane,
   selectProject,
   statuses,
+  toggleView,
 } from "./store";
 import { parse, pressed, type Shortcut, written } from "./shortcut";
 
@@ -57,7 +57,7 @@ const actions: Record<string, { label: () => string; act(number: number): void }
   },
   SaveFile: { label: () => t("Save the file"), act: () => editing.value?.save() },
   SaveFileAs: { label: () => t("Save the file as…"), act: () => editing.value?.saveAs() },
-  FindInProject: { label: () => t("Find in the project's files"), act: () => (filesOpen.value = true) },
+  FindInProject: { label: () => t("Find in the project's files"), act: () => show("files") },
   ClearTerminal: {
     label: () => t("Clear scrollback"),
     act: () => focused.value && run({ name: "clearScrollback", pane: focused.value }),
@@ -68,7 +68,8 @@ const actions: Record<string, { label: () => string; act(number: number): void }
     act: () => launcher.value && run({ name: "useWorktree", on: !launcher.value.useWorktree }),
   },
   ToggleSidebar: { label: () => t("Sidebar"), act: () => toggle(drawer) },
-  ToggleDashboard: { label: () => t("All agents"), act: () => toggle(dashboard) },
+  ToggleDashboard: { label: () => t("All agents"), act: () => toggleView("dashboard") },
+  ToggleSettings: { label: () => t("Settings"), act: () => toggleView("settings") },
   ShowKeys: { label: () => t("Keyboard shortcuts"), act: () => toggle(keysOpen) },
 };
 

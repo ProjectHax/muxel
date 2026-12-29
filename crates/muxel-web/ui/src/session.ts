@@ -3,6 +3,7 @@
 import { signal } from "@preact/signals";
 import { Connection } from "./connection";
 import type { Command, Key, Question } from "./proto";
+import { content, drafts } from "./drafts";
 import { clear, goTo, show } from "./store";
 
 export const connection = signal<Connection | null>(null);
@@ -18,6 +19,8 @@ export function disconnect(): void {
   connection.value?.close();
   connection.value = null;
   clear();
+  content.value = null;
+  drafts.value = {};
 }
 
 export const problem = signal<string | null>(null);
@@ -32,22 +35,54 @@ export function report(error: unknown): void {
 /** Goes up when something done here may have changed files, or what git says of them. */
 export const touched = signal(0);
 const touches = new Set<Command["name"]>([
+  "addAccomplishment",
+  "addLibrary",
+  "addReminder",
+  "addTask",
   "addToGit",
   "answer",
+  "copyShared",
+  "defaultPreset",
+  "deleteAccomplishment",
+  "deleteChat",
+  "deleteItem",
   "discardFile",
+  "dismissReminders",
+  "dismissWorkflow",
   "forWorktree",
   "git",
+  "library",
+  "listChatModels",
+  "pauseWorkflows",
   "newItem",
+  "reminder",
+  "removeTeamWorkflow",
+  "renameChat",
   "renameFile",
+  "retryChat",
+  "runWorkflow",
+  "setProject",
+  "shareItem",
   "stage",
+  "stopChat",
+  "stopWorkflow",
+  "switchOffLoop",
+  "switchOffTeamWorkflow",
+  "switchOnLoop",
+  "switchOnTeamWorkflow",
+  "switchWorkflow",
+  "task",
   "unstage",
 ]);
 
-/** Do something in the app, and tell the user if it can't be done. */
-export function run(command: Command): void {
+/** Do something in the app, and tell the user if it can't be done. `then` is for when it was. */
+export function run(command: Command, then?: () => void): void {
   connection.value
     ?.run(command)
-    .then((pane) => pane && goTo(pane))
+    .then((pane) => {
+      if (pane) goTo(pane);
+      then?.();
+    })
     .catch(report)
     .finally(() => touches.has(command.name) && touched.value++);
 }

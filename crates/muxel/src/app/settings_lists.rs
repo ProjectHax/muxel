@@ -48,16 +48,13 @@ impl MuxelApp {
     /// The Delete button of an editor: asks first.
     pub(super) fn delete_action(
         &self,
-        id: &'static str,
-        title: SharedString,
-        body: String,
-        action: ConfirmAction,
+        button: &'static str,
+        kind: SavedKind,
+        item: Uuid,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        delete_button(id, t("Delete…"))
-            .on_click(cx.listener(move |this, _e, _w, cx| {
-                this.request_confirm(title.clone(), body.clone(), t("Delete"), action.clone(), cx)
-            }))
+        delete_button(button, t("Delete…"))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.ask_delete_item(kind, item, cx)))
             .into_any_element()
     }
 
@@ -149,16 +146,7 @@ impl MuxelApp {
                     cx.listener(move |this, _e, window, cx| this.duplicate_preset(idx, window, cx)),
                 )
                 .into_any_element(),
-            self.delete_action(
-                "del-preset",
-                t("Delete agent?"),
-                tf(
-                    "The “{name}” agent preset will be deleted.",
-                    &[("name", &name)],
-                ),
-                ConfirmAction::DeletePreset(idx),
-                cx,
-            ),
+            self.delete_action("del-preset", SavedKind::Preset, preset.id, cx),
         ];
         let kind_seg = |kind: PresetKind, label: SharedString| {
             Seg::new(
@@ -415,13 +403,7 @@ impl MuxelApp {
     ) -> AnyElement {
         let ui = &self.settings_ui;
         let name = unnamed_or(&snippet.name);
-        let delete = self.delete_action(
-            "del-snippet",
-            t("Delete snippet?"),
-            tf("The “{name}” snippet will be deleted.", &[("name", &name)]),
-            ConfirmAction::DeleteSnippet(snippet.id),
-            cx,
-        );
+        let delete = self.delete_action("del-snippet", SavedKind::Snippet, snippet.id, cx);
         v_flex()
             .w(form.w)
             .gap(form.rem)
@@ -552,13 +534,7 @@ impl MuxelApp {
             ));
         }
         let name = unnamed_or(&runner.name);
-        let delete = self.delete_action(
-            "del-runner",
-            t("Delete runner?"),
-            tf("The “{name}” runner will be deleted.", &[("name", &name)]),
-            ConfirmAction::DeleteRunner(runner.id),
-            cx,
-        );
+        let delete = self.delete_action("del-runner", SavedKind::Runner, runner.id, cx);
         v_flex()
             .w(form.w)
             .gap(form.rem)
@@ -715,13 +691,7 @@ impl MuxelApp {
                     cx.listener(move |this, _e, window, cx| this.run_loop_now(id, window, cx)),
                 )
                 .into_any_element(),
-            self.delete_action(
-                "del-loop",
-                t("Delete loop?"),
-                tf("The “{name}” loop will be deleted.", &[("name", &name)]),
-                ConfirmAction::DeleteLoop(id),
-                cx,
-            ),
+            self.delete_action("del-loop", SavedKind::Loop, id, cx),
         ];
         v_flex()
             .w(form.w)
@@ -1099,16 +1069,7 @@ impl MuxelApp {
                     this.test_remote_connection(id, window, cx);
                 }))
                 .into_any_element(),
-            self.delete_action(
-                "del-remote",
-                t("Delete host?"),
-                tf(
-                    "The “{name}” SSH host and its saved password will be removed.",
-                    &[("name", &name)],
-                ),
-                ConfirmAction::DeleteRemote(id),
-                cx,
-            ),
+            self.delete_action("del-remote", SavedKind::Host, id, cx),
         ];
         // The result of the last Test connection, right under the title.
         let test = match &ui.s_test {
@@ -1215,16 +1176,7 @@ impl MuxelApp {
             ));
         }
         let name = unnamed_or(&identity.name);
-        let delete = self.delete_action(
-            "del-identity",
-            t("Delete identity?"),
-            tf(
-                "The “{name}” login identity and its saved password will be removed; hosts using it fall back to inline credentials.",
-                &[("name", &name)],
-            ),
-            ConfirmAction::DeleteIdentity(identity.id),
-            cx,
-        );
+        let delete = self.delete_action("del-identity", SavedKind::Identity, identity.id, cx);
         v_flex()
             .w(form.w)
             .gap(form.rem)

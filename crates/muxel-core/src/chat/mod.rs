@@ -40,6 +40,7 @@ const TITLE_CHARS: usize = 60;
 
 /// What a chat sends its messages to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChatPicks {
     #[serde(default)]
     pub harness: Harness,
@@ -88,6 +89,7 @@ pub struct ChatSession {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Role {
     #[default]
     User,
@@ -97,6 +99,7 @@ pub enum Role {
 /// How a message ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Outcome {
     #[default]
     Complete,
@@ -108,6 +111,7 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum AttachmentKind {
     Image,
     Text,
@@ -115,6 +119,7 @@ pub enum AttachmentKind {
 
 /// A file sent with a message, kept in the chat's own folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Attachment {
     /// What the person called it.
     pub name: String,
@@ -127,6 +132,7 @@ pub struct Attachment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChatMessage {
     pub id: Uuid,
     #[serde(default)]

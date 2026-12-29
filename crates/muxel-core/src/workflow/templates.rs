@@ -4,6 +4,7 @@
 //! The prompts are agent-facing English and carry no verdict instruction: the
 //! engine adds that to every review itself (see `prompts::review_prompt`).
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{DayMask, Isolation, OnPass, ReviewStep, StepAgent, TimeOfDay, Trigger, Workflow};
@@ -14,7 +15,9 @@ const MONDAY: DayMask = DayMask(0b0000_0001);
 const SUNDAY: DayMask = DayMask(0b0100_0000);
 
 /// A starter workflow to build from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum WorkflowTemplate {
     /// Run the tests every night and fix what fails.
     NightlyTestFixer,

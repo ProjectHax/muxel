@@ -3,6 +3,7 @@
 import { signal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
 import { t } from "./i18n";
+import { RingingCard } from "./logs";
 import { Icon, IconButton } from "./parts";
 import type { Closing, Notification, NotificationKind } from "./proto";
 import { connection, run } from "./session";
@@ -101,6 +102,7 @@ export function Corner() {
   const mine = notifications.value.filter(({ id, browser }) => me && browser === me && !read.value.has(id));
   return (
     <div class="fixed right-3 bottom-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
+      <RingingCard />
       {mine.slice(0, 3).map((note) => (
         <Outcome key={note.id} note={note} />
       ))}

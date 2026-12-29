@@ -132,7 +132,7 @@ impl ReminderState {
 }
 
 /// Unix seconds now.
-fn utc_now() -> i64 {
+pub(super) fn utc_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
@@ -175,7 +175,7 @@ pub(super) fn relative_due(due: i64, now: i64) -> String {
 }
 
 impl MuxelApp {
-    fn reminder_projects(&self) -> impl Iterator<Item = &Project> {
+    pub(super) fn reminder_projects(&self) -> impl Iterator<Item = &Project> {
         self.workspace
             .projects
             .iter()
@@ -480,7 +480,10 @@ impl MuxelApp {
     /// You answered some of them. Once nothing is ringing, the sound stops and the popup
     /// closes. It closes by itself when they go some other way.
     fn ringing_answered(&mut self) {
-        self.front.by_you = Some(ByYou::Closed);
+        // In a browser it isn't the desktop's keyboard that comes free.
+        if self.asker().is_none() {
+            self.front.by_you = Some(ByYou::Closed);
+        }
         self.after_ringing_changed();
     }
 
@@ -589,12 +592,13 @@ impl MuxelApp {
         let Some(loc) = self.repo_loc(pid) else {
             return;
         };
+        let done = self.when_done();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { integrations::edit_reminders(&loc, &LocalZone, edit) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 match result {
                     Ok(entries) => {
                         let list = this.reminders.lists.entry(pid).or_default();
@@ -623,30 +627,33 @@ impl MuxelApp {
             return;
         };
         let when = self.reminders.when_input.read(cx).value().to_string();
-        let message = self
-            .reminders
-            .message_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let message = self.reminders.message_input.read(cx).value().to_string();
+        let due = reminders::parse_when(&when, utc_now(), &LocalZone);
+        self.reminders.add_error = self.add_reminder_at(pid, due, &message, cx).err();
+        if self.reminders.add_error.is_none() {
+            for input in [&self.reminders.when_input, &self.reminders.message_input] {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Add a reminder for `due`, or say what is missing: `None` is a time that
+    /// couldn't be read.
+    pub(super) fn add_reminder_at(
+        &mut self,
+        pid: Uuid,
+        due: Option<i64>,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let message = message.trim().to_string();
         if message.is_empty() {
-            self.reminders.add_error = Some(t("Say what to remind you of."));
-            cx.notify();
-            return;
+            return Err(t("Say what to remind you of."));
         }
-        let now = utc_now();
-        let Some(due) = reminders::parse_when(&when, now, &LocalZone) else {
-            self.reminders.add_error = Some(t(
-                "Couldn't read the time. Try 15m, 2h, 14:30, 3pm, tomorrow 9am, or 2026-12-01 09:00.",
-            ));
-            cx.notify();
-            return;
-        };
-        self.reminders.add_error = None;
-        for input in [&self.reminders.when_input, &self.reminders.message_input] {
-            input.update(cx, |s, cx| s.set_value("", window, cx));
-        }
+        let due = due.ok_or_else(|| {
+            t("Couldn't read the time. Try 15m, 2h, 14:30, 3pm, tomorrow 9am, or 2026-12-01 09:00.")
+        })?;
         self.edit_reminders(
             pid,
             move |list| {
@@ -655,6 +662,7 @@ impl MuxelApp {
             },
             cx,
         );
+        Ok(())
     }
 
     /// Toggle the docked panel for `pid` (hides it if it's showing that project).

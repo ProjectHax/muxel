@@ -1,15 +1,17 @@
 // What can be done with a pane, a project or a worktree, as menus.
 
-import type { Signal } from "@preact/signals";
 import { askFor, broadcast, confirm, rename, runSharedTask, runTask } from "./dialogs";
 import { gitGroups, openDiff, worktreeGitGroups } from "./git";
 import { t } from "./i18n";
+import { importInto } from "./import-agents";
 import { type Item, submenu } from "./menu";
+import { switchOn } from "./libraries";
 import { openFile, unsaved } from "./open";
 import type { Pane, Place, Project, Repo, Shared, Worktree } from "./proto";
-import { changesOpen, filesOpen } from "./screen";
+import { changesOpen, filesOpen, narrow } from "./screen";
 import { run } from "./session";
-import { dashboard, groups, launcher, repos, selectProject, statuses } from "./store";
+import { openSettings } from "./settings";
+import { groups, launcher, repos, selectProject, statuses, view } from "./store";
 import { pickFiles } from "./upload";
 
 export const newPane = (
@@ -43,13 +45,16 @@ export function sharedItems(
   act: (shared: Shared) => void,
 ): Item[] {
   return (launcher.value?.libraries ?? []).flatMap((library) =>
-    library[kind].map(({ name, unavailable }) => ({
-      label: name,
-      icon,
-      mark: unavailable ?? library.name,
-      disabled: unavailable !== null,
-      act: () => act({ library: library.id, item: name }),
-    })),
+    library[kind].map(({ name, on, unavailable }) => {
+      const shared = { library: library.id, item: name };
+      return {
+        label: on ? name : t("Turn on {name}…", { name }),
+        icon,
+        mark: (on && unavailable) || library.name,
+        disabled: on && unavailable !== null,
+        act: () => (on ? act(shared) : switchOn(shared)),
+      };
+    }),
   );
 }
 
@@ -160,15 +165,21 @@ export function paneGroups(pane: Pane, inProject: Project): Item[][] {
   ];
 }
 
-/** The panels beside the panes, and a file by its path. */
+/** Show a panel beside the panes, or in their place where there is no room beside them. */
+export function show(what: "files" | "changes"): void {
+  if (narrow.value) view.value = what;
+  else {
+    view.value = "panes";
+    (what === "files" ? filesOpen : changesOpen).value = true;
+  }
+}
+
+/** What there is to see of a project besides its panes, and a file by its path. */
 export function viewItems(inProject: Project): Item[] {
-  const shows = (what: Signal<boolean>) => () => {
-    dashboard.value = false;
-    what.value = !what.value;
-  };
   return [
-    { label: t("Files"), icon: "files.svg", mark: filesOpen.value ? "✓" : "", act: shows(filesOpen) },
-    { label: t("Changes"), icon: "diff.svg", mark: changesOpen.value ? "✓" : "", act: shows(changesOpen) },
+    { label: t("Files"), icon: "files.svg", act: () => show("files") },
+    { label: t("Changes"), icon: "diff.svg", act: () => show("changes") },
+    { label: t("Memory"), icon: "star.svg", act: () => (view.value = "memory") },
     {
       label: t("Open file…"),
       icon: "file.svg",
@@ -205,10 +216,16 @@ export function projectGroups(inProject: Project, beside: string | null): Item[]
         disabled: !inProject.panes.some(({ id }) => statuses.value[id]),
         act: () => sendToAll(inProject),
       },
+      { label: t("Import…"), icon: "plus.svg", act: () => importInto(inProject) },
       {
         label: t("Rename"),
         icon: "pencil.svg",
         act: () => rename({ kind: "project", id: inProject.id }, inProject.name),
+      },
+      {
+        label: t("Project options"),
+        icon: "settings.svg",
+        act: () => openSettings("project", inProject.id),
       },
     ],
   ];

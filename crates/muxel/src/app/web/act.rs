@@ -26,7 +26,7 @@ pub(super) struct At {
 const MOST_PIXELS: f32 = 100_000.0;
 
 /// The longest name a browser can give something.
-const LONGEST_NAME: usize = 200;
+pub(super) const LONGEST_NAME: usize = 200;
 
 impl MuxelApp {
     /// Do what isn't about a terminal's input, and answer.
@@ -88,6 +88,26 @@ impl MuxelApp {
                     };
                     app.dock_tab_at(pane, beside, gap, Some(zone(to)), window, cx);
                     Ok(None)
+                });
+            }
+            Command::Import { project, outsider } => {
+                self.do_in_window(
+                    browser,
+                    Some(project),
+                    answer,
+                    cx,
+                    move |app, window, cx| app.web_import(browser, outsider, window, cx),
+                );
+            }
+            Command::StartTask {
+                task,
+                project,
+                beside,
+            } => {
+                let pid = self.find_task(task);
+                let pid = pid.and_then(|(_, task)| self.task_project(&task, project));
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_start_task(task, project, beside, window, cx)
                 });
             }
             Command::RunRunner {
@@ -170,8 +190,16 @@ impl MuxelApp {
                 id,
                 choice,
                 stop_asking,
+                typed,
             } => self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
-                app.take_answer(id, choice, stop_asking, window, cx)
+                app.take_answer(id, choice, stop_asking, typed, window, cx)
+            }),
+            Command::NewProject {
+                host,
+                folder,
+                label,
+            } => self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                app.web_new_project(host, &folder, &label, window, cx)
             }),
             Command::OpenFile { at, path, beside } => {
                 let pid = self.repo_project(at);
@@ -210,6 +238,11 @@ impl MuxelApp {
                 let pid = Some(project);
                 self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
                     app.web_add_to_git(project, path, window, cx)
+                });
+            }
+            Command::SaveItem { edited } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.web_save_item(*edited, window, cx)
                 });
             }
             Command::Stage { at, path } => {
@@ -302,6 +335,23 @@ impl MuxelApp {
                 return self.web_send_shared(shared, pane, cx);
             }
             Command::PauseWorkflows { paused } => self.set_workflows_paused(paused, cx),
+            Command::SwitchWorkflow { id, on } => return self.web_switch_workflow(id, on, cx),
+            Command::DismissWorkflow { id } => self.dismiss_workflow_result(id, cx),
+            Command::SwitchOnTeamWorkflow { of, picks } => {
+                return self.web_switch_on_team_workflow(of, picks, cx);
+            }
+            Command::SwitchOffTeamWorkflow { of } => {
+                self.switch_off_shared_workflow(of.library, of.item, cx)
+            }
+            Command::RemoveTeamWorkflow { of } => {
+                self.request_remove_shared_workflow(of.library, of.item, cx)
+            }
+            Command::AddTask {
+                project,
+                title,
+                to_team,
+            } => return self.web_add_task(project, &title, to_team, cx),
+            Command::Task { task, act } => return self.web_task_act(task, act, cx),
             Command::Broadcast { panes, text } => return self.web_broadcast(&panes, &text, cx),
             Command::UseWorktree { on } => {
                 if self.use_worktree != on {
@@ -316,6 +366,57 @@ impl MuxelApp {
                 path,
                 listed_in,
             } => return self.web_discard_file(at, path, listed_in, cx),
+            Command::DeleteItem { item } => return self.web_delete_item(item, cx),
+            Command::ShareItem { item, share } => return self.web_share_item(item, share, cx),
+            Command::DefaultPreset { preset } => self.set_global_default_preset(preset, cx),
+            Command::SetProject { project, option } => {
+                return self.web_set_project(project, option, cx);
+            }
+            Command::MoveProject { project, up } => self.move_project(project, up, cx),
+            Command::DeleteProject { project } => self.ask_delete_project(project, cx),
+            Command::AddLibrary { url, branch, label } => {
+                self.add_library_from(&url, &branch, &label, cx)?;
+            }
+            Command::Library { library, act } => return self.web_library(library, act, cx),
+            Command::CopyShared {
+                kind,
+                shared,
+                project,
+            } => return self.web_copy_shared(kind, shared, project, cx),
+            Command::SwitchOnLoop {
+                shared,
+                version,
+                project,
+                agent,
+            } => return self.web_switch_on_loop(shared, &version, project, agent, cx),
+            Command::SwitchOffLoop { shared } => return self.web_switch_off_loop(shared, cx),
+            Command::StopChat { chat } => self.web_stop_chat(chat, cx),
+            Command::RetryChat { chat, picks } => return self.web_retry_chat(chat, picks, cx),
+            Command::RenameChat { chat, to } => return self.web_rename_chat(chat, &to, cx),
+            Command::DeleteChat { chat } => self.web_delete_chat(chat, cx),
+            Command::DropChatFile { file } => {
+                if let Some(browser) = self.asker() {
+                    self.web.chat_files.drop(browser, file);
+                }
+            }
+            Command::ListChatModels { harness } => self.web_list_chat_models(harness, cx),
+            Command::AddAccomplishment { project, text } => {
+                return self.web_add_accomplishment(project, &text, cx);
+            }
+            Command::DeleteAccomplishment { project, entry } => {
+                return self.web_delete_accomplishment(project, entry, cx);
+            }
+            Command::AddReminder {
+                project,
+                when,
+                message,
+                offset,
+            } => return self.web_add_reminder(project, &when, &message, offset, cx),
+            Command::Reminder { project, id, act } => {
+                return self.web_answer_reminder(project, id, act, cx);
+            }
+            Command::DismissReminders => self.dismiss_all_reminders(cx),
+            Command::SilenceReminders => self.silence_reminders(cx),
             Command::DismissNotification { id } => self.dismiss_notification(id, cx),
             Command::ClearNotifications => self.clear_notifications(cx),
             _ => return Err(t("The web panel can't do that").to_string()),
@@ -358,6 +459,20 @@ impl MuxelApp {
         }
     }
 
+    /// The pane of project `pid` that a new one goes with: `beside`, if it is there.
+    pub(super) fn web_target(
+        &self,
+        pid: Uuid,
+        beside: Option<Uuid>,
+    ) -> Result<Option<Uuid>, String> {
+        let project = self.workspace.project(pid);
+        let project = project.ok_or_else(|| t("That project is closed").to_string())?;
+        let layout = project.layout.as_ref();
+        Ok(beside
+            .filter(|pane| layout.is_some_and(|l| l.leaf_containing(*pane).is_some()))
+            .or_else(|| project.preferred_instance()))
+    }
+
     pub(super) fn web_new_pane(
         &mut self,
         at: At,
@@ -368,8 +483,7 @@ impl MuxelApp {
     ) -> Did {
         let worktree = self.web_worktree(&at)?;
         let (pid, beside) = (at.project, at.beside);
-        let gone = || t("That project is closed").to_string();
-        let project = self.workspace.project(pid).ok_or_else(gone)?;
+        let target = self.web_target(pid, beside)?;
         let preset = match preset {
             Some(id) => self.presets.iter().find(|preset| preset.id == id),
             None => beside
@@ -383,10 +497,6 @@ impl MuxelApp {
         if preset.kind == muxel_core::PresetKind::Browser {
             return Err(t("The web panel can't open browser panes yet").to_string());
         }
-        let layout = project.layout.as_ref();
-        let target = beside
-            .filter(|pane| layout.is_some_and(|l| l.leaf_containing(*pane).is_some()))
-            .or_else(|| project.preferred_instance());
         let instance = self.instance_from_preset(pid, &preset);
         let placement = match place {
             Place::Tab => PlacementMode::Tab,
@@ -422,13 +532,8 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Did {
         let worktree = self.web_worktree(&at)?;
-        let (pid, beside) = (at.project, at.beside);
-        let project = self.workspace.project(pid);
-        let project = project.ok_or_else(|| t("That project is closed").to_string())?;
-        let layout = project.layout.as_ref();
-        let target = beside
-            .filter(|pane| layout.is_some_and(|l| l.leaf_containing(*pane).is_some()))
-            .or_else(|| project.preferred_instance());
+        let pid = at.project;
+        let target = self.web_target(pid, at.beside)?;
         let asked = AskedFor {
             project: pid,
             agent: self.current_preset_id(),

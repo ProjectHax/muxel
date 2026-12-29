@@ -1003,13 +1003,33 @@ impl MuxelApp {
         cx.notify();
     }
 
+    fn add_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &self.settings_ui;
+        let inputs = [&ui.lib_url, &ui.lib_branch, &ui.lib_name].map(Clone::clone);
+        let [url, branch, name] = inputs.each_ref().map(|input| input.read(cx).value());
+        match self.add_library_from(&url, &branch, &name, cx) {
+            Ok(id) => {
+                self.settings_ui.lib_add_error = None;
+                for input in inputs {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                self.open_library_details(id, window, cx);
+            }
+            Err(e) => self.settings_ui.lib_add_error = Some(e),
+        }
+        cx.notify();
+    }
+
     /// Saved before anything is cloned and rolled back if the save fails; the first
     /// update then clones it. During the startup hold no job starts here: the release
     /// updates every library.
-    fn add_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.settings_ui.lib_url.read(cx).value().to_string();
-        let branch = self.settings_ui.lib_branch.read(cx).value().to_string();
-        let name = self.settings_ui.lib_name.read(cx).value().to_string();
+    pub(super) fn add_library_from(
+        &mut self,
+        url: &str,
+        branch: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Uuid, String> {
         // The save below writes every setting: write the workflows another
         // window may have saved since this one last looked, not an old copy.
         self.reload_workflows_from_config();
@@ -1017,48 +1037,40 @@ impl MuxelApp {
         let base = self.settings_base();
         let mut kept = None;
         let added =
-            crate::libraries::add_library(&mut self.library_hub, &url, &branch, &name, |hub| {
+            crate::libraries::add_library(&mut self.library_hub, url, branch, name, |hub| {
                 let settings = settings_for_save(base, hub);
                 kept = muxel_store::save_settings_over(&settings_file()?, &settings, loaded)?;
                 Ok(())
             });
-        match added {
-            Ok(id) => {
-                self.settings_saved(kept);
-                self.clear_save_error(SaveTarget::Settings);
-                self.settings_ui.lib_add_error = None;
-                for input in [
-                    self.settings_ui.lib_url.clone(),
-                    self.settings_ui.lib_branch.clone(),
-                    self.settings_ui.lib_name.clone(),
-                ] {
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
-                }
-                self.dispatch_library_job(id, JobKind::Update, unix_now(), cx);
-                self.open_library_details(id, window, cx);
-            }
-            Err(e) => self.settings_ui.lib_add_error = Some(add_error_text(&e)),
-        }
+        let id = added.map_err(|e| add_error_text(&e))?;
+        self.settings_saved(kept);
+        self.clear_save_error(SaveTarget::Settings);
+        self.dispatch_library_job(id, JobKind::Update, unix_now(), cx);
         cx.notify();
+        Ok(id)
+    }
+
+    fn rename_library(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let name = self.settings_ui.lib_rename.read(cx).value().to_string();
+        self.name_library(id, &name, cx);
     }
 
     /// Change the display name: persisted, no git operation.
-    fn rename_library(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let name = self.settings_ui.lib_rename.read(cx).value().to_string();
-        if self.library_hub.rename(id, &name) {
+    pub(super) fn name_library(&mut self, id: Uuid, name: &str, cx: &mut Context<Self>) {
+        if self.library_hub.rename(id, name) {
             self.persist_settings();
         }
         cx.notify();
     }
 
     /// An immediate update, counted as the last attempt. Busy or held → ignored.
-    fn pull_library_now(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn pull_library_now(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.dispatch_library_job(id, JobKind::Update, unix_now(), cx);
     }
 
     /// Check the clone for local changes on its own thread (library busy meanwhile);
     /// the result goes to `apply_library_check`. Busy, held or unknown → ignored.
-    fn request_library_resync(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn request_library_resync(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Some(lib_dir) = muxel_store::libraries_dir() else {
             return;
         };
@@ -1066,6 +1078,7 @@ impl MuxelApp {
             return;
         }
         let env = self.git_env.clone();
+        let done = self.when_done();
         let (tx, rx) = async_channel::bounded(1);
         let check_dir = lib_dir.clone();
         std::thread::spawn(move || {
@@ -1074,7 +1087,7 @@ impl MuxelApp {
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             // A lost result is a failed check: ask.
             let changes = rx.recv().await.unwrap_or(LocalChanges::Unknown);
-            let _ = view.update(cx, |this, cx| {
+            done.say(&view, cx, |this, cx| {
                 this.apply_library_check(id, changes, lib_dir, cx)
             });
         })
@@ -1119,7 +1132,7 @@ impl MuxelApp {
 
     /// Remove at once (settings, menus, loop and runner state) and persist; then delete
     /// the clone on a thread without asking about local changes. Busy → nothing.
-    fn remove_library(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn remove_library(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Ok(config) = self.library_hub.remove(id) else {
             return;
         };
@@ -1188,7 +1201,7 @@ impl MuxelApp {
     }
 
     /// Always allowed; forgets the approved content and the pinned preset.
-    fn turn_off_shared_loop(&mut self, key: &LibItemKey, cx: &mut Context<Self>) {
+    pub(super) fn turn_off_shared_loop(&mut self, key: &LibItemKey, cx: &mut Context<Self>) {
         if turn_off(&mut self.library_hub.shared_loops, key.library, &key.name) {
             self.persist_settings();
         }
@@ -2409,6 +2422,10 @@ impl MuxelApp {
     }
 }
 
+/// Why nothing was copied out of a library, as a title and more words, unless the item
+/// is simply gone.
+type NotCopied = Option<(String, String)>;
+
 impl MuxelApp {
     /// Send library snippet `key` exactly as a private one: no preview or confirmation.
     fn send_picked_library_snippet(
@@ -2423,15 +2440,22 @@ impl MuxelApp {
         }
     }
 
-    /// A loop without `preset` gets the toolbar's preset, as `add_loop` does (none if
-    /// the selection is not a real preset).
-    fn make_local_copy(&mut self, key: &LibItemKey, window: &mut Window, cx: &mut Context<Self>) {
+    /// Copy item `key` into the user's own lists, a loop to run in `project`. One
+    /// without `preset` gets the toolbar's, as `add_loop` does (none if the selection
+    /// is not a real preset). Gives back what to edit, unless there is nothing, or
+    /// what to say, unless the item is gone.
+    pub(super) fn copy_from_library(
+        &mut self,
+        key: &LibItemKey,
+        project: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<(SavedKind, Uuid)>, NotCopied> {
         let toolbar_preset = self.current_preset_id();
         let result = self.library_hub.make_local_copy(
             key,
             &self.presets,
             toolbar_preset,
-            self.workspace.active_project,
+            project,
             unix_now(),
             LocalLists {
                 snippets: &mut self.snippets,
@@ -2439,27 +2463,27 @@ impl MuxelApp {
                 loops: &mut self.loops,
             },
         );
-        match copy_outcome(key.kind, result) {
-            CopyOutcome::Copied(editor) => {
-                // Saving can take in another window's changes and move the copy.
-                let id = match editor {
-                    Some(CopyEditor::Runner(idx)) => self.runners.get(idx).map(|r| r.id),
-                    Some(CopyEditor::Loop(idx)) => self.loops.get(idx).map(|l| l.id),
-                    None => None,
-                };
-                self.persist_settings();
-                match (editor, id) {
-                    (Some(CopyEditor::Runner(_)), Some(id)) => {
-                        self.open_runner_settings(id, window, cx)
-                    }
-                    (Some(CopyEditor::Loop(_)), Some(id)) => {
-                        self.open_loop_settings(id, window, cx)
-                    }
-                    _ => {}
-                }
-            }
-            CopyOutcome::Event(title, body) => self.add_event(NotifKind::Error, title, body),
-            CopyOutcome::Ignore => {}
+        let editor = match copy_outcome(key.kind, result) {
+            CopyOutcome::Copied(editor) => editor,
+            CopyOutcome::Event(title, body) => return Err(Some((title, body))),
+            CopyOutcome::Ignore => return Err(None),
+        };
+        // Saving can take in another window's changes and move the copy.
+        let copy = editor.and_then(|editor| match editor {
+            CopyEditor::Runner(idx) => Some((SavedKind::Runner, self.runners.get(idx)?.id)),
+            CopyEditor::Loop(idx) => Some((SavedKind::Loop, self.loops.get(idx)?.id)),
+        });
+        self.persist_settings();
+        cx.notify();
+        Ok(copy)
+    }
+
+    fn make_local_copy(&mut self, key: &LibItemKey, window: &mut Window, cx: &mut Context<Self>) {
+        match self.copy_from_library(key, self.workspace.active_project, cx) {
+            Ok(Some((SavedKind::Runner, id))) => self.open_runner_settings(id, window, cx),
+            Ok(Some((_, id))) => self.open_loop_settings(id, window, cx),
+            Err(Some((title, body))) => self.add_event(NotifKind::Error, title, body),
+            Ok(None) | Err(None) => {}
         }
         cx.notify();
     }

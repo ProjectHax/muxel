@@ -29,6 +29,7 @@ pub(crate) const DAY_SECS: i64 = 86_400;
 
 /// One remembered fact — a `##` section in `MEMORY.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MemoryEntry {
     pub id: Uuid,
     /// Short human title (the `##` heading).

@@ -16,6 +16,12 @@ pub(super) struct ChatUi {
     pub(super) window: Option<WindowHandle<gpui_component::Root>>,
 }
 
+impl ChatUi {
+    pub(super) fn hub(&self) -> Option<&Entity<ChatHub>> {
+        self.hub.as_ref()
+    }
+}
+
 impl MuxelApp {
     /// Tell the chats what the settings say now.
     pub(super) fn update_chat_setup(&self) {
@@ -28,7 +34,7 @@ impl MuxelApp {
         (self.chat_ui.hub.as_ref()).is_some_and(|hub| hub.read(cx).is_answering())
     }
 
-    fn chat_hub(&mut self, cx: &mut Context<Self>) -> Entity<ChatHub> {
+    pub(super) fn chat_hub(&mut self, cx: &mut Context<Self>) -> Entity<ChatHub> {
         self.update_chat_setup();
         if let Some(hub) = &self.chat_ui.hub {
             // A CLI may have been installed since.

@@ -16,8 +16,8 @@ use super::settings_kit::{Click, Form, Group, Row, Seg, add_button, title_button
 use super::settings_shell::unnamed_or;
 use super::workflows_host::SharedRuntime;
 use super::workflows_labels::{
-    command_label, command_slot_label, first_problem_label, schedule_summary, shared_status_label,
-    step_label, template_label, weekday_short, workflow_problem_label,
+    command_label, command_slot_label, schedule_summary, shared_status_label, step_label,
+    template_label, weekday_short, workflow_problem_label,
 };
 use super::workflows_ui::EditorPlace;
 use super::*;
@@ -954,34 +954,20 @@ impl MuxelApp {
             Trigger::EveryHours { hours } => *hours = interval,
             Trigger::Manual | Trigger::At { .. } => {}
         }
-        let problems = draft.validate(&self.presets, &self.workflows);
-        if let Some(message) = first_problem_label(&problems) {
-            self.settings_ui.wf_draft = Some(draft);
-            self.refuse_workflow_edit(message, cx);
-            return;
-        }
-        if let Some(project) = self.workspace.project(draft.project_id) {
-            draft.project_name = project.name.clone();
-            // The key is only kept while the project cannot be found here.
-            draft.project_key = None;
-        }
-        // Likewise each step's preset name: validation has just found them all.
-        draft.author.preset_name = None;
-        for review in &mut draft.reviews {
-            review.agent.preset_name = None;
-        }
-        let Some(saved) = self.workflows.iter_mut().find(|w| w.id == id) else {
-            self.settings_ui.wf_draft = Some(draft);
-            self.refuse_workflow_edit(
-                t("This workflow is no longer saved. Select another one.").to_string(),
-                cx,
-            );
-            return;
+        let saved = match self.workflows.iter().any(|w| w.id == id) {
+            true => self.store_workflow(draft.clone()),
+            false => Err(t("This workflow is no longer saved. Select another one.").to_string()),
         };
-        *saved = draft.clone();
-        self.settings_ui.wf_draft = Some(draft);
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(message) => {
+                self.settings_ui.wf_draft = Some(draft);
+                self.refuse_workflow_edit(message, cx);
+                return;
+            }
+        };
+        self.settings_ui.wf_draft = Some(saved);
         self.settings_ui.wf_error = None;
-        self.persist_workflows();
         cx.notify();
     }
 
@@ -1020,15 +1006,41 @@ impl MuxelApp {
         let Some(pid) = self.project_for_new_workflow(cx) else {
             return;
         };
+        let workflow = self.blank_workflow(pid);
+        let id = workflow.id;
+        self.workflows.push(workflow);
+        self.persist_workflows();
+        self.open_workflow_editor(id, window, cx);
+    }
+
+    /// A new workflow on project `pid`, which isn't saved yet.
+    pub(super) fn blank_workflow(&self, pid: Uuid) -> Workflow {
         let mut workflow = Workflow::new(t("New workflow").to_string(), pid);
         if let Some(project) = self.workspace.project(pid) {
             workflow.project_name = project.name.clone();
         }
         workflow.author.preset_id = self.new_workflow_agent();
-        let id = workflow.id;
-        self.workflows.push(workflow);
-        self.persist_workflows();
-        self.open_workflow_editor(id, window, cx);
+        workflow
+    }
+
+    /// The same from `template`.
+    pub(super) fn workflow_from_template(&self, template: WorkflowTemplate, pid: Uuid) -> Workflow {
+        let preset = self.new_workflow_agent();
+        let mut workflow = template.build(template_label(template), pid, preset);
+        // The template names its review in English.
+        for review in &mut workflow.reviews {
+            review.name = t("Review").to_string();
+        }
+        if let Some(project) = self.workspace.project(pid) {
+            workflow.project_name = project.name.clone();
+        }
+        workflow
+    }
+
+    /// A copy of a saved workflow, which isn't saved yet.
+    pub(super) fn copy_of_workflow(&self, id: Uuid) -> Option<Workflow> {
+        let workflow = self.workflows.iter().find(|w| w.id == id)?;
+        Some(workflow.copy(tf("{name} (copy)", &[("name", &workflow.name)])))
     }
 
     /// A new workflow from `template` on the active project, switched off, with
@@ -1042,15 +1054,7 @@ impl MuxelApp {
         // Another window may have saved since this one last looked: edit its list.
         self.reload_workflows_from_config();
         let pid = self.project_for_new_workflow(cx)?;
-        let preset = self.new_workflow_agent();
-        let mut workflow = template.build(template_label(template), pid, preset);
-        // The template names its review in English.
-        for review in &mut workflow.reviews {
-            review.name = t("Review").to_string();
-        }
-        if let Some(project) = self.workspace.project(pid) {
-            workflow.project_name = project.name.clone();
-        }
+        let workflow = self.workflow_from_template(template, pid);
         let id = workflow.id;
         self.workflows.push(workflow);
         self.persist_workflows();
@@ -1100,23 +1104,9 @@ impl MuxelApp {
         let Some(index) = self.workflows.iter().position(|w| w.id == id) else {
             return;
         };
-        let mut copy = self.workflows[index].clone();
-        copy.id = Uuid::new_v4();
-        copy.name = tf("{name} (copy)", &[("name", &copy.name)]);
-        copy.enabled = false;
-        // The copy's reviews are new steps, and its commands run before them.
-        let renamed: Vec<(Uuid, Uuid)> = copy
-            .reviews
-            .iter_mut()
-            .map(|review| (std::mem::replace(&mut review.id, Uuid::new_v4()), review.id))
-            .collect();
-        for command in &mut copy.commands {
-            if let CommandSlot::Review { id } = &mut command.before
-                && let Some((_, new)) = renamed.iter().find(|(old, _)| old == id)
-            {
-                *id = *new;
-            }
-        }
+        let Some(copy) = self.copy_of_workflow(id) else {
+            return;
+        };
         let copy_id = copy.id;
         self.workflows.insert(index + 1, copy);
         self.persist_workflows();
@@ -1413,16 +1403,7 @@ impl MuxelApp {
                         this.duplicate_workflow(id, window, cx)
                     }))
                     .into_any_element(),
-                self.delete_action(
-                    "del-workflow",
-                    t("Delete workflow?"),
-                    tf(
-                        "The “{name}” workflow and its run history will be deleted.",
-                        &[("name", &name)],
-                    ),
-                    ConfirmAction::DeleteWorkflow(id),
-                    cx,
-                ),
+                self.delete_action("del-workflow", SavedKind::Workflow, id, cx),
             ];
         // "Share with team" first, as the other editors have it. What it shares
         // is the saved workflow, not this draft.

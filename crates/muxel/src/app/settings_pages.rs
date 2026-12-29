@@ -1472,7 +1472,9 @@ impl MuxelApp {
                 Seg::new(
                     unnamed_or(&p.name),
                     Some(id) == default_id,
-                    cx.listener(move |this, _e, _w, cx| this.set_project_default_preset(id, cx)),
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.set_project_default_preset(pid, id, cx)
+                    }),
                 )
             })
             .collect();
@@ -1554,17 +1556,8 @@ impl MuxelApp {
                         this.reset_project_text_color(pid, window, cx)
                     }))
             }));
-        let delete = delete_button("del-project", t("Delete project…")).on_click(cx.listener(
-            move |this, _e, _w, cx| {
-                this.request_confirm(
-                    t("Delete project?"),
-                    t("The project and its panes will be removed."),
-                    t("Delete"),
-                    ConfirmAction::DeleteProject(pid),
-                    cx,
-                )
-            },
-        ));
+        let delete = delete_button("del-project", t("Delete project…"))
+            .on_click(cx.listener(move |this, _e, _w, cx| this.ask_delete_project(pid, cx)));
         v_flex()
             .w(form.w)
             .gap(form.rem)

@@ -11,7 +11,6 @@ import { type Item, openMenu } from "./menu";
 import { openFile } from "./open";
 import { Icon, IconButton } from "./parts";
 import type { Hit, Project, Repo } from "./proto";
-import { filesOpen } from "./screen";
 import { report, run, touched } from "./session";
 import { focused, repos } from "./store";
 import { canStage, folderOf, nameOf, type Row, rowsOf, statusesOf, treeOf } from "./tree";
@@ -48,7 +47,9 @@ function newItem(project: string, folder: string, isFolder: boolean): void {
   });
 }
 
-export function FilesPanel({ inProject, chosen }: { inProject: Project; chosen(): void }) {
+/** `chosen` is called after a file was opened. */
+export function FilesPanel(props: { inProject: Project; chosen(): void; close(): void }) {
+  const { inProject, chosen, close } = props;
   const { id, name, path, remote } = inProject;
   const at: Repo = { kind: "project", id };
   const [typed, setTyped] = useState("");
@@ -139,7 +140,7 @@ export function FilesPanel({ inProject, chosen }: { inProject: Project; chosen()
         </h2>
         <IconButton icon="refresh.svg" label={t("Refresh")} onClick={() => touched.value++} />
         <IconButton icon="plus.svg" label={t("Add files")} onClick={(event) => openMenu(event, [newItems(id, "")], name)} />
-        <IconButton icon="close.svg" label={t("Close")} onClick={() => (filesOpen.value = false)} />
+        <IconButton icon="close.svg" label={t("Close")} onClick={close} />
       </header>
       <div class="flex flex-none items-center gap-1 border-b border-border p-1">
         <input

@@ -8,7 +8,7 @@
 //! other's edits.
 
 use super::*;
-use muxel_cloud::engine::TeamView;
+use muxel_cloud::engine::{ActivityView, MemberView, TeamView};
 use muxel_cloud::store::TaskHome;
 use muxel_core::cloud::roles::{Grants, Permission};
 use muxel_core::cloud::tasks::{
@@ -21,6 +21,9 @@ use std::sync::atomic::Ordering;
 
 /// Finished tasks the panel keeps listing.
 const DONE_SHOWN: usize = 15;
+
+/// The latest notes an open task shows.
+pub(super) const NOTES_SHOWN: usize = 5;
 
 pub(super) struct TasksUi {
     /// The expanded task.
@@ -61,7 +64,7 @@ impl TasksUi {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -75,6 +78,28 @@ pub(super) fn status_label(s: TaskStatus) -> SharedString {
         TaskStatus::Done => t("Done"),
         TaskStatus::Cancelled => t("Cancelled"),
     }
+}
+
+/// The members who could see a task of `team` once it's theirs.
+pub(super) fn assignable(team: &TeamView) -> impl Iterator<Item = &MemberView> {
+    team.members.iter().filter(|member| {
+        let grants = member.grants();
+        grants.has(Permission::TasksReadAll) || grants.has(Permission::TasksReadAssigned)
+    })
+}
+
+/// What `team`'s members share about their work, newest first. An entry
+/// without projects was retracted (its sharing turned off).
+pub(super) fn shared_activity(team: &TeamView) -> Vec<&ActivityView> {
+    let shared = team.activity.iter();
+    let mut shared: Vec<_> = shared.filter(|a| !a.presence.projects.is_empty()).collect();
+    shared.sort_by_key(|a| std::cmp::Reverse(a.presence.at_ms));
+    shared
+}
+
+pub(super) fn is_stale(activity: &ActivityView, now_ms: u64) -> bool {
+    let age = now_ms.saturating_sub(activity.presence.at_ms);
+    age > muxel_core::cloud::activity::STALE_AFTER_MS
 }
 
 impl MuxelApp {
@@ -98,38 +123,58 @@ impl MuxelApp {
         self.bound_team()
     }
 
+    /// The team whose activity this workspace shows: its bound team, if the
+    /// user's role may read that.
+    pub(super) fn activity_team(&self) -> Option<&TeamView> {
+        let team = self.bound_team();
+        team.filter(|team| team.grants().has(Permission::ActivityRead))
+    }
+
+    /// The team that a new task can be for.
+    pub(super) fn team_for_new_task(&self) -> Option<&TeamView> {
+        let team = self.tasks_team();
+        team.filter(|team| team.grants().has(Permission::TasksCreate))
+    }
+
+    /// What the user may do in `team`: nothing in one the user has left.
+    pub(super) fn grants_in(&self, team: Uuid) -> Grants {
+        let team = self.cloud.teams.iter().find(|one| one.id == team);
+        team.map(TeamView::grants).unwrap_or_default()
+    }
+
     /// The signed-in user (for "mine").
     pub(super) fn cloud_me(&self) -> Option<Uuid> {
         self.cloud.user()
     }
 
     pub(super) fn task_groups(&self) -> PanelGroups {
-        let me = self.cloud_me();
-        let team = self.tasks_team();
-        let grants = team.map(TeamView::grants);
-        let actor = Actor {
-            me,
-            grants: grants.as_ref(),
-        };
-        let team_tasks = team.map(|tv| {
-            (
-                tv.id,
-                self.cloud
-                    .tasks
-                    .teams
-                    .get(&tv.id)
-                    .map_or(&[][..], Vec::as_slice),
-            )
-        });
-        mtasks::panel_groups(
-            &self.cloud.tasks.personal,
-            team_tasks.map(|(id, list)| (id, list, &actor)),
-            DONE_SHOWN,
-        )
+        self.with_shown_tasks(|personal, team| mtasks::panel_groups(personal, team, DONE_SHOWN))
     }
 
     pub(super) fn tasks_badge(&self) -> usize {
-        self.task_groups().badge()
+        self.with_shown_tasks(|personal, team| {
+            mtasks::panel_badge(personal, team.map(|(_, tasks, actor)| (tasks, actor)))
+        })
+    }
+
+    /// The tasks this workspace shows: personal ones, and its team's with who
+    /// looks at them.
+    fn with_shown_tasks<R>(
+        &self,
+        read: impl FnOnce(&[Task], Option<(Uuid, &[Task], &Actor)>) -> R,
+    ) -> R {
+        let team = self.tasks_team();
+        let grants = team.map(TeamView::grants);
+        let actor = Actor {
+            me: self.cloud_me(),
+            grants: grants.as_ref(),
+        };
+        let tasks = &self.cloud.tasks;
+        let team = team.map(|tv| {
+            let shared = tasks.teams.get(&tv.id).map_or(&[][..], Vec::as_slice);
+            (tv.id, shared, &actor)
+        });
+        read(&tasks.personal, team)
     }
 
     /// Tasks are a muxel Cloud feature: signed in, unlocked, and on a plan that
@@ -192,7 +237,7 @@ impl MuxelApp {
     }
 
     /// Apply `f` to task `id` as this user, saving on success.
-    fn try_edit_task(
+    pub(super) fn try_edit_task(
         &mut self,
         id: Uuid,
         cx: &mut Context<Self>,
@@ -248,35 +293,39 @@ impl MuxelApp {
         });
     }
 
-    /// Delete task `id` for good, everywhere it syncs to, if the role allows.
-    pub(super) fn task_delete(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    /// [`Self::try_delete_task`] from the panel: a refusal goes to the feed.
+    fn task_delete(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.tasks_ui.confirm_delete = None;
+        if let Err(why) = self.try_delete_task(id, cx) {
+            self.add_event(
+                NotifKind::Error,
+                t("Couldn't delete the task").to_string(),
+                why.to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    /// Delete task `id` for good, everywhere it syncs to, if the role allows.
+    /// One that is gone already is fine.
+    pub(super) fn try_delete_task(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
         let Some((home, task)) = self.find_task(id) else {
-            return;
+            return Ok(());
         };
         let grants = match home {
             TaskHome::Personal => None,
-            TaskHome::Team(team) => Some(
-                self.cloud
-                    .teams
-                    .iter()
-                    .find(|t| t.id == team)
-                    .map(TeamView::grants)
-                    .unwrap_or_default(),
-            ),
+            TaskHome::Team(team) => Some(self.grants_in(team)),
         };
         let actor = Actor {
             me: self.cloud_me(),
             grants: grants.as_ref(),
         };
         if !actor.can_delete(&task) {
-            self.add_event(
-                NotifKind::Error,
-                t("Couldn't delete the task").to_string(),
-                t("Your team role doesn't allow that.").to_string(),
-            );
-            cx.notify();
-            return;
+            return Err(t("Your team role doesn't allow that."));
         }
         match self.cloud.dir() {
             Some(dir) => {
@@ -304,6 +353,7 @@ impl MuxelApp {
         }
         self.cloud.request_sync();
         cx.notify();
+        Ok(())
     }
 
     pub(super) fn task_take(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -347,24 +397,33 @@ impl MuxelApp {
         if title.is_empty() {
             return;
         }
-        let me = self.cloud_me();
-        let mut task = Task::new(title, me, now_ms());
-        task.project_key = self.active_project_key();
-        let home = match self.tasks_team() {
-            Some(team)
-                if self.tasks_ui.add_to_team && team.grants().has(Permission::TasksCreate) =>
-            {
-                TaskHome::Team(team.id)
-            }
-            _ => TaskHome::Personal,
-        };
-        let id = task.id;
+        let project = self.workspace.active_project;
+        let id = self.add_task(title, project, self.tasks_ui.add_to_team, cx);
         self.tasks_ui
             .new_title
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.tasks_ui.adding = false;
         self.tasks_ui.selected = Some(id);
+    }
+
+    /// A new task about `project`. It is personal unless it goes `to_team` and
+    /// the role allows that.
+    pub(super) fn add_task(
+        &mut self,
+        title: String,
+        project: Option<Uuid>,
+        to_team: bool,
+        cx: &mut Context<Self>,
+    ) -> Uuid {
+        let mut task = Task::new(title, self.cloud_me(), now_ms());
+        task.project_key = project.and_then(|pid| self.project_key_for(pid));
+        let id = task.id;
+        let home = match self.team_for_new_task() {
+            Some(team) if to_team => TaskHome::Team(team.id),
+            _ => TaskHome::Personal,
+        };
         self.write_task(home, task, cx);
+        id
     }
 
     fn task_submit_note(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,13 +443,8 @@ impl MuxelApp {
         }
     }
 
-    /// The active project's portable key, from the sync's cache (no git call
-    /// on the UI thread); `name:` keys otherwise.
-    fn active_project_key(&self) -> Option<String> {
-        self.project_key_for(self.workspace.active()?.id)
-    }
-
-    /// Project `pid`'s portable key, as [`Self::active_project_key`] makes it.
+    /// Project `pid`'s portable key, from the sync's cache (no git call on the
+    /// UI thread); `name:` keys otherwise.
     pub(super) fn project_key_for(&self, pid: Uuid) -> Option<String> {
         let p = self.workspace.project(pid)?;
         Some(
@@ -400,8 +454,8 @@ impl MuxelApp {
         )
     }
 
-    /// The local project a task's key points at, falling back to the active one.
-    fn task_project(&self, task: &Task) -> Option<Uuid> {
+    /// The local project a task's key points at, falling back to `otherwise`.
+    pub(super) fn task_project(&self, task: &Task, otherwise: Option<Uuid>) -> Option<Uuid> {
         task.project_key
             .as_deref()
             .and_then(|key| {
@@ -411,12 +465,10 @@ impl MuxelApp {
                 })
             })
             .map(|p| p.id)
-            .or(self.workspace.active_project)
+            .or(otherwise)
     }
 
-    /// Open an agent on the task: the toolbar's agent, in the task's project,
-    /// with the task as its prompt. The pane is linked to the task, so its
-    /// progress is noted automatically.
+    /// Open an agent on the task, in the task's project.
     pub(super) fn task_start_with_agent(
         &mut self,
         id: Uuid,
@@ -426,9 +478,23 @@ impl MuxelApp {
         let Some((_, task)) = self.find_task(id) else {
             return;
         };
-        let Some(pid) = self.task_project(&task) else {
+        let Some(pid) = self.task_project(&task, self.workspace.active_project) else {
             return;
         };
+        self.start_agent_on(&task, pid, self.active_instance, window, cx);
+    }
+
+    /// Open the toolbar's agent in project `pid`, next to pane `beside`, with
+    /// `task` as its prompt. The pane is linked to the task, so its progress is
+    /// noted automatically.
+    pub(super) fn start_agent_on(
+        &mut self,
+        task: &Task,
+        pid: Uuid,
+        beside: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut prompt = task.title.clone();
         if !task.body.trim().is_empty() {
             prompt.push_str("\n\n");
@@ -437,7 +503,7 @@ impl MuxelApp {
         prompt.push_str("\n\n");
         prompt.push_str(&muxel_core::cloud::tasks::task_instruction(
             &crate::control::exe_path(),
-            id,
+            task.id,
         ));
         let runner = muxel_core::Runner {
             id: Uuid::new_v4(),
@@ -449,13 +515,12 @@ impl MuxelApp {
         let preset = self.current_agent_preset();
         let instance = runner.build_instance(pid, &preset, "");
         let iid = instance.id;
-        self.workspace.task_links.insert(iid, id);
-        let target = self.active_instance;
+        self.workspace.task_links.insert(iid, task.id);
         self.place_and_spawn(
             pid,
             instance,
             PlacementMode::Split(SplitDirection::Horizontal),
-            target,
+            beside,
             None,
             window,
             cx,
@@ -478,7 +543,7 @@ impl MuxelApp {
         }
     }
 
-    fn member_name(&self, team: Option<Uuid>, user: Uuid) -> String {
+    pub(super) fn member_name(&self, team: Option<Uuid>, user: Uuid) -> String {
         if Some(user) == self.cloud_me() {
             return t("you").to_string();
         }
@@ -492,6 +557,24 @@ impl MuxelApp {
                 }
             })
             .unwrap_or_else(|| t("a teammate").to_string())
+    }
+
+    /// The agent or the person that wrote `note`.
+    pub(super) fn note_author(&self, team: Option<Uuid>, note: &ProgressNote) -> String {
+        match (&note.by_agent, note.by_user) {
+            (Some(agent), _) => agent.clone(),
+            (None, Some(user)) => self.member_name(team, user),
+            (None, None) => t("you").to_string(),
+        }
+    }
+
+    /// The member, and which of their computers, that shares `activity`.
+    pub(super) fn activity_author(&self, team: &TeamView, activity: &ActivityView) -> String {
+        let who = self.member_name(Some(team.id), activity.user_id);
+        match &activity.presence.device_name[..] {
+            "" => who,
+            device => format!("{who} · {device}"),
+        }
     }
 
     // --- automatic progress -------------------------------------------------
@@ -953,7 +1036,7 @@ impl MuxelApp {
                 .border_1()
                 .border_color(border)
                 .child(Input::new(&self.tasks_ui.new_title));
-            if let Some(tv) = team.filter(|tv| tv.grants().has(Permission::TasksCreate)) {
+            if let Some(tv) = self.team_for_new_task() {
                 let to_team = self.tasks_ui.add_to_team;
                 add = add.child(
                     h_flex()
@@ -1043,9 +1126,7 @@ impl MuxelApp {
 
         // The team's activity, when this workspace works for a team whose
         // role may read it.
-        let activity_team = self
-            .bound_team()
-            .filter(|tv| tv.grants().has(Permission::ActivityRead));
+        let activity_team = self.activity_team();
         let show_team = self.tasks_ui.show_team && activity_team.is_some();
         let body = match activity_team.filter(|_| show_team) {
             Some(tv) => self.render_team_activity(tv, cx),
@@ -1130,13 +1211,7 @@ impl MuxelApp {
         let (muted, border, radius) = (theme.muted_foreground, theme.border, theme.radius);
         let (info, warning, success) = (theme.info, theme.warning, theme.success);
         let now = now_ms();
-        // An entry without projects was retracted (its sharing turned off).
-        let mut rows: Vec<&muxel_cloud::engine::ActivityView> = team
-            .activity
-            .iter()
-            .filter(|a| !a.presence.projects.is_empty())
-            .collect();
-        rows.sort_by_key(|a| std::cmp::Reverse(a.presence.at_ms));
+        let rows = shared_activity(team);
         let mut list = v_flex().w_full().gap_2().p_2();
         if rows.is_empty() {
             list = list.child(div().text_sm().text_color(muted).px_2().child(t(
@@ -1144,12 +1219,8 @@ impl MuxelApp {
             )));
         }
         for a in rows {
-            let stale =
-                now.saturating_sub(a.presence.at_ms) > muxel_core::cloud::activity::STALE_AFTER_MS;
-            let mut who = self.member_name(Some(team.id), a.user_id);
-            if !a.presence.device_name.is_empty() {
-                who = format!("{who} · {}", a.presence.device_name);
-            }
+            let stale = is_stale(a, now);
+            let who = self.activity_author(team, a);
             let when = chrono::DateTime::from_timestamp_millis(a.presence.at_ms as i64)
                 .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
                 .unwrap_or_default();
@@ -1299,12 +1370,8 @@ impl MuxelApp {
         if !task.body.trim().is_empty() {
             item = item.child(div().text_xs().child(task.body.clone()));
         }
-        for note in task.progress.iter().rev().take(5) {
-            let who = match (&note.by_agent, note.by_user) {
-                (Some(agent), _) => agent.clone(),
-                (None, Some(u)) => self.member_name(row.team, u),
-                (None, None) => t("you").to_string(),
-            };
+        for note in task.progress.iter().rev().take(NOTES_SHOWN) {
+            let who = self.note_author(row.team, note);
             let when = chrono::DateTime::from_timestamp_millis(note.at_ms as i64)
                 .map(|d| {
                     d.with_timezone(&chrono::Local)
@@ -1319,14 +1386,7 @@ impl MuxelApp {
                     .child(format!("{when} · {who}: {}", note.text)),
             );
         }
-        let grants: Option<Grants> = row.team.map(|team| {
-            self.cloud
-                .teams
-                .iter()
-                .find(|t| t.id == team)
-                .map(TeamView::grants)
-                .unwrap_or_default()
-        });
+        let grants = row.team.map(|team| self.grants_in(team));
         let actor = Actor {
             me: self.cloud_me(),
             grants: grants.as_ref(),
@@ -1418,11 +1478,6 @@ impl MuxelApp {
                     })),
             );
             if open {
-                // Only members who could see the task once it's theirs.
-                let eligible = tv.members.iter().filter(|m| {
-                    let g = m.grants();
-                    g.has(Permission::TasksReadAll) || g.has(Permission::TasksReadAssigned)
-                });
                 let mut picker = h_flex().gap_1().flex_wrap().child(
                     Button::new("task-assign-none")
                         .xsmall()
@@ -1432,7 +1487,7 @@ impl MuxelApp {
                             cx.listener(move |this, _, _w, cx| this.task_assign(id, None, cx)),
                         ),
                 );
-                for m in eligible {
+                for m in assignable(tv) {
                     let user = m.user_id;
                     picker = picker.child(
                         Button::new(SharedString::from(format!("task-assign-{user}")))

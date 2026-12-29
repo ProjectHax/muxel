@@ -3,6 +3,7 @@
 import { signal } from "@preact/signals";
 import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { TextField } from "./forms";
 import { t } from "./i18n";
 import { cancelLabel, Dialog, DialogButton, dialog } from "./menu";
 import type { Choice, Named, Question, Shared } from "./proto";
@@ -53,9 +54,10 @@ function Keys() {
 
 function Asked({ asked }: { asked: Question }) {
   const [stopAsking, setStopAsking] = useState(false);
+  const [password, setPassword] = useState("");
   const answer = (choice: Choice): void => {
     question.value = null;
-    run({ name: "answer", id: asked.id, choice, stopAsking });
+    run({ name: "answer", id: asked.id, choice, stopAsking, typed: asked.password ? password : null });
   };
   return (
     <Dialog title={asked.title} cancel={() => answer("cancel")}>
@@ -77,6 +79,17 @@ function Asked({ asked }: { asked: Question }) {
           <code class="block max-h-60 overflow-y-auto break-words whitespace-pre-wrap">{value}</code>
         </p>
       ))}
+      {asked.password && (
+        <form
+          class="mt-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (password) answer("confirm");
+          }}
+        >
+          <TextField secret label={t("Password")} hint={t("Password")} value={password} set={setPassword} />
+        </form>
+      )}
       {asked.offersStopAsking && (
         <label class="mt-3 flex items-center gap-2">
           <input
@@ -93,7 +106,11 @@ function Asked({ asked }: { asked: Question }) {
         {asked.alternative && (
           <DialogButton onClick={() => answer("alternative")}>{asked.alternative}</DialogButton>
         )}
-        <DialogButton kind={asked.destroys ? "danger" : "primary"} onClick={() => answer("confirm")}>
+        <DialogButton
+          kind={asked.destroys ? "danger" : "primary"}
+          disabled={asked.password && !password}
+          onClick={() => answer("confirm")}
+        >
           {asked.confirm}
         </DialogButton>
       </div>

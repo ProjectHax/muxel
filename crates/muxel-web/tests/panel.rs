@@ -140,6 +140,7 @@ impl App {
                     FromBrowser::Read { file, answer } => {
                         let _ = answer.send(match file {
                             FileOf::Pane(_) => Ok(Contents::Fetched(b"<script>".to_vec())),
+                            FileOf::Chat { file, .. } => Ok(Contents::Fetched(file.into())),
                             FileOf::Path { path, .. } => Ok(Contents::Here(path.into())),
                         });
                     }
@@ -155,6 +156,17 @@ impl App {
                         });
                     }
                     FromBrowser::OpenWorkspace(id) => opens.lock().unwrap().push(id),
+                    FromBrowser::NewWorkspace { name, answer } => {
+                        let made = (!name.trim().is_empty()).then(|| Uuid::from_u128(5));
+                        let _ = answer.send(made.ok_or_else(|| "no name".into()));
+                    }
+                    FromBrowser::DeleteWorkspace {
+                        workspace: gone,
+                        answer,
+                    } => {
+                        let open = gone == workspace;
+                        let _ = answer.send((!open).then_some(()).ok_or_else(|| "open".into()));
+                    }
                     FromBrowser::Left(_) | FromBrowser::StatusChanged => {}
                 }
             }
@@ -711,6 +723,42 @@ fn it_says_why_it_does_not_listen() {
         (app.panel.status().role == Role::Off).then_some(())
     });
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, home.port)).is_err());
+}
+
+#[test]
+fn workspaces_are_made_and_deleted_by_whoever_may() {
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let (host, origin) = (home.host(), home.origin());
+    let make = |name: &str, origin: &str| {
+        let body = format!(r#"{{"name":"{name}"}}"#);
+        let headers = [("Host", &*host), ("Origin", origin)];
+        send(&home, "POST /api/workspaces", &headers, &body)
+    };
+    let delete = |workspace: Uuid, origin: &str| {
+        let first = format!("DELETE /api/workspaces/{workspace}");
+        send(&home, &first, &[("Host", &host), ("Origin", origin)], "")
+    };
+    let elsewhere = "https://example.com";
+    assert_eq!(make("Mine", elsewhere).status, 403);
+    let made = make(" Mine ", &origin);
+    assert_eq!(made.status, 200);
+    let made: serde_json::Value = serde_json::from_slice(&made.body).unwrap();
+    let id = Uuid::from_u128(5);
+    assert_eq!(made["name"], "Mine");
+    assert_eq!(made["id"], id.to_string());
+    assert_eq!(make(" ", &origin).status, 422);
+    assert_eq!(delete(id, elsewhere).status, 403);
+    assert_eq!(delete(id, &origin).status, 204);
+    let refused = delete(app.workspace, &origin);
+    assert_eq!(refused.status, 422);
+    let refused: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(refused["why"], "open");
+
+    muxel_web::set_password("right").unwrap();
+    eventually("shut", || (delete(id, &origin).status == 401).then_some(()));
+    assert_eq!(make("Mine", &origin).status, 401);
 }
 
 /// rustls panics when a program has two crypto providers and doesn't say which. All

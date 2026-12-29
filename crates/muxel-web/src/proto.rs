@@ -4,6 +4,25 @@
 //! ever to the browser, are terminal output: see [`Frame`]. The page has the same
 //! types in `ui/src/proto.ts`, which a test here writes and compares.
 
+mod chat;
+mod content;
+mod import;
+mod logs;
+mod skills;
+mod tasks;
+mod workflows;
+
+pub use chat::*;
+pub use content::*;
+pub use import::*;
+pub use logs::*;
+pub use skills::*;
+pub use tasks::*;
+pub use workflows::*;
+
+use muxel_core::SavedKind;
+use muxel_core::accomplishments::Accomplishment;
+use muxel_core::chat::{ChatPicks, Harness};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -177,6 +196,43 @@ pub enum Command {
     PauseWorkflows {
         paused: bool,
     },
+    SwitchWorkflow {
+        id: Uuid,
+        on: bool,
+    },
+    /// Its last result was seen.
+    DismissWorkflow {
+        id: Uuid,
+    },
+    SwitchOnTeamWorkflow {
+        of: TeamItem,
+        /// Nothing for one that is as it was when it was switched off.
+        picks: Option<TeamPicks>,
+    },
+    SwitchOffTeamWorkflow {
+        of: TeamItem,
+    },
+    /// Take it off the list, with its runs.
+    RemoveTeamWorkflow {
+        of: TeamItem,
+    },
+    AddTask {
+        /// What it is about.
+        project: Option<Uuid>,
+        title: String,
+        to_team: bool,
+    },
+    Task {
+        task: Uuid,
+        act: TaskAct,
+    },
+    /// Open the toolbar's agent on it, and answer with its pane. That is in the task's
+    /// own project if it is open here, and else in `project`.
+    StartTask {
+        task: Uuid,
+        project: Option<Uuid>,
+        beside: Option<Uuid>,
+    },
     /// Type a line into several terminals and press Enter in each.
     Broadcast {
         panes: Vec<Uuid>,
@@ -250,12 +306,132 @@ pub enum Command {
         worktree: Uuid,
         act: WorktreeAct,
     },
+    /// Save something that Settings lists.
+    SaveItem {
+        edited: Box<Edited>,
+    },
+    DeleteItem {
+        item: ItemId,
+    },
+    /// Give the team a copy as it is saved now, or take it back.
+    ShareItem {
+        item: ItemId,
+        share: bool,
+    },
+    /// What new projects start with.
+    DefaultPreset {
+        preset: Uuid,
+    },
+    SetProject {
+        project: Uuid,
+        option: ProjectOption,
+    },
+    /// Take in an [`Outsider`], and answer with the pane that has it.
+    Import {
+        project: Uuid,
+        outsider: Uuid,
+    },
+    StopChat {
+        chat: Uuid,
+    },
+    /// Have its last reply written again.
+    RetryChat {
+        chat: Uuid,
+        picks: ChatPicks,
+    },
+    RenameChat {
+        chat: Uuid,
+        to: String,
+    },
+    DeleteChat {
+        chat: Uuid,
+    },
+    /// Don't send a file that was uploaded for a chat.
+    DropChatFile {
+        file: Uuid,
+    },
+    /// Ask a CLI for its models again.
+    ListChatModels {
+        harness: Harness,
+    },
+    /// Log something finished, typed as `fix: what it was` or without a kind.
+    AddAccomplishment {
+        project: Uuid,
+        text: String,
+    },
+    DeleteAccomplishment {
+        project: Uuid,
+        entry: Accomplishment,
+    },
+    AddReminder {
+        project: Uuid,
+        /// Such as `15m`, `14:30` or `tomorrow 9am`.
+        when: String,
+        message: String,
+        /// How far the browser's clock is from UTC now, in seconds.
+        offset: i32,
+    },
+    /// Do something about a reminder, whether or not it is due yet.
+    Reminder {
+        project: Uuid,
+        id: String,
+        act: ReminderAct,
+    },
+    DismissReminders,
+    /// Stop the sound on the computer muxel runs on.
+    SilenceReminders,
+    /// Work in a folder of this computer, or of an SSH host.
+    NewProject {
+        host: Option<Uuid>,
+        folder: String,
+        /// An empty one is the folder's.
+        label: String,
+    },
+    /// Up or down in the list.
+    MoveProject {
+        project: Uuid,
+        up: bool,
+    },
+    /// Take a project out of muxel. Its folder stays.
+    DeleteProject {
+        project: Uuid,
+    },
+    AddLibrary {
+        url: String,
+        /// An empty one is the repository's own choice.
+        branch: String,
+        /// An empty one comes from the address.
+        label: String,
+    },
+    Library {
+        library: Uuid,
+        act: LibraryAct,
+    },
+    /// Copy something from a shared library to edit it, a loop to run in `project`.
+    CopyShared {
+        kind: SavedKind,
+        shared: Shared,
+        project: Option<Uuid>,
+    },
+    /// Switch on a shared loop that somebody has read: see [`SharedLoop`].
+    SwitchOnLoop {
+        shared: Shared,
+        version: String,
+        project: Uuid,
+        /// For one that names no agent.
+        agent: Option<Uuid>,
+    },
+    SwitchOffLoop {
+        shared: Shared,
+    },
     /// Answer the [`ToPage::Question`] with this `id`.
     Answer {
         id: Uuid,
         choice: Choice,
         /// Close without asking from now on.
         stop_asking: bool,
+        /// The password, if it [asks for one](Question::password).
+        typed: Option<String>,
     },
 }
 
@@ -450,6 +626,8 @@ pub struct Question {
     pub destroys: bool,
     pub alternative: Option<String>,
     pub offers_stop_asking: bool,
+    /// It takes a password to confirm it.
+    pub password: bool,
 }
 
 /// One part of what the app shows. Each is sent whole when it changes.
@@ -469,6 +647,7 @@ pub enum State {
     /// Panes on their way out that can still come back, newest first.
     Closing(Vec<Closing>),
     Repos(Repos),
+    Alarm(Alarm),
 }
 
 impl State {
@@ -482,6 +661,7 @@ impl State {
             Self::Notifications(_) => "notifications",
             Self::Closing(_) => "closing",
             Self::Repos(_) => "repos",
+            Self::Alarm(_) => "alarm",
         }
     }
 }
@@ -534,6 +714,10 @@ pub struct Launcher {
     pub loops: Vec<Scheduled>,
     pub workflows: Vec<Scheduled>,
     pub workflows_paused: bool,
+    /// How many workflows need somebody.
+    pub workflows_waiting: usize,
+    /// How many tasks the user has to do, if there are tasks at all.
+    pub tasks: Option<usize>,
     pub libraries: Vec<Library>,
     /// The desktop's shortcuts by action, as GPUI writes them: `ctrl-shift-p`.
     pub shortcuts: BTreeMap<String, String>,
@@ -554,6 +738,8 @@ pub struct Library {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LibraryItem {
     pub name: String,
+    /// A loop can be switched off.
+    pub on: bool,
     /// Why it can't be used now.
     pub unavailable: Option<String>,
 }
@@ -792,6 +978,94 @@ pub enum Ask {
     Html {
         markdown: String,
     },
+    /// What can be edited of the things that Settings lists.
+    Content,
+    Password {
+        of: ItemId,
+    },
+    /// Sign in to an SSH host, with the password it has unless there is another.
+    TestHost {
+        host: Uuid,
+        password: Option<String>,
+    },
+    Memory {
+        project: Uuid,
+    },
+    EditMemory {
+        project: Uuid,
+        edit: MemoryEdit,
+    },
+    Accomplishments,
+    Reminders,
+    Tasks,
+    Workflows,
+    WorkflowRuns {
+        workflow: Uuid,
+    },
+    /// One to edit, which isn't saved until the page does that.
+    NewWorkflow {
+        from: WorkflowFrom,
+    },
+    TeamWorkflow {
+        of: TeamItem,
+    },
+    Chats {
+        /// The CLI that is chosen: its models are wanted.
+        using: Option<Harness>,
+    },
+    Chat {
+        chat: Uuid,
+        /// How many of its messages are known already.
+        from: usize,
+    },
+    FindChats {
+        text: String,
+    },
+    SendChat {
+        /// A new one if there is none.
+        chat: Option<Uuid>,
+        picks: Box<ChatPicks>,
+        text: String,
+        /// Uploaded before.
+        files: Vec<Uuid>,
+    },
+    /// Whether `folder` is there on a host.
+    VerifyFolder {
+        host: Uuid,
+        folder: String,
+    },
+    /// Folders that muxel has worked in on a host.
+    FindProjects {
+        host: Uuid,
+    },
+    /// Agents outside muxel that a project can take in.
+    Importable {
+        project: Uuid,
+    },
+    /// What is in a folder of the computer muxel runs on, or in the user's own.
+    Folders {
+        path: Option<String>,
+    },
+    MakeFolder {
+        path: String,
+    },
+    SharedLoop {
+        shared: Shared,
+    },
+    Skills {
+        of: SkillsOf,
+    },
+    /// Fetch a repository, to see which skills are in it.
+    FindSkills {
+        source: String,
+    },
+    SkillUpdates {
+        of: SkillsOf,
+    },
+    ChangeSkills {
+        of: SkillsOf,
+        act: SkillsAct,
+    },
     /// Run git with what the user typed after `git`.
     GitCommand {
         project: Uuid,
@@ -839,6 +1113,32 @@ pub enum Told {
     Open(Opened),
     Save(Saved),
     Html(Html),
+    Content(Box<Content>),
+    Password(Password),
+    TestHost,
+    VerifyFolder,
+    Memory(Memory),
+    EditMemory(Memory),
+    Accomplishments(Accomplishments),
+    Reminders(Reminders),
+    Tasks(Tasks),
+    Workflows(Workflows),
+    WorkflowRuns(WorkflowRuns),
+    NewWorkflow(Box<NewWorkflow>),
+    TeamWorkflow(Box<TeamWorkflow>),
+    Chats(Chats),
+    Chat(ChatNow),
+    FindChats(FoundChats),
+    SendChat(SentChat),
+    FindProjects(FoundProjects),
+    Importable(Importable),
+    Folders(Folders),
+    MakeFolder(Folders),
+    SharedLoop(SharedLoop),
+    Skills(Skills),
+    FindSkills(FoundSkills),
+    SkillUpdates(SkillUpdates),
+    ChangeSkills(SkillsChanged),
     GitCommand(GitOutput),
     PullRequest(PullRequest),
 }
@@ -1003,6 +1303,13 @@ pub struct WorkspaceEntry {
     pub current: bool,
 }
 
+/// What `POST /api/workspaces` makes one of. It answers with its [`WorkspaceEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct WorkspaceName {
+    pub name: String,
+}
+
 /// A binary frame: one byte for what it is, four for the feed, then the rest.
 /// Numbers are big-endian.
 pub(crate) enum Frame<'a> {
@@ -1037,7 +1344,25 @@ impl Frame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Frame, FromPage, Key, State, ToPage};
+    use super::*;
+    use muxel_core::accomplishments::AccomplishmentKind;
+    use muxel_core::chat::models::ChatModel;
+    use muxel_core::chat::{Attachment, AttachmentKind, ChatMessage, Outcome, Role};
+    use muxel_core::cloud::tasks::TaskStatus;
+    use muxel_core::library::{
+        WorkflowContent, WorkflowPin, WorkflowReviewContent, WorkflowStepContent,
+    };
+    use muxel_core::memory::MemoryEntry;
+    use muxel_core::winshell::WindowsShell;
+    use muxel_core::workflow::templates::WorkflowTemplate;
+    use muxel_core::workflow::{
+        ChainTrigger, ChainWhen, CommandSlot, CommandStep, DayMask, Isolation, OnPass, ReviewStep,
+        StepAgent, TimeOfDay, Trigger, Workflow, WorkflowSchedule,
+    };
+    use muxel_core::{
+        AgentPreset, EnvVar, Identity, InjectionMode, Loop, LoopSchedule, PostRunAction,
+        PresetKind, RemoteHost, RemoteOs, Runner, SavedItem, Snippet, SshAuth,
+    };
     use ts_rs::{Config, TS};
 
     /// The page's types. `MUXEL_WRITE_TYPES=1 cargo test -p muxel-web` writes them.
@@ -1049,7 +1374,7 @@ mod tests {
         );
         macro_rules! declare {
             ($($name:ident),* $(,)?) => {
-                $(text += &format!("\nexport {}\n", super::$name::decl(&config));)*
+                $(text += &format!("\nexport {}\n", $name::decl(&config));)*
             };
         }
         declare!(
@@ -1105,9 +1430,122 @@ mod tests {
             Html,
             GitOutput,
             PullRequest,
+            Content,
+            ProjectOptions,
+            ProjectOption,
+            LibraryDetails,
+            LibraryAct,
+            Team,
+            Edited,
+            ItemId,
+            Password,
+            SharedLoop,
+            Folders,
+            FoundProjects,
+            Importable,
+            Outsider,
+            FoundAs,
+            Chats,
+            ChatEntry,
+            ChatCli,
+            ChatNow,
+            ChatPicks,
+            ChatMessage,
+            ChatModel,
+            Attachment,
+            AttachmentKind,
+            Harness,
+            Outcome,
+            Role,
+            FoundChats,
+            SentChat,
+            Memory,
+            MemoryEdit,
+            MemoryEntry,
+            Accomplishments,
+            AccomplishmentLog,
+            Accomplishment,
+            AccomplishmentKind,
+            Reminders,
+            ReminderList,
+            Reminder,
+            ReminderAct,
+            Alarm,
+            Ringing,
+            Tasks,
+            Task,
+            TaskStatus,
+            TaskNote,
+            Person,
+            TaskAct,
+            Activity,
+            ActiveProject,
+            ActiveAgent,
+            Workflows,
+            WorkflowCard,
+            StepState,
+            WorkflowStep,
+            Tone,
+            LastRun,
+            WorkflowRuns,
+            WorkflowRun,
+            RunStep,
+            Starter,
+            WorkflowFrom,
+            NewWorkflow,
+            TeamItem,
+            TeamOffer,
+            TeamCard,
+            TeamWorkflow,
+            TeamPicks,
+            SkillsOf,
+            Skills,
+            SkillAgent,
+            Skill,
+            RecommendedSkill,
+            FoundSkills,
+            FoundSkill,
+            SkillsAct,
+            SkillsChanged,
+            SkillUpdates,
+            SavedItem,
+            SavedKind,
+            AgentPreset,
+            PresetKind,
+            InjectionMode,
+            EnvVar,
+            Runner,
+            Snippet,
+            Loop,
+            LoopSchedule,
+            PostRunAction,
+            RemoteHost,
+            RemoteOs,
+            WindowsShell,
+            SshAuth,
+            Identity,
+            Workflow,
+            StepAgent,
+            ReviewStep,
+            CommandStep,
+            CommandSlot,
+            WorkflowSchedule,
+            Trigger,
+            TimeOfDay,
+            DayMask,
+            ChainTrigger,
+            ChainWhen,
+            Isolation,
+            OnPass,
+            WorkflowTemplate,
+            WorkflowContent,
+            WorkflowStepContent,
+            WorkflowReviewContent,
+            WorkflowPin,
             SessionState,
             SignedIn,
             WorkspaceEntry,
+            WorkspaceName,
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/ui/src/proto.ts");
         if std::env::var_os("MUXEL_WRITE_TYPES").is_some() {

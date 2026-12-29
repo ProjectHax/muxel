@@ -53,6 +53,7 @@ fn default_command_timeout_minutes() -> u32 {
 
 /// A local wall-clock time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TimeOfDay {
     /// Hour, 0 to 23.
     #[serde(default)]
@@ -78,6 +79,7 @@ impl TimeOfDay {
 /// with none of the seven bits set, or all seven, means every day.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DayMask(pub u8);
 
 impl DayMask {
@@ -115,6 +117,7 @@ impl DayMask {
 /// What starts a workflow run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Trigger {
     /// Only when started by hand.
     #[default]
@@ -138,6 +141,7 @@ pub enum Trigger {
 
 /// When a [`Workflow`] fires: a [`Trigger`] on the weekdays a [`DayMask`] allows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkflowSchedule {
     /// What starts a run.
     #[serde(default)]
@@ -167,6 +171,7 @@ impl LocalClock {
 
 /// The agent behind one step of a workflow, and how to launch it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StepAgent {
     /// The agent preset to launch. `None` is a step with no agent chosen yet.
     #[serde(default)]
@@ -188,6 +193,7 @@ pub struct StepAgent {
 
 /// One review of the author's changes, on its own agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ReviewStep {
     /// Identity that survives edits and reordering.
     #[serde(default = "Uuid::new_v4")]
@@ -206,6 +212,7 @@ pub struct ReviewStep {
 /// What a command step runs before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum CommandSlot {
     /// The author: once, after the run's folder is ready, and not again in a fix
     /// round.
@@ -228,6 +235,7 @@ pub enum CommandSlot {
 /// terminal in the folder it works in, and whose output goes to the next item of
 /// the pipeline (see [`Workflow::pipeline`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CommandStep {
     /// Identity that survives edits and reordering, and that a sync or a team
     /// copy compares by.
@@ -295,6 +303,7 @@ pub fn command_feeding(pipeline: &[PipelineItem], item: PipelineItem) -> Option<
 /// Where a workflow run works.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Isolation {
     /// In a new git worktree per run.
     #[default]
@@ -306,6 +315,7 @@ pub enum Isolation {
 /// What happens when every review passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OnPass {
     /// Leave the changes where they are.
     #[default]
@@ -317,6 +327,7 @@ pub enum OnPass {
 /// Which outcome of another workflow starts this one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum ChainWhen {
     /// The other run finished without failing or being interrupted.
     #[default]
@@ -327,6 +338,7 @@ pub enum ChainWhen {
 
 /// Start a workflow when another one's run ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChainTrigger {
     /// The workflow to follow.
     #[serde(default)]
@@ -338,6 +350,7 @@ pub struct ChainTrigger {
 
 /// A saved run: an author prompt on a project, on a schedule, then review steps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Workflow {
     /// Identity that chain links and run records point at.
     #[serde(default = "Uuid::new_v4")]
@@ -468,6 +481,30 @@ impl Workflow {
         }
         items.extend(before(CommandSlot::End));
         items
+    }
+
+    /// A copy called `name`, switched off. Its reviews are steps of their own, and
+    /// its commands run before those.
+    pub fn copy(&self, name: String) -> Self {
+        let mut copy = Self {
+            id: Uuid::new_v4(),
+            name,
+            enabled: false,
+            ..self.clone()
+        };
+        let renamed: Vec<(Uuid, Uuid)> = copy
+            .reviews
+            .iter_mut()
+            .map(|review| (std::mem::replace(&mut review.id, Uuid::new_v4()), review.id))
+            .collect();
+        for command in &mut copy.commands {
+            if let CommandSlot::Review { id } = &mut command.before
+                && let Some((_, new)) = renamed.iter().find(|(old, _)| old == id)
+            {
+                *id = *new;
+            }
+        }
+        copy
     }
 
     /// Every problem that stops this workflow from running, in a stable order:
@@ -2350,6 +2387,25 @@ mod tests {
                 review_item(1)
             ]
         );
+    }
+
+    #[test]
+    fn a_copy_has_steps_of_its_own_in_the_same_order() {
+        let presets = presets();
+        let mut workflow = reviewed(&presets);
+        workflow.enabled = true;
+        workflow.commands = vec![
+            command("test", before_review(&workflow, 1)),
+            command("clean", CommandSlot::End),
+        ];
+        let copy = workflow.copy("Again".to_string());
+        assert!(copy.id != workflow.id && !copy.enabled);
+        assert_eq!((&copy.name[..], &copy.prompt), ("Again", &workflow.prompt));
+        assert_eq!(copy.pipeline(), workflow.pipeline());
+        for (review, copied) in workflow.reviews.iter().zip(&copy.reviews) {
+            assert_ne!(review.id, copied.id);
+            assert_eq!(review.prompt, copied.prompt);
+        }
     }
 
     #[test]

@@ -86,6 +86,15 @@ pub enum FromBrowser {
     },
     /// Open a muxel window with this workspace, which none has open.
     OpenWorkspace(Uuid),
+    /// List a new workspace.
+    NewWorkspace {
+        name: String,
+        answer: Reply<Uuid>,
+    },
+    DeleteWorkspace {
+        workspace: Uuid,
+        answer: Reply<()>,
+    },
     /// [`crate::Panel::status`] says something else now.
     StatusChanged,
 }

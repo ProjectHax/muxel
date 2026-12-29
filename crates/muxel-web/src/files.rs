@@ -29,6 +29,8 @@ pub enum FileOf {
     Path { at: Repo, path: String },
     /// The one in an editor pane.
     Pane(Uuid),
+    /// One that went with a message of a chat, by the name it is kept under.
+    Chat { chat: Uuid, file: String },
 }
 
 /// What a file holds.
@@ -45,6 +47,8 @@ pub enum UploadTo {
     Folder { project: Uuid, folder: String },
     /// Somewhere its agent can read it, and type the path there.
     Pane(Uuid),
+    /// Kept for the next message to a chat, under this name.
+    Chat(Uuid),
 }
 
 /// Tells a text from any other.
@@ -65,12 +69,12 @@ pub(crate) fn routes() -> Router<Here> {
         .route("/upload", limited(post(upload), LARGEST_UPLOAD))
 }
 
-fn refused(why: String) -> Response {
+pub(crate) fn refused(why: String) -> Response {
     (StatusCode::UNPROCESSABLE_ENTITY, Json(Refusal { why })).into_response()
 }
 
 /// The app is gone, or dropped the question.
-fn no_answer() -> Response {
+pub(crate) fn no_answer() -> Response {
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
@@ -117,6 +121,7 @@ struct FileQuery {
     pane: Option<Uuid>,
     project: Option<Uuid>,
     worktree: Option<Uuid>,
+    chat: Option<Uuid>,
     path: Option<String>,
 }
 
@@ -124,6 +129,10 @@ impl FileQuery {
     fn file(self) -> Option<FileOf> {
         if let Some(pane) = self.pane {
             return Some(FileOf::Pane(pane));
+        }
+        if let Some(chat) = self.chat {
+            let file = self.path?;
+            return Some(FileOf::Chat { chat, file });
         }
         let at = match (self.project, self.worktree) {
             (Some(project), None) => Repo::Project(project),
@@ -202,6 +211,7 @@ struct UploadQuery {
     browser: Option<Uuid>,
     pane: Option<Uuid>,
     project: Option<Uuid>,
+    chat: Option<Uuid>,
     #[serde(default)]
     folder: String,
     name: String,
@@ -212,12 +222,13 @@ async fn upload(
     Query(query): Query<UploadQuery>,
     body: Bytes,
 ) -> Response {
-    let to = match (query.pane, query.project) {
-        (Some(pane), None) => UploadTo::Pane(pane),
-        (None, Some(project)) => UploadTo::Folder {
+    let to = match (query.pane, query.project, query.chat) {
+        (Some(pane), None, None) => UploadTo::Pane(pane),
+        (None, Some(project), None) => UploadTo::Folder {
             project,
             folder: query.folder,
         },
+        (None, None, Some(file)) => UploadTo::Chat(file),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     let (answer, answered) = oneshot::channel();

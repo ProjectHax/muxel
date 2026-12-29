@@ -12,12 +12,40 @@ use crate::i18n::{t, tf};
 use crate::integrations::{self, RepoLoc};
 use gpui::{Context, WeakEntity, Window};
 use muxel_core::remote_ops::paste_file_name;
-use muxel_core::{AgentPreset, InstanceKind, SplitDirection};
+use muxel_core::{AgentPreset, InstanceKind, RemoteHost, SplitDirection};
 use muxel_web::{self as web, Ask, Contents, FileOf, Reply, Repo, Told, UploadTo};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
+
+/// What is left to do when a browser is about to hear the answer.
+pub(super) type Then = Box<
+    dyn FnOnce(&mut MuxelApp, &Result<Told, String>, &mut Window, &mut Context<MuxelApp>) + 'static,
+>;
+
+/// Something a browser wants to know.
+pub(super) struct Wanted {
+    look: Look,
+    then: Option<Then>,
+}
+
+impl Wanted {
+    pub(super) fn new(look: impl FnOnce() -> Result<Told, String> + Send + 'static) -> Self {
+        Self::from(Box::new(look) as Look)
+    }
+
+    pub(super) fn then(mut self, then: Then) -> Self {
+        self.then = Some(then);
+        self
+    }
+}
+
+impl From<Look> for Wanted {
+    fn from(look: Look) -> Self {
+        Self { look, then: None }
+    }
+}
 
 /// How long a file stays that was pasted for an agent, as on an SSH host.
 const KEEP_PASTED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -286,20 +314,8 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let browser = browser.filter(|browser| self.web.browsers.contains_key(browser));
-        let changes = matches!(
-            ask,
-            Ask::Save { .. } | Ask::GitCommand { .. } | Ask::PullRequest { .. }
-        );
-        let saves = match &ask {
-            Ask::Save { pane, name, .. } => Some((*pane, name.clone())),
-            _ => None,
-        };
-        let look = match self.web_look_at_git(ask) {
-            Ok(look) => look,
-            Err(ask) => self.web_look_at_files(ask, cx),
-        };
-        let look = match look {
-            Ok(look) => look,
+        let Wanted { look, then } = match self.web_look(browser, ask, cx) {
+            Ok(wanted) => wanted,
             Err(why) => {
                 let _ = answer.send(Err(why));
                 return;
@@ -307,27 +323,95 @@ impl MuxelApp {
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let told = cx.background_executor().spawn(async move { look() }).await;
-            if let Some((pane, name)) = saves
-                && let Ok(Told::Save(web::Saved { theirs: None, .. })) = &told
-            {
+            let mut then = then;
+            if then.is_some() {
                 Self::in_project_or_main(&this, None, cx, |app, window, cx| {
-                    app.web_saved(pane, name.as_deref(), window, cx)
-                });
-            }
-            if changes {
-                let _ = this.update(cx, |app, cx| {
-                    app.request_changes(cx);
-                    // A changed key of the host is for whoever is there to answer.
-                    if let (Err(why), Some(_)) = (&told, browser) {
-                        app.on_behalf_of(browser, cx, |app, cx| {
-                            app.handle_ssh_error(why, None, SshRetry::None, cx);
-                        });
+                    if let Some(then) = then.take() {
+                        app.on_behalf_of(browser, cx, |app, cx| then(app, &told, window, cx));
                     }
                 });
             }
             let _ = answer.send(told);
         })
         .detach();
+    }
+
+    fn web_look(
+        &mut self,
+        browser: Option<Uuid>,
+        ask: Ask,
+        cx: &mut Context<Self>,
+    ) -> Result<Wanted, String> {
+        // What a browser does to a repository or to files shows on the desktop too.
+        let then: Option<Then> = match &ask {
+            Ask::Save { pane, name, .. } => {
+                let (pane, name) = (*pane, name.clone());
+                Some(Box::new(move |app, told, window, cx| {
+                    if matches!(told, Ok(Told::Save(web::Saved { theirs: None, .. }))) {
+                        app.web_saved(pane, name.as_deref(), window, cx);
+                    }
+                    app.web_changed(told, cx);
+                }))
+            }
+            Ask::GitCommand { .. } | Ask::PullRequest { .. } => {
+                Some(Box::new(|app, told, _, cx| app.web_changed(told, cx)))
+            }
+            _ => None,
+        };
+        let ask = match self.web_look_at_git(ask) {
+            Ok(look) => return Ok(Wanted { look: look?, then }),
+            Err(ask) => ask,
+        };
+        let ask = match self.web_look_at_content(ask) {
+            Ok(wanted) => return wanted,
+            Err(ask) => ask,
+        };
+        let ask = match self.web_look_at_chats(browser, ask, cx) {
+            Ok(wanted) => return wanted,
+            Err(ask) => ask,
+        };
+        let ask = match self.web_look_at_logs(ask, cx) {
+            Ok(wanted) => return wanted,
+            Err(ask) => ask,
+        };
+        if let Ask::Importable { project } = ask {
+            return self.web_importable(browser, project, cx);
+        }
+        if ask == Ask::Tasks {
+            let tasks = self.web_tasks()?;
+            return Ok(Wanted::new(move || Ok(Told::Tasks(tasks))));
+        }
+        let ask = match self.web_look_at_workflows(ask, cx) {
+            Ok(wanted) => return wanted,
+            Err(ask) => ask,
+        };
+        let ask = match self.web_look_at_skills(browser, ask) {
+            Ok(wanted) => return wanted,
+            Err(ask) => ask,
+        };
+        let look = self.web_look_at_files(ask, cx)?;
+        Ok(Wanted { look, then })
+    }
+
+    /// Git or a file may have changed for a browser.
+    fn web_changed(&mut self, told: &Result<Told, String>, cx: &mut Context<Self>) {
+        self.request_changes(cx);
+        if let Err(why) = told {
+            self.ask_about_host_key(None, why, cx);
+        }
+    }
+
+    /// `why` something on a host failed can be that its key has changed. That is for
+    /// the browser it was done for to answer, if it is still there.
+    pub(super) fn ask_about_host_key(
+        &mut self,
+        host: Option<&RemoteHost>,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asker().is_some() {
+            self.handle_ssh_error(why, host, SshRetry::None, cx);
+        }
     }
 
     fn web_look_at_files(&self, ask: Ask, cx: &gpui::App) -> Result<Look, String> {
@@ -516,12 +600,17 @@ impl MuxelApp {
     }
 
     pub(super) fn read_for_browser(
-        &self,
+        &mut self,
         file: FileOf,
         answer: Reply<Contents>,
         cx: &mut Context<Self>,
     ) {
         let found = match file {
+            FileOf::Chat { chat, file } => {
+                let path = self.web_chat_attachment(chat, &file, cx);
+                let _ = answer.send(path.map(Contents::Here));
+                return;
+            }
             FileOf::Path { at, path } => self.web_path(at, &path),
             FileOf::Pane(pane) => self.web_editor(pane, cx).and_then(|file| {
                 let no_file = || t("This pane has no file").to_string();
@@ -570,6 +659,10 @@ impl MuxelApp {
         let put = match &to {
             UploadTo::Folder { project, folder } => self.web_new_file(*project, folder, name),
             UploadTo::Pane(pane) => self.web_file_for(*pane, name, cx),
+            UploadTo::Chat(file) => {
+                let _ = answer.send(self.web_take_chat_file(browser, *file, name, bytes));
+                return;
+            }
         };
         let (loc, put) = match put {
             Ok(put) => put,
@@ -635,6 +728,8 @@ impl MuxelApp {
                 self.request_changes(cx);
                 Ok(())
             }
+            // It never went to a disk.
+            UploadTo::Chat(_) => Ok(()),
             UploadTo::Pane(pane) => {
                 let session = self.paste_session(pane, cx);
                 let session =

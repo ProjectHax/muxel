@@ -2,6 +2,7 @@
 
 import { batch, computed, signal } from "@preact/signals";
 import type {
+  Alarm,
   Closing,
   Launcher,
   Layout,
@@ -25,6 +26,9 @@ export const notifications = signal<Notification[]>([]);
 export const closing = signal<Closing[]>([]);
 const noRepos: Repos = { branches: {}, changed: {}, pullRequests: false };
 export const repos = signal<Repos>(noRepos);
+
+const noAlarm: Alarm = { sounding: false, ringing: [] };
+export const alarm = signal<Alarm>(noAlarm);
 
 const chosenProject = signal<string | null>(null);
 /** The pane chosen last in each project. */
@@ -64,6 +68,9 @@ export function show(state: State): void {
     case "repos":
       repos.value = state.value;
       break;
+    case "alarm":
+      alarm.value = state.value;
+      break;
   }
 }
 
@@ -84,8 +91,22 @@ export function front(tabs: Tabs, chosen: Record<string, string>): string | null
 
 export const frontOf = (tabs: Tabs): string | null => front(tabs, chosenTab.value);
 
-/** Every agent in every project, in place of the panes. */
-export const dashboard = signal(false);
+/** What has the middle of the page. */
+export type View =
+  | "panes"
+  | "dashboard"
+  | "changes"
+  | "memory"
+  | "files"
+  | "accomplishments"
+  | "reminders"
+  | "chat"
+  | "workflows"
+  | "tasks"
+  | "settings";
+export const view = signal<View>("panes");
+/** To the panes from `to`, or else to it. */
+export const toggleView = (to: View): void => void (view.value = view.value === to ? "panes" : to);
 /** The group of tabs that has the project's whole space, by its id. */
 export const maximized = signal<string | null>(null);
 
@@ -110,7 +131,7 @@ export function selectPane(inProject: Project, pane: string): void {
     if (group) chosenTab.value = { ...chosenTab.value, [group.id]: pane };
     // Whatever hides it goes.
     if (maximized.value !== group?.id) maximized.value = null;
-    dashboard.value = false;
+    view.value = "panes";
   });
 }
 
@@ -142,10 +163,12 @@ export function clear(): void {
   batch(() => {
     workspace.value = null;
     projects.value = null;
+    view.value = "panes";
     statuses.value = {};
     launcher.value = null;
     notifications.value = [];
     closing.value = [];
     repos.value = noRepos;
+    alarm.value = noAlarm;
   });
 }

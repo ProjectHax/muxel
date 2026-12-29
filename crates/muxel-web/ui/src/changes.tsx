@@ -11,7 +11,6 @@ import { type Item, openMenu } from "./menu";
 import { openFile } from "./open";
 import { Icon, IconButton } from "./parts";
 import type { Change, Changes, DiffOf, Project, Repo, WorktreeFiles } from "./proto";
-import { changesOpen } from "./screen";
 import { run } from "./session";
 import { repos } from "./store";
 import { canStage, canUnstage, folderOf, markOf, nameOf, pathOf } from "./tree";
@@ -22,7 +21,7 @@ const ON_HOST = 10_000;
 
 const tab = signal<"files" | "worktrees">("files");
 
-export function ChangesPanel({ inProject }: { inProject: Project }) {
+export function ChangesPanel({ inProject, close }: { inProject: Project; close(): void }) {
   const known = repos.value.branches[inProject.id];
   const every = inProject.remote ? ON_HOST : HERE;
   return (
@@ -51,7 +50,7 @@ export function ChangesPanel({ inProject }: { inProject: Project }) {
             <span class="truncate">{known.current ?? t("no branch")}</span>
           </button>
         )}
-        <IconButton icon="close.svg" label={t("Close")} onClick={() => (changesOpen.value = false)} />
+        <IconButton icon="close.svg" label={t("Close")} onClick={close} />
       </header>
       {!known ? (
         <p class="p-3 text-xs text-muted-foreground">{t("Not a git repository.")}</p>

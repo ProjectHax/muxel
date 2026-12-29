@@ -99,54 +99,112 @@ enum SkillsOutcome {
 }
 
 /// Drop a fetched clone off the UI thread (removing it touches the disk).
-fn release(fetched: Option<Arc<Fetched>>) {
+pub(super) fn release(fetched: Option<Arc<Fetched>>) {
     if let Some(f) = fetched {
         std::thread::spawn(move || drop(f));
     }
 }
 
-fn skills_work_dir() -> Option<PathBuf> {
+pub(super) fn skills_work_dir() -> Option<PathBuf> {
     muxel_store::data_dir().map(|d| d.join("skill-fetch"))
 }
 
 /// Connect, rescan, run `op`, rescan — the shape of every change.
+pub(super) fn change(
+    machine: Machine,
+    scope: &Scope,
+    keys: &[String],
+    op: impl FnOnce(&sk::Host, &Snapshot) -> ChangeReport,
+) -> (ChangeReport, Result<Snapshot, String>) {
+    let failed = |e: String| ChangeReport {
+        failed: keys.iter().map(|k| (k.clone(), e.clone())).collect(),
+        ..Default::default()
+    };
+    let host = match sk::connect(machine) {
+        Ok(h) => h,
+        Err(e) => return (failed(e.clone()), Err(e)),
+    };
+    let report = match sk::scan(&host, scope) {
+        Ok(snap) => op(&host, &snap),
+        Err(e) => failed(e),
+    };
+    (report, sk::scan(&host, scope))
+}
+
 fn change_job(
     machine: Machine,
     scope: Scope,
     keys: Vec<String>,
     op: impl FnOnce(&sk::Host, &Snapshot) -> ChangeReport,
 ) -> SkillsOutcome {
-    let failed = |e: String, keys: &[String]| ChangeReport {
-        failed: keys.iter().map(|k| (k.clone(), e.clone())).collect(),
-        ..Default::default()
-    };
-    let host = match sk::connect(machine) {
-        Ok(h) => h,
-        Err(e) => {
-            return SkillsOutcome::Changed {
-                report: failed(e.clone(), &keys),
-                keys,
-                snapshot: Err(e),
-            };
-        }
-    };
-    let report = match sk::scan(&host, &scope) {
-        Ok(snap) => op(&host, &snap),
-        Err(e) => failed(e, &keys),
-    };
+    let (report, snapshot) = change(machine, &scope, &keys, op);
     SkillsOutcome::Changed {
         keys,
         report,
-        snapshot: sk::scan(&host, &scope),
+        snapshot,
     }
 }
 
+/// Fetch a recommended skill and install it for `agents`.
+pub(super) fn install_curated(
+    env: &Arc<integrations::GitEnv>,
+    work: &Path,
+    machine: Machine,
+    scope: &Scope,
+    c: &CuratedSkill,
+    agents: &BTreeSet<SkillAgent>,
+) -> (ChangeReport, Result<Snapshot, String>) {
+    let fetched = match sk::fetch(env, work, c.repo) {
+        Ok(f) => f,
+        Err(e) => {
+            let report = ChangeReport {
+                failed: vec![(c.repo.to_string(), fetch_error_text(&e))],
+                ..Default::default()
+            };
+            let now = sk::connect(machine).and_then(|h| sk::scan(&h, scope));
+            return (report, now);
+        }
+    };
+    let picks: Vec<usize> = fetched
+        .skills
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            c.skills.is_empty() || c.skills.contains(&s.found.frontmatter.name.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    change(machine, scope, &[c.repo.to_string()], |host, snap| {
+        let mut report = sk::install(host, snap, &fetched, &picks, agents);
+        if picks.is_empty() {
+            report.failed.push((
+                c.repo.to_string(),
+                t("The skill is no longer in its repository.").to_string(),
+            ));
+        }
+        report
+    })
+}
+
 /// The agent's icon for the page.
-fn agent_icon(agent: SkillAgent) -> SharedString {
+pub(super) fn agent_icon(agent: SkillAgent) -> SharedString {
     agent_icon_path(Some(agent.program()))
 }
 
-fn protection_text(p: Protection) -> String {
+/// Why the `skills` CLI's own list of skills is left alone.
+pub(super) fn lock_warning(snap: &Snapshot) -> Option<SharedString> {
+    use muxel_core::skills::lock::LockError;
+    Some(match snap.lock.as_ref().err()? {
+        LockError::Malformed => {
+            t("The skills CLI's lock file couldn't be read, so muxel won't change it.")
+        }
+        LockError::Newer(_) => {
+            t("The skills CLI's lock file is from a newer version, so muxel won't change it.")
+        }
+    })
+}
+
+pub(super) fn protection_text(p: Protection) -> String {
     match p {
         Protection::Synced => t("Synced from your claude.ai account. Manage it there.").to_string(),
         Protection::Bundled(a) => tf(
@@ -156,7 +214,7 @@ fn protection_text(p: Protection) -> String {
     }
 }
 
-fn curated_text(c: &CuratedSkill) -> (SharedString, SharedString) {
+pub(super) fn curated_text(c: &CuratedSkill) -> (SharedString, SharedString) {
     match c.id {
         "security-audit" => (
             t("Security audit"),
@@ -232,7 +290,7 @@ fn curated_text(c: &CuratedSkill) -> (SharedString, SharedString) {
     }
 }
 
-fn category_title(c: CuratedCategory) -> SharedString {
+pub(super) fn category_title(c: CuratedCategory) -> SharedString {
     match c {
         CuratedCategory::Security => t("Security"),
         CuratedCategory::Workflow => t("Workflow"),
@@ -245,7 +303,12 @@ impl MuxelApp {
     // --- Where: machine and scope ---
 
     fn skills_machine(&self) -> Option<Machine> {
-        let Some(id) = self.skills_page.machine else {
+        self.skills_on(self.skills_page.machine)
+    }
+
+    /// Host `machine`, or this computer.
+    pub(super) fn skills_on(&self, machine: Option<Uuid>) -> Option<Machine> {
+        let Some(id) = machine else {
             return Some(Machine::Local);
         };
         let host = self
@@ -265,7 +328,12 @@ impl MuxelApp {
     }
 
     fn skills_scope(&self) -> Option<Scope> {
-        let Some(pid) = self.skills_page.project else {
+        self.skills_of(self.skills_page.project)
+    }
+
+    /// Those of a project, or the user's.
+    pub(super) fn skills_of(&self, project: Option<Uuid>) -> Option<Scope> {
+        let Some(pid) = project else {
             return Some(Scope::User);
         };
         let p = self.workspace.project(pid)?;
@@ -325,6 +393,13 @@ impl MuxelApp {
         page.notices.clear();
         page.scan_error = None;
         page.checking = false;
+    }
+
+    /// Somebody else changed skills: look again, if the page has any to show.
+    pub(super) fn skills_changed(&mut self, cx: &mut Context<Self>) {
+        if self.skills_page.loaded {
+            self.skills_rescan(cx);
+        }
     }
 
     fn skills_rescan(&mut self, cx: &mut Context<Self>) {
@@ -529,38 +604,12 @@ impl MuxelApp {
         let busy = format!("curated:{id}");
         self.skills_page.busy.insert(busy.clone());
         self.skills_spawn(cx, move || {
-            let fetched = match sk::fetch(&env, &work, c.repo) {
-                Ok(f) => f,
-                Err(e) => {
-                    return SkillsOutcome::Changed {
-                        keys: vec![busy.clone()],
-                        report: ChangeReport {
-                            failed: vec![(c.repo.to_string(), fetch_error_text(&e))],
-                            ..Default::default()
-                        },
-                        snapshot: sk::connect(machine).and_then(|h| sk::scan(&h, &scope)),
-                    };
-                }
-            };
-            let picks: Vec<usize> = fetched
-                .skills
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    c.skills.is_empty() || c.skills.contains(&s.found.frontmatter.name.as_str())
-                })
-                .map(|(i, _)| i)
-                .collect();
-            change_job(machine, scope, vec![busy], move |host, snap| {
-                let mut report = sk::install(host, snap, &fetched, &picks, &agents);
-                if picks.is_empty() {
-                    report.failed.push((
-                        c.repo.to_string(),
-                        t("The skill is no longer in its repository.").to_string(),
-                    ));
-                }
-                report
-            })
+            let (report, snapshot) = install_curated(&env, &work, machine, &scope, c, &agents);
+            SkillsOutcome::Changed {
+                keys: vec![busy],
+                report,
+                snapshot,
+            }
         });
     }
 
@@ -639,15 +688,7 @@ impl MuxelApp {
         let Some(snap) = &page.snapshot else {
             return col.into_any_element();
         };
-        if let Err(e) = &snap.lock {
-            let msg = match e {
-                muxel_core::skills::lock::LockError::Malformed => {
-                    t("The skills CLI's lock file couldn't be read, so muxel won't change it.")
-                }
-                muxel_core::skills::lock::LockError::Newer(_) => t(
-                    "The skills CLI's lock file is from a newer version, so muxel won't change it.",
-                ),
-            };
+        if let Some(msg) = lock_warning(snap) {
             col = col.child(form.status(msg, pal.warning));
         }
         let bundled = snap.rows.iter().filter(|r| r.read_only().is_some()).count();
@@ -1444,7 +1485,7 @@ impl MuxelApp {
 }
 
 /// `2026-11-12T04:16:21.494Z` → the local date and time.
-fn short_date(iso: &str) -> String {
+pub(super) fn short_date(iso: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(iso)
         .map(|d| {
             d.with_timezone(&chrono::Local)

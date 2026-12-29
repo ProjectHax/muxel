@@ -43,9 +43,10 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 libc = "0.2"
 
 [dev-dependencies]
+muxel-core = { workspace = true, features = ["ts"] }
 muxel-store = { workspace = true, features = ["test-support"] }
 # Writes the front end's types from the ones in `proto.rs`.
-ts-rs = { version = "12", features = ["uuid-impl"] }
+ts-rs = { version = "12", features = ["uuid-impl", "no-serde-warnings"] }
 # The widths that muxel's terminal gives characters, for the page's.
 unicode-width = "0.2"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

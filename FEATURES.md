@@ -3003,8 +3003,8 @@ feature is added or changed, update the matching entry here in the same change**
   to a browser on this computer, or on another device such as a phone. It is off by
   default. It shows the sidebar with its projects, worktrees, panes and their status,
   tabs and splits, and live terminals with colors, links, mouse and scrollback, in
-  muxel's own theme. You can type, paste and click in every terminal. More of the
-  desktop's features follow; until then it is marked **Preview**.
+  muxel's own theme. You can type, paste and click in every terminal. It is marked
+  **Preview** until it also reads aloud, takes dictation and shows browser panes.
 - **Running agents from there** — open agents, tabs and splits, in a new git worktree or
   one that was kept; duplicate, restart, rename, pin and close panes, with the same
   countdown and **Undo** as on the desktop; drag tabs and panes to another place, and
@@ -3012,8 +3012,7 @@ feature is added or changed, update the matching entry here in the same change**
   libraries, stop or pause workflows, and send one message to the agents you pick.
   Questions such as "Close terminals?" are asked in the browser that caused them.
   Closing the last pane of a worktree there never deletes work: a worktree that still
-  has some is kept. An SSH host whose password isn't saved has to be connected on the
-  desktop first.
+  has some is kept. The password of an SSH host is asked for there as well.
 - **Git from there** — the project's git menu, a **Changes** panel with the changed files
   of the project and of each worktree, diffs in one column or side by side, staging,
   discarding, and commits of everything or of the files you tick. Worktrees can be
@@ -3029,6 +3028,19 @@ feature is added or changed, update the matching entry here in the same change**
 - **Pictures and files for an agent** — paste or drop them on a terminal, or attach them
   from its menu or the phone's key bar: muxel keeps the file for a week and pastes its
   path.
+- **Every view from there** — **Chat** with its history, models and attachments;
+  **Workflows** as cards with their runs, and an editor for their steps, schedule and
+  reviews; a project's shared **Memory**; **Accomplishments** and **Reminders** of every
+  project, with an alarm in the browser when one is due; and, with muxel Cloud,
+  **Tasks** and what your team is working on.
+- **Editing what you made** — the browser's Settings edits agents, tasks, snippets, loops,
+  workflows, skills, shared libraries, SSH hosts and identities, and each project's
+  options. A save is refused if the same thing was changed on the desktop meanwhile, and
+  what you typed stays. muxel's own preferences, the panel's settings, outside control
+  and the Cloud account can only be changed on the desktop.
+- **Projects and workspaces from there** — add a project from a folder of the muxel
+  computer or of an SSH host, import agents that run outside muxel, and create, open and
+  delete workspaces.
 - **Finding your way** — a palette finds panes, files and commands, a view shows every agent in
   every project, the bell lists notifications, and a terminal can be searched. The
   desktop's keyboard shortcuts work there too, as you have set them, except those a

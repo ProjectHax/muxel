@@ -37,6 +37,7 @@ impl MuxelApp {
             web::State::Notifications(self.web_notifications()),
             web::State::Closing(self.web_closing()),
             web::State::Repos(self.web_repos()),
+            web::State::Alarm(self.web_alarm()),
         ] {
             running.panel.publish(state);
         }
@@ -184,7 +185,7 @@ impl MuxelApp {
 }
 
 impl MuxelApp {
-    fn web_launcher(&self) -> web::Launcher {
+    pub(super) fn web_launcher(&self) -> web::Launcher {
         let icon = |path: SharedString| Some(path.trim_start_matches("icons/").to_string());
         let running = active_loop_ids(&self.running_loops, true);
         let engine = self.workflow_engine.as_ref();
@@ -241,6 +242,8 @@ impl MuxelApp {
                 })
                 .collect(),
             workflows_paused: engine.is_some_and(|engine| engine.paused()),
+            workflows_waiting: self.workflows_ui.attention,
+            tasks: self.tasks_available().then(|| self.tasks_badge()),
             libraries: self.web_libraries(),
             shortcuts: DEFAULT_KEYBINDINGS
                 .iter()

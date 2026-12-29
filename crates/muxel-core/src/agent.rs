@@ -25,6 +25,7 @@ mod codex_lookup_tests;
 
 /// What a preset opens: a terminal agent or a web-browser pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum PresetKind {
     /// A terminal running an agent/shell (`program`, `args`, … apply).
     #[default]
@@ -36,6 +37,7 @@ pub enum PresetKind {
 /// How an instance's system prompt is delivered to the agent.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum InjectionMode {
     /// Don't inject a system prompt.
     #[default]
@@ -50,6 +52,7 @@ pub enum InjectionMode {
 
 /// An environment variable applied to an agent's process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EnvVar {
     pub key: String,
     pub value: String,
@@ -62,6 +65,7 @@ fn default_model_flag() -> Option<String> {
 /// A launch template for an agent. Editable + persisted; `compose_args` turns
 /// the structured fields (model/effort/extra) into a concrete argument list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AgentPreset {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,

@@ -1,29 +1,36 @@
 import { type Signal, signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
-import { launchGroups, paneGroups, viewItems } from "./actions";
+import { useEffect, useRef } from "preact/hooks";
+import { launchGroups, paneGroups } from "./actions";
 import { ask, keep } from "./ask";
 import { ChangesPanel } from "./changes";
+import { ChatView } from "./chat";
+import { Choose, readWorkspaces } from "./choose";
 import { Dashboard } from "./dashboard";
-import { Dialogs } from "./dialogs";
+import { confirm, Dialogs } from "./dialogs";
+import { drafts } from "./drafts";
 import { Corner } from "./feed";
 import { FilesPanel } from "./files";
+import { Hotbar, viewRows } from "./hotbar";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
-import { type Item, Menu, openMenu } from "./menu";
+import { AccomplishmentsView, MemoryView, RemindersView, showRinging } from "./logs";
+import { DialogButton, type Item, Menu, openMenu } from "./menu";
+import { newProject } from "./new-project";
 import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
 import { PaneBody, Panes, useSeen, useStarted } from "./panes";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Project, SessionState, WorkspaceEntry } from "./proto";
 import { changesOpen, drawer, filesOpen, narrow } from "./screen";
+import { Settings } from "./settings";
 import { Side } from "./side";
-import { connect, connection, disconnect, problem, report } from "./session";
+import { connect, connection, disconnect, problem } from "./session";
 import { listenForShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar";
 import { SignIn } from "./sign-in";
 import {
-  dashboard,
+  alarm,
   findPane,
   focused,
   groups,
@@ -31,8 +38,13 @@ import {
   projects,
   selectPane,
   statuses,
+  toggleView,
+  type View,
+  view,
   workspace,
 } from "./store";
+import { TasksView } from "./tasks";
+import { WorkflowsView } from "./workflows";
 
 /** What the page is doing before there is a workspace to show. */
 type Entry =
@@ -54,7 +66,7 @@ async function enter(): Promise<void> {
       entry.value = { at: "signIn" };
       return;
     }
-    const workspaces = (await (await ask("/api/workspaces")).json()) as WorkspaceEntry[];
+    const workspaces = await readWorkspaces();
     const open = workspaces.filter((one) => one.open);
     const wanted = location.hash.slice(1);
     const go = open.find(({ id }) => id === wanted) ?? (open.length === 1 ? open[0] : undefined);
@@ -75,9 +87,7 @@ function openWorkspace(id: string): void {
 async function chooseAnother(): Promise<void> {
   history.replaceState(null, "", location.pathname);
   disconnect();
-  const answer = await ask("/api/workspaces");
-  const workspaces = answer.ok ? ((await answer.json()) as WorkspaceEntry[]) : [];
-  entry.value = { at: "choosing", workspaces };
+  entry.value = { at: "choosing", workspaces: await readWorkspaces().catch(() => []) };
 }
 
 async function signOut(): Promise<void> {
@@ -101,62 +111,30 @@ export function App() {
     case "signIn":
       return <SignIn done={() => void enter()} />;
     case "choosing":
-      return <Choose workspaces={current.workspaces} />;
+      return <Choose workspaces={current.workspaces} open={openWorkspace} />;
     case "in":
       return <Shell />;
   }
 }
 
-function Choose({ workspaces }: { workspaces: WorkspaceEntry[] }) {
-  const [opening, setOpening] = useState<string | null>(null);
-  const choose = async ({ id, open }: WorkspaceEntry): Promise<void> => {
-    if (open) return openWorkspace(id);
-    setOpening(id);
-    try {
-      if (await openThere(id)) return openWorkspace(id);
-      report(t("muxel couldn't open that workspace"));
-    } catch (error) {
-      report(error);
-    }
-    setOpening(null);
-  };
-  return (
-    <main class="grid h-full place-items-center overflow-y-auto p-6">
-      <div class="w-full max-w-sm space-y-3">
-        <h1 class="text-center text-lg font-semibold">{t("Choose a workspace")}</h1>
-        {workspaces.map((one) => (
-          <button
-            key={one.id}
-            type="button"
-            disabled={opening !== null}
-            class="flex w-full items-center justify-between gap-2 rounded border border-border bg-secondary px-3 py-2.5 text-left enabled:hover:bg-muted disabled:opacity-60"
-            onClick={() => void choose(one)}
-          >
-            <span class="truncate">{one.name}</span>
-            {!one.open && (
-              <span class="flex-none text-xs text-muted-foreground">
-                {opening === one.id ? t("Opening…") : t("Opens a muxel window")}
-              </span>
-            )}
-          </button>
-        ))}
-        {problem.value && <p role="alert">{problem.value}</p>}
-      </div>
-    </main>
-  );
+/** Whether something was typed here that isn't saved. */
+function somethingTyped(): boolean {
+  const open = projects.value?.flatMap(({ panes }) => panes) ?? [];
+  return Object.keys(drafts.value).length > 0 || open.some(({ id }) => unsaved.value.has(id));
 }
 
-/** Have muxel open a workspace in a new window, and wait for that. */
-async function openThere(id: string): Promise<boolean> {
-  const asked = await ask(`/api/workspaces/${id}/open`, { method: "POST" });
-  if (!asked.ok) return false;
-  for (let tries = 0; tries < 40; tries++) {
-    await new Promise((done) => setTimeout(done, 500));
-    const answer = await ask("/api/workspaces");
-    const now = answer.ok ? ((await answer.json()) as WorkspaceEntry[]) : [];
-    if (now.some((one) => one.id === id && one.open)) return true;
-  }
-  return false;
+const switchWorkspace = (): void => leave(t("Switch workspace"), chooseAnother);
+const leaveMuxel = (): void => leave(t("Sign out"), signOut);
+
+/** Leave the workspace, once the user agrees if that loses something. */
+function leave(go: string, done: () => Promise<void>): void {
+  if (!somethingTyped()) return void done();
+  confirm({
+    title: go,
+    text: t("What you typed here and didn't save is lost."),
+    go,
+    done: () => void done(),
+  });
 }
 
 function Shell() {
@@ -166,12 +144,11 @@ function Shell() {
   useEffect(listenForShortcuts, []);
   useEffect(() => {
     // Browsers ask in words of their own.
-    const leave = (event: BeforeUnloadEvent): void => {
-      const open = projects.value?.flatMap(({ panes }) => panes) ?? [];
-      if (open.some(({ id }) => unsaved.value.has(id))) event.preventDefault();
+    const ask = (event: BeforeUnloadEvent): void => {
+      if (somethingTyped()) event.preventDefault();
     };
-    addEventListener("beforeunload", leave);
-    return () => removeEventListener("beforeunload", leave);
+    addEventListener("beforeunload", ask);
+    return () => removeEventListener("beforeunload", ask);
   }, []);
   return (
     <div class="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
@@ -184,6 +161,7 @@ function Shell() {
         </p>
       )}
       <div class="flex min-h-0 flex-1">{narrow.value ? <Phone /> : <Desk />}</div>
+      {!narrow.value && <Hotbar />}
       <Corner />
       <Palette />
       <Menu />
@@ -229,6 +207,18 @@ function TitleBar() {
           onClick={(event) => openMenu(event, paneGroups(pane, shown), pane.title)}
         />
       )}
+      {alarm.value.ringing.length > 0 && (
+        <button
+          type="button"
+          class="flex flex-none items-center gap-1 rounded bg-warning px-1.5 py-1 text-xs text-primary-foreground"
+          title={t("Reminders due")}
+          aria-label={t("Reminders due")}
+          onClick={showRinging}
+        >
+          <Icon name="bell.svg" class="text-sm" />
+          {alarm.value.ringing.length}
+        </button>
+      )}
       <IconButton icon="search.svg" label={t("Search")} onClick={() => (paletteOpen.value = true)} />
       {!narrow.value && (
         <>
@@ -238,13 +228,13 @@ function TitleBar() {
               <Toggle icon="diff.svg" label={t("Changes")} what={changesOpen} />
             </>
           )}
-          <Toggle icon="layout-dashboard.svg" label={t("All agents")} what={dashboard} />
-          <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={() => void chooseAnother()} />
+          <ViewButton icon="settings.svg" label={t("Settings")} to="settings" />
+          <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={switchWorkspace} />
           {signedIn.value && (
             <button
               type="button"
               class="rounded px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
-              onClick={() => void signOut()}
+              onClick={leaveMuxel}
             >
               {t("Sign out")}
             </button>
@@ -261,13 +251,19 @@ function Toggle({ icon, label, what }: { icon: string; label: string; what: Sign
   );
 }
 
+function ViewButton({ icon, label, to }: { icon: string; label: string; to: View }) {
+  return (
+    <IconButton icon={icon} label={label} class={view.value === to ? "bg-muted" : ""} onClick={() => toggleView(to)} />
+  );
+}
+
 /** What a phone's title bar has no room for. */
 function drawerItems(): Item[] {
   return [
-    ...(project.value ? viewItems(project.value).slice(0, 2) : []),
-    { label: t("All agents"), icon: "layout-dashboard.svg", act: () => (dashboard.value = !dashboard.value) },
-    { label: t("Workspaces"), icon: "folder-open.svg", act: () => void chooseAnother() },
-    ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: () => void signOut() }] : []),
+    ...viewRows(),
+    { label: t("Settings"), icon: "settings.svg", act: () => toggleView("settings") },
+    { label: t("Workspaces"), icon: "folder-open.svg", act: switchWorkspace },
+    ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: leaveMuxel }] : []),
   ];
 }
 
@@ -280,27 +276,51 @@ function Desk() {
           <Sidebar chosen={() => {}} />
         </Side>
       )}
-      {shown && filesOpen.value && (
+      {shown && filesOpen.value && view.value !== "files" && (
         <Side name="files" at="left" usual={256}>
-          <FilesPanel key={shown.id} inProject={shown} chosen={() => {}} />
+          <FilesPanel key={shown.id} inProject={shown} chosen={() => {}} close={() => (filesOpen.value = false)} />
         </Side>
       )}
       <main class="min-w-0 flex-1 p-1">
-        {dashboard.value ? (
-          <Dashboard chosen={() => (dashboard.value = false)} />
-        ) : shown ? (
-          <Panes key={shown.id} inProject={shown} />
-        ) : (
-          <Empty />
-        )}
+        <Middle>{shown ? <Panes key={shown.id} inProject={shown} /> : <Empty />}</Middle>
       </main>
-      {shown && changesOpen.value && (
+      {shown && changesOpen.value && view.value !== "changes" && (
         <Side name="changes" at="right" usual={300}>
-          <ChangesPanel inProject={shown} />
+          <ChangesPanel inProject={shown} close={() => (changesOpen.value = false)} />
         </Side>
       )}
     </>
   );
+}
+
+/** The panes, or the view that is in their place. */
+function Middle({ children }: { children: ComponentChildren }) {
+  const shown = project.value;
+  const leave = (): void => void (view.value = "panes");
+  switch (view.value) {
+    case "panes":
+      return <>{children}</>;
+    case "dashboard":
+      return <Dashboard chosen={leave} />;
+    case "changes":
+      return shown && <ChangesPanel inProject={shown} close={leave} />;
+    case "files":
+      return shown && <FilesPanel key={shown.id} inProject={shown} chosen={leave} close={leave} />;
+    case "memory":
+      return <MemoryView />;
+    case "accomplishments":
+      return <AccomplishmentsView />;
+    case "reminders":
+      return <RemindersView />;
+    case "chat":
+      return <ChatView />;
+    case "workflows":
+      return <WorkflowsView />;
+    case "tasks":
+      return <TasksView />;
+    case "settings":
+      return <Settings />;
+  }
 }
 
 /** One pane at a time, with the sidebar in a drawer. */
@@ -311,18 +331,18 @@ function Phone() {
     <>
       <main class="flex min-w-0 flex-1 flex-col">
         <div class="min-h-0 flex-1">
-          {dashboard.value ? (
-            <Dashboard chosen={() => (dashboard.value = false)} />
-          ) : pane ? (
-            <PaneBody key={pane.id} pane={pane} active inProject={shown} />
-          ) : shown ? (
-            <Panes inProject={shown} />
-          ) : (
-            <Empty />
-          )}
+          <Middle>
+            {pane ? (
+              <PaneBody key={pane.id} pane={pane} active inProject={shown} />
+            ) : shown ? (
+              <Panes inProject={shown} />
+            ) : (
+              <Empty />
+            )}
+          </Middle>
         </div>
-        {pane?.kind === "terminal" && pane.run !== null && <KeyBar pane={pane.id} />}
-        {shown && !dashboard.value && <PaneStrip inProject={shown} />}
+        {view.value === "panes" && pane?.kind === "terminal" && pane.run !== null && <KeyBar pane={pane.id} />}
+        {view.value === "panes" && shown && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (
         <div class="fixed inset-0 z-10 flex pt-10">
@@ -337,26 +357,7 @@ function Phone() {
           />
         </div>
       )}
-      {shown && filesOpen.value && (
-        <Over>
-          <FilesPanel key={shown.id} inProject={shown} chosen={() => (filesOpen.value = false)} />
-        </Over>
-      )}
-      {shown && changesOpen.value && (
-        <Over>
-          <ChangesPanel inProject={shown} />
-        </Over>
-      )}
     </>
-  );
-}
-
-/** A panel in place of everything below the title bar. */
-function Over({ children }: { children: ComponentChildren }) {
-  return (
-    <div class="fixed inset-x-0 top-[calc(2.5rem+env(safe-area-inset-top))] bottom-0 z-10 bg-sidebar pb-[env(safe-area-inset-bottom)]">
-      {children}
-    </div>
   );
 }
 
@@ -402,5 +403,11 @@ function PaneStrip({ inProject }: { inProject: Project }) {
 
 function Empty() {
   if (projects.value === null) return null;
-  return <Notice title={t("No projects yet")}>{t("Add one in muxel on the desktop.")}</Notice>;
+  return (
+    <Notice title={t("No projects yet")}>
+      <DialogButton kind="primary" onClick={newProject}>
+        {t("New project…")}
+      </DialogButton>
+    </Notice>
+  );
 }

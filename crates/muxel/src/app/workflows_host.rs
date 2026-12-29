@@ -1684,44 +1684,65 @@ impl MuxelApp {
         item: Uuid,
         cx: &mut Context<Self>,
     ) {
-        // Another window may have saved since this one last looked: edit its list.
-        self.reload_workflows_from_config();
-        let same = self
+        if !self.switch_shared_workflow_back_on(library, item, cx) {
+            self.open_workflow_switch_on(library, item, cx);
+        }
+    }
+
+    /// The state of a shared workflow that is only switched off, and would run as it
+    /// did before: nothing of it is new to the member.
+    pub(super) fn unchanged_shared_workflow(
+        &self,
+        library: Uuid,
+        item: Uuid,
+    ) -> Option<SharedWorkflowState> {
+        let shared = self
             .shared_runtimes()
             .into_iter()
             .find(|shared| shared.state.library == library && shared.state.item == item)
             .filter(|shared| {
                 shared.status == SharedWorkflowStatus::Off
                     && self.project_runs_workflows(shared.state.project_id)
-            });
-        if let Some(shared) = same {
-            // What switching it on would make of it, judged as the dialog judges it.
-            let mut again = shared.state.clone();
-            again.enabled = true;
-            let (_, status) = muxel_core::library::state::shared_workflow_runtime(
-                &again,
-                self.library_hub.loaded_workflow(library, item),
-                true,
-                &self.presets,
-            );
-            let state = shared.state;
-            if status == SharedWorkflowStatus::On
-                && let Ok(run_id) = self.library_hub.switch_on_workflow(
-                    library,
-                    item,
-                    &state.approved,
-                    state.project_id,
-                    state.pins,
-                    state.on_pass,
-                    state.task_on_changes,
-                )
-            {
-                self.arm_shared_workflow(run_id);
-                self.shared_workflow_changed(cx);
-                return;
-            }
-        }
-        self.open_workflow_switch_on(library, item, cx);
+            })?;
+        // What switching it on would make of it, judged as the dialog judges it.
+        let mut again = shared.state.clone();
+        again.enabled = true;
+        let (_, status) = muxel_core::library::state::shared_workflow_runtime(
+            &again,
+            self.library_hub.loaded_workflow(library, item),
+            true,
+            &self.presets,
+        );
+        (status == SharedWorkflowStatus::On).then_some(shared.state)
+    }
+
+    /// Switch such a workflow on again. Returns whether it is one.
+    pub(super) fn switch_shared_workflow_back_on(
+        &mut self,
+        library: Uuid,
+        item: Uuid,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Another window may have saved since this one last looked: edit its list.
+        self.reload_workflows_from_config();
+        let Some(state) = self.unchanged_shared_workflow(library, item) else {
+            return false;
+        };
+        let switched = self.library_hub.switch_on_workflow(
+            library,
+            item,
+            &state.approved,
+            state.project_id,
+            state.pins,
+            state.on_pass,
+            state.task_on_changes,
+        );
+        let Ok(run_id) = switched else {
+            return false;
+        };
+        self.arm_shared_workflow(run_id);
+        self.shared_workflow_changed(cx);
+        true
     }
 
     /// Ask before removing a shared workflow's state.

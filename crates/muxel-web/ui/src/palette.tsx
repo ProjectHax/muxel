@@ -8,11 +8,14 @@ import { t } from "./i18n";
 import { useLook } from "./look";
 import { matches } from "./matches";
 import type { Item } from "./menu";
+import { newProject } from "./new-project";
 import { openFile } from "./open";
 import { Icon } from "./parts";
 import { run } from "./session";
-import { findPane, focused, launcher, project, projects, selectPane, statuses } from "./store";
+import { settingsItems } from "./settings";
+import { findPane, focused, launcher, project, projects, selectPane, statuses, view } from "./store";
 import { folderOf, nameOf } from "./tree";
+import { blankWorkflow } from "./workflows";
 
 export const paletteOpen = signal(false);
 
@@ -57,6 +60,17 @@ function everything(): Item[] {
           },
         ]
       : []),
+    { label: t("New project…"), icon: "folder-plus.svg", act: newProject },
+    { label: t("All agents"), icon: "layout-dashboard.svg", act: () => (view.value = "dashboard") },
+    { label: t("Accomplishments"), icon: "circle-check.svg", act: () => (view.value = "accomplishments") },
+    { label: t("Reminders"), icon: "bell.svg", act: () => (view.value = "reminders") },
+    { label: t("Chat"), icon: "message-square.svg", act: () => (view.value = "chat") },
+    { label: t("Workflows"), icon: "workflow.svg", act: () => (view.value = "workflows") },
+    { label: t("New workflow"), icon: "workflow.svg", act: blankWorkflow },
+    ...(known && known.tasks !== null
+      ? [{ label: t("Tasks"), icon: "list-checks.svg", act: () => (view.value = "tasks") }]
+      : []),
+    ...settingsItems(),
   ];
 }
 

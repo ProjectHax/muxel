@@ -34,6 +34,7 @@ pub fn clamp_retention(days: u32) -> u32 {
 
 /// What kind of work an accomplishment was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum AccomplishmentKind {
     Feature,
     Fix,
@@ -95,6 +96,7 @@ impl AccomplishmentKind {
 
 /// One finished piece of work — a line in `ACCOMPLISHMENTS.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Accomplishment {
     /// Local day it was accomplished, as seconds at that day's start (`0` = the line
     /// carried no date yet; [`maintain`] stamps it).

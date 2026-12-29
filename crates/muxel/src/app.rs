@@ -27,6 +27,7 @@ use gpui_component::tag::Tag;
 use gpui_component::{button::*, *};
 use muxel_core::accomplishments::{self, Accomplishment};
 use muxel_core::autopilot::{self, AutoAction, AutoContinue, BoxSeen, PaneActivity};
+use muxel_core::import::ImportCandidate;
 use muxel_core::library::menu::menu_list_max_height;
 use muxel_core::library::resolve::{SnippetStep, snippet_send_action};
 use muxel_core::library::{LibKind, MENU_WINDOW_MARGIN};
@@ -43,15 +44,15 @@ use muxel_core::{
     ACCOMPLISHMENTS_FILE, AgentActivity, AgentActivityState, AgentPreset, FocusDir, Identity,
     InjectionMode, Instance, InstanceKind, Loop, LoopSchedule, MEMORY_DIR, MEMORY_FILE, PaneNode,
     PostRunAction, Project, REMINDERS_FILE, RemoteHost, RemoteLayout, RemoteOs, RemoteRef,
-    ResolvedLaunch, Runner, SavedAgent, Snippet, SplitDirection, SshAuth, StartupAgent, Workspace,
-    WorkspaceMeta, WorkspacesIndex, Worktree, accomplishments_instruction, add_tab, add_tab_at,
-    agent_activity_label, append_agent_instruction, codex_developer_instructions_override,
-    file_link_instruction, focus_in_direction, memory_instruction, memory_reference,
-    migrate_worktrees, move_into_split, move_into_tabs, move_pane_beside, move_tab_to_gap,
-    muxel_file_reference, reminders_instruction, remove, repair_legacy_shell_args,
-    resolve_launch_for_session, saved_agent, set_active_tab, set_split_sizes, set_tab_order, split,
-    split_beside, ssh, swap_instances, swap_panes, sync_agent_injection_modes,
-    sync_codex_approval_args,
+    ResolvedLaunch, Runner, SavedAgent, SavedItem, SavedKind, Snippet, SplitDirection, SshAuth,
+    StartupAgent, Workspace, WorkspaceMeta, WorkspacesIndex, Worktree, accomplishments_instruction,
+    add_tab, add_tab_at, agent_activity_label, append_agent_instruction,
+    codex_developer_instructions_override, file_link_instruction, focus_in_direction,
+    memory_instruction, memory_reference, migrate_worktrees, move_into_split, move_into_tabs,
+    move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction, remove,
+    repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
+    set_split_sizes, set_tab_order, split, split_beside, ssh, swap_instances, swap_panes,
+    sync_agent_injection_modes, sync_codex_approval_args,
 };
 use muxel_terminal::{
     AgentStatus, CommandSpec, DisplayEpoch, InputBox, LaunchBinding, StartupQuestion, TalkKeys,
@@ -186,6 +187,7 @@ mod restart_pending_tests;
 mod restart_question;
 #[cfg(all(test, windows))]
 mod rich_copy_tests;
+mod saved_items;
 #[cfg(all(test, windows))]
 mod search_palette_tests;
 mod session_discovery;
@@ -6815,7 +6817,7 @@ mod loop_cleanup_tests {
 struct ImportState {
     project: Uuid,
     /// `None` while the scan is still running.
-    found: Option<Vec<muxel_core::import::ImportCandidate>>,
+    found: Option<Vec<ImportCandidate>>,
     /// Why the scan found nothing, when that is worth saying (an unreachable host).
     error: Option<String>,
 }
@@ -9139,7 +9141,7 @@ enum ConfirmAction {
     DeleteWorkspace(Uuid),
     /// Go to another workspace, which drops unsaved text in the editors here.
     SwitchWorkspace(pending_quit::NextWorkspace),
-    DeletePreset(usize),
+    DeletePreset(Uuid),
     DeleteProject(Uuid),
     DeleteRunner(Uuid),
     DeleteSnippet(Uuid),
@@ -9205,6 +9207,13 @@ enum ConfirmAction {
         /// key" line); None = ssh-keygen's default.
         file: Option<String>,
         retry: SshRetry,
+    },
+    /// Connect project `pid` to its host with the password that a browser gives
+    /// with its answer. The desktop has [`PasswordPrompt`] for this.
+    GiveHostPassword {
+        host_id: Uuid,
+        asked_for: Option<(Uuid, SshConnection)>,
+        pid: Uuid,
     },
     /// Re-sync a team library from its repository, discarding local changes
     /// of its clone.
@@ -9445,7 +9454,7 @@ struct PasswordPrompt {
 }
 
 /// Where a connection to a host goes, and how it logs in there.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SshConnection {
     auth: SshAuth,
     target: String,
@@ -12243,16 +12252,24 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asker().is_some() {
+        if self.asker().is_some()
+            && let PasswordAction::Connect(pid) = action
+        {
             // The box would take the keyboard from whoever is at the desktop.
             let host = self.remotes.iter().find(|host| host.id == host_id);
             let name = host.map_or_else(String::new, |host| host.name.clone());
-            self.add_event(
-                NotifKind::Error,
+            let asked_for = self.password_goes_to(host_id);
+            self.request_confirm(
                 tf("“{host}” needs its password", &[("host", &name)]),
-                t("Connect to it in muxel on the desktop first."),
+                t("muxel keeps it until it is closed."),
+                t("Connect"),
+                ConfirmAction::GiveHostPassword {
+                    host_id,
+                    asked_for,
+                    pid,
+                },
+                cx,
             );
-            cx.notify();
             return;
         }
         if !self.is_main_window(window)
@@ -12296,6 +12313,27 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Hold the password in memory for the session (keyed by the secret owner, so
+    /// every host on this identity reuses it) and spawn the panes of `pid`. The host
+    /// can have changed since it was asked for, in floating Settings or by a sync.
+    /// The password was typed for the old settings, so it isn't kept for the new
+    /// ones, and the panes ask again if they need one.
+    fn connect_with_password(
+        &mut self,
+        host_id: Uuid,
+        asked_for: Option<(Uuid, SshConnection)>,
+        pid: Uuid,
+        password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.password_goes_to(host_id);
+        if let Some((owner, _)) = asked_for.filter(|asked| now.as_ref() == Some(asked)) {
+            self.session_passwords.insert(owner, password);
+        }
+        self.ensure_project_terminals_deferred(pid, window, cx);
+    }
+
     fn confirm_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.password_prompt.take() else {
             return;
@@ -12310,16 +12348,7 @@ impl MuxelApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         match p.action {
             PasswordAction::Connect(pid) => {
-                // Hold the password in memory for the session (keyed by the secret
-                // owner, so every host on this identity reuses it) and spawn the panes.
-                // The host can have changed since the prompt opened, in floating
-                // Settings or by a sync. The password was typed for the old settings,
-                // so it isn't kept for the new ones, and the panes ask again if they need one.
-                let now = self.password_goes_to(p.host_id);
-                if let Some((owner, _)) = p.asked_for.filter(|asked| now.as_ref() == Some(asked)) {
-                    self.session_passwords.insert(owner, pw);
-                }
-                self.ensure_project_terminals_deferred(pid, window, cx);
+                self.connect_with_password(p.host_id, p.asked_for, pid, pw, window, cx)
             }
             PasswordAction::Verify(host) => {
                 // Test once with the entered password; do not store it.
@@ -14411,6 +14440,7 @@ impl MuxelApp {
             // callback can resolve newer-wins before spawning panes.
             let loc = if first_sync { self.repo_loc(pid) } else { None };
             let host_for_err = host.clone();
+            let asker = self.asker();
             cx.spawn(async move |this, cx| {
                 let (res, fetched, sessions, has_memory) = cx
                     .background_executor()
@@ -14448,85 +14478,87 @@ impl MuxelApp {
                     .await;
                 // In the window showing the project, else the main window: the
                 // connect bookkeeping runs whether or not the project is on screen.
-                Self::in_project_or_main(&this, Some(pid), cx, |this, window, cx| match res {
-                    Ok(()) => {
-                        this.remote_connecting.remove(&pid);
-                        this.remote_connect_failed.remove(&pid);
-                        let waiting =
-                            this.host_connects
-                                .finish(host_id, turn, true, Instant::now());
-                        // Once per host, however many of its projects connect.
-                        if this.host_connects.announce(host_id) {
-                            this.add_event(
-                                NotifKind::Success,
-                                tf("Connected to “{name}”", &[("name", &name.to_string())]),
-                                String::new(),
-                            );
-                            this.probe_remote_programs(pid, cx);
-                        }
-                        if first_sync {
-                            this.apply_remote_layout_sync(pid, fetched, has_memory, window, cx);
-                            // After the sync, so a session the layout accounts for is
-                            // not adopted a second time.
-                            if let Some(sessions) = sessions {
-                                if let Some(host) = this.remote_host_for_project(pid) {
-                                    this.bind_connect_session_owners(pid, &host, &sessions);
-                                    this.persist();
-                                }
-                                // Finish any close whose kill never landed *first*,
-                                // so a session the user closed is reaped rather than
-                                // adopted back as a pane.
-                                this.reap_closed_sessions(pid, &sessions, cx);
-                                this.adopt_remote_sessions(pid, &sessions, window, cx);
+                Self::in_project_or_main(&this, Some(pid), cx, |this, window, cx| {
+                    this.on_behalf_of(asker, cx, |this, cx| match res {
+                        Ok(()) => {
+                            this.remote_connecting.remove(&pid);
+                            this.remote_connect_failed.remove(&pid);
+                            let waiting =
+                                this.host_connects
+                                    .finish(host_id, turn, true, Instant::now());
+                            // Once per host, however many of its projects connect.
+                            if this.host_connects.announce(host_id) {
+                                this.add_event(
+                                    NotifKind::Success,
+                                    tf("Connected to “{name}”", &[("name", &name.to_string())]),
+                                    String::new(),
+                                );
+                                this.probe_remote_programs(pid, cx);
                             }
+                            if first_sync {
+                                this.apply_remote_layout_sync(pid, fetched, has_memory, window, cx);
+                                // After the sync, so a session the layout accounts for is
+                                // not adopted a second time.
+                                if let Some(sessions) = sessions {
+                                    if let Some(host) = this.remote_host_for_project(pid) {
+                                        this.bind_connect_session_owners(pid, &host, &sessions);
+                                        this.persist();
+                                    }
+                                    // Finish any close whose kill never landed *first*,
+                                    // so a session the user closed is reaped rather than
+                                    // adopted back as a pane.
+                                    this.reap_closed_sessions(pid, &sessions, cx);
+                                    this.adopt_remote_sessions(pid, &sessions, window, cx);
+                                }
+                            }
+                            if defer_spawns {
+                                this.spawn_project_terminals_deferred(pid, cx);
+                            } else {
+                                this.spawn_project_terminals_now(pid, window, cx);
+                            }
+                            // A pull may have replaced the layout (and the focused pane
+                            // no longer exists) — land focus on the (new) first pane.
+                            if first_sync
+                                && Some(pid) == this.workspace.active_project
+                                && let Some(iid) =
+                                    this.workspace.project(pid).and_then(|p| p.first_instance())
+                            {
+                                this.focus_instance_with_attendance(iid, false, window, cx);
+                            }
+                            this.connect_host_projects(host_id, waiting, window, cx);
+                            cx.notify();
                         }
-                        if defer_spawns {
-                            this.spawn_project_terminals_deferred(pid, cx);
-                        } else {
-                            this.spawn_project_terminals_now(pid, window, cx);
+                        Err(e) => {
+                            this.remote_connecting.remove(&pid);
+                            let msg = format!("{e}");
+                            this.remote_connect_failed.insert(pid, msg.clone());
+                            // The projects waiting on this host fail with it — reported
+                            // once, below, not once per project.
+                            for (waiter, _) in
+                                this.host_connects
+                                    .finish(host_id, turn, false, Instant::now())
+                            {
+                                this.remote_connecting.remove(&waiter);
+                                this.remote_connect_failed.insert(waiter, msg.clone());
+                            }
+                            let retry = SshRetry::ConnectProject(pid);
+                            if !this.handle_ssh_error(&msg, Some(&host_for_err), retry, cx) {
+                                // Drop a possibly-wrong session password so a retry
+                                // re-prompts. (A changed host key is NOT an auth
+                                // failure — the dialog path keeps the password.)
+                                this.session_passwords.remove(&owner_id);
+                                this.add_event(
+                                    NotifKind::Error,
+                                    tf(
+                                        "Couldn't connect to “{name}”",
+                                        &[("name", &name.to_string())],
+                                    ),
+                                    msg,
+                                );
+                            }
+                            cx.notify();
                         }
-                        // A pull may have replaced the layout (and the focused pane
-                        // no longer exists) — land focus on the (new) first pane.
-                        if first_sync
-                            && Some(pid) == this.workspace.active_project
-                            && let Some(iid) =
-                                this.workspace.project(pid).and_then(|p| p.first_instance())
-                        {
-                            this.focus_instance_with_attendance(iid, false, window, cx);
-                        }
-                        this.connect_host_projects(host_id, waiting, window, cx);
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        this.remote_connecting.remove(&pid);
-                        let msg = format!("{e}");
-                        this.remote_connect_failed.insert(pid, msg.clone());
-                        // The projects waiting on this host fail with it — reported
-                        // once, below, not once per project.
-                        for (waiter, _) in
-                            this.host_connects
-                                .finish(host_id, turn, false, Instant::now())
-                        {
-                            this.remote_connecting.remove(&waiter);
-                            this.remote_connect_failed.insert(waiter, msg.clone());
-                        }
-                        let retry = SshRetry::ConnectProject(pid);
-                        if !this.handle_ssh_error(&msg, Some(&host_for_err), retry, cx) {
-                            // Drop a possibly-wrong session password so a retry
-                            // re-prompts. (A changed host key is NOT an auth
-                            // failure — the dialog path keeps the password.)
-                            this.session_passwords.remove(&owner_id);
-                            this.add_event(
-                                NotifKind::Error,
-                                tf(
-                                    "Couldn't connect to “{name}”",
-                                    &[("name", &name.to_string())],
-                                ),
-                                msg,
-                            );
-                        }
-                        cx.notify();
-                    }
+                    })
                 });
             })
             .detach();
@@ -14757,17 +14789,20 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Gather everything importable for a project, off the UI thread.
+    /// What gathers everything importable for project `pid`, to run off the UI
+    /// thread.
     ///
     /// Three sources, in descending order of how good the import is: live tmux
     /// sessions (a true attach), agents running outside tmux (their conversation
     /// can be resumed, but the process keeps running), and conversations on disk
     /// with nothing running. Everything the scan needs is copied out here, on the
     /// UI thread, because the scan itself shells out and must not touch `self`.
-    fn scan_for_import(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.workspace.project(pid) else {
-            return;
-        };
+    fn import_scan(
+        &self,
+        pid: Uuid,
+        cx: &App,
+    ) -> Option<impl FnOnce() -> Result<Vec<ImportCandidate>, String> + Send + use<>> {
+        let project = self.workspace.project(pid)?;
         let is_local = project.remote.is_none();
         let root = match &project.remote {
             Some(r) => r.remote_root.clone(),
@@ -14795,24 +14830,28 @@ impl MuxelApp {
         let home = home_dir();
         let own_pid = std::process::id();
         let closed = self.closed_sessions_on(project.remote.as_ref().map(|remote| remote.host_id));
+        Some(move || {
+            scan_importable(
+                loc.as_ref(),
+                &root,
+                &presets,
+                &owned,
+                &closed,
+                &live,
+                own_pid,
+                home.as_deref(),
+                local_root.as_deref(),
+            )
+        })
+    }
 
+    /// Fill the Import window with what [`Self::import_scan`] finds.
+    fn scan_for_import(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scan) = self.import_scan(pid, cx) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move {
-                    scan_importable(
-                        loc.as_ref(),
-                        &root,
-                        &presets,
-                        &owned,
-                        &closed,
-                        &live,
-                        own_pid,
-                        home.as_deref(),
-                        local_root.as_deref(),
-                    )
-                })
-                .await;
+            let found = cx.background_executor().spawn(async move { scan() }).await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 // The window may have been closed, or reopened on another project,
                 // while the scan was out.
@@ -14831,15 +14870,9 @@ impl MuxelApp {
         .detach();
     }
 
-    /// Take over one of the Import window's rows.
-    ///
-    /// A tmux session becomes a pane bound to that session, exactly as
-    /// [`Self::adopt_remote_sessions`] binds an abandoned one: the launch resolves
-    /// to the recorded name and `tmux new-session -A` attaches instead of creating.
-    /// A conversation becomes a pane that resumes it, unless a pane has it by now.
-    /// The row is dropped either way, because it is in muxel now.
+    /// Take over one of the Import window's rows. The row is dropped, because it is
+    /// in muxel now.
     fn import_candidate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        use muxel_core::import::ImportSource;
         let Some(state) = self.import.as_ref() else {
             return;
         };
@@ -14854,6 +14887,23 @@ impl MuxelApp {
         if let Some(found) = self.import.as_mut().and_then(|s| s.found.as_mut()) {
             found.remove(index);
         }
+        self.take_in(pid, &candidate, window, cx);
+    }
+
+    /// Take over an agent from outside muxel, and say which pane has it.
+    ///
+    /// A tmux session becomes a pane bound to that session, exactly as
+    /// [`Self::adopt_remote_sessions`] binds an abandoned one: the launch resolves
+    /// to the recorded name and `tmux new-session -A` attaches instead of creating.
+    /// A conversation becomes a pane that resumes it, unless a pane has it by now.
+    fn take_in(
+        &mut self,
+        pid: Uuid,
+        candidate: &ImportCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        use muxel_core::import::ImportSource;
         let conversation = match &candidate.source {
             ImportSource::TmuxSession { .. } => None,
             ImportSource::Running { session_id, .. } => session_id.as_ref(),
@@ -14873,8 +14923,11 @@ impl MuxelApp {
                 tf("{name}: already open", &[("name", &candidate.preset_name)]),
                 t("Another pane has this conversation now, so muxel opened that one.").to_string(),
             );
-            self.show_agent(holder, window, cx);
-            return;
+            // A browser goes there by itself.
+            if self.asker().is_none() {
+                self.show_agent(holder, window, cx);
+            }
+            return Some(holder);
         }
         let preset = candidate
             .preset_id
@@ -14904,8 +14957,9 @@ impl MuxelApp {
             }
             ImportSource::Running {
                 session_id: None, ..
-            } => return,
+            } => return None,
         };
+        let iid = instance.id;
         if is_claude_program(instance.program.as_deref()) {
             // Someone chose this conversation, so the pane doesn't follow a move of it
             // from before.
@@ -14930,6 +14984,7 @@ impl MuxelApp {
             detail,
         );
         cx.notify();
+        self.workspace.instance(iid).map(|pane| pane.id)
     }
 
     /// Every tmux session muxel has launched, `(pane, session, is_remote)` —
@@ -16157,6 +16212,12 @@ impl MuxelApp {
 
     /// Create a new (empty) workspace and enter it.
     fn create_workspace(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.add_workspace(name);
+        self.enter_workspace(id, window, cx);
+    }
+
+    /// List a new, empty workspace.
+    fn add_workspace(&mut self, name: String) -> Uuid {
         let id = Uuid::new_v4();
         self.update_workspaces_index(|index| {
             index.workspaces.push(WorkspaceMeta {
@@ -16164,7 +16225,7 @@ impl MuxelApp {
                 name: name.clone(),
             })
         });
-        self.enter_workspace(id, window, cx);
+        id
     }
 
     /// Read the selector's name field and create a workspace if non-empty.
@@ -16294,7 +16355,7 @@ impl MuxelApp {
         };
         let pid = project.id;
         self.workspace.add_project(project);
-        self.workspace.active_project = Some(pid);
+        self.show_new_project(pid);
         if let Some((layout, _)) = saved {
             // Its first sync, against an empty layout, takes the saved one. One without
             // panes is taken now too: left for later, it would replace the panes opened by
@@ -16308,7 +16369,7 @@ impl MuxelApp {
             self.start_new_project_logs(pid, cx);
             // Its panes attach to the sessions still running.
             self.ensure_project_terminals(pid, window, cx);
-            if self.show_file_browser {
+            if self.show_file_browser && self.workspace.active_project == Some(pid) {
                 self.load_file_browser(pid, cx);
             }
             if let Some(iid) = self
@@ -16326,7 +16387,7 @@ impl MuxelApp {
         let instance = self.instance_from_preset(pid, &preset);
         self.start_new_project_logs(pid, cx);
         // Point the open file browser at the new project right away.
-        if self.show_file_browser {
+        if self.show_file_browser && self.workspace.active_project == Some(pid) {
             self.load_file_browser(pid, cx);
         }
 
@@ -16345,6 +16406,14 @@ impl MuxelApp {
             cx,
         );
         pid
+    }
+
+    /// Go to a project that was just made, unless a browser made it and there is
+    /// another to stay on.
+    fn show_new_project(&mut self, pid: Uuid) {
+        if self.asker().is_none() || self.workspace.active_project.is_none() {
+            self.workspace.active_project = Some(pid);
+        }
     }
 
     /// The layout saved in `root`'s `.muxel/workspace.json`, and whether it has panes.
@@ -16380,10 +16449,10 @@ impl MuxelApp {
 
         self.workspace.add_instance(instance);
         self.workspace.add_project(project);
-        self.workspace.active_project = Some(pid);
+        self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
         // Point the open file browser at the new project right away.
-        if self.show_file_browser {
+        if self.show_file_browser && self.workspace.active_project == Some(pid) {
             self.load_file_browser(pid, cx);
         }
 
@@ -31300,7 +31369,11 @@ impl MuxelApp {
         match pending.action {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
             ConfirmAction::SwitchWorkspace(next) => self.go_to_workspace(next, window, cx),
-            ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
+            ConfirmAction::DeletePreset(id) => {
+                if let Some(idx) = self.presets.iter().position(|p| p.id == id) {
+                    self.delete_preset(idx, cx)
+                }
+            }
             ConfirmAction::DeleteProject(pid) => self.delete_project(pid, cx),
             ConfirmAction::DeleteRunner(id) => {
                 if let Some(idx) = self.runners.iter().position(|r| r.id == id) {
@@ -31380,6 +31453,16 @@ impl MuxelApp {
             ConfirmAction::TrustHostKey { entry, file, retry } => {
                 self.trust_host_key(entry, file, retry, window, cx)
             }
+            ConfirmAction::GiveHostPassword {
+                host_id,
+                asked_for,
+                pid,
+            } => {
+                let password = self.web.take_typed();
+                if !password.is_empty() {
+                    self.connect_with_password(host_id, asked_for, pid, password, window, cx);
+                }
+            }
             ConfirmAction::ResyncLibrary(id) => self.confirm_library_resync(id, cx),
             ConfirmAction::RemoveSkill(key) => self.skills_remove(key, cx),
             ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
@@ -31401,6 +31484,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let done = self.when_done();
         cx.spawn_in(window, async move |this, cx| {
             let res = {
                 let entry = entry.clone();
@@ -31408,7 +31492,7 @@ impl MuxelApp {
                     .spawn(async move { integrations::forget_host_key(&entry, file.as_deref()) })
                     .await
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            done.say_in(&this, cx, |this, window, cx| {
                 match res {
                     Ok(()) => {
                         let detail = match &retry {
@@ -31433,6 +31517,7 @@ impl MuxelApp {
                     }
                 }
                 cx.notify();
+                None
             });
         })
         .detach();
@@ -31605,6 +31690,10 @@ impl MuxelApp {
         }
         if let Some(path) = muxel_store::workspace_doc_path(id) {
             let _ = std::fs::remove_file(&path);
+            if let Some(left) = muxel_store::web::endpoint_path(id) {
+                // From a window that was killed.
+                let _ = std::fs::remove_file(left);
+            }
             if let Some(dir) = path.parent() {
                 let _ = std::fs::remove_dir(dir);
             }
@@ -34644,6 +34733,16 @@ impl MuxelApp {
             self.persist();
             cx.notify();
         }
+    }
+
+    fn ask_delete_project(&mut self, pid: Uuid, cx: &mut Context<Self>) {
+        self.request_confirm(
+            t("Delete project?"),
+            t("The project and its panes will be removed."),
+            t("Delete"),
+            ConfirmAction::DeleteProject(pid),
+            cx,
+        );
     }
 
     fn toggle_collapse(&mut self, pid: Uuid, cx: &mut Context<Self>) {
@@ -41047,122 +41146,27 @@ impl MuxelApp {
     }
 
     fn save_preset(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.settings_ui.selected_preset else {
-            return;
-        };
-        if idx >= self.presets.len() {
-            return;
-        }
-        let name = self.settings_ui.p_name.read(cx).value().trim().to_string();
-        let program = self
-            .settings_ui
-            .p_program
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let model = self.settings_ui.p_model.read(cx).value().trim().to_string();
-        let model_flag = self
-            .settings_ui
-            .p_model_flag
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let effort = self
-            .settings_ui
-            .p_effort
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let effort_flag = self
-            .settings_ui
-            .p_effort_flag
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let args_raw = self.settings_ui.p_args.read(cx).value().to_string();
-        let args = muxel_core::split_preset_args(&args_raw).unwrap_or_else(|| {
+        let args = self.settings_ui.p_args.read(cx).value();
+        if self.settings_ui.selected_preset.is_some()
+            && muxel_core::split_preset_args(&args).is_none()
+        {
             // Unbalanced quote: the preset still saves (whitespace split), but
             // tell the user their quoting didn't take.
             self.add_event(
                 NotifKind::Error,
                 t("Unbalanced quote in extra arguments"),
-                tf(
-                    "saved by splitting on spaces: {args}",
-                    &[("args", &args_raw)],
-                ),
+                tf("saved by splitting on spaces: {args}", &[("args", &args)]),
             );
-            args_raw.split_whitespace().map(str::to_owned).collect()
-        });
-        let prompt = self.settings_ui.p_prompt.read(cx).value().to_string();
-        let env = settings_view::parse_env(&self.settings_ui.p_env.read(cx).value());
-        let working_markers =
-            settings_view::parse_markers(&self.settings_ui.p_working_markers.read(cx).value());
-        let blocked_markers =
-            settings_view::parse_markers(&self.settings_ui.p_blocked_markers.read(cx).value());
-        let startup_delay_ms = self
-            .settings_ui
-            .p_startup_delay
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(0);
-        let inj_flag = self
-            .settings_ui
-            .p_inj_flag
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let injection = match self.settings_ui.p_injection {
-            InjectionMode::CliFlag { .. } => InjectionMode::CliFlag {
-                flag: if inj_flag.is_empty() {
-                    match std::path::Path::new(&program)
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                    {
-                        Some(stem) if stem.eq_ignore_ascii_case("grok") => "--rules".to_string(),
-                        _ => "--append-system-prompt".to_string(),
-                    }
-                } else {
-                    inj_flag
-                },
-            },
-            InjectionMode::TypeIn => InjectionMode::TypeIn,
-            InjectionMode::SessionHook => InjectionMode::SessionHook,
-            InjectionMode::None => InjectionMode::None,
-        };
-        let kind = self.settings_ui.p_kind;
-        let url = self.settings_ui.p_url.read(cx).value().trim().to_string();
-        let p = &mut self.presets[idx];
-        if !name.is_empty() {
-            p.name = name;
         }
-        p.kind = kind;
-        p.url = if kind == muxel_core::PresetKind::Browser && !url.is_empty() {
-            muxel_core::normalize_url(&url)
-        } else {
-            url
-        };
-        p.program = (!program.is_empty()).then_some(program);
-        p.model = (!model.is_empty()).then_some(model);
-        p.model_flag = (!model_flag.is_empty()).then_some(model_flag);
-        p.effort = (!effort.is_empty()).then_some(effort);
-        p.effort_flag = (!effort_flag.is_empty()).then_some(effort_flag);
-        p.args = args;
-        p.system_prompt = (!prompt.trim().is_empty()).then_some(prompt);
-        p.injection = injection;
-        p.env = env;
-        p.working_markers = working_markers;
-        p.blocked_markers = blocked_markers;
-        p.startup_delay_ms = startup_delay_ms;
-        p.forward_macos_agent_edit_keys = self.settings_ui.p_forward_macos_agent_edit_keys;
-        self.persist_settings();
-        cx.notify();
+        self.save_edited(SavedKind::Preset, cx);
+    }
+
+    /// Save what the editor of `kind` holds in place of what it was opened on.
+    fn save_edited(&mut self, kind: SavedKind, cx: &mut Context<Self>) -> Option<SavedItem> {
+        let edited = self.edited_item(kind, cx)?;
+        self.saved_item(kind, edited.id())?;
+        self.save_item(edited.clone(), cx).ok()?;
+        Some(edited)
     }
 
     fn add_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41196,7 +41200,12 @@ impl MuxelApp {
             self.current_preset -= 1;
         }
         self.current_preset = self.current_preset.min(self.presets.len() - 1);
-        self.settings_ui.selected_preset = None;
+        // An editor open on another one stays on it.
+        let selected = &mut self.settings_ui.selected_preset;
+        *selected = selected.filter(|open| *open != idx);
+        if let Some(open) = selected.as_mut().filter(|open| **open > idx) {
+            *open -= 1;
+        }
         self.persist_settings();
         cx.notify();
     }
@@ -41218,24 +41227,7 @@ impl MuxelApp {
     }
 
     fn save_runner(&mut self, cx: &mut Context<Self>) {
-        let selected = self.settings_ui.selected_runner;
-        let Some(idx) = self.runners.iter().position(|r| Some(r.id) == selected) else {
-            return;
-        };
-        let name = self.settings_ui.r_name.read(cx).value().trim().to_string();
-        let prompt = self.settings_ui.r_prompt.read(cx).value().to_string();
-        let preset_id = self.settings_ui.r_preset_id;
-        let presses = self.settings_ui.r_presses;
-        if let Some(r) = self.runners.get_mut(idx) {
-            if !name.is_empty() {
-                r.name = name;
-            }
-            r.prompt = prompt;
-            r.preset_id = preset_id;
-            r.auto_mode_presses = presses;
-        }
-        self.persist_settings();
-        cx.notify();
+        self.save_edited(SavedKind::Runner, cx);
     }
 
     fn add_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41255,8 +41247,10 @@ impl MuxelApp {
         if idx >= self.runners.len() {
             return;
         }
-        self.runners.remove(idx);
-        self.settings_ui.selected_runner = None;
+        let gone = self.runners.remove(idx).id;
+        self.settings_ui
+            .selected_runner
+            .take_if(|open| *open == gone);
         self.persist_settings();
         cx.notify();
     }
@@ -41279,22 +41273,7 @@ impl MuxelApp {
     }
 
     fn save_snippet(&mut self, cx: &mut Context<Self>) {
-        let selected = self.settings_ui.selected_snippet;
-        let Some(idx) = self.snippets.iter().position(|s| Some(s.id) == selected) else {
-            return;
-        };
-        let name = self.settings_ui.sn_name.read(cx).value().trim().to_string();
-        let text = self.settings_ui.sn_text.read(cx).value().to_string();
-        let submit = self.settings_ui.sn_submit;
-        if let Some(s) = self.snippets.get_mut(idx) {
-            if !name.is_empty() {
-                s.name = name;
-            }
-            s.text = text;
-            s.submit = submit;
-        }
-        self.persist_settings();
-        cx.notify();
+        self.save_edited(SavedKind::Snippet, cx);
     }
 
     fn add_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41313,8 +41292,10 @@ impl MuxelApp {
         if idx >= self.snippets.len() {
             return;
         }
-        self.snippets.remove(idx);
-        self.settings_ui.selected_snippet = None;
+        let gone = self.snippets.remove(idx).id;
+        self.settings_ui
+            .selected_snippet
+            .take_if(|open| *open == gone);
         self.persist_settings();
         cx.notify();
     }
@@ -41368,59 +41349,8 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Build a `LoopSchedule` from the editor's kind + numeric inputs (clamped).
-    fn read_loop_schedule(&self, cx: &Context<Self>) -> LoopSchedule {
-        let num = |inp: &Entity<InputState>| inp.read(cx).value().trim().parse::<u32>().ok();
-        match self.settings_ui.l_sched_kind {
-            0 => LoopSchedule::EveryMinutes {
-                minutes: num(&self.settings_ui.l_interval).unwrap_or(1).max(1),
-            },
-            2 => LoopSchedule::DailyAt {
-                hour: num(&self.settings_ui.l_hour).unwrap_or(9).min(23) as u8,
-                minute: num(&self.settings_ui.l_minute).unwrap_or(0).min(59) as u8,
-            },
-            _ => LoopSchedule::EveryHours {
-                hours: num(&self.settings_ui.l_interval).unwrap_or(1).max(1),
-            },
-        }
-    }
-
     fn save_loop(&mut self, cx: &mut Context<Self>) {
-        let selected = self.settings_ui.selected_loop;
-        let Some(idx) = self.loops.iter().position(|l| Some(l.id) == selected) else {
-            return;
-        };
-        let name = self.settings_ui.l_name.read(cx).value().trim().to_string();
-        let prompt = self.settings_ui.l_prompt.read(cx).value().to_string();
-        let preset_id = self.settings_ui.l_preset_id;
-        let presses = self.settings_ui.l_presses;
-        let exit = self.settings_ui.l_exit;
-        let enabled = self.settings_ui.l_enabled;
-        let schedule = self.read_loop_schedule(cx);
-        let project_id = self
-            .settings_ui
-            .l_project_id
-            .or(self.workspace.active_project);
-        if let Some(l) = self.loops.get_mut(idx) {
-            if !name.is_empty() {
-                l.name = name;
-            }
-            l.prompt = prompt;
-            l.preset_id = preset_id;
-            if let Some(pid) = project_id {
-                l.project_id = pid;
-            }
-            l.auto_mode_presses = presses;
-            l.post_run = if exit {
-                PostRunAction::Exit
-            } else {
-                PostRunAction::Leave
-            };
-            l.enabled = enabled;
-            l.schedule = schedule;
-        }
-        self.persist_settings();
-        cx.notify();
+        self.save_edited(SavedKind::Loop, cx);
     }
 
     fn add_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41448,8 +41378,8 @@ impl MuxelApp {
         if idx >= self.loops.len() {
             return;
         }
-        self.loops.remove(idx);
-        self.settings_ui.selected_loop = None;
+        let gone = self.loops.remove(idx).id;
+        self.settings_ui.selected_loop.take_if(|open| *open == gone);
         self.persist_settings();
         cx.notify();
     }
@@ -41575,82 +41505,23 @@ impl MuxelApp {
     }
 
     fn save_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.settings_ui.selected_remote;
-        let Some(idx) = self.remotes.iter().position(|h| Some(h.id) == selected) else {
+        let typed = self.settings_ui.s_password.read(cx).value().to_string();
+        let Some(saved) = self.save_edited(SavedKind::Host, cx) else {
             return;
         };
-        let ui = &self.settings_ui;
-        let name = ui.s_name.read(cx).value().trim().to_string();
-        let hostname = ui.s_host.read(cx).value().trim().to_string();
-        let port = ui.s_port.read(cx).value().trim().parse::<u16>().ok();
-        let user = ui.s_user.read(cx).value().trim().to_string();
-        let identity = {
-            let v = ui.s_identity.read(cx).value().trim().to_string();
-            (!v.is_empty()).then(|| PathBuf::from(v))
-        };
-        let password = ui.s_password.read(cx).value().to_string();
-        let jump = {
-            let v = ui.s_jump.read(cx).value().trim().to_string();
-            (!v.is_empty()).then_some(v)
-        };
-        let keepalive = ui.s_keepalive.read(cx).value().trim().parse::<u32>().ok();
-        let strict = ui.s_strict.read(cx).value().trim().to_string();
-        let extra: Vec<String> = ui
-            .s_extra
-            .read(cx)
-            .value()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-        let auth = ui.s_auth;
-        let forward_agent = ui.s_forward_agent;
-        let compression = ui.s_compression;
-        let use_tmux = ui.s_use_tmux;
-        let remote_os = ui.s_remote_os;
-        let windows_shell = ui.s_windows_shell;
-        let identity_id = ui.s_identity_id;
-        let host_id = self.remotes.get(idx).map(|h| h.id);
-        if let Some(h) = self.remotes.get_mut(idx) {
-            if !name.is_empty() {
-                h.name = name;
-            }
-            h.hostname = hostname;
-            h.port = port;
-            h.user = user;
-            h.auth = auth;
-            h.identity_file = identity;
-            h.jump_host = jump;
-            h.forward_agent = forward_agent;
-            h.compression = compression;
-            h.strict_host_key = strict;
-            h.keepalive_secs = keepalive;
-            h.extra_options = extra;
-            h.default_use_tmux = use_tmux;
-            h.os = remote_os;
-            h.windows_shell = windows_shell;
-            h.identity_id = identity_id;
+        // One that logs in with an identity loses its own password: no secret stays
+        // in the keychain that nothing uses.
+        let has_identity = self.settings_ui.s_identity_id.is_some();
+        match self.keep_password(&saved, &typed) {
+            Ok(()) if has_identity => self.settings_ui.s_has_password = false,
+            Ok(()) => self.settings_ui.s_has_password |= !typed.is_empty(),
+            Err(e) => self.add_event(NotifKind::Error, t("Keychain error"), format!("{e}")),
         }
-        if let Some(id) = host_id {
-            if identity_id.is_some() {
-                // Credentials come from the identity now — drop the host's own secret
-                // so it isn't left orphaned in the keychain.
-                let _ = crate::secrets::delete_remote_password(id);
-                self.session_passwords.remove(&id);
-                self.settings_ui.s_has_password = false;
-            } else if !password.is_empty() {
-                // The keychain copy is now authoritative; drop any session password.
-                self.session_passwords.remove(&id);
-                match crate::secrets::set_remote_password(id, &password) {
-                    Ok(()) => self.settings_ui.s_has_password = true,
-                    Err(e) => self.add_event(NotifKind::Error, t("Keychain error"), format!("{e}")),
-                }
-                self.settings_ui
-                    .s_password
-                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-            }
+        if !typed.is_empty() && !has_identity {
+            self.settings_ui
+                .s_password
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
-        self.persist_settings();
         cx.notify();
     }
 
@@ -41670,7 +41541,7 @@ impl MuxelApp {
         let _ = crate::secrets::delete_remote_password(id);
         self.session_passwords.remove(&id);
         self.remotes.remove(idx);
-        self.settings_ui.selected_remote = None;
+        self.settings_ui.selected_remote.take_if(|open| *open == id);
         self.persist_settings();
         cx.notify();
     }
@@ -41737,33 +41608,12 @@ impl MuxelApp {
     }
 
     fn save_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.settings_ui.selected_identity;
-        let Some(idx) = self.identities.iter().position(|i| Some(i.id) == selected) else {
+        let typed = self.settings_ui.id_password.read(cx).value().to_string();
+        let Some(saved) = self.save_edited(SavedKind::Identity, cx) else {
             return;
         };
-        let ui = &self.settings_ui;
-        let name = ui.id_name.read(cx).value().trim().to_string();
-        let user = ui.id_user.read(cx).value().trim().to_string();
-        let identity = {
-            let v = ui.id_identity.read(cx).value().trim().to_string();
-            (!v.is_empty()).then(|| PathBuf::from(v))
-        };
-        let password = ui.id_password.read(cx).value().to_string();
-        let auth = ui.id_auth;
-        let id_uuid = self.identities.get(idx).map(|i| i.id);
-        if let Some(i) = self.identities.get_mut(idx) {
-            if !name.is_empty() {
-                i.name = name;
-            }
-            i.user = user;
-            i.auth = auth;
-            i.identity_file = identity;
-        }
-        if let Some(id) = id_uuid
-            && !password.is_empty()
-        {
-            self.session_passwords.remove(&id);
-            match crate::secrets::set_identity_password(id, &password) {
+        if !typed.is_empty() {
+            match self.keep_password(&saved, &typed) {
                 Ok(()) => self.settings_ui.id_has_password = true,
                 Err(e) => self.add_event(NotifKind::Error, t("Keychain error"), format!("{e}")),
             }
@@ -41771,7 +41621,6 @@ impl MuxelApp {
                 .id_password
                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
-        self.persist_settings();
         cx.notify();
     }
 
@@ -41797,7 +41646,9 @@ impl MuxelApp {
             }
         }
         self.identities.remove(idx);
-        self.settings_ui.selected_identity = None;
+        self.settings_ui
+            .selected_identity
+            .take_if(|open| *open == id);
         self.persist_settings();
         cx.notify();
     }
@@ -42007,27 +41858,40 @@ impl MuxelApp {
             .value()
             .trim()
             .to_string();
-        // A remote project's typed folder, compared by its host's path rules: its own
-        // folder respelled moves nothing, and one another project has stays refused,
-        // as its row says.
-        if !root.is_empty()
-            && self
-                .workspace
-                .project(pid)
-                .is_some_and(|p| p.remote.is_some())
-            && self.remote_project_at_dir(pid, &root).is_none()
-        {
-            if let Some(p) = self.workspace.project_mut(pid)
-                && let Some(r) = &mut p.remote
-            {
-                // Shown only, as `create_remote_project_at` sets it.
-                p.root_path = PathBuf::from(&root);
-                r.remote_root = root;
-            }
-            self.project_folder_moved(pid, cx);
+        let project = self.workspace.project(pid);
+        if !root.is_empty() && project.is_some_and(|p| p.remote.is_some()) {
+            self.set_project_folder(pid, root.into(), cx);
         }
         // The row shows where the project now runs, not an earlier Verify.
         self.settings_ui.proj_root_check = RemoteTestState::Idle;
+        self.persist();
+        cx.notify();
+    }
+
+    /// Have project `pid` run in another folder of its computer. Its own folder
+    /// respelled moves nothing, and on a host one that another project has stays
+    /// refused, as its row says.
+    fn set_project_folder(&mut self, pid: Uuid, folder: PathBuf, cx: &mut Context<Self>) {
+        let there = match self.workspace.project(pid) {
+            Some(p) if p.remote.is_some() => {
+                self.remote_project_at_dir(pid, &folder.to_string_lossy())
+            }
+            _ => self
+                .workspace
+                .local_project_at(&folder)
+                .filter(|p| p.id == pid),
+        };
+        if there.is_some() {
+            return;
+        }
+        if let Some(p) = self.workspace.project_mut(pid) {
+            if let Some(r) = &mut p.remote {
+                r.remote_root = folder.to_string_lossy().into_owned();
+            }
+            // Shown only for a remote one, as `create_remote_project_at` sets it.
+            p.root_path = folder;
+        }
+        self.project_folder_moved(pid, cx);
         self.persist();
         cx.notify();
     }
@@ -42159,10 +42023,7 @@ impl MuxelApp {
         .detach();
     }
 
-    fn set_project_default_preset(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(pid) = self.settings_ui.selected_project else {
-            return;
-        };
+    fn set_project_default_preset(&mut self, pid: Uuid, id: Uuid, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace.project_mut(pid) {
             p.default_preset = Some(id);
         }
@@ -42188,22 +42049,7 @@ impl MuxelApp {
             if let Ok(Ok(Some(mut paths))) = receiver.await
                 && let Some(dir) = paths.pop()
             {
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    // The folder it already has, picked again, moves nothing.
-                    if this
-                        .workspace
-                        .local_project_at(&dir)
-                        .is_some_and(|p| p.id == pid)
-                    {
-                        return;
-                    }
-                    if let Some(p) = this.workspace.project_mut(pid) {
-                        p.root_path = dir;
-                    }
-                    this.project_folder_moved(pid, cx);
-                    this.persist();
-                    cx.notify();
-                });
+                let _ = this.update(cx, |this, cx| this.set_project_folder(pid, dir, cx));
             }
         })
         .detach();

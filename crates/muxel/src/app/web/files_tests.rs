@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A browser that has the fixture's project open.
-struct There<'a> {
-    cx: &'a mut TestAppContext,
-    main: &'a Main,
-    fx: &'a Fixture,
+pub(super) struct There<'a> {
+    pub(super) cx: &'a mut TestAppContext,
+    pub(super) main: &'a Main,
+    pub(super) fx: &'a Fixture,
     at: Repo,
-    browser: Uuid,
-    said: Said,
+    pub(super) browser: Uuid,
+    pub(super) said: Said,
 }
 
-fn with_browser(run: impl FnOnce(There)) {
+pub(super) fn with_browser(run: impl FnOnce(There)) {
     with_app(|cx, main, fx| {
         let (browser, said) = main.update(cx, |app, _, _| {
             app.main_window = Some(main.window.into());
@@ -45,7 +45,7 @@ fn with_browser(run: impl FnOnce(There)) {
 }
 
 impl There<'_> {
-    fn try_to(&mut self, command: Command) -> Result<Option<Uuid>, String> {
+    pub(super) fn try_to(&mut self, command: Command) -> Result<Option<Uuid>, String> {
         let (answer, mut heard) = Answer::pair();
         let browser = self.browser;
         self.main.update(self.cx, |app, _, cx| {
@@ -55,7 +55,7 @@ impl There<'_> {
         heard.answer().expect("it was answered")
     }
 
-    fn act(&mut self, command: Command) -> Option<Uuid> {
+    pub(super) fn act(&mut self, command: Command) -> Option<Uuid> {
         self.try_to(command).expect("it was done")
     }
 
@@ -64,7 +64,7 @@ impl There<'_> {
         self.try_to(Command::Git { project, act })
     }
 
-    fn try_ask(&mut self, ask: Ask) -> Result<Told, String> {
+    pub(super) fn try_ask(&mut self, ask: Ask) -> Result<Told, String> {
         let (answer, mut told) = reply();
         let browser = Some(self.browser);
         self.main.update(self.cx, |app, _, cx| {
@@ -74,7 +74,7 @@ impl There<'_> {
         told.try_recv().expect("it was answered")
     }
 
-    fn ask(&mut self, ask: Ask) -> Told {
+    pub(super) fn ask(&mut self, ask: Ask) -> Told {
         self.try_ask(ask).expect("it was told")
     }
 
@@ -99,12 +99,13 @@ impl There<'_> {
     }
 
     /// Answer what this browser is asked now, and return the question.
-    fn answer(&mut self, choice: Choice) -> String {
+    pub(super) fn answer(&mut self, choice: Choice) -> String {
         let question = self.said.question().expect("it was asked");
         self.act(Command::Answer {
             id: question.id,
             choice,
             stop_asking: false,
+            typed: None,
         });
         question.title
     }
@@ -117,7 +118,7 @@ impl There<'_> {
         std::fs::read_to_string(self.fx.a.path().join(name)).unwrap()
     }
 
-    fn upload(&mut self, to: UploadTo, name: &str, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn upload(&mut self, to: UploadTo, name: &str, bytes: &[u8]) -> Result<(), String> {
         let (answer, mut told) = reply();
         let browser = Some(self.browser);
         self.main.update(self.cx, |app, _, cx| {

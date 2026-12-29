@@ -29,6 +29,11 @@ impl super::Web {
         let asked = self.asked.values_mut();
         asked.filter_map(|asked| asked.confirm.as_mut())
     }
+
+    /// The password that came with the answer being acted on.
+    pub(in super::super) fn take_typed(&mut self) -> String {
+        std::mem::take(&mut self.typed)
+    }
 }
 
 /// What came of a command: the pane it opened, if any, or why it wasn't done.
@@ -197,10 +202,13 @@ impl MuxelApp {
             confirm: pending.confirm_label.to_string(),
             destroys: !matches!(
                 pending.action,
-                ConfirmAction::RunSharedTask(_) | ConfirmAction::FileTooLarge(_)
+                ConfirmAction::RunSharedTask(_)
+                    | ConfirmAction::FileTooLarge(_)
+                    | ConfirmAction::GiveHostPassword { .. }
             ),
             alternative: close_alternative_label(&pending.action).map(|label| label.to_string()),
             offers_stop_asking: offers_stop_asking(&pending.action),
+            password: matches!(pending.action, ConfirmAction::GiveHostPassword { .. }),
         });
         if anew || asked.shown != before {
             // An answer to what it showed before no longer counts.
@@ -222,6 +230,7 @@ impl MuxelApp {
         id: Uuid,
         choice: Choice,
         stop_asking: bool,
+        typed: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Did {
@@ -237,7 +246,10 @@ impl MuxelApp {
                     Some(ConfirmAction::RunSharedTask(task)) => Some(task.project()),
                     _ => None,
                 };
-                return self.opening(pid, cx, |app, cx| app.run_confirm(window, cx));
+                self.web.typed = typed.unwrap_or_default();
+                let did = self.opening(pid, cx, |app, cx| app.run_confirm(window, cx));
+                self.web.typed.clear();
+                return did;
             }
             Choice::Alternative => self.run_close_alternative(cx),
             Choice::Cancel => self.cancel_confirm(cx),

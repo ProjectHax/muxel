@@ -46,7 +46,7 @@ const CARD_REM: f32 = 28.0;
 const EDITOR_MAX_REM: f32 = 54.0;
 const EDITOR_MIN_WIDTH: f32 = 280.0;
 /// How many runs a card's history lists.
-const HISTORY_SHOWN: usize = 8;
+pub(super) const HISTORY_SHOWN: usize = 8;
 /// How wide the menu of starter templates is, in pixels.
 const TEMPLATE_MENU_WIDTH: f32 = 340.0;
 /// A run in another window whose heartbeat is older than this has probably lost
@@ -206,7 +206,7 @@ fn running_item(phase: Phase) -> Option<PipelineItem> {
 
 /// What a card's outline says, and the chip of a step: how things stand there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutlineState {
+pub(super) enum OutlineState {
     /// A run is in flight and its step is working.
     Running,
     /// A run is in flight and its step waits on a person: a permission or a question.
@@ -315,7 +315,7 @@ fn asked_for_changes(record: &RunRecord, item: PipelineItem) -> bool {
 /// is the working step's chip that is lit: running, or waiting on a person. With
 /// none, the last run (unless dismissed) marks the step that went wrong as failed,
 /// and a review that still asked for changes as the waiting colour.
-fn chip_state(
+pub(super) fn chip_state(
     item: PipelineItem,
     run: Option<&RunView>,
     file: Option<&WorkflowRunFile>,
@@ -345,7 +345,7 @@ fn chip_state(
 
 /// The agent a pipeline item runs on: the author's, or a review's. `None` for a
 /// command, and for a review that is not there.
-fn item_agent(workflow: &Workflow, item: PipelineItem) -> Option<&StepAgent> {
+pub(super) fn item_agent(workflow: &Workflow, item: PipelineItem) -> Option<&StepAgent> {
     match item {
         PipelineItem::Author => Some(&workflow.author),
         PipelineItem::Review(review) => workflow.reviews.get(review).map(|review| &review.agent),
@@ -354,14 +354,21 @@ fn item_agent(workflow: &Workflow, item: PipelineItem) -> Option<&StepAgent> {
 }
 
 /// The preset `agent` is launched from, when this computer has it.
-fn agent_preset<'a>(presets: &'a [AgentPreset], agent: &StepAgent) -> Option<&'a AgentPreset> {
+pub(super) fn agent_preset<'a>(
+    presets: &'a [AgentPreset],
+    agent: &StepAgent,
+) -> Option<&'a AgentPreset> {
     let id = agent.preset_id?;
     presets.iter().find(|preset| preset.id == id)
 }
 
 /// What the chip of a pipeline item says: an agent's preset name, and its model
 /// when the step sets one (or that the agent is missing); a command's name.
-fn chip_text(workflow: &Workflow, item: PipelineItem, presets: &[AgentPreset]) -> String {
+pub(super) fn chip_text(
+    workflow: &Workflow,
+    item: PipelineItem,
+    presets: &[AgentPreset],
+) -> String {
     if let PipelineItem::Command(index) = item {
         let name = workflow
             .commands
@@ -397,7 +404,7 @@ fn running_text(workflow: &Workflow, phase: Phase) -> String {
 
 /// What the details of a finished run say below its steps: what stopped it, or why its pull
 /// request couldn't be opened.
-fn run_note(record: &RunRecord) -> Option<&str> {
+pub(super) fn run_note(record: &RunRecord) -> Option<&str> {
     [&record.detail, &record.publish_error]
         .into_iter()
         .flatten()
@@ -408,7 +415,7 @@ fn run_note(record: &RunRecord) -> Option<&str> {
 /// The name of the command that ended `record`, when it was a command that did.
 /// The run's own record of it is read first, so that editing the workflow since
 /// does not name another command.
-fn failed_command_name(workflow: &Workflow, record: &RunRecord) -> Option<String> {
+pub(super) fn failed_command_name(workflow: &Workflow, record: &RunRecord) -> Option<String> {
     let RunOutcome::Failed(FailReason::Command(index)) = record.outcome else {
         return None;
     };
@@ -444,6 +451,38 @@ fn command_step_line(step: &StepRecord) -> String {
         parts.push(elapsed_label(finished.saturating_sub(step.started_at)));
     }
     parts.join(" · ")
+}
+
+/// A step as a run's history lists it.
+pub(super) fn step_line(step: &StepRecord) -> String {
+    if step.kind == StepKind::Command {
+        return command_step_line(step);
+    }
+    let mut parts = vec![
+        step_kind_label(step.kind),
+        agent_text(&step.preset_name, step.model.as_deref()),
+        match step.end {
+            Some(end) => turn_end_label(end),
+            None => t("Did not finish").to_string(),
+        },
+    ];
+    parts.extend(step.verdict.map(verdict_label));
+    parts.join(" · ")
+}
+
+/// What the agent said of a finished run, or else what a person is to do about it.
+pub(super) fn result_line(record: &RunRecord) -> Option<String> {
+    let line = if record.summary.trim().is_empty() {
+        attention_detail(record.outcome)?
+    } else {
+        record.summary.clone()
+    };
+    (!line.trim().is_empty()).then_some(line)
+}
+
+/// The pull request of a finished run, when a browser can be sent to it.
+pub(super) fn pull_request_of(record: &RunRecord) -> Option<&str> {
+    record.pr_url.as_deref().filter(|url| is_web_url(url))
 }
 
 /// Whether the last run wants a person and has not been dismissed.
@@ -484,7 +523,7 @@ pub(super) fn is_web_url(url: &str) -> bool {
 
 /// A run in flight, as a card shows it.
 #[derive(Clone)]
-struct RunView {
+pub(super) struct RunView {
     phase: Phase,
     started_at: u64,
     /// The last heartbeat, for a run seen only in another window's file.
@@ -525,27 +564,27 @@ impl RunView {
 }
 
 /// Everything one card is drawn from, gathered once per frame.
-struct WorkflowCard<'a> {
-    workflow: &'a Workflow,
+pub(super) struct WorkflowCard<'a> {
+    pub workflow: &'a Workflow,
     /// A team's shared workflow, with the member's state of it and where it stands.
-    shared: Option<&'a SharedRuntime>,
-    file: Option<&'a WorkflowRunFile>,
+    pub shared: Option<&'a SharedRuntime>,
+    pub file: Option<&'a WorkflowRunFile>,
     /// Its project is open in this window, which then owns its runs.
-    here: bool,
+    pub here: bool,
     project: String,
-    run: Option<RunView>,
+    pub run: Option<RunView>,
     /// A due run waits for the project's head commit.
-    starting: bool,
+    pub starting: bool,
     attention: bool,
     /// How the card's outline reads: see [`outline_state`].
-    outline: OutlineState,
+    pub outline: OutlineState,
     next: Upcoming,
     /// Why it cannot run, when `next` is [`Upcoming::CannotRun`].
-    reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl WorkflowCard<'_> {
-    fn order_key(&self) -> OrderKey {
+    pub(super) fn order_key(&self) -> OrderKey {
         OrderKey {
             attention: self.attention,
             running: self.run.is_some(),
@@ -556,11 +595,63 @@ impl WorkflowCard<'_> {
             },
         }
     }
+
+    /// The project, and where in it the agents work.
+    pub(super) fn place_text(&self) -> String {
+        let mode = match self.workflow.isolation {
+            Isolation::Worktree => t("worktree"),
+            Isolation::InPlace => t("in place"),
+        };
+        format!("{} · {mode}", self.project)
+    }
+
+    /// Its schedule, and what comes of it next.
+    pub(super) fn schedule_text(&self, now: u64) -> String {
+        let summary = schedule_summary(&self.workflow.schedule);
+        let next = match self.next {
+            Upcoming::Manual | Upcoming::Waiting => return summary,
+            Upcoming::Off => t("off on this computer").to_string(),
+            Upcoming::Paused => t("paused").to_string(),
+            Upcoming::CannotRun => self.reason.clone().unwrap_or_default(),
+            Upcoming::At(at) => tf("next run {when}", &[("when", &time_until(at, now))]),
+        };
+        format!("{summary} · {next}")
+    }
+
+    /// What goes on with it now, unless nothing does. Another window's run is as its
+    /// file last said.
+    pub(super) fn status_text(&self, now: u64) -> Option<String> {
+        let Some(run) = &self.run else {
+            return self.starting.then(|| phase_label(Phase::Preparing));
+        };
+        let doing = running_text(self.workflow, run.phase);
+        if self.here {
+            let since = elapsed_label(now.saturating_sub(run.started_at));
+            return Some(format!("{doing} · {since}"));
+        }
+        let state = if snapshot_is_stale(run.heartbeat_at, now) {
+            t("Was running; its window may have closed")
+        } else {
+            t("Running in another window")
+        };
+        Some(format!("{state} · {doing}"))
+    }
+
+    pub(super) fn last_run(&self) -> Option<&RunRecord> {
+        self.file.and_then(|file| file.last_run())
+    }
+
+    /// Whether the last run left something on the outline that dismissing clears: it
+    /// needs a person, or it passed.
+    pub(super) fn can_dismiss(&self) -> bool {
+        self.file.is_some_and(last_run_needs_attention)
+            || last_result_outline(self.file) == OutlineState::Passed
+    }
 }
 
 /// What View changes opens.
 #[derive(Clone, Copy)]
-enum ChangesTarget {
+pub(super) enum ChangesTarget {
     Worktree(Uuid),
     Project(Uuid),
 }
@@ -736,7 +827,7 @@ impl MuxelApp {
     }
 
     /// Say that a person has seen workflow `id`'s last run.
-    fn dismiss_workflow_result(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_workflow_result(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if let Some(engine) = self.workflow_engine.as_mut() {
             engine.dismiss(id);
         }
@@ -784,11 +875,13 @@ impl MuxelApp {
     }
 
     /// Switch workflow `id`'s schedule on or off. Only the user's own: a team's
-    /// shared workflow has its own switch (`switch_shared_workflow`).
-    fn switch_workflow(&mut self, id: Uuid, on: bool, cx: &mut Context<Self>) {
-        self.set_workflow_enabled(id, on);
+    /// shared workflow has its own switch (`switch_shared_workflow`). Returns
+    /// whether it was found.
+    pub(super) fn switch_workflow(&mut self, id: Uuid, on: bool, cx: &mut Context<Self>) -> bool {
+        let found = self.set_workflow_enabled(id, on);
         self.refresh_workflows_view(cx);
         cx.notify();
+        found
     }
 
     fn open_changes(&mut self, target: ChangesTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -1050,7 +1143,7 @@ impl MuxelApp {
 
     /// A card's facts, for every saved workflow in saved order, then for each
     /// shared workflow the member has a state of.
-    fn workflow_cards<'a>(
+    pub(super) fn workflow_cards<'a>(
         &'a self,
         shared: &'a [SharedRuntime],
         clock: muxel_core::workflow::LocalClock,
@@ -1117,7 +1210,7 @@ impl MuxelApp {
 
     /// The pane Open pane goes to: the run's own pane while it runs, or one the
     /// workspace still has in the worktree the last run worked in.
-    fn workflow_pane(&self, card: &WorkflowCard) -> Option<Uuid> {
+    pub(super) fn workflow_pane(&self, card: &WorkflowCard) -> Option<Uuid> {
         if let Some(run) = &card.run {
             return run
                 .watched
@@ -1157,7 +1250,7 @@ impl MuxelApp {
     }
 
     /// What View changes opens for the run in flight, or else the last one.
-    fn card_changes(&self, card: &WorkflowCard) -> Option<ChangesTarget> {
+    pub(super) fn card_changes(&self, card: &WorkflowCard) -> Option<ChangesTarget> {
         if let Some(run) = &card.run {
             return self.changes_target(card.workflow, run.worktree.as_ref(), true);
         }
@@ -1165,7 +1258,11 @@ impl MuxelApp {
     }
 
     /// What View changes opens for a finished run.
-    fn record_changes(&self, workflow: &Workflow, record: &RunRecord) -> Option<ChangesTarget> {
+    pub(super) fn record_changes(
+        &self,
+        workflow: &Workflow,
+        record: &RunRecord,
+    ) -> Option<ChangesTarget> {
         let worktree = record.worktree.as_ref().filter(|_| !record.worktree_gone);
         // A run that never got as far as working has no changes to look at.
         let worked = !matches!(record.outcome, RunOutcome::Failed(_));
@@ -1541,15 +1638,13 @@ impl MuxelApp {
                 SharedString::from(format!("wf-on-{key}")),
                 workflow.enabled,
                 true,
-                cx.listener(move |this, on: &bool, _w, cx| this.switch_workflow(id, *on, cx)),
+                cx.listener(move |this, on: &bool, _w, cx| {
+                    this.switch_workflow(id, *on, cx);
+                }),
             ));
         }
 
-        let mode = match workflow.isolation {
-            Isolation::Worktree => t("worktree"),
-            Isolation::InPlace => t("in place"),
-        };
-        let place_text = format!("{} · {mode}", card.project);
+        let place_text = card.place_text();
         let place = match card.shared {
             None => div()
                 .w(inner)
@@ -1587,31 +1682,14 @@ impl MuxelApp {
                 ),
         };
 
-        let summary = schedule_summary(&workflow.schedule);
-        let (schedule_text, schedule_color) = match card.next {
-            Upcoming::Manual | Upcoming::Waiting => (summary, pal.dim),
-            Upcoming::Off => (
-                format!("{summary} · {}", t("off on this computer")),
-                pal.dim,
-            ),
-            Upcoming::Paused => (format!("{summary} · {}", t("paused")), pal.dim),
-            Upcoming::CannotRun => (
-                format!("{summary} · {}", card.reason.as_deref().unwrap_or_default()),
-                pal.warning,
-            ),
-            Upcoming::At(at) => (
-                format!(
-                    "{summary} · {}",
-                    tf("next run {when}", &[("when", &time_until(at, now))])
-                ),
-                pal.dim,
-            ),
-        };
         let schedule = div()
             .w(inner)
             .text_xs()
-            .text_color(schedule_color)
-            .child(schedule_text);
+            .text_color(match card.reason {
+                Some(_) => pal.warning,
+                None => pal.dim,
+            })
+            .child(card.schedule_text(now));
 
         let mut shell = form
             .card()
@@ -1720,72 +1798,40 @@ impl MuxelApp {
     /// The run in flight, or else the last result.
     fn card_status(&self, card: &WorkflowCard, form: &Form, inner: Pixels, now: u64) -> AnyElement {
         let pal = form.pal;
+        let Some(status) = card.status_text(now) else {
+            return self.last_result(card, form, inner, now);
+        };
         if !card.here {
-            // Another window's run, as its file last said.
-            return match &card.run {
-                Some(run) => {
-                    let state = if snapshot_is_stale(run.heartbeat_at, now) {
-                        t("Was running; its window may have closed")
-                    } else {
-                        t("Running in another window")
-                    };
-                    v_flex()
-                        .w(inner)
-                        .gap_1()
-                        .child(
-                            div()
-                                .w(inner)
-                                .text_xs()
-                                .text_color(pal.warning)
-                                .child(format!(
-                                    "{state} · {}",
-                                    running_text(card.workflow, run.phase)
-                                )),
-                        )
-                        .child(self.last_result(card, form, inner, now))
-                        .into_any_element()
-                }
-                None => self.last_result(card, form, inner, now),
-            };
-        }
-        match (&card.run, card.starting) {
-            (Some(run), _) => {
-                let lead: AnyElement = if run.blocked {
-                    div()
-                        .font_semibold()
-                        .text_color(pal.warning)
-                        .child(t("Waiting on you"))
-                        .into_any_element()
-                } else {
-                    Spinner::new().small().into_any_element()
-                };
-                h_flex()
-                    .w(inner)
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .child(lead)
-                    .child(div().text_color(pal.dim).child(format!(
-                        "{} · {}",
-                        running_text(card.workflow, run.phase),
-                        elapsed_label(now.saturating_sub(run.started_at))
-                    )))
-                    .into_any_element()
-            }
-            (None, true) => h_flex()
+            return v_flex()
                 .w(inner)
-                .gap_2()
-                .items_center()
-                .text_xs()
-                .child(Spinner::new().small())
+                .gap_1()
                 .child(
                     div()
-                        .text_color(pal.dim)
-                        .child(phase_label(Phase::Preparing)),
+                        .w(inner)
+                        .text_xs()
+                        .text_color(pal.warning)
+                        .child(status),
                 )
-                .into_any_element(),
-            (None, false) => self.last_result(card, form, inner, now),
+                .child(self.last_result(card, form, inner, now))
+                .into_any_element();
         }
+        let lead: AnyElement = if card.run.as_ref().is_some_and(|run| run.blocked) {
+            div()
+                .font_semibold()
+                .text_color(pal.warning)
+                .child(t("Waiting on you"))
+                .into_any_element()
+        } else {
+            Spinner::new().small().into_any_element()
+        };
+        h_flex()
+            .w(inner)
+            .gap_2()
+            .items_center()
+            .text_xs()
+            .child(lead)
+            .child(div().text_color(pal.dim).child(status))
+            .into_any_element()
     }
 
     /// The last finished run: how it ended, when, what it changed, and a line on
@@ -1793,7 +1839,7 @@ impl MuxelApp {
     fn last_result(&self, card: &WorkflowCard, form: &Form, inner: Pixels, now: u64) -> AnyElement {
         let pal = form.pal;
         let mut result = v_flex().w(inner).gap_1();
-        match card.file.and_then(|file| file.last_run()) {
+        match card.last_run() {
             None => {
                 result = result.child(div().text_xs().text_color(pal.dim).child(t("Never run")));
             }
@@ -1821,12 +1867,7 @@ impl MuxelApp {
                             .child(failed_command_label(&name)),
                     );
                 }
-                let line = if record.summary.trim().is_empty() {
-                    attention_detail(record.outcome).unwrap_or_default()
-                } else {
-                    record.summary.clone()
-                };
-                if !line.trim().is_empty() {
+                if let Some(line) = result_line(record) {
                     let line = SharedString::from(line);
                     let tip = line.clone();
                     let text = div()
@@ -1875,11 +1916,7 @@ impl MuxelApp {
                 .ghost()
         };
         let mut actions = h_flex().w(inner).flex_wrap().items_center().gap_1();
-        let last_pr = card
-            .file
-            .and_then(|file| file.last_run())
-            .and_then(|record| record.pr_url.clone())
-            .filter(|url| is_web_url(url));
+        let last_pr = card.last_run().and_then(pull_request_of).map(String::from);
         if !card.here {
             // Another window's workflow can only be read from here. A shared one
             // can still be reviewed and removed: this is the only place it is.
@@ -1950,11 +1987,7 @@ impl MuxelApp {
         if let Some(url) = last_pr {
             actions = actions.child(self.open_pr_button(button("pr"), url));
         }
-        // Dismissing clears whatever the last run left on the card's outline: a
-        // run that needs a person, and one that passed.
-        if card.file.is_some_and(last_run_needs_attention)
-            || last_result_outline(card.file) == OutlineState::Passed
-        {
+        if card.can_dismiss() {
             actions = actions.child(button("dismiss").label(t("Dismiss")).on_click(
                 cx.listener(move |this, _e, _w, cx| this.dismiss_workflow_result(id, cx)),
             ));
@@ -2128,34 +2161,16 @@ impl MuxelApp {
             .text_xs()
             .text_color(pal.dim);
         for (index, step) in record.steps.iter().enumerate() {
-            if step.kind == StepKind::Command {
-                detail = detail.child(div().w(inner).child(command_step_line(step)));
-                if step.command_end.is_some() {
-                    detail = detail.child(self.command_output_block(
-                        step,
-                        format!("{}-{}-{index}", wid.simple(), rid.simple()),
-                        form,
-                        inner - form.rem * 0.5,
-                        cx,
-                    ));
-                }
-                continue;
+            detail = detail.child(div().w(inner).child(step_line(step)));
+            if step.kind == StepKind::Command && step.command_end.is_some() {
+                detail = detail.child(self.command_output_block(
+                    step,
+                    format!("{}-{}-{index}", wid.simple(), rid.simple()),
+                    form,
+                    inner - form.rem * 0.5,
+                    cx,
+                ));
             }
-            let mut line = format!(
-                "{} · {}",
-                step_kind_label(step.kind),
-                agent_text(&step.preset_name, step.model.as_deref()),
-            );
-            line.push_str(" · ");
-            line.push_str(&match step.end {
-                Some(end) => turn_end_label(end),
-                None => t("Did not finish").to_string(),
-            });
-            if let Some(verdict) = step.verdict {
-                line.push_str(" · ");
-                line.push_str(&verdict_label(verdict));
-            }
-            detail = detail.child(div().w(inner).child(line));
         }
         if let Some(text) = run_note(record) {
             detail = detail.child(div().w(inner).text_color(pal.text).child(text.to_string()));
@@ -2176,7 +2191,7 @@ impl MuxelApp {
                 ),
             );
         }
-        if let Some(url) = record.pr_url.clone().filter(|url| is_web_url(url)) {
+        if let Some(url) = pull_request_of(record).map(String::from) {
             let button = Button::new(SharedString::from(format!(
                 "wf-run-pr-{}-{}",
                 wid.simple(),

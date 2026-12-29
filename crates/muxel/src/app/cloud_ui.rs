@@ -178,6 +178,23 @@ impl CloudRuntime {
             .flatten()
     }
 
+    #[cfg(test)]
+    pub(super) fn sign_in_as(&mut self, user: Uuid) {
+        self.account = Some(AccountFile {
+            user,
+            device: Uuid::new_v4(),
+            email: "fixture@example.com".into(),
+            bundle: muxel_cloud::crypto::AccountBundle {
+                enc_pub: String::new(),
+                sign_pub: String::new(),
+                sealed_private: String::new(),
+                auk_recovery: String::new(),
+                recovery_salt: String::new(),
+            },
+            recovery_unconfirmed: false,
+        });
+    }
+
     pub(super) fn bump_stamp(&mut self) {
         self.bump();
     }
@@ -1660,7 +1677,7 @@ impl MuxelApp {
 
     /// The team this window's workspace works for, if this user may share
     /// settings with it.
-    fn share_team(&self) -> Option<&TeamView> {
+    pub(super) fn share_team(&self) -> Option<&TeamView> {
         self.bound_team()
             .filter(|t| t.grants().has(Permission::SettingsWrite))
     }
@@ -1671,7 +1688,7 @@ impl MuxelApp {
     /// choice are not part of a team's copy, so a problem with one of those
     /// does not stand in the way. Judged on the saved workflow, which is also
     /// what sharing sends.
-    fn may_share(&self, collection: Collection, item: Uuid) -> bool {
+    pub(super) fn may_share(&self, collection: Collection, item: Uuid) -> bool {
         use muxel_core::workflow::WorkflowProblem as Problem;
         collection != Collection::Workflows
             || self

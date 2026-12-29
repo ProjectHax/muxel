@@ -131,14 +131,32 @@ fn effort_label(effort: &str) -> SharedString {
     }
 }
 
-fn harness_icon(harness: Harness) -> Icon {
-    Icon::empty().path(match harness {
+pub(crate) fn harness_icon_path(harness: Harness) -> &'static str {
+    match harness {
         Harness::Claude => "icons/agent-claude.svg",
         Harness::Codex => "icons/agent-codex.svg",
         Harness::Opencode => "icons/agent-opencode.svg",
         Harness::Grok => "icons/agent-grok.svg",
         Harness::Pi => "icons/agent-pi.svg",
-    })
+    }
+}
+
+fn harness_icon(harness: Harness) -> Icon {
+    Icon::empty().path(harness_icon_path(harness))
+}
+
+/// Why the file called `name` can't go with a message.
+pub(crate) fn why_refused(name: &str, why: Refused) -> String {
+    match why {
+        Refused::Kind => tf(
+            "{file} is neither text nor an image, so it can't be attached.",
+            &[("file", name)],
+        ),
+        Refused::TooLarge(max) => tf(
+            "{file} is too large to attach. The limit is {size} KB.",
+            &[("file", name), ("size", &(max / 1000).to_string())],
+        ),
+    }
 }
 
 /// How long ago a chat was used, for the history's headings.
@@ -465,18 +483,7 @@ impl ChatView {
     fn picks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picks_settled = true;
         self.notice = None;
-        let efforts = self.efforts(cx);
-        if self
-            .picks
-            .effort
-            .as_ref()
-            .is_some_and(|e| !efforts.contains(e))
-        {
-            self.picks.effort = None;
-        }
-        if !self.picks.harness.has_web() {
-            self.picks.web = false;
-        }
+        self.picks = self.picks.fitting(&self.models(cx));
         self.sync_models(window, cx);
         cx.notify();
     }
@@ -696,16 +703,7 @@ impl ChatView {
     }
 
     fn refuse(&mut self, name: &str, why: Refused) {
-        self.notice = Some(match why {
-            Refused::Kind => tf(
-                "{file} is neither text nor an image, so it can't be attached.",
-                &[("file", name)],
-            ),
-            Refused::TooLarge(max) => tf(
-                "{file} is too large to attach. The limit is {size} KB.",
-                &[("file", name), ("size", &(max / 1000).to_string())],
-            ),
-        });
+        self.notice = Some(why_refused(name, why));
     }
 
     fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {

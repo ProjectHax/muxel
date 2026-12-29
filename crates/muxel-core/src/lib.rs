@@ -39,6 +39,7 @@ pub mod refresh_gate;
 pub mod reminders;
 pub mod remote_ops;
 pub mod rich_copy;
+mod saved_item;
 pub mod session_discovery;
 mod shell;
 pub mod skills;
@@ -84,6 +85,7 @@ pub use pane::{
     swap_instances, swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
+pub use saved_item::{SavedItem, SavedKind};
 pub use shell::{join_preset_args, join_words, split_preset_args, split_words};
 pub use stt::SttEngine;
 pub use tts::TtsEngine;
@@ -988,6 +990,7 @@ impl Instance {
 /// How muxel authenticates an SSH connection. For `Password`, the secret lives
 /// in the OS keychain (fed to ssh via sshpass), never in the persisted config.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum SshAuth {
     /// Use the running ssh-agent / the user's default keys.
     #[default]
@@ -1009,6 +1012,7 @@ pub enum SshAuth {
 /// `Unix` is the default and the serde fallback, so every host saved before this
 /// existed keeps its exact current behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum RemoteOs {
     /// Linux, macOS, BSD — anything with a POSIX shell.
     #[default]
@@ -1026,7 +1030,8 @@ impl RemoteOs {
 /// A saved SSH remote host: connection settings for remote development. The
 /// password (when `auth == Password`) is stored in the OS keychain keyed by `id`,
 /// never in this struct.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RemoteHost {
     pub id: Uuid,
     /// Display label.
@@ -1148,7 +1153,8 @@ impl RemoteHost {
 /// user, auth method, and an optional key file — that many hosts can share via
 /// [`RemoteHost::identity_id`]. The password (for [`SshAuth::Password`]) lives in
 /// the OS keychain keyed by `id`, never in this struct — mirroring [`RemoteHost`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Identity {
     pub id: Uuid,
     /// Display label.
@@ -2713,7 +2719,8 @@ pub struct KeyBindingCfg {
 /// A reusable task launcher: spawn an agent, flip it into auto-accept mode
 /// (send Shift+Tab `auto_mode_presses` times), then type `prompt` (with the
 /// user's run-time details substituted for `{{input}}`, else appended) + Enter.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Runner {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
@@ -2878,7 +2885,8 @@ impl Runner {
 /// (unlike a [`Runner`], which spawns a new agent). `submit` decides whether
 /// Enter is pressed after the text — so a snippet can either run immediately or
 /// just be dropped into the input for you to review and send.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Snippet {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
@@ -2918,6 +2926,7 @@ impl Snippet {
 /// When a [`Loop`] fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum LoopSchedule {
     /// Every N minutes since the last run.
     EveryMinutes { minutes: u32 },
@@ -2962,6 +2971,7 @@ impl LoopSchedule {
 /// What happens to a loop's agent once it finishes a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum PostRunAction {
     /// Leave the agent running.
     #[default]
@@ -2972,7 +2982,8 @@ pub enum PostRunAction {
 
 /// A scheduled task launcher: run a saved prompt on an agent, in a project, on a
 /// timer. A [`Runner`] plus a schedule, a target project, and a post-run policy.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Loop {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,

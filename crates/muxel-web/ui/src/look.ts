@@ -10,7 +10,7 @@ import { connection, touched } from "./session";
 export type AnswerTo<Q extends Ask> = Extract<Told, { about: Q["about"] }>;
 
 /** A file, by the pane that has it or by where it is. */
-export type FileAt = { pane: string } | { project: string; path: string } | { worktree: string; path: string };
+export type FileAt = { pane: string } | { chat: string; path: string } | { project: string; path: string } | { worktree: string; path: string };
 
 function url(what: string, query: Record<string, string> = {}): string {
   const live = connection.value;
@@ -20,7 +20,8 @@ function url(what: string, query: Record<string, string> = {}): string {
   return `/w/${live.workspace}/${what}?${all}`;
 }
 
-async function answerOf(asked: Promise<Response>): Promise<Response> {
+/** Rejects with a reason to show unless it went well. */
+export async function answerOf(asked: Promise<Response>): Promise<Response> {
   const answer = await asked.catch(() => {
     throw new Error(t("muxel can't be reached"));
   });
@@ -42,12 +43,22 @@ export async function look<Q extends Ask>(question: Q): Promise<AnswerTo<Q>> {
   return (await (await send(question, null)).json()) as AnswerTo<Q>;
 }
 
+/** The same, or `null` for the answer that `tag` was with. */
+export async function lookAgain<Q extends Ask>(
+  question: Q,
+  tag: string | null,
+): Promise<{ told: AnswerTo<Q>; tag: string | null } | null> {
+  const answer = await send(question, tag);
+  if (answer.status === 304) return null;
+  return { told: (await answer.json()) as AnswerTo<Q>, tag: answer.headers.get("ETag") };
+}
+
 export async function fetchFile(at: FileAt): Promise<Blob> {
   return (await answerOf(ask(url("file", { ...at })))).blob();
 }
 
 export async function upload(
-  to: { pane: string } | { project: string; folder: string },
+  to: { pane: string } | { project: string; folder: string } | { chat: string },
   name: string,
   data: Blob,
 ): Promise<void> {

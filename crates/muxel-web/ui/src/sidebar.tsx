@@ -5,6 +5,7 @@ import { gitGroups } from "./git";
 import { Notifications } from "./feed";
 import { t } from "./i18n";
 import { type Item, openMenu } from "./menu";
+import { newProject } from "./new-project";
 import { colorOf, Icon, IconButton } from "./parts";
 import type { Pane, Project, Worktree } from "./proto";
 import { focused, project, projects, repos, selectPane, selectProject, statuses } from "./store";
@@ -37,7 +38,18 @@ export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: Item[]
         </button>
       ))}
       <Notifications chosen={chosen} />
-      <h2 class="px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
+      <div class="flex items-center justify-between pt-2 pr-1.5 pl-3">
+        <h2 class="text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
+        <IconButton
+          icon="folder-plus.svg"
+          label={t("New project")}
+          class="pointer-coarse:size-9"
+          onClick={() => {
+            chosen();
+            newProject();
+          }}
+        />
+      </div>
       {projects.value?.map((entry) => (
         <ProjectRows key={entry.id} entry={entry} chosen={chosen} />
       ))}

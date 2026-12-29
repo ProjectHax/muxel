@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Harness;
+use super::{ChatPicks, Harness};
 
 /// Every thinking level, from the least. The CLIs list theirs in any order.
 const EFFORT_ORDER: [&str; 10] = [
@@ -20,6 +20,7 @@ const EFFORT_ORDER: [&str; 10] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChatModel {
     /// What the CLI is given.
     pub id: String,
@@ -93,6 +94,18 @@ pub fn efforts_for(harness: Harness, models: &[ChatModel], model: Option<&str>) 
 /// Whether images can go with a message to `model`.
 pub fn images_for(harness: Harness, models: &[ChatModel], model: Option<&str>) -> bool {
     harness.takes_images() && find(models, model).is_none_or(|model| model.images)
+}
+
+impl ChatPicks {
+    /// These, without what doesn't go with them: `models` are the ones the CLI lists.
+    pub fn fitting(&self, models: &[ChatModel]) -> Self {
+        let efforts = efforts_for(self.harness, models, self.model.as_deref());
+        Self {
+            effort: self.effort.clone().filter(|e| efforts.contains(e)),
+            web: self.web && self.harness.has_web(),
+            ..self.clone()
+        }
+    }
 }
 
 fn find<'a>(models: &'a [ChatModel], model: Option<&str>) -> Option<&'a ChatModel> {
@@ -301,7 +314,7 @@ fn pi(output: &str) -> Vec<ChatModel> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatModel, Harness, efforts_for, fallback, images_for, parse};
+    use super::{ChatModel, ChatPicks, Harness, efforts_for, fallback, images_for, parse};
 
     fn ids(models: &[ChatModel]) -> Vec<&str> {
         models.iter().map(|m| m.id.as_str()).collect()
@@ -320,6 +333,25 @@ mod tests {
         assert_eq!(models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
         // This one can't be told how much to think.
         assert!(models[2].efforts.is_empty());
+    }
+
+    #[test]
+    fn picks_keep_only_what_goes_with_the_model() {
+        let models = fallback(Harness::Claude);
+        let mut picks = ChatPicks::new(Harness::Claude);
+        picks.model = Some("opus".into());
+        picks.effort = Some("max".into());
+        picks.web = true;
+        assert_eq!(picks.fitting(&models), picks);
+        picks.effort = Some("minimal".into());
+        assert_eq!(picks.fitting(&models).effort, None);
+        let on_pi = ChatPicks {
+            harness: Harness::Pi,
+            ..picks
+        };
+        let fitting = on_pi.fitting(&[]);
+        assert_eq!(fitting.effort.as_deref(), Some("minimal"));
+        assert!(!fitting.web, "it has no web tools");
     }
 
     #[test]

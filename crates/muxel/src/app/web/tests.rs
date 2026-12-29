@@ -306,12 +306,12 @@ fn a_question_goes_to_the_browser_that_asked() {
         // Another browser can't answer it, nor can this one answer something older.
         for (who, id) in [(other, question.id), (browser, Uuid::new_v4())] {
             let answered = app.on_behalf_of(Some(who), cx, |app, cx| {
-                app.take_answer(id, Choice::Confirm, false, window, cx)
+                app.take_answer(id, Choice::Confirm, false, None, window, cx)
             });
             assert!(answered.is_err());
         }
         let answered = app.on_behalf_of(Some(browser), cx, |app, cx| {
-            app.take_answer(question.id, Choice::Cancel, false, window, cx)
+            app.take_answer(question.id, Choice::Cancel, false, None, window, cx)
         });
         assert!(answered.is_ok());
         assert!(app.workspace.instance(two).is_some());
@@ -445,9 +445,10 @@ fn a_browser_cannot_set_sizes_that_are_no_sizes() {
 #[test]
 fn a_browser_does_not_open_the_password_box_on_the_desktop() {
     with_app(&Settings::default(), |app, window, cx| {
-        let (pid, _, browser, _said) = beside_each_other(app, window, cx);
+        let (pid, _, browser, mut said) = beside_each_other(app, window, cx);
         let mut host = RemoteHost::new("fixture", "127.0.0.1");
         host.auth = SshAuth::Password;
+        let host_id = host.id;
         app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
             host_id: host.id,
             remote_root: "/srv/fixture".into(),
@@ -456,9 +457,22 @@ fn a_browser_does_not_open_the_password_box_on_the_desktop() {
         app.on_behalf_of(Some(browser), cx, |app, cx| {
             app.ensure_project_terminals(pid, window, cx)
         });
-        assert!(app.password_prompt.is_none());
-        let said = app.notifications.last().map(|event| event.title.clone());
-        assert_eq!(said.as_deref(), Some("“fixture” needs its password"));
+        assert!(app.password_prompt.is_none() && app.confirm.is_none());
+        let question = said.question().expect("the browser was asked");
+        assert_eq!(question.title, "“fixture” needs its password");
+        assert!(question.password && !question.destroys);
+
+        // One connection at a time: this test makes none.
+        app.remote_connecting.insert(pid);
+        let typed = Some(String::from("typed there"));
+        app.on_behalf_of(Some(browser), cx, |app, cx| {
+            app.take_answer(question.id, Choice::Confirm, false, typed, window, cx)
+        })
+        .unwrap();
+        assert_eq!(app.session_passwords[&host_id], "typed there");
+        assert!(app.web.typed.is_empty());
+        app.session_passwords.clear();
+        app.remote_connecting.clear();
 
         app.ensure_project_terminals(pid, window, cx);
         assert!(app.password_prompt.is_some(), "the desktop is still asked");
@@ -570,7 +584,7 @@ fn a_shared_task_shows_what_it_does_before_it_runs() {
         share(app, "Look at it closely");
         let answer = |app: &mut MuxelApp, id, window: &mut Window, cx: &mut Context<MuxelApp>| {
             app.on_behalf_of(Some(browser), cx, |app, cx| {
-                app.take_answer(id, Choice::Confirm, false, window, cx)
+                app.take_answer(id, Choice::Confirm, false, None, window, cx)
             })
         };
         assert_eq!(answer(app, question.id, window, cx), Ok(None));

@@ -5,11 +5,12 @@
 //! that anyone can reach without signing in is here: the page (the same for
 //! everyone), the certificate to trust, and signing in.
 
-use crate::proto::{SessionState, SignedIn, WorkspaceEntry};
+use crate::files::{no_answer, refused};
+use crate::proto::{SessionState, SignedIn, WorkspaceEntry, WorkspaceName};
 use crate::room::Room;
 use crate::secrets::{self, Access, Attempts, Key};
 use crate::serve::{ANSWER_PROOF, NONCE, PATIENCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
-use crate::window::{Endpoint, FromBrowser, read_endpoint};
+use crate::window::{Endpoint, FromBrowser, read_endpoint, reply};
 use crate::{host, tls};
 use anyhow::{Context as _, Result};
 use axum::body::Body;
@@ -18,7 +19,7 @@ use axum::http::uri::PathAndQuery;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
@@ -99,7 +100,13 @@ fn router(gate: Arc<Gate>) -> Router {
             post(sign_in).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/api/sign-out", post(sign_out))
-        .route("/api/workspaces", get(workspaces))
+        .route(
+            "/api/workspaces",
+            get(workspaces)
+                .post(new_workspace)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route("/api/workspaces/{workspace}", delete(delete_workspace))
         .route("/api/workspaces/{workspace}/open", post(open_workspace))
         .route("/w/{workspace}/{*path}", any(pass_on))
         .route("/certificate.crt", get(certificate))
@@ -414,6 +421,59 @@ async fn workspaces(
         }
     });
     Json(futures::future::join_all(entries).await).into_response()
+}
+
+async fn new_workspace(
+    Shared(gate): Shared<Arc<Gate>>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
+    Json(WorkspaceName { name }): Json<WorkspaceName>,
+) -> Response {
+    if access(&gate, peer, &headers, shown_key(&headers)) == Access::Refused {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (answer, answered) = reply();
+    let asked = FromBrowser::NewWorkspace {
+        name: name.clone(),
+        answer,
+    };
+    if gate.app.send(asked).await.is_err() {
+        return no_answer();
+    }
+    match answered.await {
+        Ok(Ok(id)) => Json(WorkspaceEntry {
+            id,
+            name: name.trim().into(),
+            open: false,
+            current: false,
+        })
+        .into_response(),
+        Ok(Err(why)) => refused(why),
+        Err(_) => no_answer(),
+    }
+}
+
+/// Delete a workspace that no window has open, with its layout. Projects are only
+/// listed in it, so they stay.
+async fn delete_workspace(
+    Shared(gate): Shared<Arc<Gate>>,
+    Extension(peer): Extension<Peer>,
+    Path(workspace): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    if access(&gate, peer, &headers, shown_key(&headers)) == Access::Refused {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (answer, answered) = reply();
+    let asked = FromBrowser::DeleteWorkspace { workspace, answer };
+    if gate.app.send(asked).await.is_err() {
+        return no_answer();
+    }
+    match answered.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(why)) => refused(why),
+        Err(_) => no_answer(),
+    }
 }
 
 /// Have a muxel window open a workspace that none has open. It takes a while: the page

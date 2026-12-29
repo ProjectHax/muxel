@@ -6,18 +6,38 @@
 
 mod act;
 mod ask;
+mod chat;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod chat_tests;
+mod content;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod content_tests;
 mod files;
 #[cfg(all(test, not(target_os = "macos"), unix))]
 mod files_tests;
 mod git;
 mod here;
+mod import;
+mod logs;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod logs_tests;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod outside_tests;
 #[cfg(test)]
 mod parity;
 mod settings;
 mod shared;
 mod show;
+mod skills;
+mod tasks;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod tasks_tests;
 #[cfg(all(test, not(target_os = "macos"), unix))]
 mod tests;
+mod workflows;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod workflows_tests;
+mod workspaces;
 
 use super::{MuxelApp, SettingsSection};
 use crate::i18n::t;
@@ -61,6 +81,11 @@ pub(super) struct Web {
     /// for the question what to do with it is the desktop's.
     pub(super) keep_worktrees: HashSet<Uuid>,
     page: settings::Page,
+    found_skills: skills::FoundSkills,
+    looked: logs::Looked,
+    chat_files: chat::ChatFiles,
+    outsiders: import::Outsiders,
+    typed: String,
 }
 
 impl Web {
@@ -207,12 +232,21 @@ impl MuxelApp {
                     self.open_new_window(Some(id));
                 }
             }
+            FromBrowser::NewWorkspace { name, answer } => {
+                let _ = answer.send(self.web_new_workspace(&name));
+            }
+            FromBrowser::DeleteWorkspace { workspace, answer } => {
+                let _ = answer.send(self.web_delete_workspace(workspace, cx));
+            }
             FromBrowser::StatusChanged => cx.notify(),
         }
     }
 
     /// Its terminals get the size of their panes back, and its question goes.
     fn browser_left(&mut self, browser: Uuid, cx: &mut Context<Self>) {
+        self.web.found_skills.forget(browser);
+        self.web.chat_files.forget(browser);
+        self.web.outsiders.forget(browser);
         if self.web.asked.contains_key(&browser) {
             self.on_behalf_of(Some(browser), cx, |_, _| {});
         }

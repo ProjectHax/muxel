@@ -30,7 +30,7 @@ impl SharedTask {
     }
 }
 
-fn key(kind: LibKind, shared: web::Shared) -> LibItemKey {
+pub(super) fn key(kind: LibKind, shared: web::Shared) -> LibItemKey {
     LibItemKey {
         library: shared.library,
         kind,
@@ -44,6 +44,7 @@ impl MuxelApp {
         for kind in [LibKind::Runner, LibKind::Snippet, LibKind::Loop] {
             let mut header = String::new();
             for row in library_menu_rows(&self.library_hub, kind, &self.presets) {
+                let mut is_on = true;
                 let (key, unavailable) = match row {
                     LibMenuRow::Header(name) => {
                         header = name;
@@ -54,6 +55,7 @@ impl MuxelApp {
                     LibMenuRow::Loop {
                         key, on, status, ..
                     } => {
+                        is_on = on;
                         let off = (!on).then(|| t("It is switched off").to_string());
                         (key, why_not(status).or(off))
                     }
@@ -76,6 +78,7 @@ impl MuxelApp {
                 };
                 items.push(web::LibraryItem {
                     name: key.name,
+                    on: is_on,
                     unavailable,
                 });
             }

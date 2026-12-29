@@ -27,14 +27,15 @@ fn command(command: PaletteCommand) -> Web {
     match command {
         SplitRight | SplitDown | NewTab | ClosePane | RestartAgent | ClearScrollback => Has,
         ToggleWorktree | FocusAttention | ToggleDashboard | ToggleSidebar => Has,
-        OpenSettings => NotYet,
-        OpenMemory | OpenAccomplishments | OpenReminders | ShowAllAccomplishments => NotYet,
+        OpenSettings => Has,
+        OpenMemory | OpenAccomplishments | OpenReminders | ShowAllAccomplishments => Has,
         PopOutAccomplishments | PopOutChat => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         ReadAloud | ReadAloudRestart | ReadAloudStop => NotYet,
         NewWindow => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         RunRunner(_) | SendSnippet(_) | RunWorkflow(_) | ToggleWorkflowsPaused => Has,
         CopyRichText => Has,
-        OpenWorkflows | NewWorkflow | OpenChat => NotYet,
+        OpenChat => Has,
+        OpenWorkflows | NewWorkflow => Has,
     }
 }
 
@@ -42,10 +43,13 @@ fn command(command: PaletteCommand) -> Web {
 fn question(action: &ConfirmAction) -> Web {
     use ConfirmAction::*;
     match action {
-        DeleteWorkspace(_) | SwitchWorkspace(_) | DeleteProject(_) => NotYet,
-        DeletePreset(_) | DeleteRunner(_) | DeleteSnippet(_) | DeleteLoop(_) => NotYet,
-        DeleteWorkflow(_) | DiscardWorkflowEdits(_) | RemoveSharedWorkflow { .. } => NotYet,
-        DeleteRemote(_) | DeleteIdentity(_) | ResyncLibrary(_) | RemoveSkill(_) => NotYet,
+        DeleteWorkspace(_) => Has,
+        // A browser that goes to another workspace leaves the desktop where it is.
+        SwitchWorkspace(_) => Has,
+        DeleteProject(_) | DeletePreset(_) | DeleteRunner(_) | DeleteSnippet(_) => Has,
+        DeleteLoop(_) | DeleteRemote(_) | DeleteIdentity(_) => Has,
+        DeleteWorkflow(_) | DiscardWorkflowEdits(_) | RemoveSharedWorkflow { .. } => Has,
+        ResyncLibrary(_) | RemoveSkill(_) => Has,
         CloseBatch(_) | RunSharedTask(_) => Has,
         SaveEditorBeforeClose { .. } | FileTooLarge(_) => Has,
         SwitchBranch { .. } | DiscardFilePath { .. } | StashPop(_) | StashDrop(_) => Has,
@@ -54,7 +58,7 @@ fn question(action: &ConfirmAction) -> Web {
         | DiscardWorktree(_)
         | DiscardAskedWorktree(_)
         | RemoveMergedWorktree { .. } => Has,
-        TrustHostKey { .. } => Has,
+        TrustHostKey { .. } | GiveHostPassword { .. } => Has,
         OpenWebPanel(_) | ReplaceWebCertificate => {
             DesktopOnly("a browser must not be able to open the panel further")
         }
@@ -64,8 +68,8 @@ fn question(action: &ConfirmAction) -> Web {
 fn page(section: SettingsSection) -> Web {
     use SettingsSection::*;
     match section {
-        Agents | Skills | Runners | Snippets | Loops | Workflows | Libraries => NotYet,
-        Remotes | Identities | Projects => NotYet,
+        Agents | Skills | Runners | Snippets | Loops | Workflows | Libraries => Has,
+        Remotes | Identities | Projects => Has,
         Appearance | Editor | Behavior | Sounds | Speech | ReadAloud | Chat | Keybindings => {
             DesktopOnly(PREFERENCES)
         }
@@ -86,7 +90,7 @@ fn shortcut(action: &str) -> Option<Web> {
             DesktopOnly("the browser has its own zoom and fullscreen")
         }
         "ToggleSidebar" | "ToggleDashboard" | "GlobalSearch" | "ShowKeys" => Has,
-        "ToggleSettings" => NotYet,
+        "ToggleSettings" => Has,
         "SearchTerminal" | "ClearTerminal" | "FocusAttention" => Has,
         "ToggleBroadcast" | "ToggleWorktree" => Has,
         "ToggleSpeechToText" | "HoldSpeechToText" => NotYet,

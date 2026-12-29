@@ -117,6 +117,7 @@ fn default_step_timeout_minutes() -> u32 {
 /// The agent behind one step of a shared workflow: the watched half of
 /// [`WorkflowStepItem`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkflowStepContent {
     /// Sanitized literal preset name. Never empty in content read from a team
     /// item; the local preset it resolves to is chosen on this computer.
@@ -136,6 +137,7 @@ pub struct WorkflowStepContent {
 
 /// One review step of a shared workflow.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkflowReviewContent {
     /// Identity of the step: what a [`WorkflowPin`] points at, and what survives
     /// a rename or a reorder.
@@ -154,6 +156,7 @@ pub struct WorkflowReviewContent {
 /// not carry (where it runs, whether it opens pull requests, files tasks or
 /// chains) is the member's choice, kept in [`SharedWorkflowState`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkflowContent {
     #[serde(default)]
     pub prompt: String,
@@ -469,6 +472,7 @@ pub fn content_changes(approved: &WorkflowContent, now: &WorkflowContent) -> Vec
 /// The local agent a member chose for one step of a shared workflow whose named
 /// preset does not exist on this computer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkflowPin {
     /// The review step it is for; `None` is the author step.
     #[serde(default, skip_serializing_if = "Option::is_none")]

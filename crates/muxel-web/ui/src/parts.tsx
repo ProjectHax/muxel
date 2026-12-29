@@ -28,6 +28,31 @@ export function IconButton(props: { icon: string; label: string; class?: string;
   );
 }
 
+/** For what can be done about one thing in a list. */
+export function SmallButton(props: {
+  primary?: boolean;
+  danger?: boolean;
+  title?: string;
+  onClick(): void;
+  children: ComponentChildren;
+}) {
+  const color = props.danger
+    ? "bg-danger text-primary-foreground"
+    : props.primary
+      ? "bg-primary text-primary-foreground"
+      : "bg-muted";
+  return (
+    <button
+      type="button"
+      title={props.title}
+      class={`rounded px-2 py-1 text-xs hover:opacity-90 pointer-coarse:px-3 pointer-coarse:py-2.5 ${color}`}
+      onClick={props.onClick}
+    >
+      {props.children}
+    </button>
+  );
+}
+
 const statusColor: Record<Status, string> = {
   working: "text-primary",
   idle: "text-muted-foreground",

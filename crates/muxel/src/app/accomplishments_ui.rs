@@ -35,6 +35,7 @@ impl MuxelApp {
     fn accomplishments_overview_open(&self) -> bool {
         self.main_view == super::hotbar::MainView::Accomplishments
             || self.accomplishments_window.is_some()
+            || self.web.shows_accomplishments()
     }
 
     fn accomplishment_projects(&self) -> impl Iterator<Item = &Project> {
@@ -249,7 +250,7 @@ impl MuxelApp {
 
     /// Apply a panel edit to the log on disk (see
     /// [`integrations::edit_accomplishments`]) and cache the result.
-    fn edit_accomplishments(
+    pub(super) fn edit_accomplishments(
         &mut self,
         pid: Uuid,
         edit: impl FnOnce(&mut Vec<Accomplishment>) + Send + 'static,
@@ -260,12 +261,13 @@ impl MuxelApp {
         };
         let now = local_now_secs();
         let days = self.settings.accomplishment_retention_days;
+        let done = self.when_done();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { integrations::edit_accomplishments(&loc, now, days, edit) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 match result {
                     Ok(entries) => {
                         let log = this.accomplishment_logs.entry(pid).or_default();
@@ -302,7 +304,12 @@ impl MuxelApp {
         self.edit_accomplishments(pid, move |entries| entries.push(entry), cx);
     }
 
-    fn delete_accomplishment(&mut self, pid: Uuid, target: Accomplishment, cx: &mut Context<Self>) {
+    pub(super) fn delete_accomplishment(
+        &mut self,
+        pid: Uuid,
+        target: Accomplishment,
+        cx: &mut Context<Self>,
+    ) {
         self.accomplishments_confirm_delete = None;
         self.edit_accomplishments(
             pid,

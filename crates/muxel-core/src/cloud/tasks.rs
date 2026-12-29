@@ -12,6 +12,7 @@ use super::roles::{Grants, Permission};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum TaskStatus {
     #[default]
     Todo,
@@ -55,6 +56,7 @@ impl TaskStatus {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Priority {
     Low,
     #[default]
@@ -355,11 +357,16 @@ pub struct PanelGroups {
     pub done: Vec<PanelTask>,
 }
 
-impl PanelGroups {
-    /// The Tasks button's badge.
-    pub fn badge(&self) -> usize {
-        self.mine.len()
-    }
+/// The Tasks button's badge: how many tasks [`PanelGroups::mine`] has, counted
+/// without copying any.
+pub fn panel_badge(personal: &[Task], team: Option<(&[Task], &Actor)>) -> usize {
+    let open = personal.iter().filter(|t| t.status.is_open()).count();
+    let taken = team.map_or(0, |(tasks, actor)| {
+        let seen = tasks.iter().filter(|t| actor.can_see(t));
+        seen.filter(|t| t.status.is_open() && t.assignee.is_some() && t.assignee == actor.me)
+            .count()
+    });
+    open + taken
 }
 
 /// Group personal tasks (always mine) and one team's tasks (as `actor` may
@@ -561,7 +568,7 @@ pub fn status_note(agent: &str, state: &str) -> Option<(String, Option<TaskStatu
 mod tests {
     use super::{
         Actor, CtlTaskScope, Denied, MAX_NOTES, Priority, ProgressNote, Task, TaskStatus, assign,
-        badge_count, group, merge, panel_groups, set_status, take,
+        badge_count, group, merge, panel_badge, panel_groups, set_status, take,
     };
     use crate::cloud::roles::Grants;
     use uuid::Uuid;
@@ -782,7 +789,8 @@ mod tests {
             me: Some(me),
             grants: Some(&grants),
         };
-        let g = panel_groups(&[p_open, p_done], Some((team, &team_tasks, &actor)), 10);
+        let personal = [p_open, p_done];
+        let g = panel_groups(&personal, Some((team, &team_tasks, &actor)), 10);
         let titles = |v: &[super::PanelTask]| -> Vec<String> {
             v.iter().map(|t| t.task.title.clone()).collect()
         };
@@ -790,7 +798,8 @@ mod tests {
         assert_eq!(titles(&g.in_progress), vec!["team theirs"]);
         assert_eq!(titles(&g.not_started), vec!["team free"]);
         assert_eq!(titles(&g.done), vec!["personal done"]);
-        assert_eq!(g.badge(), 2);
+        assert_eq!(panel_badge(&personal, Some((&team_tasks, &actor))), 2);
+        assert_eq!(panel_badge(&personal, None), 1);
         assert_eq!(g.mine[1].team, Some(team));
         // An assignee sees only their own team task.
         let grants = Grants::from_wire("assignee", &[]);
@@ -801,6 +810,7 @@ mod tests {
         let g = panel_groups(&[], Some((team, &team_tasks, &actor)), 10);
         assert_eq!(titles(&g.mine), vec!["team mine"]);
         assert!(g.in_progress.is_empty() && g.not_started.is_empty());
+        assert_eq!(panel_badge(&[], Some((&team_tasks, &actor))), 1);
     }
 
     #[test]

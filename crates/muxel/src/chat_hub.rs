@@ -300,6 +300,11 @@ impl ChatHub {
         cx.background_spawn(async move { store.search(&query).into_iter().collect() })
     }
 
+    /// To look through the saved chats away from the UI.
+    pub fn store(&self) -> ChatStore {
+        self.store.clone()
+    }
+
     // --- models ---
 
     pub fn models(&self, harness: Harness) -> ModelList {

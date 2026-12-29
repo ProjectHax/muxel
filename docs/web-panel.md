@@ -60,10 +60,9 @@ Two things keep the browser and the desktop apart, and both hang on
   started it, and `run_confirm` acts on the answer. An answer names the question it is
   for; one that changed meanwhile is asked again.
 
-What has no question of its own there yet is not asked on the desktop instead, where it
-would take the keyboard: a worktree with work in it is kept (`keeps_for_browser`), and
-an SSH password or a name for an untitled file is refused with a note in the
-notifications.
+What has no question of its own there is not asked on the desktop instead, where it
+would take the keyboard: a worktree with work in it is kept (`keeps_for_browser`), and a
+name for an untitled file is refused with a note in the notifications.
 
 A task from a shared library shows its prompt before its first run, and again when it
 changed. On the desktop that is a dialog of its own, for a browser it is
@@ -72,9 +71,10 @@ changed. On the desktop that is a dialog of its own, for a browser it is
 A command that opens a pane answers with its id, and the browser goes there. That pane
 starts in the browser's size.
 
-The gate itself can open a workspace that no window has: `POST
-/api/workspaces/{id}/open`, for ids in the list of workspaces only. The page then asks
-for that list until the new window is there.
+The gate has the list of workspaces, for a page that isn't in one yet. `POST
+/api/workspaces` makes one, `DELETE /api/workspaces/{id}` deletes one that no window has
+open, and `POST /api/workspaces/{id}/open` opens one that is in the list in a window of
+its own. The page then asks for that list until the new window is there.
 
 Work that goes on after that, such as git, takes the answer along: `when_done()` hands
 out what tells the browser, and it is told when the work is over. How it went is in the
@@ -92,6 +92,17 @@ What is large, or only wanted now and then, doesn't go over the live connection
   makes a picture or a PDF of them itself, with a type it picked.
 - **`POST /w/{workspace}/upload`** makes a new file in a project, or keeps one for an
   agent and pastes its path into the terminal. Nothing that exists is replaced.
+
+A view that shows something the app has asks for it every few seconds, and again right
+after a command that may have changed it (`touches` in `ui/src/session.ts`). What the app
+only has while its own window shows it, such as every project's reminders, is read
+anew when the first browser looks (`app/web/logs.rs`).
+
+What Settings and the Workflows view edit is a draft on the page (`ui/src/drafts.ts`).
+`SaveItem` carries the item as it was and as it is now, and the app refuses it if the
+saved one is no longer what it was. Secrets never go to the page: `Ask::Password`
+says only whether a password is saved, and what is in `self.cloud` is never serialized,
+only copied field by field into the types of `proto/tasks.rs`.
 
 An editor pane on the page is its own editor. It shares only the file with the
 desktop's: `Ask::Open` gives the text with a version, and `Ask::Save` says which one its

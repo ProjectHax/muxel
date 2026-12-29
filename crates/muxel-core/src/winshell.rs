@@ -25,6 +25,7 @@ use base64::Engine as _;
 /// muxel's own commands always go through `powershell.exe`, whatever this says,
 /// because 5.1 is the one shell guaranteed to be present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum WindowsShell {
     /// Windows PowerShell 5.1 — always present.
     #[default]

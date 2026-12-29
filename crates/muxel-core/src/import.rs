@@ -171,17 +171,19 @@ pub struct ProcessRow {
 ///
 /// `ps` alone can't answer the question — it has no cwd column — so each pid's cwd
 /// comes from `/proc/<pid>/cwd` where that exists and `lsof` where it doesn't
-/// (macOS). A pid whose cwd can't be read still gets a line with an empty cwd
-/// rather than being dropped, so it can be shown and explained. Written as one
-/// snippet because it has to run over `ssh` for a remote project just as it does
-/// locally.
+/// (macOS). `lsof` reads `/proc` too, so where there is one it has nothing to add,
+/// and starting it for each of the system's processes took minutes. A pid whose cwd
+/// can't be read still gets a line with an empty cwd rather than being dropped, so it
+/// can be shown and explained. Written as one snippet because it has to run over
+/// `ssh` for a remote project just as it does locally.
 pub fn process_probe_command() -> String {
     // `ps -eo` is POSIX; the `=` suffixes suppress headers on both Linux and BSD.
     // The subshell keeps a missing `lsof` from failing the whole listing.
     r#"ps -eo pid=,ppid=,comm= | while read -r p pp c; do
   d=""
-  if [ -r "/proc/$p/cwd" ]; then d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); fi
-  if [ -z "$d" ] && command -v lsof >/dev/null 2>&1; then
+  if [ -e /proc/self/cwd ]; then
+    if [ -r "/proc/$p/cwd" ]; then d=$(readlink "/proc/$p/cwd" 2>/dev/null || true); fi
+  elif command -v lsof >/dev/null 2>&1; then
     d=$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)
   fi
   printf '%s|%s|%s|%s\n' "$p" "$pp" "$d" "$c"
