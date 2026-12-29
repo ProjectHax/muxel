@@ -27,7 +27,8 @@ export function openMenu(at: MouseEvent | { x: number; y: number }, groups: Grou
     at.preventDefault();
     at.stopPropagation();
   }
-  open.value = { at: placeOf(at), groups: groups.filter(({ length }) => length), title };
+  last = placeOf(at);
+  open.value = { at: last, groups: groups.filter(({ length }) => length), title };
 }
 
 /** Pressed with the keyboard, a button has no pointer's place: the menu goes below it. */
@@ -42,6 +43,17 @@ function placeOf(at: MouseEvent | { x: number; y: number }): { x: number; y: num
 export function closeMenu(): void {
   open.value = null;
 }
+
+let last = { x: 0, y: 0 };
+
+/** An item that opens another menu where this one is. */
+export function submenu(item: Omit<Item, "act">, groups: () => Groups): Item {
+  return { ...item, mark: "›", act: () => openMenu(last, groups(), item.label) };
+}
+
+/** A dialog of a view's own. What muxel asks comes on top of it. */
+export const dialog = signal<ComponentChildren>(null);
+export const closeDialog = (): void => void (dialog.value = null);
 
 export function Menu() {
   const shown = open.value;
@@ -121,7 +133,16 @@ function Row({ item }: { item: Item }) {
 }
 
 /** A dialog in the middle of the page. Escape and a press beside it call `cancel`. */
-export function Dialog(props: { title: string; cancel(): void; children: ComponentChildren }) {
+export function Dialog(props: {
+  title: string;
+  cancel(): void;
+  /** For something to read, which gets most of the page. */
+  large?: boolean;
+  children: ComponentChildren;
+}) {
+  const size = props.large
+    ? "h-[calc(100%-2rem)] max-h-none w-[min(80rem,calc(100%-2rem))] max-w-none open:flex flex-col max-md:h-full max-md:w-full max-md:rounded-none"
+    : "w-[min(28rem,calc(100%-2rem))]";
   const box = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = box.current;
@@ -132,14 +153,14 @@ export function Dialog(props: { title: string; cancel(): void; children: Compone
     <dialog
       ref={box}
       aria-label={props.title}
-      class="m-auto w-[min(28rem,calc(100%-2rem))] rounded-lg border border-border bg-secondary p-4 text-foreground shadow-2xl backdrop:bg-background/70"
+      class={`m-auto rounded-lg border border-border bg-secondary p-4 text-foreground shadow-2xl backdrop:bg-background/70 ${size}`}
       onCancel={(event) => {
         event.preventDefault();
         props.cancel();
       }}
       onPointerDown={(event) => event.target === event.currentTarget && beside(event) && props.cancel()}
     >
-      <h2 class="mb-2 text-base font-semibold">{props.title}</h2>
+      <h2 class="mb-2 flex-none truncate text-base font-semibold">{props.title}</h2>
       {props.children}
     </dialog>
   );
@@ -155,6 +176,7 @@ function beside(event: PointerEvent): boolean {
 export function DialogButton(props: {
   kind?: "primary" | "danger";
   submit?: boolean;
+  disabled?: boolean;
   onClick?(): void;
   children: ComponentChildren;
 }) {
@@ -166,7 +188,8 @@ export function DialogButton(props: {
   return (
     <button
       type={props.submit ? "submit" : "button"}
-      class={`rounded px-3 py-1.5 hover:opacity-90 pointer-coarse:py-2.5 ${color}`}
+      disabled={props.disabled}
+      class={`flex-none rounded px-3 py-1.5 enabled:hover:opacity-90 disabled:opacity-50 pointer-coarse:py-2.5 ${color}`}
       onClick={props.onClick}
     >
       {props.children}

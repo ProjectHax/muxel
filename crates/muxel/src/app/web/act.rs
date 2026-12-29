@@ -173,14 +173,69 @@ impl MuxelApp {
             } => self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
                 app.take_answer(id, choice, stop_asking, window, cx)
             }),
+            Command::OpenFile { at, path, beside } => {
+                let pid = self.repo_project(at);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_open_file(at, &path, beside, window, cx)
+                });
+            }
+            Command::OpenDiff { at, beside } => {
+                let pid = self.repo_project(at);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_open_diff(at, beside, window, cx)
+                });
+            }
+            Command::OpenShell {
+                project,
+                folder,
+                beside,
+            } => {
+                let pid = Some(project);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_open_shell(project, &folder, beside, window, cx)
+                });
+            }
+            Command::NewItem {
+                project,
+                folder,
+                path,
+                is_folder,
+            } => {
+                let pid = Some(project);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_new_item(project, &folder, &path, is_folder, window, cx)
+                });
+            }
+            Command::AddToGit { project, path } => {
+                let pid = Some(project);
+                self.do_in_window(browser, pid, answer, cx, move |app, window, cx| {
+                    app.web_add_to_git(project, path, window, cx)
+                });
+            }
+            Command::Stage { at, path } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.web_stage(at, path, true, window, cx)
+                });
+            }
+            Command::Unstage { at, path } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.web_stage(at, path, false, window, cx)
+                });
+            }
+            Command::Git { project, act } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.web_git(project, act, window, cx)
+                });
+            }
+            Command::ForWorktree { worktree, act } => {
+                self.do_in_window(browser, None, answer, cx, move |app, window, cx| {
+                    app.web_worktree_act(worktree, act, window, cx)
+                });
+            }
             command => {
-                let did = self.on_behalf_of(Some(browser), cx, |app, cx| {
+                self.answering(browser, answer, cx, |app, cx| {
                     app.act_without_window(command, cx)
                 });
-                match did {
-                    Ok(pane) => answer.done(pane),
-                    Err(why) => answer.refused(why),
-                }
                 self.show_browsers(cx);
             }
         }
@@ -253,6 +308,14 @@ impl MuxelApp {
                     self.toggle_worktree(cx);
                 }
             }
+            Command::RenameFile { project, path, to } => {
+                return self.web_rename_file(project, &path, &to, cx);
+            }
+            Command::DiscardFile {
+                at,
+                path,
+                listed_in,
+            } => return self.web_discard_file(at, path, listed_in, cx),
             Command::DismissNotification { id } => self.dismiss_notification(id, cx),
             Command::ClearNotifications => self.clear_notifications(cx),
             _ => return Err(t("The web panel can't do that").to_string()),

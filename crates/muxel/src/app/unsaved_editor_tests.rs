@@ -220,6 +220,7 @@ fn all_that_was_noted_about_a_pane_is_about_the_editor_that_stayed() {
                     title: String::new(),
                     subtitle: String::new(),
                     words: None,
+                    browser: None,
                 });
                 // Another editor is about to dock beside it.
                 let editor = EditorSnapshot::capture(&app.editors[&todo], cx);

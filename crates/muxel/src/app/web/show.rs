@@ -36,6 +36,7 @@ impl MuxelApp {
             web::State::Launcher(self.web_launcher()),
             web::State::Notifications(self.web_notifications()),
             web::State::Closing(self.web_closing()),
+            web::State::Repos(self.web_repos()),
         ] {
             running.panel.publish(state);
         }
@@ -265,8 +266,30 @@ impl MuxelApp {
                     Some(words) => words.to_string(),
                     None => note.subtitle.clone(),
                 },
+                browser: note.browser,
             })
             .collect()
+    }
+
+    pub(super) fn web_repos(&self) -> web::Repos {
+        let known = self.project_branches.iter();
+        let branches = known.filter_map(|(pid, current)| {
+            let all = self.project_branch_lists.get(pid);
+            let all = all.cloned().unwrap_or_default();
+            // Neither of the two: it isn't a repository.
+            let is_repo = current.is_some() || !all.is_empty();
+            let current = current.clone();
+            is_repo.then_some((*pid, web::Branches { current, all }))
+        });
+        web::Repos {
+            branches: branches.collect(),
+            changed: self
+                .worktree_changes
+                .iter()
+                .map(|(wid, files)| (*wid, *files))
+                .collect(),
+            pull_requests: self.gh_available,
+        }
     }
 
     fn web_closing(&self) -> Vec<web::Closing> {
@@ -287,7 +310,7 @@ impl MuxelApp {
     }
 }
 
-fn web_worktree(worktree: &Worktree) -> web::Worktree {
+pub(super) fn web_worktree(worktree: &Worktree) -> web::Worktree {
     web::Worktree {
         id: worktree.id,
         name: worktree.name.clone(),

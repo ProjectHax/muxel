@@ -190,6 +190,66 @@ pub enum Command {
         id: Uuid,
     },
     ClearNotifications,
+    /// Open a file in an editor pane, and answer with that. `path` is from the
+    /// folder of `at`, or an absolute one.
+    OpenFile {
+        at: Repo,
+        path: String,
+        beside: Option<Uuid>,
+    },
+    /// Open the diff of a folder in a pane, and answer with that.
+    OpenDiff {
+        at: Repo,
+        beside: Option<Uuid>,
+    },
+    /// A shell in `folder`, which is one below the project's.
+    OpenShell {
+        project: Uuid,
+        folder: String,
+        beside: Option<Uuid>,
+    },
+    /// Make an empty file, or a folder, and open a file. `path` is from `folder`, which
+    /// is itself one below the project's.
+    NewItem {
+        project: Uuid,
+        folder: String,
+        path: String,
+        is_folder: bool,
+    },
+    RenameFile {
+        project: Uuid,
+        path: String,
+        to: String,
+    },
+    /// Have git track a file, or what is in a folder.
+    AddToGit {
+        project: Uuid,
+        path: String,
+    },
+    /// These three take a path as [`Changes`] has it.
+    Stage {
+        at: Repo,
+        path: String,
+    },
+    Unstage {
+        at: Repo,
+        path: String,
+    },
+    DiscardFile {
+        at: Repo,
+        path: String,
+        /// Where the list with it was read. A project's file isn't touched without.
+        listed_in: Option<RepoPlace>,
+    },
+    /// What git does to a project as a whole.
+    Git {
+        project: Uuid,
+        act: GitAct,
+    },
+    ForWorktree {
+        worktree: Uuid,
+        act: WorktreeAct,
+    },
     /// Answer the [`ToPage::Question`] with this `id`.
     Answer {
         id: Uuid,
@@ -197,6 +257,73 @@ pub enum Command {
         /// Close without asking from now on.
         stop_asking: bool,
     },
+}
+
+/// A folder that git works in: a project's own, or one of its worktrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Repo {
+    Project(Uuid),
+    Worktree(Uuid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum GitAct {
+    /// Without `paths`, everything that changed.
+    Commit {
+        message: String,
+        paths: Option<Vec<String>>,
+    },
+    Push,
+    Pull,
+    Fetch,
+    Stash,
+    PopStash,
+    DropStash,
+    SwitchBranch {
+        branch: String,
+    },
+    NewBranch {
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum WorktreeAct {
+    Push,
+    MergeInto {
+        branch: String,
+    },
+    /// Take it back to its base. Its panes stay.
+    DiscardChanges,
+    /// Delete it with its branch, and close its panes.
+    Discard,
+    /// Delete it with its branch, if no pane is in it.
+    Delete,
+}
+
+/// Where a folder is in its repository. Something that can't be undone is only done
+/// while that is still so.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RepoPlace {
+    /// The repository's root.
+    pub top: String,
+    /// The folder's path from there, ending in `/` unless it is empty.
+    pub prefix: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -341,6 +468,7 @@ pub enum State {
     Notifications(Vec<Notification>),
     /// Panes on their way out that can still come back, newest first.
     Closing(Vec<Closing>),
+    Repos(Repos),
 }
 
 impl State {
@@ -353,6 +481,7 @@ impl State {
             Self::Launcher(_) => "launcher",
             Self::Notifications(_) => "notifications",
             Self::Closing(_) => "closing",
+            Self::Repos(_) => "repos",
         }
     }
 }
@@ -366,6 +495,27 @@ pub struct Workspace {
     /// The computer muxel runs on.
     pub host: String,
     pub version: String,
+}
+
+/// What muxel knows of git without being asked.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Repos {
+    /// By project, those that are in a repository.
+    pub branches: BTreeMap<Uuid, Branches>,
+    /// By worktree, how many files changed there.
+    pub changed: BTreeMap<Uuid, usize>,
+    /// GitHub's command line tool is there, so pull requests can be made.
+    pub pull_requests: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Branches {
+    /// The one checked out, if any is.
+    pub current: Option<String>,
+    pub all: Vec<String>,
 }
 
 /// Everything that can be started, in the desktop's order.
@@ -438,6 +588,8 @@ pub struct Notification {
     pub kind: NotificationKind,
     pub title: String,
     pub text: String,
+    /// The browser that this came of something done in.
+    pub browser: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -591,6 +743,233 @@ pub enum Status {
     Done,
 }
 
+/// What a page wants to know, or to have done with more to say about it than how it
+/// went: the body of `POST /w/…/ask`. It is answered with the [`Told`] of the same
+/// name, or with a [`Refusal`].
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(
+    tag = "about",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Ask {
+    /// The files git lists as changed.
+    Changes {
+        at: Repo,
+    },
+    /// Those of each worktree of a project.
+    Worktrees {
+        project: Uuid,
+    },
+    Diff {
+        of: DiffOf,
+    },
+    /// Every file of a project that git doesn't ignore.
+    Files {
+        project: Uuid,
+    },
+    /// Lines with `text` in a project's files.
+    Find {
+        project: Uuid,
+        text: String,
+    },
+    /// The file in an editor pane.
+    Open {
+        pane: Uuid,
+    },
+    /// Write the file of an editor pane.
+    Save {
+        pane: Uuid,
+        text: String,
+        /// The [`Opened::version`] that `text` was made from. Anything else that is
+        /// there by now stays.
+        version: Option<String>,
+        /// A name for the file, for a pane that has none: a path in the project.
+        name: Option<String>,
+    },
+    /// Markdown as the HTML that copying it as rich text gives.
+    Html {
+        markdown: String,
+    },
+    /// Run git with what the user typed after `git`.
+    GitCommand {
+        project: Uuid,
+        line: String,
+    },
+    /// The address of a worktree's pull request, or of the page that makes one,
+    /// for which its branch is pushed.
+    PullRequest {
+        worktree: Uuid,
+        new: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DiffOf {
+    /// A changed file, as [`Changes`] lists it.
+    File { at: Repo, path: String },
+    /// What a worktree's commits did to a file since it left `base`.
+    Commits {
+        worktree: Uuid,
+        base: String,
+        path: String,
+        was: Option<String>,
+    },
+    /// What a diff pane shows.
+    Pane { pane: Uuid },
+}
+
+/// The answer to an [`Ask`].
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "about", rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum Told {
+    Changes(Changes),
+    Worktrees(Worktrees),
+    Diff(Diff),
+    Files(Files),
+    Find(Found),
+    Open(Opened),
+    Save(Saved),
+    Html(Html),
+    GitCommand(GitOutput),
+    PullRequest(PullRequest),
+}
+
+/// Why something wasn't done, to show to the user.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Refusal {
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Changes {
+    /// Where the folder is, unless git couldn't say.
+    pub listed_in: Option<RepoPlace>,
+    pub files: Vec<Change>,
+}
+
+/// A file as `git status` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Change {
+    /// Two characters: what is staged, and what isn't.
+    pub status: String,
+    /// From the repository's root.
+    pub path: String,
+    /// Its path before it was renamed.
+    pub was: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Worktrees {
+    pub worktrees: Vec<WorktreeFiles>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct WorktreeFiles {
+    pub worktree: Worktree,
+    pub branch: String,
+    /// The branch its commits are compared with.
+    pub base: Option<String>,
+    /// A pane is in it, so it can't be deleted.
+    pub used: bool,
+    pub committed: Vec<Change>,
+    pub uncommitted: Vec<Change>,
+    /// What git said when it couldn't list them.
+    pub error: Option<String>,
+}
+
+/// As git prints it, or a line that says why there is nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Diff {
+    pub text: String,
+}
+
+/// Paths in the project's folder, with `/` between their parts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Files {
+    pub files: Vec<String>,
+    /// Those with nothing in them.
+    pub folders: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// There are more than these.
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Hit {
+    pub path: String,
+    /// From 1.
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Opened {
+    /// Where the file is, unless it hasn't been given a name yet.
+    pub path: Option<String>,
+    /// What it holds. Nothing if it isn't there, or isn't text.
+    pub text: Option<String>,
+    /// Tells this text from any other. Nothing if there is no file.
+    pub version: Option<String>,
+    /// Why there is no text to show.
+    pub why: Option<String>,
+    /// What was typed on the desktop and not saved.
+    pub unsaved: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Saved {
+    /// The version of what the file holds now.
+    pub version: String,
+    /// If someone else changed the file, nothing was written, and this is in it.
+    pub theirs: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Html {
+    pub html: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct GitOutput {
+    /// How it exited, unless something ended it.
+    pub code: Option<i32>,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PullRequest {
+    pub url: String,
+}
+
 /// What `GET /api/session` says before anyone has signed in.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -677,6 +1056,10 @@ mod tests {
             FromPage,
             Command,
             Key,
+            Repo,
+            GitAct,
+            WorktreeAct,
+            RepoPlace,
             Place,
             Shared,
             Spot,
@@ -703,6 +1086,25 @@ mod tests {
             Notification,
             NotificationKind,
             Closing,
+            Repos,
+            Branches,
+            Ask,
+            DiffOf,
+            Told,
+            Refusal,
+            Changes,
+            Change,
+            Worktrees,
+            WorktreeFiles,
+            Diff,
+            Files,
+            Found,
+            Hit,
+            Opened,
+            Saved,
+            Html,
+            GitOutput,
+            PullRequest,
             SessionState,
             SignedIn,
             WorkspaceEntry,

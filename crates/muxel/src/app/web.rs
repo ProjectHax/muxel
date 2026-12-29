@@ -6,6 +6,10 @@
 
 mod act;
 mod ask;
+mod files;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod files_tests;
+mod git;
 mod here;
 #[cfg(test)]
 mod parity;
@@ -20,7 +24,7 @@ use crate::i18n::t;
 use gpui::{Context, Task, WeakEntity};
 use muxel_core::web::WebConfig;
 use muxel_terminal::{KeyModifiers, TerminalSession, TerminalViewer, ViewerEvent};
-use muxel_web::{Browser, Command, FromBrowser, PaneEvent, PaneFeed, Panel, Teller};
+use muxel_web::{Answer, Browser, Command, FromBrowser, PaneEvent, PaneFeed, Panel, Teller};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -47,6 +51,8 @@ pub(super) struct Web {
     /// The browser that something is being done for, see [`ask`].
     asker: Option<Uuid>,
     asked: HashMap<Uuid, ask::Asked>,
+    /// What the asker is told once it is done, see [`ask::WhenDone`].
+    answer: Option<Answer>,
     /// The question that the asker had open when it said what to do.
     open_question: Option<Uuid>,
     /// Another question came up, though it may read the same.
@@ -55,6 +61,13 @@ pub(super) struct Web {
     /// for the question what to do with it is the desktop's.
     pub(super) keep_worktrees: HashSet<Uuid>,
     page: settings::Page,
+}
+
+impl Web {
+    /// Whether anybody has the workspace open in a browser.
+    pub(super) fn is_used(&self) -> bool {
+        !self.browsers.is_empty()
+    }
 }
 
 /// The panel while it is on. Dropping it closes every connection.
@@ -175,6 +188,19 @@ impl MuxelApp {
                 }
                 Err(command) => self.act_for_browser(browser, command, answer, cx),
             },
+            FromBrowser::Ask {
+                browser,
+                ask,
+                answer,
+            } => self.tell_browser(browser, ask, answer, cx),
+            FromBrowser::Read { file, answer } => self.read_for_browser(file, answer, cx),
+            FromBrowser::Upload {
+                browser,
+                to,
+                name,
+                bytes,
+                answer,
+            } => self.take_upload(browser, to, &name, bytes, answer, cx),
             FromBrowser::OpenWorkspace(id) => {
                 // Without its panel, the new window would open for nobody.
                 if !muxel_store::workspace_in_use(id) {

@@ -2,13 +2,17 @@
 
 import { signal } from "@preact/signals";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { launchGroups, paneGroups, sharedItems } from "./actions";
+import { launchGroups, paneGroups, sharedItems, viewItems } from "./actions";
+import { gitGroups } from "./git";
 import { t } from "./i18n";
+import { useLook } from "./look";
 import { matches } from "./matches";
 import type { Item } from "./menu";
+import { openFile } from "./open";
 import { Icon } from "./parts";
 import { run } from "./session";
 import { findPane, focused, launcher, project, projects, selectPane, statuses } from "./store";
+import { folderOf, nameOf } from "./tree";
 
 export const paletteOpen = signal(false);
 
@@ -29,6 +33,7 @@ function everything(): Item[] {
     ...panes,
     ...(here ? launchGroups(here, pane?.id ?? null).flat() : []),
     ...(here && pane ? paneGroups(pane, here).flat() : []),
+    ...(here ? [...viewItems(here), ...gitGroups(here).flat()] : []),
     ...(known?.loops ?? []).map(({ id, name, running }) => ({
       label: name,
       icon: "refresh.svg",
@@ -55,6 +60,21 @@ function everything(): Item[] {
   ];
 }
 
+const MOST_FILES = 50;
+
+/** Files whose name has what was typed come before those whose folder does. */
+function filesLike(project: string, files: string[], typed: string): Item[] {
+  const item = (path: string): Item => ({
+    label: nameOf(path),
+    icon: "file.svg",
+    mark: folderOf(path),
+    act: () => openFile({ kind: "project", id: project }, path),
+  });
+  const like = files.filter((path) => matches({ label: path }, typed));
+  const byName = like.filter((path) => matches({ label: nameOf(path) }, typed));
+  return [...new Set([...byName, ...like])].slice(0, MOST_FILES).map(item);
+}
+
 export function Palette() {
   return paletteOpen.value ? <Open /> : null;
 }
@@ -66,7 +86,10 @@ function Open() {
   const field = useRef<HTMLInputElement>(null);
   // As it was when the palette opened: rows must not move under the pointer.
   const items = useMemo(everything, []);
-  const found = items.filter((item) => matches(item, typed));
+  const here = project.value;
+  const { told } = useLook(here ? { about: "files", project: here.id } : null);
+  const files = useMemo(() => (here && typed.trim() ? filesLike(here.id, told?.files ?? [], typed) : []), [told, typed]);
+  const found = [...items.filter((item) => matches(item, typed)), ...files];
   useEffect(() => {
     const before = document.activeElement;
     field.current?.focus();
@@ -96,7 +119,7 @@ function Open() {
         <input
           ref={field}
           class="border-b border-border bg-transparent px-3 py-2.5 outline-none pointer-coarse:text-base"
-          placeholder={t("Search panes and commands")}
+          placeholder={t("Search panes, files and commands")}
           value={typed}
           onInput={({ currentTarget }) => {
             setTyped(currentTarget.value);

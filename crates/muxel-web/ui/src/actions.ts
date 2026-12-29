@@ -1,11 +1,16 @@
 // What can be done with a pane, a project or a worktree, as menus.
 
-import { broadcast, rename, runSharedTask, runTask } from "./dialogs";
+import type { Signal } from "@preact/signals";
+import { askFor, broadcast, confirm, rename, runSharedTask, runTask } from "./dialogs";
+import { gitGroups, openDiff, worktreeGitGroups } from "./git";
 import { t } from "./i18n";
-import type { Item } from "./menu";
-import type { Pane, Place, Project, Shared, Worktree } from "./proto";
+import { type Item, submenu } from "./menu";
+import { openFile, unsaved } from "./open";
+import type { Pane, Place, Project, Repo, Shared, Worktree } from "./proto";
+import { changesOpen, filesOpen } from "./screen";
 import { run } from "./session";
-import { groups, launcher, statuses } from "./store";
+import { dashboard, groups, launcher, repos, selectProject, statuses } from "./store";
+import { pickFiles } from "./upload";
 
 export const newPane = (
   project: string,
@@ -15,8 +20,16 @@ export const newPane = (
   worktree: string | null = null,
 ): void => run({ name: "newPane", project, beside, place, preset, worktree });
 
-export function restartOrClose(name: "restart" | "close", pane: string | null): void {
-  if (pane) run(name === "close" ? { name, panes: [pane] } : { name, pane });
+/** Close them, unless that would lose something typed here. */
+export function closePanes(panes: string[]): void {
+  const close = (): void => run({ name: "close", panes });
+  if (!panes.some((pane) => unsaved.value.has(pane))) return close();
+  confirm({
+    title: t("Close without saving?"),
+    text: t("What you typed in this browser and didn't save stays out of the file."),
+    go: t("Close"),
+    done: close,
+  });
 }
 
 export function sendToAll(inProject: Project): void {
@@ -77,7 +90,9 @@ export function paneGroups(pane: Pane, inProject: Project): Item[][] {
   const group = groups(inProject.layout).find(({ panes }) => panes.includes(pane.id));
   const others = group?.panes.filter((id) => id !== pane.id) ?? [];
   const snippets = pane.run ? (launcher.value?.snippets ?? []) : [];
-  const close = (panes: string[]): void => run({ name: "close", panes });
+  const at: Repo = pane.worktree
+    ? { kind: "worktree", id: pane.worktree.id }
+    : { kind: "project", id: inProject.id };
   return [
     [
       {
@@ -93,6 +108,14 @@ export function paneGroups(pane: Pane, inProject: Project): Item[][] {
       { label: t("New tab"), icon: "plus.svg", act: () => newPane(inProject.id, pane.id, "tab", null) },
       ...(runs
         ? [{ label: t("Duplicate"), icon: "copy.svg", act: () => run({ name: "duplicate", pane: pane.id }) }]
+        : []),
+    ],
+    [
+      ...(runs && !inProject.remote && repos.value.branches[inProject.id]
+        ? [{ label: t("Git diff"), icon: "diff.svg", act: () => openDiff(at) }]
+        : []),
+      ...(pane.run
+        ? [{ label: t("Attach files…"), icon: "paperclip.svg", act: () => pickFiles({ pane: pane.id }) }]
         : []),
     ],
     snippets.map(({ id, name }) => ({
@@ -130,16 +153,51 @@ export function paneGroups(pane: Pane, inProject: Project): Item[][] {
     ],
     [
       ...(others.length
-        ? [{ label: t("Close other tabs"), icon: "close.svg", act: () => close(others) }]
+        ? [{ label: t("Close other tabs"), icon: "close.svg", act: () => closePanes(others) }]
         : []),
-      { label: t("Close"), icon: "close.svg", danger: true, act: () => close([pane.id]) },
+      { label: t("Close"), icon: "close.svg", danger: true, act: () => closePanes([pane.id]) },
     ],
   ];
 }
 
+/** The panels beside the panes, and a file by its path. */
+export function viewItems(inProject: Project): Item[] {
+  const shows = (what: Signal<boolean>) => () => {
+    dashboard.value = false;
+    what.value = !what.value;
+  };
+  return [
+    { label: t("Files"), icon: "files.svg", mark: filesOpen.value ? "✓" : "", act: shows(filesOpen) },
+    { label: t("Changes"), icon: "diff.svg", mark: changesOpen.value ? "✓" : "", act: shows(changesOpen) },
+    {
+      label: t("Open file…"),
+      icon: "file.svg",
+      act: () =>
+        askFor({
+          title: t("Open file"),
+          value: "",
+          hint: "src/main.rs",
+          go: t("Open"),
+          done: (path) => path.trim() && openFile({ kind: "project", id: inProject.id }, path.trim()),
+        }),
+    },
+  ];
+}
+
 export function projectGroups(inProject: Project, beside: string | null): Item[][] {
+  const git = gitGroups(inProject);
   return [
     ...launchGroups(inProject, beside),
+    [
+      ...viewItems(inProject).map((item) => ({
+        ...item,
+        act: () => {
+          selectProject(inProject.id);
+          item.act();
+        },
+      })),
+      ...(git.length ? [submenu({ label: t("Git"), icon: "git-branch.svg" }, () => gitGroups(inProject))] : []),
+    ],
     [
       {
         label: t("Send to every agent…"),
@@ -156,7 +214,8 @@ export function projectGroups(inProject: Project, beside: string | null): Item[]
   ];
 }
 
-export function worktreeGroups({ id, name }: Worktree, inProject: Project): Item[][] {
+export function worktreeGroups(worktree: Worktree, inProject: Project): Item[][] {
+  const { id, name } = worktree;
   const known = launcher.value;
   const beside = inProject.panes.find(({ worktree }) => worktree?.id === id)?.id ?? null;
   return [
@@ -170,6 +229,7 @@ export function worktreeGroups({ id, name }: Worktree, inProject: Project): Item
       icon: "play.svg",
       act: () => runTask(runner, inProject.id, beside, id),
     })),
+    ...worktreeGitGroups(worktree, inProject, beside !== null),
     [{ label: t("Rename"), icon: "pencil.svg", act: () => rename({ kind: "worktree", id }, name) }],
   ];
 }

@@ -3014,7 +3014,22 @@ feature is added or changed, update the matching entry here in the same change**
   Closing the last pane of a worktree there never deletes work: a worktree that still
   has some is kept. An SSH host whose password isn't saved has to be connected on the
   desktop first.
-- **Finding your way** — a palette finds panes and commands, a view shows every agent in
+- **Git from there** — the project's git menu, a **Changes** panel with the changed files
+  of the project and of each worktree, diffs in one column or side by side, staging,
+  discarding, and commits of everything or of the files you tick. Worktrees can be
+  pushed, merged, taken back to their base and deleted, with the same questions as on
+  the desktop. Making or opening a pull request gives a link to GitHub.
+- **Files from there** — a **Files** panel with the project's tree, git's marks and
+  searching by name or by what is in the files; new files and folders, renaming,
+  downloads, and uploads by picking or dropping files. An editor pane edits text with
+  syntax colors, shows Markdown formatted and pictures as pictures, and copies Markdown
+  as rich text. PDFs open in the browser's own viewer. A save never replaces what an
+  agent wrote meanwhile: you choose which one stays. What you typed stays while you
+  look at other panes, until the page is closed.
+- **Pictures and files for an agent** — paste or drop them on a terminal, or attach them
+  from its menu or the phone's key bar: muxel keeps the file for a week and pastes its
+  path.
+- **Finding your way** — a palette finds panes, files and commands, a view shows every agent in
   every project, the bell lists notifications, and a terminal can be searched. The
   desktop's keyboard shortcuts work there too, as you have set them, except those a
   browser keeps for itself. Ctrl+? lists them.

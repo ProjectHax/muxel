@@ -30,9 +30,10 @@ fn command(command: PaletteCommand) -> Web {
         OpenSettings => NotYet,
         OpenMemory | OpenAccomplishments | OpenReminders | ShowAllAccomplishments => NotYet,
         PopOutAccomplishments | PopOutChat => DesktopOnly(THIS_COMPUTERS_WINDOWS),
-        ReadAloud | ReadAloudRestart | ReadAloudStop | CopyRichText => NotYet,
+        ReadAloud | ReadAloudRestart | ReadAloudStop => NotYet,
         NewWindow => DesktopOnly(THIS_COMPUTERS_WINDOWS),
         RunRunner(_) | SendSnippet(_) | RunWorkflow(_) | ToggleWorkflowsPaused => Has,
+        CopyRichText => Has,
         OpenWorkflows | NewWorkflow | OpenChat => NotYet,
     }
 }
@@ -46,14 +47,14 @@ fn question(action: &ConfirmAction) -> Web {
         DeleteWorkflow(_) | DiscardWorkflowEdits(_) | RemoveSharedWorkflow { .. } => NotYet,
         DeleteRemote(_) | DeleteIdentity(_) | ResyncLibrary(_) | RemoveSkill(_) => NotYet,
         CloseBatch(_) | RunSharedTask(_) => Has,
-        SaveEditorBeforeClose { .. } | FileTooLarge(_) => NotYet,
-        SwitchBranch { .. } | DiscardFilePath { .. } | StashPop(_) | StashDrop(_) => NotYet,
+        SaveEditorBeforeClose { .. } | FileTooLarge(_) => Has,
+        SwitchBranch { .. } | DiscardFilePath { .. } | StashPop(_) | StashDrop(_) => Has,
         DeleteWorktreeFromPanel { .. }
         | DiscardWorktreeChanges(_)
         | DiscardWorktree(_)
         | DiscardAskedWorktree(_)
-        | RemoveMergedWorktree { .. } => NotYet,
-        TrustHostKey { .. } => NotYet,
+        | RemoveMergedWorktree { .. } => Has,
+        TrustHostKey { .. } => Has,
         OpenWebPanel(_) | ReplaceWebCertificate => {
             DesktopOnly("a browser must not be able to open the panel further")
         }
@@ -88,12 +89,11 @@ fn shortcut(action: &str) -> Option<Web> {
         "ToggleSettings" => NotYet,
         "SearchTerminal" | "ClearTerminal" | "FocusAttention" => Has,
         "ToggleBroadcast" | "ToggleWorktree" => Has,
-        "FindInProject" => NotYet,
         "ToggleSpeechToText" | "HoldSpeechToText" => NotYet,
         "ReadAloud" | "ReadAloudRestart" | "ReadAloudStop" => NotYet,
         "ToggleDevConsole" => DesktopOnly("shows how the desktop window draws"),
         "NewWindow" => DesktopOnly(THIS_COMPUTERS_WINDOWS),
-        "SaveFile" | "SaveFileAs" => NotYet,
+        "FindInProject" | "SaveFile" | "SaveFileAs" => Has,
         "JumpToTab" | "JumpToProject" | "NewAgent" => Has,
         _ => return None,
     })

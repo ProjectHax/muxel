@@ -1,12 +1,13 @@
 import { signal } from "@preact/signals";
 import { Fragment } from "preact";
 import { paneGroups, projectGroups, worktreeGroups } from "./actions";
+import { gitGroups } from "./git";
 import { Notifications } from "./feed";
 import { t } from "./i18n";
-import { openMenu } from "./menu";
+import { type Item, openMenu } from "./menu";
 import { colorOf, Icon, IconButton } from "./parts";
 import type { Pane, Project, Worktree } from "./proto";
-import { focused, project, projects, selectPane, selectProject, statuses } from "./store";
+import { focused, project, projects, repos, selectPane, selectProject, statuses } from "./store";
 
 const collapsed = signal<ReadonlySet<string>>(new Set());
 
@@ -17,9 +18,24 @@ function toggle(id: string): void {
 }
 
 /** `chosen` is called after a pane was, to close the drawer on a phone. */
-export function Sidebar({ chosen }: { chosen(): void }) {
+export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: Item[] }) {
   return (
     <nav class="h-full overflow-y-auto bg-sidebar pb-4 text-sidebar-foreground" aria-label={t("Projects")}>
+      {views.map(({ label, icon, mark, act }) => (
+        <button
+          key={label}
+          type="button"
+          class="flex w-full items-center gap-2 px-3 py-2.5 text-left hover:bg-sidebar-accent/50"
+          onClick={() => {
+            chosen();
+            act();
+          }}
+        >
+          {icon && <Icon name={icon} class="text-base" />}
+          <span class="flex-1">{label}</span>
+          <span class="text-xs text-muted-foreground">{mark}</span>
+        </button>
+      ))}
       <Notifications chosen={chosen} />
       <h2 class="px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
       {projects.value?.map((entry) => (
@@ -34,6 +50,7 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
   const active = project.value?.id === entry.id;
   const color = entry.color ? { color: entry.color } : undefined;
   const menu = () => projectGroups(entry, active ? focused.value : null);
+  const branch = repos.value.branches[entry.id]?.current;
   return (
     <section>
       <div
@@ -61,6 +78,17 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
           </span>
           {entry.remote && <span class="truncate text-xs text-muted-foreground">{entry.remote}</span>}
         </button>
+        {branch && (
+          <button
+            type="button"
+            class="flex max-w-[40%] flex-none items-center gap-1 rounded px-1 text-xs text-muted-foreground hover:text-foreground pointer-coarse:py-2"
+            title={t("Git · {branch}", { branch })}
+            onClick={(event) => openMenu(event, gitGroups(entry), entry.name)}
+          >
+            <Icon name="git-branch.svg" />
+            <span class="truncate">{branch}</span>
+          </button>
+        )}
         <IconButton
           icon="plus.svg"
           label={t("New agent")}
@@ -90,6 +118,7 @@ function ProjectRows({ entry, chosen }: { entry: Project; chosen(): void }) {
 
 function WorktreeRow(props: { worktree: Worktree; inProject: Project; kept?: boolean }) {
   const { worktree, inProject, kept } = props;
+  const changed = repos.value.changed[worktree.id];
   return (
     <button
       type="button"
@@ -101,6 +130,11 @@ function WorktreeRow(props: { worktree: Worktree; inProject: Project; kept?: boo
       <span class="min-w-0 flex-1 truncate" style={{ color: worktree.color }}>
         {worktree.name}
       </span>
+      {changed ? (
+        <span class="flex-none text-warning" title={t("Changed files")}>
+          {changed}
+        </span>
+      ) : null}
       {kept && (
         <span class="flex-none rounded border border-border px-1.5 text-muted-foreground">{t("kept")}</span>
       )}

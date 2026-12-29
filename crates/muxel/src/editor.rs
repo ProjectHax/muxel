@@ -57,7 +57,7 @@ impl Unreadable {
     }
 
     /// The reason, said of the file called `name`.
-    fn message(&self, name: &str) -> String {
+    pub(crate) fn message(&self, name: &str) -> String {
         match self {
             Self::TooLarge => tf(
                 "{name} is larger than {max} MB, so muxel can't edit or save it.",

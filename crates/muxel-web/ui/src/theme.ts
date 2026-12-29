@@ -11,6 +11,9 @@ export function apply(theme: Theme): void {
     if (value) root.style.setProperty(`--mx-${name}`, value);
   }
   root.style.setProperty("--mx-terminal", theme.terminal.background);
+  root.style.setProperty("--mx-selection", theme.terminal.selection);
+  root.style.setProperty("--mx-mono", `"${theme.monoFont.replaceAll('"', "")}"`);
+  theme.terminal.ansi.forEach((color, index) => root.style.setProperty(`--mx-ansi-${index}`, color));
   root.style.colorScheme = theme.dark ? "dark" : "light";
   let bar = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (!bar) {

@@ -11,6 +11,7 @@
 //! Nothing here knows GPUI. The app hears what browsers ask for as
 //! [`FromBrowser`] and shows them its state with [`Panel::publish`].
 
+mod files;
 mod gate;
 mod host;
 mod panel;
@@ -23,6 +24,7 @@ mod tls;
 mod widths;
 mod window;
 
+pub use files::{Contents, FileOf, UploadTo, version};
 pub use host::{addresses, hostname};
 pub use panel::{Panel, PanelStatus, Problem, Role, urls};
 pub use proto::*;
@@ -30,4 +32,6 @@ pub use secrets::{
     SessionInfo, has_password, remove_password, sessions, set_password, sign_out_all,
 };
 pub use tls::{authority_certificate, authority_fingerprint, reset_authority};
-pub use window::{Answer, Assets, Browser, FromBrowser, PaneEvent, PaneFeed, Teller, Told};
+pub use window::{
+    Answer, Assets, Browser, FromBrowser, Overheard, PaneEvent, PaneFeed, Reply, Teller, reply,
+};

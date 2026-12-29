@@ -1,7 +1,8 @@
 //! The server for the workspace this window has open, on a loopback port that
 //! only another muxel window knows how to use.
 
-use crate::proto::{Command, Frame, FromPage, Question, State, ToPage};
+use crate::files::{self as project_files, Contents, FileOf, UploadTo};
+use crate::proto::{Ask, Command, Frame, FromPage, Question, State, ToPage, Told};
 use crate::secrets::random_token;
 use crate::serve::{ANSWER_PROOF, NONCE, PEER, Peer, REQUEST_PROOF, Stop, proof, serve};
 use anyhow::{Context as _, Result};
@@ -41,6 +42,13 @@ pub struct Browser {
     pub address: Option<IpAddr>,
 }
 
+/// Where an answer goes, or why there is none. Dropped, it says that muxel couldn't.
+pub type Reply<T> = oneshot::Sender<Result<T, String>>;
+
+pub fn reply<T>() -> (Reply<T>, oneshot::Receiver<Result<T, String>>) {
+    oneshot::channel()
+}
+
 /// What the app hears.
 pub enum FromBrowser {
     /// With what to say to this browser alone.
@@ -56,6 +64,25 @@ pub enum FromBrowser {
         browser: Uuid,
         command: Command,
         answer: Answer,
+    },
+    /// `browser` is the one that asks, if its live connection still is there.
+    Ask {
+        browser: Option<Uuid>,
+        ask: Ask,
+        answer: Reply<Told>,
+    },
+    /// What a file holds, to show or to download.
+    Read {
+        file: FileOf,
+        answer: Reply<Contents>,
+    },
+    /// Put a file next to the project's, or have an agent look at it.
+    Upload {
+        browser: Option<Uuid>,
+        to: UploadTo,
+        name: String,
+        bytes: Vec<u8>,
+        answer: Reply<()>,
     },
     /// Open a muxel window with this workspace, which none has open.
     OpenWorkspace(Uuid),
@@ -86,16 +113,16 @@ impl Teller {
 }
 
 /// What a [`Teller`] said, for tests of the app.
-pub struct Told(mpsc::UnboundedReceiver<ToPage>);
+pub struct Overheard(mpsc::UnboundedReceiver<ToPage>);
 
 impl Teller {
-    pub fn pair() -> (Self, Told) {
+    pub fn pair() -> (Self, Overheard) {
         let (say, said) = mpsc::unbounded_channel();
-        (Self(say), Told(said))
+        (Self(say), Overheard(said))
     }
 }
 
-impl Told {
+impl Overheard {
     /// The latest question, if there was news of one.
     pub fn question(&mut self) -> Option<Question> {
         let mut latest = None;
@@ -105,6 +132,14 @@ impl Told {
             }
         }
         latest
+    }
+
+    /// How the command went that an [`Answer::pair`] was for, once it is over.
+    pub fn answer(&mut self) -> Option<Result<Option<Uuid>, String>> {
+        match self.0.try_recv() {
+            Ok(ToPage::Done { error, pane, .. }) => Some(error.map_or(Ok(pane), Err)),
+            _ => None,
+        }
     }
 }
 
@@ -116,6 +151,13 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// For a test: one with no browser, and what is said with it.
+    pub fn pair() -> (Self, Overheard) {
+        let (say, said) = mpsc::unbounded_channel();
+        let to = Some(say);
+        (Self { id: 0, to }, Overheard(said))
+    }
+
     /// `pane` is one it opened.
     pub fn done(self, pane: Option<Uuid>) {
         self.say(None, pane);
@@ -236,7 +278,7 @@ pub(crate) struct Window {
     pub(crate) board: Board,
     browsers: AtomicUsize,
     assets: Assets,
-    app: async_channel::Sender<FromBrowser>,
+    pub(crate) app: async_channel::Sender<FromBrowser>,
 }
 
 impl Window {
@@ -270,6 +312,7 @@ impl Window {
             .route("/alive", get(|| async { StatusCode::NO_CONTENT }))
             .route("/live", get(live))
             .route("/icons/{*name}", get(icon))
+            .merge(project_files::routes())
             .with_state((self, stop.clone()))
             .layer(from_fn_with_state(
                 Arc::<str>::from(&*file.token),
@@ -327,7 +370,7 @@ async fn only_muxel(Shared(token): Shared<Arc<str>>, request: Request, next: Nex
     response
 }
 
-type Here = (Arc<Window>, Stop);
+pub(crate) type Here = (Arc<Window>, Stop);
 
 async fn icon(Shared((window, _)): Shared<Here>, Path(name): Path<String>) -> Response {
     let plain = name

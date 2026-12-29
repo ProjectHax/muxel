@@ -1,9 +1,11 @@
 // What happened: notifications, and panes that are closing.
 
+import { signal } from "@preact/signals";
+import { useEffect } from "preact/hooks";
 import { t } from "./i18n";
 import { Icon, IconButton } from "./parts";
 import type { Closing, Notification, NotificationKind } from "./proto";
-import { run } from "./session";
+import { connection, run } from "./session";
 import { closing, notifications, projects, selectPane } from "./store";
 
 const color: Record<NotificationKind, string> = {
@@ -65,11 +67,48 @@ function Note({ note, chosen }: { note: Notification; chosen(): void }) {
   );
 }
 
-/** Closed panes that can still come back. */
-export function ClosingNow() {
-  if (!closing.value.length) return null;
+/** Files on their way to muxel, by name. */
+export const sending = signal<string[]>([]);
+/** What was said about it long enough. */
+const read = signal<ReadonlySet<string>>(new Set());
+const READING = 6000;
+
+/** What came of something done here, for a moment: it stays in the list. */
+function Outcome({ note }: { note: Notification }) {
+  const done = (): void => void (read.value = new Set(read.value).add(note.id));
+  useEffect(() => {
+    const timer = setTimeout(done, READING);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <button
+      type="button"
+      class="flex max-w-sm items-start gap-2 rounded border border-border bg-secondary px-3 py-2 text-left text-xs shadow-lg"
+      onClick={done}
+    >
+      <Icon name="bell.svg" class={`mt-0.5 text-sm ${color[note.kind]}`} />
+      <span class="min-w-0">
+        <span class="block">{note.title}</span>
+        <span class="line-clamp-6 break-words whitespace-pre-line text-muted-foreground">{note.text}</span>
+      </span>
+    </button>
+  );
+}
+
+/** Closed panes that can still come back, and how things went. */
+export function Corner() {
+  const me = connection.value?.browser.value;
+  const mine = notifications.value.filter(({ id, browser }) => me && browser === me && !read.value.has(id));
   return (
     <div class="fixed right-3 bottom-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
+      {mine.slice(0, 3).map((note) => (
+        <Outcome key={note.id} note={note} />
+      ))}
+      {sending.value.length > 0 && (
+        <span class="max-w-full truncate rounded border border-border bg-secondary px-3 py-2 text-xs shadow-lg">
+          {t("Sending {name}…", { name: sending.value.join(", ") })}
+        </span>
+      )}
       {closing.value.map((one) => (
         <Chip key={one.id} one={one} />
       ))}

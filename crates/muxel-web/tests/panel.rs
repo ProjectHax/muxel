@@ -3,7 +3,10 @@
 use muxel_core::Uuid;
 use muxel_core::web::{WebConfig, WithoutPassword};
 use muxel_store::test_support::TestRoot;
-use muxel_web::{Command, FromBrowser, PaneEvent, Panel, Problem, Role, State, Workspace};
+use muxel_web::{
+    Ask, Command, Contents, FileOf, FromBrowser, Html, PaneEvent, Panel, Problem, Role, State,
+    Told, UploadTo, Workspace,
+};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -128,6 +131,29 @@ impl App {
                         Command::Paste { .. } => answer.refused("no"),
                         _ => drop(answer),
                     },
+                    FromBrowser::Ask { ask, answer, .. } => {
+                        let _ = answer.send(match ask {
+                            Ask::Html { markdown } => Ok(Told::Html(Html { html: markdown })),
+                            _ => Err("no".into()),
+                        });
+                    }
+                    FromBrowser::Read { file, answer } => {
+                        let _ = answer.send(match file {
+                            FileOf::Pane(_) => Ok(Contents::Fetched(b"<script>".to_vec())),
+                            FileOf::Path { path, .. } => Ok(Contents::Here(path.into())),
+                        });
+                    }
+                    FromBrowser::Upload {
+                        to, bytes, answer, ..
+                    } => {
+                        let _ = answer.send(match to {
+                            UploadTo::Folder { folder, .. } if folder == "docs" => {
+                                assert_eq!(bytes.len(), 3_000_000);
+                                Ok(())
+                            }
+                            _ => Err("no".into()),
+                        });
+                    }
                     FromBrowser::OpenWorkspace(id) => opens.lock().unwrap().push(id),
                     FromBrowser::Left(_) | FromBrowser::StatusChanged => {}
                 }
@@ -259,6 +285,68 @@ fn only_the_panels_own_page_may_ask_for_anything() {
         ]);
         assert_eq!(get(&live, &headers), 403, "{origin:?}");
     }
+}
+
+#[test]
+fn a_projects_files_are_sent_as_bytes_and_never_as_pages() {
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let (host, origin) = (home.host(), home.origin());
+    let ours = [("Host", &*host), ("Origin", &*origin)];
+    let to = |what: &str| format!("/w/{}/{what}", app.workspace);
+    let id = Uuid::new_v4();
+
+    let question = r#"{"about":"html","markdown":"x"}"#;
+    let ask = format!("POST {}", to("ask"));
+    let told = send(&home, &ask, &ours, question);
+    assert_eq!(told.status, 200);
+    assert_eq!(told.body, br#"{"about":"html","html":"x"}"#);
+    let known = [ours[0], ours[1], ("If-None-Match", &*told.headers["etag"])];
+    let again = send(&home, &ask, &known, question);
+    assert_eq!((again.status, again.body.len()), (304, 0));
+    let refused = send(
+        &home,
+        &ask,
+        &ours,
+        &format!(r#"{{"about":"files","project":"{id}"}}"#),
+    );
+    assert_eq!(
+        (refused.status, &*refused.body),
+        (422, &br#"{"why":"no"}"#[..])
+    );
+    assert_eq!(send(&home, &ask, &ours[..1], question).status, 403);
+
+    let get = |path: String| send(&home, &format!("GET {}", to(&path)), &ours[..1], "");
+    let page = get(format!("file?pane={id}"));
+    assert_eq!((page.status, &*page.body), (200, &b"<script>"[..]));
+    assert_eq!(page.headers["content-type"], "application/octet-stream");
+    assert_eq!(page.headers["content-disposition"], "attachment");
+    assert_eq!(page.headers["x-content-type-options"], "nosniff");
+    let long: Vec<u8> = (0..200_000_u32).map(|n| n as u8).collect();
+    std::fs::create_dir_all(&home.dir).unwrap();
+    std::fs::write(home.dir.join("long.bin"), &long).unwrap();
+    let path = |name: &str| format!("{}/{name}", home.dir.display());
+    let file = get(format!("file?project={id}&path={}", path("long.bin")));
+    assert_eq!(file.headers["content-length"], "200000");
+    assert!(file.body == long);
+    for nothing in ["gone.bin", ""] {
+        let file = get(format!("file?project={id}&path={}", path(nothing)));
+        assert_eq!(file.status, 422, "{nothing}");
+    }
+    assert_eq!(get("file?path=/etc/hosts".into()).status, 400);
+
+    let upload = |folder: &str, bytes: usize| {
+        let path = to(&format!(
+            "upload?project={id}&folder={folder}&name=a%20b.txt"
+        ));
+        send(&home, &format!("POST {path}"), &ours, &"x".repeat(bytes)).status
+    };
+    assert_eq!(upload("docs", 3_000_000), 204);
+    assert_eq!(upload("src", 3), 422);
+    let path = to(&format!("upload?project={id}&name=x"));
+    let without = send(&home, &format!("POST {path}"), &ours[..1], "x");
+    assert_eq!(without.status, 403);
 }
 
 #[test]

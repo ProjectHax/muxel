@@ -76,6 +76,28 @@ The gate itself can open a workspace that no window has: `POST
 /api/workspaces/{id}/open`, for ids in the list of workspaces only. The page then asks
 for that list until the new window is there.
 
+Work that goes on after that, such as git, takes the answer along: `when_done()` hands
+out what tells the browser, and it is told when the work is over. How it went is in the
+notifications either way; the page shows those with its own `browser` for a moment.
+
+## Asking, and files
+
+What is large, or only wanted now and then, doesn't go over the live connection
+(`muxel-web/src/files.rs`, `ui/src/look.ts`):
+
+- **`POST /w/{workspace}/ask`** takes an `Ask` and answers with the `Told` of the same
+  name, or with 422 and why not. Answers have an `ETag`, so a page that asks again every
+  few seconds is only sent what changed. Nothing is asked for a page that isn't shown.
+- **`GET /w/{workspace}/file`** sends a file's bytes, always as a download. The page
+  makes a picture or a PDF of them itself, with a type it picked.
+- **`POST /w/{workspace}/upload`** makes a new file in a project, or keeps one for an
+  agent and pastes its path into the terminal. Nothing that exists is replaced.
+
+An editor pane on the page is its own editor. It shares only the file with the
+desktop's: `Ask::Open` gives the text with a version, and `Ask::Save` says which one its
+text was made from. If the file holds something else by then, nothing is written and the
+page shows the choice between the two.
+
 ## Security
 
 Whoever can use the panel can run commands as the user. So:
@@ -103,7 +125,8 @@ Whoever can use the panel can run commands as the user. So:
 - The panel's own settings, outside control and the Cloud account can't be changed
   from a browser.
 - Never serve a project's file as a page from the panel's address: it would run with
-  the panel's rights.
+  the panel's rights. For the same reason Markdown is not put into the page as HTML:
+  `ui/src/markdown.tsx` makes elements itself, from a list of what may be.
 
 ## Working on it
 

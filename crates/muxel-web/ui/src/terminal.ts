@@ -13,6 +13,7 @@ import { isMac, meaning } from "./keys";
 import { press, run, type } from "./session";
 import { statuses, theme } from "./store";
 import { terminalTheme } from "./theme";
+import { hasFiles, sendFiles } from "./upload";
 
 /** Below this nobody can read it, so it scrolls sideways instead. */
 const SMALLEST_FONT = 6;
@@ -72,6 +73,13 @@ export class PaneTerminal implements Viewer {
     this.terminal.onBinary((report) => run({ name: "mouse", pane, report }));
     this.listen("paste", (event) => this.paste(event as ClipboardEvent));
     this.listen("click", () => this.takeSize());
+    this.listen("dragover", (event) => hasFiles(event as DragEvent) && event.preventDefault());
+    this.listen("drop", (event) => {
+      const { dataTransfer } = event as DragEvent;
+      if (!dataTransfer?.files.length) return;
+      event.preventDefault();
+      void sendFiles({ pane }, dataTransfer.files);
+    });
 
     const observer = new ResizeObserver(() => this.arrangeSoon());
     observer.observe(holder);
@@ -189,9 +197,14 @@ export class PaneTerminal implements Viewer {
   private paste(event: ClipboardEvent): void {
     event.preventDefault();
     event.stopPropagation();
-    const text = event.clipboardData?.getData("text/plain");
-    if (!text) return;
+    const { clipboardData } = event;
+    const text = clipboardData?.getData("text/plain");
     this.takeSize();
+    if (!text) {
+      // A picture, or files: the agent gets their paths.
+      void sendFiles({ pane: this.pane }, clipboardData?.files ?? []);
+      return;
+    }
     run({ name: "paste", pane: this.pane, text });
   }
 

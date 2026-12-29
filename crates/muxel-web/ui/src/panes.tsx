@@ -1,10 +1,13 @@
 import { signal } from "@preact/signals";
 import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { launchGroups, paneGroups, presetItems, worktreeGroups } from "./actions";
+import { closePanes, launchGroups, paneGroups, presetItems, worktreeGroups } from "./actions";
+import { DiffPane } from "./diff-view";
 import { dragDivider, dragPane, drop, smallest } from "./drag";
 import { t } from "./i18n";
+import { later } from "./later";
 import { openMenu } from "./menu";
+import { unsaved } from "./open";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Layout, Pane, Project } from "./proto";
 import { connection, run } from "./session";
@@ -197,7 +200,7 @@ function Group({ tabs, inProject }: { tabs: Tabs; inProject: Project }) {
         )}
       </div>
       <div class="min-h-0 flex-1">
-        {shown && <PaneBody key={shown.id} pane={shown} active={active} />}
+        {shown && <PaneBody key={shown.id} pane={shown} active={active} inProject={inProject} />}
       </div>
       {spot && spot.kind !== "tab" && (
         <div class={`pointer-events-none absolute z-10 rounded bg-primary/30 ${covers[spot.kind]}`} />
@@ -217,16 +220,21 @@ const covers = {
 
 function Tab(props: { pane: Pane; inFront: boolean; inProject: Project; before: boolean }) {
   const { pane, inFront, inProject, before } = props;
+  const tab = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (inFront) tab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [inFront]);
   return (
     <>
       {before && <span class="w-0.5 flex-none bg-primary" />}
       <div
+        ref={tab}
         data-tab={pane.id}
         class={`group flex max-w-48 min-w-0 flex-none items-center ${inFront ? "bg-tab-active" : "text-muted-foreground hover:bg-muted"}`}
         onPointerDown={(event) => dragPane(event, { pane: pane.id, whole: false })}
         onContextMenu={(event) => openMenu(event, paneGroups(pane, inProject), pane.title)}
         // The middle button closes, as on the desktop.
-        onAuxClick={(event) => event.button === 1 && run({ name: "close", panes: [pane.id] })}
+        onAuxClick={(event) => event.button === 1 && closePanes([pane.id])}
       >
         <button
           type="button"
@@ -241,13 +249,14 @@ function Tab(props: { pane: Pane; inFront: boolean; inProject: Project; before: 
             <span class="size-1.5 flex-none rounded-full" style={{ background: pane.worktree.color }} />
           )}
           <span class="truncate">{pane.title}</span>
+          {unsaved.value.has(pane.id) && <span title={t("Not saved")}>•</span>}
         </button>
         <button
           type="button"
           aria-label={t("Close {name}", { name: pane.title })}
           class="mx-0.5 grid size-5 flex-none place-items-center rounded opacity-0 group-hover:opacity-100 hover:bg-border focus-visible:opacity-100"
           onPointerDown={(event) => event.stopPropagation()}
-          onClick={() => run({ name: "close", panes: [pane.id] })}
+          onClick={() => closePanes([pane.id])}
         >
           <Icon name="close.svg" />
         </button>
@@ -256,9 +265,14 @@ function Tab(props: { pane: Pane; inFront: boolean; inProject: Project; before: 
   );
 }
 
+/** Most of the page's size is the editor. */
+const EditorPane = later(async () => (await import("./editor")).default);
+
 /** What is in a pane, without its tabs. */
-export function PaneBody({ pane, active }: { pane: Pane; active: boolean }) {
-  if (pane.kind !== "terminal") {
+export function PaneBody({ pane, active, inProject }: { pane: Pane; active: boolean; inProject: Project }) {
+  if (pane.kind === "editor") return <EditorPane pane={pane} active={active} inProject={inProject} />;
+  if (pane.kind === "diff") return <DiffPane pane={pane.id} />;
+  if (pane.kind === "browser") {
     return <Notice title={t("The web panel can't show this kind of pane yet")} />;
   }
   if (pane.run === null) return <Notice title={t("Nothing is running in this pane")} />;

@@ -9,6 +9,7 @@ import type {
   Pane,
   PaneStatus,
   Project,
+  Repos,
   State,
   Theme,
   Workspace,
@@ -22,6 +23,8 @@ export const statuses = signal<Record<string, PaneStatus>>({});
 export const launcher = signal<Launcher | null>(null);
 export const notifications = signal<Notification[]>([]);
 export const closing = signal<Closing[]>([]);
+const noRepos: Repos = { branches: {}, changed: {}, pullRequests: false };
+export const repos = signal<Repos>(noRepos);
 
 const chosenProject = signal<string | null>(null);
 /** The pane chosen last in each project. */
@@ -57,6 +60,9 @@ export function show(state: State): void {
       break;
     case "closing":
       closing.value = state.value;
+      break;
+    case "repos":
+      repos.value = state.value;
       break;
   }
 }
@@ -140,5 +146,6 @@ export function clear(): void {
     launcher.value = null;
     notifications.value = [];
     closing.value = [];
+    repos.value = noRepos;
   });
 }

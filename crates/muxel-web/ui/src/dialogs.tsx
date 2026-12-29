@@ -4,14 +4,24 @@ import { signal } from "@preact/signals";
 import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "./i18n";
-import { cancelLabel, Dialog, DialogButton } from "./menu";
+import { cancelLabel, Dialog, DialogButton, dialog } from "./menu";
 import type { Choice, Named, Question, Shared } from "./proto";
 import { question, run } from "./session";
 import { keysOpen, shortcutList } from "./shortcuts";
 
 export function Dialogs() {
+  return (
+    <>
+      {dialog.value}
+      <Front />
+    </>
+  );
+}
+
+function Front() {
   const asked = question.value;
   if (asked) return <Asked key={asked.id} asked={asked} />;
+  if (sure.value) return <AreYouSure what={sure.value} />;
   if (keysOpen.value) return <Keys />;
   const line = wanted.value;
   return line && <Line key={line.title} line={line} />;
@@ -105,6 +115,9 @@ interface Wanted {
 
 const wanted = signal<Wanted | null>(null);
 
+/** Have a line of text typed in, and go on with that. */
+export const askFor = (what: Wanted): void => void (wanted.value = what);
+
 function Line({ line }: { line: Wanted }) {
   const [text, setText] = useState(line.value);
   const field = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
@@ -177,6 +190,38 @@ function Line({ line }: { line: Wanted }) {
           </DialogButton>
         </div>
       </form>
+    </Dialog>
+  );
+}
+
+/** Something the page itself asks before it goes on. */
+interface Sure {
+  title: string;
+  text: string;
+  go: string;
+  done(): void;
+}
+
+const sure = signal<Sure | null>(null);
+export const confirm = (what: Sure): void => void (sure.value = what);
+
+function AreYouSure({ what }: { what: Sure }) {
+  const close = (): void => void (sure.value = null);
+  return (
+    <Dialog title={what.title} cancel={close}>
+      <p class="text-muted-foreground">{what.text}</p>
+      <div class="mt-4 flex justify-end gap-2">
+        <DialogButton onClick={close}>{cancelLabel()}</DialogButton>
+        <DialogButton
+          kind="danger"
+          onClick={() => {
+            close();
+            what.done();
+          }}
+        >
+          {what.go}
+        </DialogButton>
+      </div>
     </Dialog>
   );
 }

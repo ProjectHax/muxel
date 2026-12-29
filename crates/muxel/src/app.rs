@@ -9814,6 +9814,8 @@ struct Notification {
     /// button. Only here: the subtitle also goes to the tray menu and, for an
     /// error, to the developer console.
     words: Option<SharedString>,
+    /// The browser of the web panel that this came of something done in.
+    browser: Option<Uuid>,
 }
 
 /// What usually decides where each row of the sidebar sits. [`fill_sidebar_gaps`]
@@ -10581,6 +10583,24 @@ struct WorktreeChanges {
 }
 
 impl WorktreeChanges {
+    /// Ask git about the worktree at `path`, which was made from `base`.
+    fn read(path: PathBuf, base: Option<String>) -> Self {
+        let loc = integrations::RepoLoc::Local(path);
+        let committed = base.as_deref().map_or_else(
+            || Ok(Vec::new()),
+            |base| integrations::git_committed_files(&loc, base),
+        );
+        let uncommitted = integrations::git_status(&loc);
+        let failed = uncommitted.as_ref().err().or(committed.as_ref().err());
+        let error = failed.map(git_read_error);
+        Self {
+            base,
+            committed: committed.unwrap_or_default(),
+            uncommitted: uncommitted.unwrap_or_default(),
+            error,
+        }
+    }
+
     /// How many files the two lists name, one in both counted once.
     fn file_count(&self) -> usize {
         self.committed
@@ -17382,6 +17402,12 @@ impl MuxelApp {
         }
     }
 
+    /// Whether to act on what is listed: see [`Self::changes_current`]. A browser has
+    /// lists of its own.
+    fn may_act_on_changes(&self) -> bool {
+        self.asker().is_some() || self.changes_current()
+    }
+
     /// Run a git op on a [`GitSource`]'s repo off the UI thread — like
     /// `run_project_git`, but for either the project or one of its worktrees. For
     /// a row of the Changes panel, so not until its list is current.
@@ -17396,7 +17422,7 @@ impl MuxelApp {
     ) where
         F: FnOnce(&integrations::RepoLoc) -> anyhow::Result<String> + Send + 'static,
     {
-        if !self.changes_current() {
+        if !self.may_act_on_changes() {
             return;
         }
         let Some(loc) = self.git_source_loc(src) else {
@@ -17563,10 +17589,7 @@ impl MuxelApp {
             cx,
             t("Committed all changes").into(),
             t("Commit failed").into(),
-            move || {
-                integrations::refuse_conflict_markers(&loc, None)?;
-                integrations::git_commit(&loc, &commit_msg)
-            },
+            move || integrations::git_commit_all(&loc, &commit_msg),
             // Give the message back if that failed, unless the next one has been begun, or
             // another project is open: the next click would commit that one's files under
             // this message.
@@ -17635,23 +17658,7 @@ impl MuxelApp {
                     let files = paths
                         .into_iter()
                         .filter(|_| !on_host)
-                        .map(|(wid, path, base)| {
-                            let loc = integrations::RepoLoc::Local(path);
-                            let committed = base.as_deref().map_or_else(
-                                || Ok(Vec::new()),
-                                |base| integrations::git_committed_files(&loc, base),
-                            );
-                            let uncommitted = integrations::git_status(&loc);
-                            let failed = uncommitted.as_ref().err().or(committed.as_ref().err());
-                            let error = failed.map(git_read_error);
-                            let changes = WorktreeChanges {
-                                base,
-                                committed: committed.unwrap_or_default(),
-                                uncommitted: uncommitted.unwrap_or_default(),
-                                error,
-                            };
-                            (wid, changes)
-                        })
+                        .map(|(wid, path, base)| (wid, WorktreeChanges::read(path, base)))
                         .collect();
                     let branches = loc
                         .map(|l| integrations::list_branches(&l))
@@ -17693,7 +17700,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.changes_current() {
+        if !self.may_act_on_changes() {
             return;
         }
         let Some(w) = self.workspace.worktree(wid) else {
@@ -17705,6 +17712,7 @@ impl MuxelApp {
         let branch = w.branch.clone();
         let name = w.name.clone();
         let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then(|| w.path.clone());
+        let done = self.when_done();
         let target_for_op = target.clone();
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = cx
@@ -17713,7 +17721,7 @@ impl MuxelApp {
                     integrations::merge_into(&loc, &branch, &target_for_op, worktree.as_deref())
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 match result {
                     Ok(merged) => {
                         let names = [("name", name.as_str()), ("target", target.as_str())];
@@ -17760,12 +17768,13 @@ impl MuxelApp {
     /// ask. The row lists files, and only of what is checked out there, so the question
     /// says what the project doesn't have.
     fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if !self.changes_current() || self.worktree_going(wid, cx) {
+        if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
+        let done = self.when_done();
         let root = self.local_root(w.project_id);
         let target = self.project_branches.get(&w.project_id).cloned().flatten();
         let looking = tf("Looking in {name}…", &[("name", &w.name)]);
@@ -17775,7 +17784,7 @@ impl MuxelApp {
         let look = cx.background_executor().spawn(look);
         cx.spawn(async move |this, cx| {
             let found = look.await;
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 this.confirm_delete_worktree(wid, &found, cx);
             });
         })
@@ -17869,7 +17878,7 @@ impl MuxelApp {
     /// listed until git has done that.
     fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
-        if !self.changes_current() || self.worktree_going(wid, cx) {
+        if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -17878,6 +17887,7 @@ impl MuxelApp {
         if self.pane_keeps_worktree(wid, &w.name, cx) {
             return;
         }
+        let done = self.when_done();
         let Some(loc) = self.repo_loc(w.project_id) else {
             let why = t("The remote host for this project is not configured.");
             self.add_event(NotifKind::Error, t("Delete worktree failed"), why);
@@ -17897,7 +17907,7 @@ impl MuxelApp {
                 (w, left, branch_gone, broken)
             };
             let (w, left, branch_gone, broken) = cx.background_executor().spawn(delete).await;
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 this.worktrees_going.remove(&wid);
                 if let Err(left) = &left
                     && this.handle_ssh_error(&left.error, None, SshRetry::None, cx)
@@ -18305,8 +18315,8 @@ impl MuxelApp {
             .workspace
             .worktrees
             .iter()
-            // A collapsed project shows none of its worktrees.
-            .filter(|w| !self.collapsed.contains(&w.project_id))
+            // A collapsed project shows none of its worktrees, except to a browser.
+            .filter(|w| self.web.is_used() || !self.collapsed.contains(&w.project_id))
             .filter(|w| self.local_root(w.project_id).is_ok())
             .map(|w| (w.id, w.path.clone(), printed.get(&w.id).copied()))
             .collect();
@@ -20759,6 +20769,7 @@ impl MuxelApp {
             title: title.to_string(),
             subtitle: format!("{} · {}", kind.label(), project),
             words: None,
+            browser: None,
         });
     }
 
@@ -20979,6 +20990,7 @@ impl MuxelApp {
             title,
             subtitle,
             words: None,
+            browser: self.asker(),
         });
         const MAX: usize = 50;
         // Dictated words are nowhere else, so they stay until you dismiss them.
@@ -23470,10 +23482,14 @@ impl MuxelApp {
         origin: ResourceOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         if dir.as_os_str().is_empty() {
-            return;
+            return None;
         }
+        let focus = match self.asker() {
+            Some(_) => OpenFocus::Background,
+            None => OpenFocus::Focus,
+        };
         // Reuse an already-open diff pane for the same directory on the same
         // machine, docked or popped out: refresh + focus.
         let host = self.files_host(pid);
@@ -23482,24 +23498,25 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
-            self.focus_resource(iid, OpenFocus::Focus, window, cx);
+            self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
-            return;
+            return open;
         }
 
         let instance = Instance::diff(pid, dir.clone());
         let iid = instance.id;
         if !self.place_resource_instance(pid, instance, origin, None) {
-            return;
+            return None;
         }
         // The diff itself runs off the UI thread once the pane is on screen.
         let config = self.editor_config();
         let text = crate::integrations::git_diff_placeholder(&dir);
         let ed = cx.new(|cx| EditorView::diff(dir, text, config, window, cx));
         self.editors.insert(iid, ed);
-        self.focus_resource(iid, OpenFocus::Focus, window, cx);
+        self.focus_resource(iid, focus, window, cx);
         self.persist();
         cx.notify();
+        Some(iid)
     }
 
     /// Focus a resource just opened, or found already open, or with
@@ -24590,22 +24607,7 @@ impl MuxelApp {
             cx.notify();
             return;
         }
-        let mut hits = Vec::new();
-        'files: for (path, content) in &self.find_contents {
-            for (i, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&q) {
-                    hits.push(FindHit {
-                        path: path.clone(),
-                        line: i as u32,
-                        text: line.trim().chars().take(200).collect(),
-                    });
-                    if hits.len() >= 500 {
-                        break 'files;
-                    }
-                }
-            }
-        }
-        self.find_results = hits;
+        self.find_results = find_lines(&self.find_contents, &q);
         self.find_selected = 0;
         cx.notify();
     }
@@ -27023,11 +27025,12 @@ impl MuxelApp {
     ) where
         F: FnOnce() -> anyhow::Result<String> + Send + 'static,
     {
+        let done = self.when_done();
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = cx.background_executor().spawn(async move { op() }).await;
             let went_well = result.is_ok();
             let _ = this.update_in(cx, |this, window, cx| then(this, went_well, window, cx));
-            let _ = this.update(cx, |this, cx| {
+            done.say(&this, cx, |this, cx| {
                 // Commit, stash, pull… may have changed what the Changes panel lists.
                 this.request_changes(cx);
                 match result {
@@ -34522,20 +34525,22 @@ impl MuxelApp {
             return self.report_not_created(&name, reason, cx);
         };
         let name = name.into_owned();
+        let done = self.when_done();
         cx.spawn_in(window, async move |this, cx| {
             let at = path.clone();
             let made = cx
                 .background_executor()
                 .spawn(async move { integrations::create_item(&loc, &at, is_dir) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            done.say_in(&this, cx, |this, window, cx| {
                 let new = made.is_ok();
                 match made {
                     Ok(()) => this.show_new_item(pid, &path, is_dir, cx),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         if !or_open {
                             let reason = t("There is already a file or folder with that name.");
-                            return this.report_not_created(&name, reason, cx);
+                            this.report_not_created(&name, reason, cx);
+                            return None;
                         }
                     }
                     Err(e) => {
@@ -34543,12 +34548,13 @@ impl MuxelApp {
                         if !this.handle_ssh_error(&reason, None, SshRetry::None, cx) {
                             this.report_not_created(&name, reason, cx);
                         }
-                        return;
+                        return None;
                     }
                 }
-                if !is_dir {
-                    this.open_created_file(pid, path, new, window, cx);
+                if is_dir {
+                    return None;
                 }
+                this.open_created_file(pid, path, new, window, cx)
             });
         })
         .detach();
@@ -34570,7 +34576,9 @@ impl MuxelApp {
         if self.file_browser_pid != Some(pid) {
             return;
         }
-        if let Some(folder) = path.parent() {
+        if self.asker().is_none()
+            && let Some(folder) = path.parent()
+        {
             self.expand_browser_to(folder);
         }
         if is_dir {
@@ -34587,16 +34595,18 @@ impl MuxelApp {
         new: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let origin = ResourceOrigin::Chrome {
-            near: self.active_instance,
+    ) -> Option<Uuid> {
+        let (near, focus) = match self.asker() {
+            None => (self.active_instance, OpenFocus::Focus),
+            Some(_) => (self.project_pane(Some(pid)), OpenFocus::Background),
         };
-        let opened = self.open_editor_at(pid, Some(path), origin, OpenFocus::Focus, window, cx);
+        let origin = ResourceOrigin::Chrome { near };
+        let opened = self.open_editor_at(pid, Some(path), origin, focus, window, cx);
         let Some((iid, editor)) = opened
             .filter(|_| new)
             .and_then(|iid| Some((iid, self.open_editor_view(iid)?)))
         else {
-            return;
+            return opened;
         };
         let owner = self.editor_secondary_window(iid).or(self.main_window);
         in_window(owner, window, cx, |window, cx| {
@@ -34612,6 +34622,7 @@ impl MuxelApp {
                 }
             });
         });
+        opened
     }
 
     fn reorder_projects(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
@@ -37913,28 +37924,14 @@ impl MuxelApp {
                         PopupMenuItem::new(t("Discard changes…"))
                             .icon(IconName::Undo)
                             .on_click(window.listener_for(&entity, move |this, _, _w, cx| {
-                                this.request_confirm(
-                                    t("Discard changes?"),
-                                    "Reset this worktree to its base branch, discarding all \
-                                 the agent's work (uncommitted changes and commits). The \
-                                 worktree is kept.",
-                                    t("Discard changes"),
-                                    ConfirmAction::DiscardWorktreeChanges(wid),
-                                    cx,
-                                )
+                                this.ask_discard_changes(wid, cx)
                             })),
                     )
                     .item(
                         PopupMenuItem::new(t("Discard worktree…"))
                             .icon(IconName::Delete)
                             .on_click(window.listener_for(&entity, move |this, _, _w, cx| {
-                                this.request_confirm(
-                                    t("Discard worktree?"),
-                                    t("Close its panes and delete the worktree and its branch."),
-                                    t("Discard worktree"),
-                                    ConfirmAction::DiscardWorktree(wid),
-                                    cx,
-                                )
+                                this.ask_discard_worktree(wid, cx)
                             })),
                     );
                 // Kept worktrees can also be resolved (commit / merge / keep).
@@ -38450,20 +38447,8 @@ impl MuxelApp {
                                 if !this.changes_current() {
                                     return;
                                 }
-                                this.request_confirm(
-                                    t("Discard changes?"),
-                                    tf(
-                                        "This permanently discards your changes to {path}.",
-                                        &[("path", &discard_p)],
-                                    ),
-                                    t("Discard"),
-                                    ConfirmAction::DiscardFilePath {
-                                        src,
-                                        path: discard_p.clone(),
-                                        listed_in: listed_in.clone(),
-                                    },
-                                    cx,
-                                );
+                                let (path, listed_in) = (discard_p.clone(), listed_in.clone());
+                                this.ask_discard_file(src, path, listed_in, cx);
                             })),
                     )
                 };
@@ -44665,6 +44650,26 @@ fn list_project_tree(root: &std::path::Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (out, folders)
 }
 
+/// The most lines that a search in a project shows.
+const MOST_HITS: usize = 500;
+
+/// The first lines in `contents` that `text` is in, which is in lower case.
+fn find_lines(contents: &[(PathBuf, String)], text: &str) -> Vec<FindHit> {
+    let lines = contents.iter().flat_map(|(path, content)| {
+        let lines = content.lines().enumerate();
+        lines.map(move |(at, line)| (path, at, line))
+    });
+    lines
+        .filter(|(.., line)| line.to_lowercase().contains(text))
+        .take(MOST_HITS)
+        .map(|(path, at, line)| FindHit {
+            path: path.clone(),
+            line: at as u32,
+            text: line.trim().chars().take(200).collect(),
+        })
+        .collect()
+}
+
 /// Read the active project's text files (gitignore-aware) into memory for live
 /// content search. Skips oversized/binary files and caps total bytes so a huge
 /// repo doesn't blow up memory.
@@ -46552,6 +46557,7 @@ mod agent_notification_tests {
 
     fn notification(instance: Option<Uuid>, kind: NotifKind) -> Notification {
         Notification {
+            browser: None,
             id: Uuid::new_v4(),
             instance,
             kind,

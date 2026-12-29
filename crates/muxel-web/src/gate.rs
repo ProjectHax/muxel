@@ -249,7 +249,8 @@ async fn guard(
     let policy = format!(
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' blob: data:; font-src 'self'; media-src 'self' blob:; \
-         connect-src 'self' {live}://{host}; manifest-src 'self'; worker-src 'self'; \
+         connect-src 'self' {live}://{host}; frame-src blob:; manifest-src 'self'; \
+         worker-src 'self'; \
          base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let headers = response.headers_mut();

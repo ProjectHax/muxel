@@ -3410,6 +3410,13 @@ impl TerminalSession {
         self.try_paste(text)
     }
 
+    /// Paste where files are, as [`Self::paste_path_strings`] does.
+    pub fn viewer_pasted_paths(&self, paths: &[&str]) -> Result<(), PastePathError> {
+        self.clear_selection();
+        self.viewer_is_here();
+        self.paste_path_strings(paths)
+    }
+
     /// Pass on what a viewer's own terminal made of the mouse. Its idea of whether
     /// the program wants that is a little old, and a report that comes too late
     /// would be typed into whatever runs now.

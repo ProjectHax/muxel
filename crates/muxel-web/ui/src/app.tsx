@@ -1,18 +1,23 @@
-import { signal } from "@preact/signals";
+import { type Signal, signal } from "@preact/signals";
+import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { launchGroups, paneGroups } from "./actions";
+import { launchGroups, paneGroups, viewItems } from "./actions";
 import { ask, keep } from "./ask";
+import { ChangesPanel } from "./changes";
 import { Dashboard } from "./dashboard";
 import { Dialogs } from "./dialogs";
-import { ClosingNow } from "./feed";
+import { Corner } from "./feed";
+import { FilesPanel } from "./files";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
-import { Menu, openMenu } from "./menu";
+import { type Item, Menu, openMenu } from "./menu";
+import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
 import { PaneBody, Panes, useSeen, useStarted } from "./panes";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Project, SessionState, WorkspaceEntry } from "./proto";
-import { drawer, narrow } from "./screen";
+import { changesOpen, drawer, filesOpen, narrow } from "./screen";
+import { Side } from "./side";
 import { connect, connection, disconnect, problem, report } from "./session";
 import { listenForShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar";
@@ -159,6 +164,15 @@ function Shell() {
   useStarted(project.value);
   useSeen();
   useEffect(listenForShortcuts, []);
+  useEffect(() => {
+    // Browsers ask in words of their own.
+    const leave = (event: BeforeUnloadEvent): void => {
+      const open = projects.value?.flatMap(({ panes }) => panes) ?? [];
+      if (open.some(({ id }) => unsaved.value.has(id))) event.preventDefault();
+    };
+    addEventListener("beforeunload", leave);
+    return () => removeEventListener("beforeunload", leave);
+  }, []);
   return (
     <div class="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       <TitleBar />
@@ -170,7 +184,7 @@ function Shell() {
         </p>
       )}
       <div class="flex min-h-0 flex-1">{narrow.value ? <Phone /> : <Desk />}</div>
-      <ClosingNow />
+      <Corner />
       <Palette />
       <Menu />
       <Dialogs />
@@ -216,24 +230,45 @@ function TitleBar() {
         />
       )}
       <IconButton icon="search.svg" label={t("Search")} onClick={() => (paletteOpen.value = true)} />
-      <IconButton
-        icon="layout-dashboard.svg"
-        label={t("All agents")}
-        class={dashboard.value ? "bg-muted" : ""}
-        onClick={() => (dashboard.value = !dashboard.value)}
-      />
-      <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={() => void chooseAnother()} />
-      {signedIn.value && (
-        <button
-          type="button"
-          class="rounded px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
-          onClick={() => void signOut()}
-        >
-          {t("Sign out")}
-        </button>
+      {!narrow.value && (
+        <>
+          {shown && (
+            <>
+              <Toggle icon="files.svg" label={t("Files")} what={filesOpen} />
+              <Toggle icon="diff.svg" label={t("Changes")} what={changesOpen} />
+            </>
+          )}
+          <Toggle icon="layout-dashboard.svg" label={t("All agents")} what={dashboard} />
+          <IconButton icon="folder-open.svg" label={t("Workspaces")} onClick={() => void chooseAnother()} />
+          {signedIn.value && (
+            <button
+              type="button"
+              class="rounded px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
+              onClick={() => void signOut()}
+            >
+              {t("Sign out")}
+            </button>
+          )}
+        </>
       )}
     </header>
   );
+}
+
+function Toggle({ icon, label, what }: { icon: string; label: string; what: Signal<boolean> }) {
+  return (
+    <IconButton icon={icon} label={label} class={what.value ? "bg-muted" : ""} onClick={() => (what.value = !what.value)} />
+  );
+}
+
+/** What a phone's title bar has no room for. */
+function drawerItems(): Item[] {
+  return [
+    ...(project.value ? viewItems(project.value).slice(0, 2) : []),
+    { label: t("All agents"), icon: "layout-dashboard.svg", act: () => (dashboard.value = !dashboard.value) },
+    { label: t("Workspaces"), icon: "folder-open.svg", act: () => void chooseAnother() },
+    ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: () => void signOut() }] : []),
+  ];
 }
 
 function Desk() {
@@ -241,9 +276,14 @@ function Desk() {
   return (
     <>
       {!drawer.value && (
-        <div class="w-64 flex-none border-r border-border">
+        <Side name="projects" at="left" usual={256}>
           <Sidebar chosen={() => {}} />
-        </div>
+        </Side>
+      )}
+      {shown && filesOpen.value && (
+        <Side name="files" at="left" usual={256}>
+          <FilesPanel key={shown.id} inProject={shown} chosen={() => {}} />
+        </Side>
       )}
       <main class="min-w-0 flex-1 p-1">
         {dashboard.value ? (
@@ -254,6 +294,11 @@ function Desk() {
           <Empty />
         )}
       </main>
+      {shown && changesOpen.value && (
+        <Side name="changes" at="right" usual={300}>
+          <ChangesPanel inProject={shown} />
+        </Side>
+      )}
     </>
   );
 }
@@ -269,7 +314,7 @@ function Phone() {
           {dashboard.value ? (
             <Dashboard chosen={() => (dashboard.value = false)} />
           ) : pane ? (
-            <PaneBody key={pane.id} pane={pane} active />
+            <PaneBody key={pane.id} pane={pane} active inProject={shown} />
           ) : shown ? (
             <Panes inProject={shown} />
           ) : (
@@ -282,7 +327,7 @@ function Phone() {
       {drawer.value && (
         <div class="fixed inset-0 z-10 flex pt-10">
           <div class="w-72 max-w-[85%] border-r border-border shadow-xl">
-            <Sidebar chosen={() => (drawer.value = false)} />
+            <Sidebar chosen={() => (drawer.value = false)} views={drawerItems()} />
           </div>
           <button
             type="button"
@@ -292,7 +337,26 @@ function Phone() {
           />
         </div>
       )}
+      {shown && filesOpen.value && (
+        <Over>
+          <FilesPanel key={shown.id} inProject={shown} chosen={() => (filesOpen.value = false)} />
+        </Over>
+      )}
+      {shown && changesOpen.value && (
+        <Over>
+          <ChangesPanel inProject={shown} />
+        </Over>
+      )}
     </>
+  );
+}
+
+/** A panel in place of everything below the title bar. */
+function Over({ children }: { children: ComponentChildren }) {
+  return (
+    <div class="fixed inset-x-0 top-[calc(2.5rem+env(safe-area-inset-top))] bottom-0 z-10 bg-sidebar pb-[env(safe-area-inset-bottom)]">
+      {children}
+    </div>
   );
 }
 

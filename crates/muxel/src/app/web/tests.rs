@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A pane of project `pid` that prints back what is typed in it.
-fn open(
+pub(super) fn open(
     app: &mut MuxelApp,
     pid: Uuid,
     window: &mut Window,
@@ -226,9 +226,9 @@ fn beside_each_other(
     (pid, [one, two], browser, said)
 }
 
-type Said = muxel_web::Told;
+pub(super) type Said = muxel_web::Overheard;
 
-fn join(app: &mut MuxelApp) -> (Uuid, Said) {
+pub(super) fn join(app: &mut MuxelApp) -> (Uuid, Said) {
     let id = Uuid::new_v4();
     let browser = Browser {
         id,

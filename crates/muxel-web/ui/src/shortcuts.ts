@@ -2,12 +2,13 @@
 // Ctrl+T and Ctrl+Shift+W: those never get here, and the same things are in menus.
 
 import { effect, signal } from "@preact/signals";
-import { newPane, presetItems, restartOrClose, sendToAll } from "./actions";
+import { closePanes, newPane, presetItems, sendToAll } from "./actions";
 import { t } from "./i18n";
 import { isMac } from "./keys";
 import { paletteOpen } from "./palette";
+import { editing } from "./open";
 import { typingIn } from "./panes";
-import { drawer } from "./screen";
+import { drawer, filesOpen } from "./screen";
 import { run } from "./session";
 import {
   closing,
@@ -34,7 +35,7 @@ const actions: Record<string, { label: () => string; act(number: number): void }
   NewPane: { label: () => t("New pane"), act: () => split("right") },
   NewTab: { label: () => t("New tab"), act: () => split("tab") },
   NewAgent: { label: () => t("New agent from a preset"), act: (number) => launch(number) },
-  ClosePane: { label: () => t("Close"), act: () => restartOrClose("close", focused.value) },
+  ClosePane: { label: () => t("Close"), act: () => focused.value && closePanes([focused.value]) },
   UndoClose: {
     label: () => t("Undo close"),
     act: () => closing.value[0] && run({ name: "undoClose", close: closing.value[0].id }),
@@ -50,7 +51,13 @@ const actions: Record<string, { label: () => string; act(number: number): void }
   FocusUp: { label: () => t("Pane above"), act: () => stepTowards(0, -1) },
   FocusDown: { label: () => t("Pane below"), act: () => stepTowards(0, 1) },
   FocusAttention: { label: () => t("Next agent needing attention"), act: () => goToAttention() },
-  SearchTerminal: { label: () => t("Search in the terminal"), act: () => typingIn.value?.search() },
+  SearchTerminal: {
+    label: () => t("Search in the terminal or file"),
+    act: () => (editing.value ?? typingIn.value)?.search(),
+  },
+  SaveFile: { label: () => t("Save the file"), act: () => editing.value?.save() },
+  SaveFileAs: { label: () => t("Save the file as…"), act: () => editing.value?.saveAs() },
+  FindInProject: { label: () => t("Find in the project's files"), act: () => (filesOpen.value = true) },
   ClearTerminal: {
     label: () => t("Clear scrollback"),
     act: () => focused.value && run({ name: "clearScrollback", pane: focused.value }),

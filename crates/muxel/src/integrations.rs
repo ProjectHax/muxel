@@ -585,12 +585,32 @@ pub fn list_local_tmux_sessions() -> Option<Vec<muxel_core::tmux::RemoteSession>
 }
 
 /// Write `content` to a remote file (overwriting), piping it over SSH stdin.
-pub fn write_remote_file(loc: &RepoLoc, abs_path: &str, content: &str) -> Result<()> {
+pub fn write_remote_file(loc: &RepoLoc, abs_path: &str, content: impl AsRef<[u8]>) -> Result<()> {
+    let content = content.as_ref();
     let RepoLoc::Remote(c) = loc else {
         bail!("not a remote file");
     };
     let cmd = remote_ops::write_file(c.host.os, abs_path, content.len());
-    pipe_to_remote(c, cmd, content.as_bytes(), "write failed")?;
+    pipe_to_remote(c, cmd, content, "write failed")?;
+    Ok(())
+}
+
+/// Put a new file with `content` at `path`, and any folder missing above it. Whatever
+/// has that path stays.
+pub(crate) fn add_file(loc: &RepoLoc, path: &Path, content: &[u8]) -> Result<()> {
+    create_item(loc, path, false).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            anyhow::anyhow!(t("There is already a file or folder with that name.").to_string())
+        }
+        _ => error.into(),
+    })?;
+    match loc {
+        RepoLoc::Local(_) => std::fs::write(path, content).inspect_err(|_| {
+            // Half of it would look like all of it.
+            let _ = std::fs::remove_file(path);
+        })?,
+        RepoLoc::Remote(_) => write_remote_file(loc, &path.to_string_lossy(), content)?,
+    }
     Ok(())
 }
 
@@ -2211,6 +2231,12 @@ pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
     git_run_loc(loc, &["commit", "-m", msg])
 }
 
+/// [`git_commit`], unless a file still has conflict markers in it.
+pub fn git_commit_all(loc: &RepoLoc, msg: &str) -> Result<String> {
+    refuse_conflict_markers(loc, None)?;
+    git_commit(loc, msg)
+}
+
 /// Fail if a file to be committed at `loc`, one of `paths` or any with no `paths`, is in
 /// conflict and still has git's markers in it.
 pub fn refuse_conflict_markers(loc: &RepoLoc, paths: Option<&[String]>) -> Result<()> {
@@ -3119,16 +3145,34 @@ pub fn push_branch(worktree_path: &Path, branch: &str) -> Result<()> {
 /// Push the branch, then open the PR-create page in a browser via `gh`.
 pub fn create_pr(worktree_path: &Path, branch: &str) -> Result<()> {
     push_branch(worktree_path, branch)?;
-    gh(worktree_path, &["pr", "create", "--web"])
+    gh(worktree_path, &["pr", "create", "--web"]).map(drop)
 }
 
 /// Open the worktree branch's existing PR in a browser via `gh`.
 pub fn open_pr(worktree_path: &Path) -> Result<()> {
-    gh(worktree_path, &["pr", "view", "--web"])
+    gh(worktree_path, &["pr", "view", "--web"]).map(drop)
 }
 
-/// Run `gh` in `dir`; bail with stderr on failure (e.g. not installed/authed).
-fn gh(dir: &Path, args: &[&str]) -> Result<()> {
+/// Where the worktree branch's existing PR is.
+pub fn pr_url(worktree_path: &Path) -> Result<String> {
+    gh(
+        worktree_path,
+        &["pr", "view", "--json", "url", "--jq", ".url"],
+    )
+}
+
+/// The address of `origin`, which [`push_branch`] pushes to.
+pub fn origin_url(repo: &Path) -> Result<String> {
+    let url = git_read(
+        &RepoLoc::Local(repo.to_path_buf()),
+        &["remote", "get-url", "origin"],
+    )?;
+    Ok(url.trim().to_string())
+}
+
+/// Run `gh` in `dir` and return what it printed; bail with stderr on failure (e.g. not
+/// installed/authed).
+fn gh(dir: &Path, args: &[&str]) -> Result<String> {
     let out = command("gh")
         .current_dir(dir)
         .args(args)
@@ -3141,7 +3185,7 @@ fn gh(dir: &Path, args: &[&str]) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Discard ALL changes in a worktree — uncommitted edits and its commits — by

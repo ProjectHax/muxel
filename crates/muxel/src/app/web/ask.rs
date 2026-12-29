@@ -9,7 +9,7 @@ use super::super::pending_quit::UnsavedQuestion;
 use super::super::recoverable_close_ui::{close_alternative_label, offers_stop_asking};
 use super::super::{ConfirmAction, MuxelApp, PendingConfirm};
 use crate::i18n::t;
-use gpui::{Context, WeakEntity, Window};
+use gpui::{AppContext, AsyncWindowContext, Context, WeakEntity, Window};
 use muxel_web::{Answer, Choice, Question};
 use uuid::Uuid;
 
@@ -34,11 +34,76 @@ impl super::Web {
 /// What came of a command: the pane it opened, if any, or why it wasn't done.
 pub(super) type Did = Result<Option<Uuid>, String>;
 
+/// Something that goes on in the background: whom it is done for, and that a browser
+/// waits to hear when it is over.
+#[must_use]
+pub(in super::super) struct WhenDone {
+    asker: Option<Uuid>,
+    answer: Option<Answer>,
+}
+
+impl WhenDone {
+    /// It is over, and this is left to do.
+    pub(in super::super) fn say(
+        self,
+        app: &WeakEntity<MuxelApp>,
+        cx: &mut impl AppContext,
+        then: impl FnOnce(&mut MuxelApp, &mut Context<MuxelApp>),
+    ) {
+        let _ = app.update(cx, |app, cx| app.on_behalf_of(self.asker, cx, then));
+        if let Some(answer) = self.answer {
+            answer.done(None);
+        }
+    }
+
+    /// The same, with something to do in a window. It may open a pane.
+    pub(in super::super) fn say_in(
+        self,
+        app: &WeakEntity<MuxelApp>,
+        cx: &mut AsyncWindowContext,
+        then: impl FnOnce(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>) -> Option<Uuid>,
+    ) {
+        let opened = app.update_in(cx, |app, window, cx| {
+            app.on_behalf_of(self.asker, cx, |app, cx| then(app, window, cx))
+        });
+        if let Some(answer) = self.answer {
+            answer.done(opened.ok().flatten());
+        }
+    }
+}
+
 impl MuxelApp {
     /// The browser that the app is doing something for right now. Nothing done for
     /// one may move the desktop's focus, its project or its windows.
     pub(in super::super) fn asker(&self) -> Option<Uuid> {
         self.web.asker
+    }
+
+    /// Take over telling the browser that what it asked for is done.
+    pub(in super::super) fn when_done(&mut self) -> WhenDone {
+        WhenDone {
+            asker: self.asker(),
+            answer: self.web.answer.take(),
+        }
+    }
+
+    /// Do `what` for `browser` and say how it went, unless that takes a while and says so
+    /// itself: see [`Self::when_done`].
+    pub(super) fn answering(
+        &mut self,
+        browser: Uuid,
+        answer: Answer,
+        cx: &mut Context<Self>,
+        what: impl FnOnce(&mut Self, &mut Context<Self>) -> Did,
+    ) {
+        self.web.answer = Some(answer);
+        let did = self.on_behalf_of(Some(browser), cx, what);
+        if let Some(answer) = self.web.answer.take() {
+            match did {
+                Ok(pane) => answer.done(pane),
+                Err(why) => answer.refused(why),
+            }
+        }
     }
 
     /// Do `what` for `asker`, or for whoever is at the desktop if that is `None`. What
@@ -191,13 +256,14 @@ impl MuxelApp {
         what: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Did + 'static,
     ) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let did = Self::in_project_or_main(&this, pid, cx, |app, window, cx| {
-                app.on_behalf_of(Some(browser), cx, |app, cx| what(app, window, cx))
+            let mut unanswered = Some(answer);
+            Self::in_project_or_main(&this, pid, cx, |app, window, cx| {
+                if let Some(answer) = unanswered.take() {
+                    app.answering(browser, answer, cx, |app, cx| what(app, window, cx));
+                }
             });
-            match did {
-                Some(Ok(pane)) => answer.done(pane),
-                Some(Err(why)) => answer.refused(why),
-                None => answer.refused(t("muxel has no window open to do that in")),
+            if let Some(answer) = unanswered {
+                answer.refused(t("muxel has no window open to do that in"));
             }
             let _ = this.update(cx, |app, cx| app.show_browsers(cx));
         })

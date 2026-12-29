@@ -29,12 +29,27 @@ export function report(error: unknown): void {
   hide = setTimeout(() => (problem.value = null), 6000);
 }
 
+/** Goes up when something done here may have changed files, or what git says of them. */
+export const touched = signal(0);
+const touches = new Set<Command["name"]>([
+  "addToGit",
+  "answer",
+  "discardFile",
+  "forWorktree",
+  "git",
+  "newItem",
+  "renameFile",
+  "stage",
+  "unstage",
+]);
+
 /** Do something in the app, and tell the user if it can't be done. */
 export function run(command: Command): void {
   connection.value
     ?.run(command)
     .then((pane) => pane && goTo(pane))
-    .catch(report);
+    .catch(report)
+    .finally(() => touches.has(command.name) && touched.value++);
 }
 
 /** Ctrl or Alt tapped on the phone's key bar, for the next key. */
