@@ -24,7 +24,7 @@ pub(super) enum TextSetting {
 }
 
 impl TextSetting {
-    pub(super) const ALL: [TextSetting; 14] = [
+    pub(super) const ALL: [TextSetting; 15] = [
         Self::TerminalFont,
         Self::EditorFont,
         Self::DefaultShellCommand,
@@ -38,6 +38,7 @@ impl TextSetting {
         Self::Web(web::Field::Address),
         Self::Web(web::Field::Port),
         Self::Web(web::Field::Hostnames),
+        Self::Web(web::Field::Allowed),
         Self::Web(web::Field::Certificate),
     ];
 }
@@ -1516,6 +1517,7 @@ pub(super) fn settings_input_subscriptions(
         (&ui.web_address, TextSetting::Web(web::Field::Address)),
         (&ui.web_port, TextSetting::Web(web::Field::Port)),
         (&ui.web_hostnames, TextSetting::Web(web::Field::Hostnames)),
+        (&ui.web_allowed, TextSetting::Web(web::Field::Allowed)),
         (
             &ui.web_certificate,
             TextSetting::Web(web::Field::Certificate),

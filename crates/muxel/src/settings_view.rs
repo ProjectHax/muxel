@@ -344,6 +344,7 @@ pub struct SettingsUi {
     pub web_address: Entity<InputState>,
     pub web_port: Entity<InputState>,
     pub web_hostnames: Entity<InputState>,
+    pub web_allowed: Entity<InputState>,
     /// The user's own certificate and key files.
     pub web_certificate: Entity<InputState>,
     pub web_key: Entity<InputState>,
@@ -727,6 +728,8 @@ impl SettingsUi {
             }),
             web_hostnames: cx
                 .new(|cx| InputState::new(window, cx).placeholder("muxel.example.com")),
+            web_allowed: cx
+                .new(|cx| InputState::new(window, cx).placeholder("192.0.2.7, 192.168.1.0/24")),
             web_certificate: cx
                 .new(|cx| InputState::new(window, cx).placeholder("/path/to/fullchain.pem")),
             web_key: cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/privkey.pem")),

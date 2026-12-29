@@ -329,7 +329,7 @@ fn is_root() -> bool {
 
 /// A system program by absolute path, looked up in the standard system dirs
 /// rather than `PATH` (see [`core::SYSTEM_BIN_DIRS`]).
-fn system_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn system_program(name: &str) -> Option<PathBuf> {
     core::SYSTEM_BIN_DIRS
         .iter()
         .map(|dir| Path::new(dir).join(name))

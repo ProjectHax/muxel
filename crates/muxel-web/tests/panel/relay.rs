@@ -411,3 +411,77 @@ fn a_port_that_another_page_had_is_cleared_first() {
         assert!(!next.headers.contains_key("clear-site-data"));
     }
 }
+
+/// Whether anything answers at `port` to a connection from `from`, another address of this
+/// computer than the one it goes to: to the panel, that is another device.
+#[cfg(target_os = "linux")]
+fn answers_to(from: std::net::IpAddr, port: u16) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let stream = runtime.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((from, 0).into()).unwrap();
+        let stream = socket.connect((Ipv4Addr::LOCALHOST, port).into()).await;
+        stream.ok().map(|stream| stream.into_std().unwrap())
+    });
+    // It isn't there for a moment when the settings change.
+    let Some(mut stream) = stream else {
+        return false;
+    };
+    stream.set_nonblocking(false).unwrap();
+    let asked = write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    asked.is_ok() && stream.read(&mut [0]).is_ok_and(|read| read == 1)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_those_on_the_list_get_an_answer() {
+    let here = muxel_web::addresses();
+    let Some(from) = here.into_iter().find(std::net::IpAddr::is_ipv4) else {
+        eprintln!("skipped: this computer has no network");
+        return;
+    };
+    let home = Home::new(|_| {});
+    let app = App::start("one");
+    app.listens();
+    let url = format!("http://localhost:{}/", site("shop"));
+    let page = at(&relay(&home, &url, &[]));
+    assert!(answers_to(from, home.port) && answers_to(from, page));
+
+    let list = |allowed: &[String]| {
+        let mut config = muxel_store::web::load_config().unwrap();
+        config.allowed = allowed.to_vec();
+        muxel_store::web::save_config(&config).unwrap();
+        app.panel.settings_changed();
+    };
+    list(&["203.0.113.0/24".into()]);
+    eventually("the list counts", || {
+        (!answers_to(from, home.port)).then_some(())
+    });
+    app.listens();
+    // This computer goes on, and so do the pages for it alone.
+    let page = eventually("a page", || {
+        let relayed = std::panic::AssertUnwindSafe(|| relay(&home, &url, &[]));
+        let relayed = std::panic::catch_unwind(relayed);
+        relayed.ok().filter(|reply| reply.status == 200)
+    });
+    let page = at(&page);
+    assert!(!answers_to(from, home.port) && !answers_to(from, page));
+
+    list(&["203.0.113.0/24".into(), format!("{from}/255.255.255.0")]);
+    eventually("it is on the list", || {
+        answers_to(from, home.port).then_some(())
+    });
+
+    list(&["home".into()]);
+    eventually("the problem", || {
+        let problem = muxel_core::web::ConfigProblem::Allowed("home".into());
+        (app.panel.status().role == Role::Problem(Problem::Config(problem))).then_some(())
+    });
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, home.port)).is_err());
+}

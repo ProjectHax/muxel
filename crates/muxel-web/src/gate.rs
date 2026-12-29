@@ -29,7 +29,8 @@ use futures::StreamExt as _;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use muxel_core::web::{
-    LocalPage, PANEL_COOKIE, RELAY_PORTS, WebConfig, host_is_ours, origin_is_ours,
+    LocalPage, Network, PANEL_COOKIE, RELAY_PORTS, WebConfig, host_is_ours, may_connect,
+    origin_is_ours,
 };
 use muxel_store::web as files;
 use parking_lot::{Mutex, RwLock};
@@ -67,6 +68,10 @@ pub(crate) struct Gate {
     /// What it listens on.
     pub(crate) address: IpAddr,
     names: Vec<String>,
+    /// Who may connect; see [`may_connect`].
+    allowed: Vec<Network>,
+    /// The last one who may not, to say so in the log just once.
+    turned_away: Mutex<Option<IpAddr>>,
     tls: RwLock<Arc<ServerConfig>>,
     attempts: Mutex<Attempts>,
     signing_in: Arc<Semaphore>,
@@ -76,6 +81,18 @@ pub(crate) struct Gate {
     words: Words,
     relay: Relay,
     pub(crate) stop: Stop,
+}
+
+impl Gate {
+    /// Whether to talk at all to whoever connected from `from`.
+    fn lets_in(&self, stream: &TcpStream, from: IpAddr) -> bool {
+        let to = stream.local_addr().ok().map(|at| at.ip());
+        let may = may_connect(&self.allowed, from, to);
+        if !may && self.turned_away.lock().replace(from) != Some(from) {
+            log::info!("web panel: {from} isn't on the list of who may connect");
+        }
+        may
+    }
 }
 
 /// A port that is listened on: the panel's own, or one for a page that it relays.
@@ -94,8 +111,12 @@ pub(crate) async fn open(
     words: Words,
     stop: Stop,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
+    let allowed = config.allowed();
+    let allowed = allowed.map_err(|problem| anyhow::anyhow!("{problem:?}"))?;
     let listener = TcpListener::bind(address).await?;
     let gate = Arc::new(Gate {
+        allowed,
+        turned_away: Mutex::default(),
         names: host::names(&config.hostnames),
         tls: RwLock::new(tls::server_config(&config)?),
         address: address.ip(),
@@ -184,6 +205,9 @@ pub(crate) async fn accept(listener: TcpListener, door: Door, app: Router) {
         };
         match accepted {
             (place, Ok((stream, from))) => {
+                if !door.gate.lets_in(&stream, from.ip()) {
+                    continue;
+                }
                 let Some(place) = room.give(place, from.ip()) else {
                     continue;
                 };

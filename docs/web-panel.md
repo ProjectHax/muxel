@@ -165,6 +165,11 @@ along with the app's. A test fails for anything else in `t(`.
 
 Whoever can use the panel can run commands as the user. So:
 
+- With a list of who may connect (`allowed` in `web.toml`), everybody else's connection is
+  closed before anything is read from it, on the relay's ports as well. This computer
+  itself always may. An entry that can't be read stops the panel: leaving it out could
+  leave an empty list, which lets in everybody. It goes by the address that connects, so
+  behind a proxy that is the proxy's.
 - A request must name this computer in `Host`: an IP address, its own names, or one
   from Settings. This stops DNS rebinding.
 - Everything but a plain read, and every WebSocket, must have this panel's own

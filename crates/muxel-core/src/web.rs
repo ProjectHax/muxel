@@ -6,6 +6,7 @@
 //! what is refused here matters more than what is allowed.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -32,6 +33,9 @@ pub struct WebConfig {
     pub key: Option<String>,
     /// Names the panel is reached under besides this computer's own.
     pub hostnames: Vec<String>,
+    /// Who may connect, each as [`Network::parse`] takes it. Without any, whoever can
+    /// reach the address.
+    pub allowed: Vec<String>,
     /// Who the user said may do without a password. Kept here rather than told
     /// from there being none: losing the file with the password must not open the
     /// panel.
@@ -59,6 +63,7 @@ impl Default for WebConfig {
             certificate: None,
             key: None,
             hostnames: Vec::new(),
+            allowed: Vec::new(),
             without_password: WithoutPassword::Nobody,
         }
     }
@@ -73,6 +78,9 @@ pub enum ConfigProblem {
     Port,
     /// Only one of the certificate and its key is set.
     HalfACertificate,
+    /// This in the list of who may connect isn't an address or a network. Leaving it out
+    /// could let in everybody.
+    Allowed(String),
     /// There is no password, and the user hasn't said that this is meant for
     /// everyone who could then use it.
     NoPassword,
@@ -80,12 +88,15 @@ pub enum ConfigProblem {
 
 impl WebConfig {
     pub fn address(&self) -> Option<IpAddr> {
-        let typed = self.address.trim();
-        let bare = typed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(typed);
-        bare.parse().ok()
+        parse_address(&self.address)
+    }
+
+    /// Who may connect; see [`may_connect`].
+    pub fn allowed(&self) -> Result<Vec<Network>, ConfigProblem> {
+        let networks = self.allowed.iter().map(|typed| {
+            Network::parse(typed).ok_or_else(|| ConfigProblem::Allowed(typed.clone()))
+        });
+        networks.collect()
     }
 
     /// Where to listen, or what is wrong with these settings.
@@ -97,6 +108,7 @@ impl WebConfig {
         if self.certificate.is_some() != self.key.is_some() {
             return Err(ConfigProblem::HalfACertificate);
         }
+        self.allowed()?;
         let open_to = if address.is_loopback() {
             WithoutPassword::ThisComputer
         } else {
@@ -106,6 +118,167 @@ impl WebConfig {
             return Err(ConfigProblem::NoPassword);
         }
         Ok(SocketAddr::new(address, self.port))
+    }
+}
+
+/// An IP address, also in the brackets that one of IPv6 has in a web address.
+fn parse_address(typed: &str) -> Option<IpAddr> {
+    let typed = typed.trim();
+    let bare = typed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(typed);
+    bare.parse().ok()
+}
+
+/// One address, or all that begin with the same `bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// Its first address.
+    address: IpAddr,
+    bits: u8,
+}
+
+impl Network {
+    /// `192.0.2.7`, `192.0.2.0/24` or `192.0.2.0/255.255.255.0`, and the same for IPv6.
+    /// Any address of a network stands for it.
+    pub fn parse(typed: &str) -> Option<Self> {
+        let (address, mask) = match typed.split_once('/') {
+            Some((address, mask)) => (address, Some(mask.trim())),
+            None => (typed, None),
+        };
+        let written = parse_address(address)?;
+        let address = written.to_canonical();
+        let all = Self::all_bits(address);
+        let bits = match mask {
+            None => all,
+            // The mask counts from the start of what an IPv4 address was written into.
+            Some(_) if address != written => return None,
+            Some(mask) => match mask.parse() {
+                Ok(bits) => bits,
+                Err(_) => Self::bits_of(mask.parse().ok()?, address)?,
+            },
+        };
+        let network = Self { address, bits };
+        (bits <= all).then(|| Self {
+            address: network.first(),
+            bits,
+        })
+    }
+
+    /// How many ones a subnet mask for `address` begins with. There may be none after a
+    /// zero: `0.0.0.255`, as routers have it, would be another set of addresses.
+    fn bits_of(mask: IpAddr, address: IpAddr) -> Option<u8> {
+        let (ones, first) = match (mask, address) {
+            (IpAddr::V4(mask), IpAddr::V4(_)) => {
+                (mask.to_bits().count_ones(), mask.to_bits().leading_ones())
+            }
+            (IpAddr::V6(mask), IpAddr::V6(_)) => {
+                (mask.to_bits().count_ones(), mask.to_bits().leading_ones())
+            }
+            _ => return None,
+        };
+        (ones == first).then(|| u8::try_from(ones).ok())?
+    }
+
+    fn all_bits(address: IpAddr) -> u8 {
+        if address.is_ipv4() { 32 } else { 128 }
+    }
+
+    fn first(self) -> IpAddr {
+        let rest = u32::from(Self::all_bits(self.address) - self.bits);
+        match self.address {
+            IpAddr::V4(v4) => {
+                let mask = u32::MAX.checked_shl(rest).unwrap_or(0);
+                IpAddr::V4(Ipv4Addr::from_bits(v4.to_bits() & mask))
+            }
+            IpAddr::V6(v6) => {
+                let mask = u128::MAX.checked_shl(rest).unwrap_or(0);
+                IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & mask))
+            }
+        }
+    }
+
+    pub fn contains(self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        let there = Self { address, ..self };
+        address.is_ipv4() == self.address.is_ipv4() && there.first() == self.address
+    }
+}
+
+impl fmt::Display for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.address)?;
+        if self.bits < Self::all_bits(self.address) {
+            write!(f, "/{}", self.bits)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether somebody at `from` may connect to `to`, an address of this computer. The
+/// computer itself always may: `from` is one of its own then, or the same as `to`.
+pub fn may_connect(allowed: &[Network], from: IpAddr, to: Option<IpAddr>) -> bool {
+    let from = from.to_canonical();
+    allowed.is_empty()
+        || from.is_loopback()
+        || to.is_some_and(|to| to.to_canonical() == from)
+        || allowed.iter().any(|network| network.contains(from))
+}
+
+/// A firewall on Linux that lets nobody through to a port until it is told to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firewall {
+    Firewalld,
+    Ufw,
+}
+
+impl Firewall {
+    pub const ALL: [Self; 2] = [Self::Firewalld, Self::Ufw];
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Firewalld => "firewall-cmd",
+            Self::Ufw => "ufw",
+        }
+    }
+
+    /// The command that lets `allowed`, or everybody, through to the panel at `port` and
+    /// to the pages that it relays. It holds after a restart, too.
+    pub fn command(self, port: u16, allowed: &[Network]) -> String {
+        let last = port.saturating_add(RELAY_PORTS);
+        match self {
+            Self::Firewalld => {
+                let rule = |network: &Network| {
+                    let family = if network.address.is_ipv4() {
+                        "ipv4"
+                    } else {
+                        "ipv6"
+                    };
+                    format!(
+                        " --add-rich-rule='rule family=\"{family}\" source address=\"{network}\" \
+                         port port=\"{port}-{last}\" protocol=\"tcp\" accept'"
+                    )
+                };
+                let options = if allowed.is_empty() {
+                    format!(" --add-port={port}-{last}/tcp")
+                } else {
+                    allowed.iter().map(rule).collect()
+                };
+                // `--reload` would drop what others have opened until a restart only.
+                format!("sudo firewall-cmd{options} && sudo firewall-cmd --permanent{options}")
+            }
+            Self::Ufw => {
+                let rule = |from: &str| {
+                    format!("sudo ufw allow proto tcp from {from} to any port {port}:{last}")
+                };
+                if allowed.is_empty() {
+                    return rule("any");
+                }
+                let rules: Vec<_> = allowed.iter().map(|one| rule(&one.to_string())).collect();
+                rules.join(" && ")
+            }
+        }
     }
 }
 
@@ -391,10 +564,11 @@ pub fn policy_for_frame(policy: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigProblem, LocalPage, WebConfig, WithoutPassword, browser_name, cookie_from_page,
-        cookies_for_page, host_is_ours, may_relay_to, origin_is_ours, policy_for_frame,
-        sign_in_delay, source,
+        ConfigProblem, Firewall, LocalPage, Network, WebConfig, WithoutPassword, browser_name,
+        cookie_from_page, cookies_for_page, host_is_ours, may_connect, may_relay_to,
+        origin_is_ours, policy_for_frame, sign_in_delay, source,
     };
+    use std::net::IpAddr;
     use std::time::Duration;
 
     fn config(change: impl FnOnce(&mut WebConfig)) -> WebConfig {
@@ -440,6 +614,129 @@ mod tests {
         assert_eq!(
             problem(|c| c.certificate = Some("cert.pem".into())),
             ConfigProblem::HalfACertificate
+        );
+        // It isn't left out, which could leave none and let in everybody.
+        assert_eq!(
+            problem(|c| c.allowed = vec!["192.0.2.0/24".into(), "home".into()]),
+            ConfigProblem::Allowed("home".into())
+        );
+    }
+
+    #[test]
+    fn a_network_is_typed_with_its_bits_or_its_mask() {
+        let read = |typed: &str| Network::parse(typed).map(|network| network.to_string());
+        for (typed, meant) in [
+            ("192.0.2.7", "192.0.2.7"),
+            (" 192.0.2.7/32 ", "192.0.2.7"),
+            ("192.168.1.0/24", "192.168.1.0/24"),
+            ("192.168.1.20 / 24", "192.168.1.0/24"),
+            ("192.168.1.0/255.255.255.0", "192.168.1.0/24"),
+            ("10.1.2.3/255.255.240.0", "10.1.0.0/20"),
+            ("10.0.0.0/255.255.255.255", "10.0.0.0"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("10.0.0.0/0.0.0.0", "0.0.0.0/0"),
+            ("fd12:3456::1/64", "fd12:3456::/64"),
+            ("[fd00::1]", "fd00::1"),
+            ("fd00::/ff00::", "fd00::/8"),
+            ("::/0", "::/0"),
+            ("::ffff:192.0.2.7", "192.0.2.7"),
+        ] {
+            assert_eq!(read(typed).as_deref(), Some(meant), "{typed}");
+        }
+        for typed in [
+            "",
+            "/",
+            "/24",
+            "home",
+            "192.168.1",
+            "192.168.1.300",
+            "192.168.1.0/",
+            "192.168.1.0/33",
+            "192.168.1.0/-1",
+            "192.168.1.0/24/24",
+            "192.168.1.0/0.0.0.255",
+            "192.168.1.0/255.0.255.0",
+            "192.168.1.0/ffff::",
+            "fd00::/129",
+            "fd00::/255.0.0.0",
+            "::ffff:192.0.2.0/120",
+            "192.168.1.1-192.168.1.9",
+        ] {
+            assert_eq!(read(typed), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn only_those_on_the_list_may_connect() {
+        let list = |typed: &[&str]| -> Vec<_> {
+            typed.iter().filter_map(|one| Network::parse(one)).collect()
+        };
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let to = Some(ip("192.168.1.5"));
+        let allowed = list(&["192.168.1.64/26", "10.0.0.9", "fd00::/8"]);
+        for from in [
+            "192.168.1.64",
+            "192.168.1.127",
+            "::ffff:192.168.1.70",
+            "10.0.0.9",
+            "fd12::1",
+        ] {
+            assert!(may_connect(&allowed, ip(from), to), "{from}");
+        }
+        for from in [
+            "192.168.1.63",
+            "192.168.1.128",
+            "::ffff:192.168.1.63",
+            "10.0.0.8",
+            "fe80::1",
+            // The same bits, but of IPv6.
+            "c0a8:0140::",
+        ] {
+            assert!(!may_connect(&allowed, ip(from), to), "{from}");
+        }
+        // This computer, by any of its addresses.
+        for (from, to) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+            ("192.168.1.5", "192.168.1.5"),
+            ("192.168.1.5", "::ffff:192.168.1.5"),
+        ] {
+            assert!(may_connect(&allowed, ip(from), Some(ip(to))), "{from}");
+        }
+        assert!(!may_connect(&allowed, ip("192.168.1.5"), None));
+        assert!(may_connect(&[], ip("203.0.113.1"), to));
+        let everybody = list(&["0.0.0.0/0"]);
+        assert!(may_connect(&everybody, ip("203.0.113.1"), to));
+        assert!(!may_connect(&everybody, ip("2001:db8::1"), to));
+    }
+
+    #[test]
+    fn a_firewall_is_opened_for_who_may_connect() {
+        let everybody = |firewall: Firewall| firewall.command(8722, &[]);
+        assert_eq!(
+            everybody(Firewall::Firewalld),
+            "sudo firewall-cmd --add-port=8722-8730/tcp && \
+             sudo firewall-cmd --permanent --add-port=8722-8730/tcp"
+        );
+        assert_eq!(
+            everybody(Firewall::Ufw),
+            "sudo ufw allow proto tcp from any to any port 8722:8730"
+        );
+        let allowed = ["192.168.1.9/255.255.255.0", "fd00::7"];
+        let allowed = allowed.map(|typed| Network::parse(typed).unwrap());
+        let options = " --add-rich-rule='rule family=\"ipv4\" source address=\"192.168.1.0/24\" \
+                       port port=\"9000-9008\" protocol=\"tcp\" accept' \
+                       --add-rich-rule='rule family=\"ipv6\" source address=\"fd00::7\" \
+                       port port=\"9000-9008\" protocol=\"tcp\" accept'";
+        assert_eq!(
+            Firewall::Firewalld.command(9000, &allowed),
+            format!("sudo firewall-cmd{options} && sudo firewall-cmd --permanent{options}")
+        );
+        assert_eq!(
+            Firewall::Ufw.command(9000, &allowed),
+            "sudo ufw allow proto tcp from 192.168.1.0/24 to any port 9000:9008 && \
+             sudo ufw allow proto tcp from fd00::7 to any port 9000:9008"
         );
     }
 

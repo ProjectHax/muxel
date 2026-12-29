@@ -3005,6 +3005,11 @@ feature is added or changed, update the matching entry here in the same change**
   tabs and splits, and live terminals with colors, links, mouse and scrollback, in
   muxel's own theme and language. You can type, paste and click in every terminal, and a
   click on a file, a page or an issue that one names opens it.
+- **Who can connect to it** — besides a password, a list of allowed addresses and
+  networks, such as `192.168.1.0/24` or `192.168.1.0/255.255.255.0`. Anyone else gets no
+  answer at all, neither from the panel nor from the web pages it passes on. On Linux,
+  Settings has the `firewall-cmd` or `ufw` command that opens the ports, for just those
+  on the list if there is one.
 - **Running agents from there** — open agents, tabs and splits, in a new git worktree or
   one that was kept; duplicate, restart, rename, pin and close panes, with the same
   countdown and **Undo** as on the desktop; drag tabs and panes to another place, and

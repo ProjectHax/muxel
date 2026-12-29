@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
 use gpui_component::{ActiveTheme as _, IconName, Sizable as _, v_flex};
-use muxel_core::web::{ConfigProblem, RELAY_PORTS, WebConfig, WithoutPassword};
+use muxel_core::web::{ConfigProblem, Firewall, Network, RELAY_PORTS, WebConfig, WithoutPassword};
 use muxel_web::{Problem, Role, SessionInfo};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -34,6 +34,10 @@ pub(in crate::app) struct Page {
     /// The address, or the certificate, is being typed in.
     own_address: bool,
     own_certificate: bool,
+    /// What was typed into the list of who may connect, but can't be on it.
+    not_allowed: Option<String>,
+    /// The commands to choose from that open this computer's firewall.
+    firewalls: Vec<Firewall>,
 }
 
 /// A change after which other devices could use the panel without a password.
@@ -50,6 +54,7 @@ pub(in crate::app) enum Field {
     Address,
     Port,
     Hostnames,
+    Allowed,
     Certificate,
 }
 
@@ -65,6 +70,36 @@ fn names(typed: &str) -> Vec<String> {
         .collect()
 }
 
+/// Who may connect, as typed: each written the usual way and only once, or else the first
+/// that is no address and no network.
+fn networks(typed: &str) -> Result<Vec<String>, String> {
+    let mut networks = Vec::new();
+    for one in names(typed) {
+        let network = Network::parse(&one).ok_or(one)?.to_string();
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    Ok(networks)
+}
+
+/// The firewalls that this computer has. It can have one where muxel doesn't look, so
+/// without any it could be either.
+fn firewalls() -> Vec<Firewall> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let here = Firewall::ALL
+        .into_iter()
+        .filter(|firewall| crate::tmux_install::system_program(firewall.program()).is_some());
+    let here: Vec<_> = here.collect();
+    if here.is_empty() {
+        Firewall::ALL.to_vec()
+    } else {
+        here
+    }
+}
+
 fn problem_text(problem: &Problem) -> SharedString {
     match problem {
         Problem::Config(ConfigProblem::Address) => {
@@ -78,6 +113,11 @@ fn problem_text(problem: &Problem) -> SharedString {
         Problem::Config(ConfigProblem::HalfACertificate) => {
             t("Your own certificate needs both its files.")
         }
+        Problem::Config(ConfigProblem::Allowed(entry)) => tf(
+            "Not started: “{entry}” in the list of who may connect is neither an address nor a network.",
+            &[("entry", entry)],
+        )
+        .into(),
         Problem::Config(ConfigProblem::NoPassword) => t(
             "Not started: it has no password. Set one below, or turn the panel off and on again to go without.",
         ),
@@ -106,6 +146,7 @@ impl Web {
             .filter(IpAddr::is_ipv4)
             .collect();
         self.page.fingerprint = muxel_web::authority_fingerprint(&self.config);
+        self.page.firewalls = firewalls();
     }
 
     fn opens_to_others(&self, address: &str) -> bool {
@@ -293,6 +334,7 @@ impl MuxelApp {
         let config = &self.web.config;
         self.web.page.asking = false;
         self.web.page.own_address = false;
+        self.web.page.not_allowed = None;
         self.web.page.own_certificate = config.certificate.is_some();
         let ui = &self.settings_ui;
         for (input, value) in [
@@ -300,6 +342,7 @@ impl MuxelApp {
             (&ui.web_address, config.address.clone()),
             (&ui.web_port, config.port.to_string()),
             (&ui.web_hostnames, config.hostnames.join(", ")),
+            (&ui.web_allowed, config.allowed.join(", ")),
             (
                 &ui.web_certificate,
                 config.certificate.clone().unwrap_or_default(),
@@ -343,6 +386,22 @@ impl MuxelApp {
                 if hostnames != self.web.config.hostnames {
                     self.change_web(|config| config.hostnames = hostnames, cx);
                 }
+            }
+            Field::Allowed => {
+                let input = ui.web_allowed.clone();
+                match networks(&typed(&input)) {
+                    Ok(allowed) => {
+                        self.web.page.not_allowed = None;
+                        // Shows what was understood.
+                        let written = allowed.join(", ");
+                        input.update(cx, |input, cx| input.set_value(written, window, cx));
+                        if allowed != self.web.config.allowed {
+                            self.change_web(|config| config.allowed = allowed, cx);
+                        }
+                    }
+                    Err(entry) => self.web.page.not_allowed = Some(entry),
+                }
+                cx.notify();
             }
             Field::Certificate => {
                 let files = (typed(&ui.web_certificate), typed(&ui.web_key));
@@ -514,12 +573,15 @@ impl MuxelApp {
         if typed {
             rows.push(Row::new(t("IP address"), form.input(&ui.web_address)));
         }
-        rows.extend([
+        rows.push(
             Row::new(t("Port"), form.input(&ui.web_port))
                 .desc(t(
                     "The eight ports after it are for web pages of this computer. Let all of them through your firewall.",
                 ))
                 .keywords("bind firewall"),
+        );
+        rows.extend(self.web_firewall_row(cx));
+        rows.extend([
             Row::new(t("Other names"), form.input(&ui.web_hostnames)).desc(t(
                 "Names you open the panel by, besides this computer's own. Requests for any other name are refused.",
             ))
@@ -549,6 +611,58 @@ impl MuxelApp {
         rows
     }
 
+    /// How to open this computer's firewall, if there is somebody to open it for.
+    fn web_firewall_row(&self, cx: &mut Context<Self>) -> Option<Row> {
+        let config = &self.web.config;
+        let firewalls = &self.web.page.firewalls;
+        if firewalls.is_empty() || !self.web.opens_to_others(&config.address) {
+            return None;
+        }
+        let allowed = config.allowed().ok()?;
+        let commands = firewalls
+            .iter()
+            .map(|firewall| firewall.command(config.port, &allowed));
+        let list = v_flex()
+            .w_full()
+            .gap_1()
+            .children(commands.enumerate().map(|(at, command)| {
+                let copy = command.clone();
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted)
+                            .text_sm()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(command),
+                    )
+                    .child(
+                        Button::new(("web-copy-firewall", at))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip(t("Copy"))
+                            .on_click(move |_e, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                            }),
+                    )
+            }));
+        let desc = t(
+            "Run this in a terminal once, so that this computer's firewall lets other devices through. Run the new one after you change the port or who may connect.",
+        );
+        Some(
+            Row::stacked(t("Open the firewall"), list)
+                .desc(desc)
+                .keywords("linux firewalld firewall-cmd ufw port"),
+        )
+    }
+
     /// The password box with its button.
     fn web_password_controls(
         &self,
@@ -576,7 +690,23 @@ impl MuxelApp {
 
     fn web_access_rows(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Row> {
         let page = &self.web.page;
-        let mut rows = Vec::new();
+        let mut rows = vec![
+            Row::new(
+                t("Allowed addresses"),
+                form.input(&self.settings_ui.web_allowed),
+            )
+            .desc(t(
+                "Only these can connect: addresses such as 192.0.2.7, and networks such as 192.168.1.0/24 or 192.168.1.0/255.255.255.0. Empty, every device that can reach the panel can. This computer always can.",
+            ))
+            .warn(page.not_allowed.as_ref().map(|entry| {
+                tf(
+                    "“{entry}” is neither an address nor a network, so the list stays as it was.",
+                    &[("entry", entry)],
+                )
+                .into()
+            }))
+            .keywords("whitelist allowlist ip subnet mask netmask cidr network filter"),
+        ];
         // While turning it on asks for one, that is the only box for it.
         if !page.asking {
             let controls = self
@@ -730,7 +860,7 @@ impl MuxelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAST_PORT, Web, names};
+    use super::{LAST_PORT, Web, names, networks};
     use muxel_core::web::WebConfig;
 
     #[test]
@@ -740,6 +870,14 @@ mod tests {
             ["one.example", "two.example", "three"]
         );
         assert!(names(" , ").is_empty());
+    }
+
+    #[test]
+    fn who_may_connect_is_written_the_usual_way() {
+        let typed = "192.168.1.20/255.255.255.0, 10.0.0.9 192.168.1.0/24";
+        assert_eq!(networks(typed).unwrap(), ["192.168.1.0/24", "10.0.0.9"]);
+        assert!(networks(" ").unwrap().is_empty());
+        assert_eq!(networks("10.0.0.9, home, 1.2").unwrap_err(), "home");
     }
 
     #[test]
