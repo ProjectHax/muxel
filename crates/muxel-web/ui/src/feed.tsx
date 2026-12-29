@@ -102,7 +102,7 @@ export function Corner() {
   const me = connection.value?.browser.value;
   const mine = notifications.value.filter(({ id, browser }) => me && browser === me && !read.value.has(id));
   return (
-    <div class="fixed right-3 bottom-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
+    <div class="fixed right-3 bottom-[calc(0.75rem+var(--free-below,0px))] z-20 flex max-w-[calc(100%-1.5rem)] flex-col items-end gap-1" role="status">
       <RingingCard />
       <SpeechStatus />
       {mine.slice(0, 3).map((note) => (

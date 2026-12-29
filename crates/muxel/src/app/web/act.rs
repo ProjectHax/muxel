@@ -8,6 +8,7 @@ use super::super::{
     AskedFor, DropZone, MuxelApp, PlacementMode, SnippetStep, WorktreeChoice, snippet_send_action,
 };
 use super::ask::Did;
+use super::questions::Wanted;
 use crate::i18n::t;
 use gpui::{Context, SharedString, Window};
 use muxel_core::{InstanceKind, Runner, SplitDirection};
@@ -59,6 +60,19 @@ impl MuxelApp {
                     cx,
                     move |app, window, cx| app.web_new_pane(at, place, preset, window, cx),
                 );
+            }
+            Command::Choose {
+                pane,
+                question,
+                choice,
+                label,
+            } => {
+                let wanted = Wanted {
+                    question,
+                    choice,
+                    label,
+                };
+                self.choose_for_browser(pane, wanted, answer, cx);
             }
             Command::Duplicate { pane } => {
                 let pid = project_of(self, pane);

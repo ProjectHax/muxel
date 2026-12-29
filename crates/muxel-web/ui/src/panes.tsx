@@ -1,5 +1,5 @@
 import { signal } from "@preact/signals";
-import { Fragment } from "preact";
+import { type ComponentChildren, Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { closePanes, launchGroups, paneGroups, presetItems, toggleAuto, worktreeGroups } from "./actions";
 import { DiffPane } from "./diff-view";
@@ -11,6 +11,8 @@ import { unsaved } from "./open";
 import { BrowserPane } from "./preview";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import type { Layout, Pane, Project } from "./proto";
+import { QuestionCard } from "./question";
+import { keyboardUp, narrow, pageSeen } from "./screen";
 import { connection, run } from "./session";
 import {
   findPane,
@@ -340,28 +342,61 @@ function TerminalView({ pane, active }: { pane: string; active: boolean }) {
     // On a touch screen this would bring up the keyboard.
     if (!matchMedia("(pointer: coarse)").matches) terminal.focus();
   }, [terminal, active]);
+  const me = link?.browser.value;
+  const seen = pageSeen.value;
+  useEffect(() => {
+    // A phone shows one pane, so whoever opens it there wants to read it there. In the width of
+    // the desktop it would be cut off.
+    if (terminal && active && me && seen && narrow.value) terminal.takeSize();
+  }, [terminal, active, me, seen, narrow.value]);
   const foreign = terminal?.foreign.value;
   return (
     <div class="relative size-full bg-terminal">
       {/* No padding of its own: the terminal is measured to fill it. */}
-      <div ref={holder} class="absolute inset-1 overflow-auto" />
+      <div ref={holder} class={`absolute inset-1 isolate overflow-auto ${foreign ? "touch-pan-x" : "touch-none"}`} />
       {terminal?.over.value && (
         <div class="absolute inset-0 grid place-items-center bg-terminal/80 text-muted-foreground">
           {t("This terminal has ended")}
         </div>
       )}
       {terminal?.searching.value && <SearchBar terminal={terminal} />}
-      {foreign && !terminal?.over.value && (
-        <button
-          type="button"
-          class="absolute right-2 bottom-2 rounded border border-border bg-secondary/90 px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
-          title={t("The terminal has the size of another screen")}
-          onClick={() => terminal.takeSize()}
-        >
-          {foreign.cols}×{foreign.rows} · {t("Use my size")}
-        </button>
+      {terminal && !terminal.over.value && (
+        <div class={`pointer-events-none absolute inset-x-2 bottom-2 flex flex-col gap-2 ${keyboardUp.value ? "max-h-[calc(100%-1rem)]" : "max-h-[75%]"}`}>
+          <div class="flex flex-none flex-wrap justify-end gap-2">
+            {terminal.back.value && (
+              <Floating onClick={() => terminal.toEnd()}>
+                <Icon name="arrow-down.svg" />
+                {t("Scroll to bottom")}
+              </Floating>
+            )}
+            {foreign && (
+              <Floating
+                title={t("The terminal has the size of another screen")}
+                onClick={() => terminal.takeSize()}
+              >
+                {foreign.cols}×{foreign.rows} · {t("Use my size")}
+              </Floating>
+            )}
+          </div>
+          <QuestionCard pane={pane} terminal={terminal} />
+        </div>
       )}
     </div>
+  );
+}
+
+/** A button over a terminal, which doesn't take the keyboard from it. */
+function Floating(props: { title?: string; onClick(): void; children: ComponentChildren }) {
+  return (
+    <button
+      type="button"
+      class="pointer-events-auto flex items-center gap-1.5 rounded border border-border bg-secondary/95 px-2 py-1 text-xs shadow hover:bg-muted pointer-coarse:px-3 pointer-coarse:py-2.5"
+      title={props.title}
+      onPointerDown={(event) => event.preventDefault()}
+      onClick={props.onClick}
+    >
+      {props.children}
+    </button>
   );
 }
 

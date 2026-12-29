@@ -193,6 +193,7 @@ impl MuxelApp {
                         message: self.continue_message_for(iid),
                         own: self.has_own_continue_message(iid),
                     },
+                    asked: self.web_asked(iid, cx),
                 };
                 Some((iid, shown))
             })

@@ -42,6 +42,8 @@ mod startup;
 pub use startup::{StartupFailure, StartupTurn, StartupTurnOwner, StartupTurnState};
 mod delivery;
 pub use delivery::{PromptDelivery, PromptOutcome, StartupBlocker, StartupBlockerKind};
+mod choices;
+pub use choices::{Choice, Choices, choices_on};
 mod card;
 pub use card::{CardPrompt, card_lines, card_prompt, card_value, is_hidden_char};
 mod approval;
@@ -1200,13 +1202,20 @@ pub fn pending_question(screen: &str) -> Option<Question> {
 pub fn question_on(screen: &str, own: bool) -> Option<Question> {
     let lines: Vec<&str> = screen.lines().collect();
     let bottom = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let rows = option_rows(&lines, bottom, own);
+    let text = text_above(&lines, rows.first().map_or(bottom + 1, |(row, _)| *row));
+    let options: Vec<QuestionOption> = rows.into_iter().map(|(_, option)| option).collect();
+    (!text.is_empty() || !options.is_empty()).then_some(Question { text, options })
+}
+
+/// The numbered options at the bottom of `lines`, with their rows.
+fn option_rows(lines: &[&str], bottom: usize, own: bool) -> Vec<(usize, QuestionOption)> {
     let reach = bottom.saturating_sub(QUESTION_REACH);
 
     let last = (reach..=bottom)
         .rev()
         .find(|&i| option_line(lines[i]).is_some());
     let mut options = Vec::new();
-    let mut first = None;
     if let Some(last) = last {
         let mut gap = 0;
         // Rule and blank lines crossed since the last option.
@@ -1225,8 +1234,7 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
                         break;
                     }
                     column = indent(line) + opt.key.len() + 2;
-                    options.push(opt);
-                    first = Some(i);
+                    options.push((i, opt));
                     (gap, divider) = (0, (0, 0));
                     if n <= 1 {
                         break;
@@ -1257,8 +1265,11 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
         }
         options.reverse();
     }
+    options
+}
 
-    let text_end = first.unwrap_or(bottom + 1);
+/// The text above the row `text_end`, up to a rule or a gap.
+fn text_above(lines: &[&str], text_end: usize) -> String {
     let mut text: Vec<&str> = Vec::new();
     let mut blanks = 0;
     for i in (0..text_end).rev() {
@@ -1280,13 +1291,7 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
         text.push(unbox(line));
     }
     text.reverse();
-    if text.is_empty() && options.is_empty() {
-        return None;
-    }
-    Some(Question {
-        text: text.join("\n"),
-        options,
-    })
+    text.join("\n")
 }
 
 /// Whether `keys`, as named below some choices, are those of a question that Claude asks, and
@@ -1304,14 +1309,31 @@ pub fn claude_question_keys(keys: &str) -> bool {
     let others = PERMISSION
         .iter()
         .fold(keys.to_owned(), |keys, key| keys.replacen(key, "", 1));
+    // With the cursor where somebody can answer in words, and those of a plan, which name its
+    // file after the editor. A narrow pane shortens that.
+    let edited = keys
+        .split_once("ctrl+g to edit in ")
+        .and_then(|(before, rest)| Some((before, rest.strip_suffix(" esc to cancel")?)))
+        .is_some_and(|(before, editor)| match before {
+            "enter to submit " | "enter to confirm " => true,
+            "" => editor.contains(' ') && editor.ends_with(".md"),
+            _ => false,
+        });
     keys.contains(PERMISSION[0]) && others.trim().is_empty()
+        || edited
         || matches!(
             keys,
             "enter to confirm esc to cancel"
                 | "enter to select ↑/↓ to navigate esc to cancel"
                 | "enter to select tab/arrow keys to navigate esc to cancel"
+                // 2.1.358 leaves out the first ones where they have no room.
+                | "enter to select esc to cancel"
                 | "↑/↓ to navigate enter to select esc to cancel"
                 | "↑/↓ to navigate ←/→ to switch enter to select esc to cancel"
+                // Several can be taken.
+                | "space to toggle esc to cancel"
+                | "↑/↓ to navigate space to toggle esc to cancel"
+                | "↑/↓ to navigate ←/→ to switch space to toggle esc to cancel"
         )
 }
 
@@ -3964,6 +3986,26 @@ mod tests {
              something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n",
             "  Tea or coffee?\n  ❯ 1. Tea\n       Tea\n    2. Coffee\n       Coffee\n\n  ↑/↓ to \
              navigate · ←/→ to switch · enter to select · esc to cancel\n",
+            // In a narrow pane.
+            "  Tea or coffee?\n    1. Tea\n  ❯ 2. Coffee\n    3. Type something else\n\n  enter to \
+             select · esc to cancel\n",
+            // Several to tick, and what sends them.
+            "  Which toppings?\n    1. [✔] Cheese\n         A lot.\n  ❯ 2. [ ] Olives\n         \
+             Black.\n    3. [ ] Type something else\n       Submit\n\n  ↑/↓ to navigate · space to \
+             toggle · esc to cancel\n",
+            "  Which toppings?\n    1. [ ] Cheese\n  ❯ 2. [ ] Olives\n       Next\n\n  ↑/↓ to \
+             navigate · ←/→ to switch · space to toggle · esc to cancel\n",
+            "  Which toppings?\n    1. [ ] Cheese\n  ❯ 2. [ ] Olives\n       Next\n\n  space to \
+             toggle · esc to cancel\n",
+            // In words, typed there.
+            "  Tea or coffee?\n    1. Tea\n    2. Coffee\n  ❯ 3. Type something else\n\n  enter to \
+             submit · ctrl+g to edit in Vim ·\n  esc to cancel\n",
+            "  Which toppings?\n    1. [✔] Cheese\n  ❯ 2. [✔] cocoa\n       Submit\n\n  enter to \
+             confirm · ctrl+g to edit in Vim ·\n  esc to cancel\n",
+            // A plan, whose last choice says more, and whose keys wrap.
+            "   Would you like to proceed?\n\n     1. Yes, and use auto mode\n   ❯ 2. Yes, manually \
+             approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with \
+             this\n        feedback\n\n   ctrl+g to edit in Vim · …-plan.md ·\n   esc to cancel\n",
             "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently \
              (esc)\n\n  Press enter to confirm or esc to cancel\n",
             "  Which one?\n\n  › 1. Alpha  Do Alpha.\n    2. Beta   Do Beta.\n\n  tab to add notes | \
@@ -4038,8 +4080,11 @@ mod tests {
             "Press enter to confirm or esc to go back",
             "enter select · esc back",
             // Words that muxel doesn't know.
-            "Enter to select · Esc to cancel",
+            "Enter to open · Esc to cancel",
+            "Space to toggle · Enter to save · Esc to cancel",
             "Press enter to confirm or esc to close",
+            // A file that somebody edits, and no plan.
+            "ctrl+g to edit in Vim · esc to cancel",
         ] {
             for cursor in ['❯', '›'] {
                 let menu =

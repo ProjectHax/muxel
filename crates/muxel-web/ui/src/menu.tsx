@@ -85,7 +85,7 @@ export function Menu() {
   };
   return (
     <div
-      class={`fixed inset-0 z-40 ${narrow.value ? "flex items-end bg-background/60" : ""}`}
+      class={`over-page z-40 ${narrow.value ? "flex items-end bg-background/60" : ""}`}
       onPointerDown={(event) => event.target === event.currentTarget && closeMenu()}
       onContextMenu={(event) => event.preventDefault()}
     >
@@ -141,8 +141,8 @@ export function Dialog(props: {
   children: ComponentChildren;
 }) {
   const size = props.large
-    ? "h-[calc(100%-2rem)] max-h-none w-[min(80rem,calc(100%-2rem))] max-w-none open:flex flex-col max-md:h-full max-md:w-full max-md:rounded-none"
-    : "w-[min(28rem,calc(100%-2rem))]";
+    ? "h-[calc(var(--free,100%)-2rem)] max-h-none w-[min(80rem,calc(100%-2rem))] max-w-none open:flex flex-col max-md:h-[var(--free,100%)] max-md:w-full max-md:rounded-none"
+    : "max-h-[calc(var(--free,100%)-2rem)] w-[min(28rem,calc(100%-2rem))]";
   const box = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = box.current;
@@ -153,7 +153,7 @@ export function Dialog(props: {
     <dialog
       ref={box}
       aria-label={props.title}
-      class={`m-auto rounded-lg border border-border bg-secondary p-4 text-foreground shadow-2xl backdrop:bg-background/70 ${size}`}
+      class={`top-[var(--free-top,0px)] bottom-[var(--free-below,0px)] m-auto rounded-lg border border-border bg-secondary p-4 text-foreground shadow-2xl backdrop:bg-background/70 ${size}`}
       onCancel={(event) => {
         event.preventDefault();
         props.cancel();

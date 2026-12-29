@@ -52,6 +52,11 @@ pub(crate) enum MouseInput {
 }
 
 impl MouseInput {
+    /// Whether these turn the wheel back, in either encoding.
+    pub(crate) fn turns_back(reports: &[u8]) -> bool {
+        reports.starts_with(b"\x1b[<64;") || reports.starts_with(b"\x1b[M`")
+    }
+
     /// `None` for anything else, even in part.
     pub(crate) fn parse(input: &[u8]) -> Option<Self> {
         fn report(input: &[u8]) -> Option<&[u8]> {

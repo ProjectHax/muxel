@@ -19,40 +19,49 @@ function toggle(id: string): void {
 }
 
 /** `chosen` is called after a pane was, to close the drawer on a phone. */
-export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: Item[] }) {
+export function Sidebar({ chosen, views = [] }: { chosen(): void; views?: (Item & { open?: boolean })[] }) {
   return (
-    <nav class="h-full overflow-y-auto bg-sidebar pb-4 text-sidebar-foreground" aria-label={t("Projects")}>
-      {views.map(({ label, icon, mark, act }) => (
-        <button
-          key={label}
-          type="button"
-          class="flex w-full items-center gap-2 px-3 py-2.5 text-left hover:bg-sidebar-accent/50"
-          onClick={() => {
-            chosen();
-            act();
-          }}
-        >
-          {icon && <Icon name={icon} class="text-base" />}
-          <span class="flex-1">{label}</span>
-          <span class="text-xs text-muted-foreground">{mark}</span>
-        </button>
-      ))}
-      <Notifications chosen={chosen} />
-      <div class="flex items-center justify-between pt-2 pr-1.5 pl-3">
-        <h2 class="text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
-        <IconButton
-          icon="folder-plus.svg"
-          label={t("New project")}
-          class="pointer-coarse:size-9"
-          onClick={() => {
-            chosen();
-            newProject();
-          }}
-        />
+    <nav class="flex h-full flex-col bg-sidebar text-sidebar-foreground" aria-label={t("Projects")}>
+      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4">
+        <Notifications chosen={chosen} />
+        <div class="flex items-center justify-between pt-2 pr-1.5 pl-3">
+          <h2 class="text-xs font-semibold text-muted-foreground">{t("PROJECTS")}</h2>
+          <IconButton
+            icon="folder-plus.svg"
+            label={t("New project")}
+            class="pointer-coarse:size-9"
+            onClick={() => {
+              chosen();
+              newProject();
+            }}
+          />
+        </div>
+        {projects.value?.map((entry) => (
+          <ProjectRows key={entry.id} entry={entry} chosen={chosen} />
+        ))}
       </div>
-      {projects.value?.map((entry) => (
-        <ProjectRows key={entry.id} entry={entry} chosen={chosen} />
-      ))}
+      {views.length > 0 && (
+        // In reach however many projects there are, and the last one over the whole width.
+        <div class="grid flex-none grid-cols-[minmax(0,max-content)_minmax(0,1fr)] border-t border-border pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
+          {views.map(({ label, icon, mark, open, disabled, act }, index) => (
+            <button
+              key={label}
+              type="button"
+              aria-current={open ? "page" : undefined}
+              disabled={disabled}
+              class={`flex min-w-0 items-center gap-2 px-2.5 py-2.5 text-left active:bg-sidebar-accent disabled:opacity-40 ${open ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/50"} ${index === views.length - 1 ? "col-span-2 mt-1 border-t border-border" : ""}`}
+              onClick={() => {
+                chosen();
+                act();
+              }}
+            >
+              {icon && <Icon name={icon} class="text-base" />}
+              <span class="min-w-0 truncate">{label}</span>
+              {mark && <span class="text-xs text-muted-foreground">{mark}</span>}
+            </button>
+          ))}
+        </div>
+      )}
     </nav>
   );
 }

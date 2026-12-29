@@ -85,14 +85,17 @@ const touches = new Set<Command["name"]>([
 ]);
 
 /** Do something in the app, and tell the user if it can't be done. `then` is for when it was. */
-export function run(command: Command, then?: () => void): void {
+export function run(command: Command, then?: () => void, otherwise?: () => void): void {
   connection.value
     ?.run(command)
     .then((pane) => {
       if (pane) goTo(pane);
       then?.();
     })
-    .catch(report)
+    .catch((why) => {
+      report(why);
+      otherwise?.();
+    })
     .finally(() => touches.has(command.name) && touched.value++);
 }
 

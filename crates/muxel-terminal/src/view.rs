@@ -4907,6 +4907,13 @@ impl TerminalView {
         muxel_core::control::question_on(&self.visible_text(), own)
     }
 
+    /// What can be chosen in that question, for somebody without the keys to do it here.
+    pub fn choices(&self) -> Option<muxel_core::control::Choices> {
+        let own = self.session.shows_only_the_agent();
+        let (cols, _) = self.session.size();
+        muxel_core::control::choices_on(&self.visible_text(), own, cols.into())
+    }
+
     /// Whether this reads Blocked and muxel can't tell which question it is: something else
     /// covers the agent in tmux, or only the title says that it asks, or a card that can be a
     /// split's, as tmux didn't tell where the agent's pane is.

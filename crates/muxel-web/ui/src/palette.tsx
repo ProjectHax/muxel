@@ -124,7 +124,7 @@ function Open() {
   };
   return (
     <div
-      class="fixed inset-0 z-30 flex justify-center bg-background/60 p-4 pt-[max(1rem,10vh)]"
+      class="over-page z-30 flex justify-center bg-background/60 p-4 pt-[max(1rem,10vh)]"
       onPointerDown={(event) => event.target === event.currentTarget && close()}
     >
       <div

@@ -6,6 +6,7 @@ import { heard, listenForNotes, ringForReminders, sayWhatIsSeen } from "./alerts
 import { ask, keep } from "./ask";
 import { ChangesPanel } from "./changes";
 import { ChatView } from "./chat";
+import { Composer } from "./composer";
 import { Choose, readWorkspaces } from "./choose";
 import { Dashboard } from "./dashboard";
 import { confirm, Dialogs } from "./dialogs";
@@ -16,15 +17,15 @@ import { Hotbar, viewRows } from "./hotbar";
 import { t } from "./i18n";
 import { KeyBar } from "./keybar";
 import { AccomplishmentsView, MemoryView, RemindersView, showRinging } from "./logs";
-import { DialogButton, type Item, Menu, openMenu } from "./menu";
+import { DialogButton, Menu, openMenu } from "./menu";
 import { newProject } from "./new-project";
 import { unsaved } from "./open";
 import { Palette, paletteOpen } from "./palette";
 import { PaneBody, Panes, useSeen, useStarted } from "./panes";
 import { colorOf, Icon, IconButton, Notice } from "./parts";
 import { openPage, PreviewPanel, previewing } from "./preview";
-import type { Project, SessionState, WorkspaceEntry } from "./proto";
-import { changesOpen, drawer, filesOpen, narrow } from "./screen";
+import type { Pane, Project, SessionState, WorkspaceEntry } from "./proto";
+import { changesOpen, drawer, filesOpen, keepAboveKeyboard, keyboardUp, narrow } from "./screen";
 import { Settings } from "./settings";
 import { Side } from "./side";
 import { connect, connection, disconnect, listenForNews, problem, report } from "./session";
@@ -36,6 +37,7 @@ import {
   alarm,
   findPane,
   focused,
+  goBeside,
   groups,
   project,
   projects,
@@ -47,6 +49,7 @@ import {
   workspace,
 } from "./store";
 import { TasksView } from "./tasks";
+import { followSwipe } from "./touch";
 import { UpdateButton } from "./updates";
 import { MicButton } from "./voice-buttons";
 import { WorkflowsView } from "./workflows";
@@ -168,6 +171,7 @@ function Shell() {
   useStarted(project.value);
   useSeen();
   useEffect(listenForShortcuts, []);
+  useEffect(keepAboveKeyboard, []);
   useEffect(() => {
     // Browsers ask in words of their own.
     const ask = (event: BeforeUnloadEvent): void => {
@@ -177,8 +181,9 @@ function Shell() {
     return () => removeEventListener("beforeunload", ask);
   }, []);
   return (
-    <div class="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-      <TitleBar />
+    <div class="relative top-[var(--free-top,0px)] flex h-[var(--free,100dvh)] flex-col pt-[env(safe-area-inset-top)] pb-[var(--free-edge,env(safe-area-inset-bottom))]">
+      {/* While somebody types, a phone needs the room for what they answer. */}
+      {!(narrow.value && keyboardUp.value && view.value === "panes") && <TitleBar />}
       {link !== "open" && (
         <p class="flex-none bg-warning px-3 py-1 text-center text-xs text-primary-foreground" role="status">
           {link === "notOpen"
@@ -194,7 +199,7 @@ function Shell() {
       <Dialogs />
       {problem.value && (
         <p
-          class="fixed inset-x-4 bottom-16 z-20 mx-auto w-fit max-w-full rounded border border-danger bg-secondary px-3 py-2"
+          class="pointer-events-none fixed inset-x-4 bottom-[calc(4rem+var(--free-below,0px))] z-20 mx-auto w-fit max-w-full rounded border border-danger bg-secondary px-3 py-2"
           role="alert"
         >
           {problem.value}
@@ -207,12 +212,13 @@ function Shell() {
 function TitleBar() {
   const shown = project.value;
   const pane = shown && findPane(shown, focused.value);
+  const touched = narrow.value ? "size-11 text-xl" : "";
   return (
-    <header class="flex h-10 flex-none items-center gap-2 border-b border-border bg-title-bar px-2">
+    <header class={`flex flex-none items-center border-b border-border bg-title-bar ${narrow.value ? "h-12 gap-1 px-1 text-base" : "h-10 gap-2 px-2"}`}>
       <IconButton
         icon="menu.svg"
         label={t("Projects")}
-        class={narrow.value ? "size-9" : ""}
+        class={touched}
         onClick={() => (drawer.value = !drawer.value)}
       />
       <span class="truncate font-medium">{shown?.name ?? workspace.value?.name ?? "muxel"}</span>
@@ -223,6 +229,7 @@ function TitleBar() {
         <IconButton
           icon="plus.svg"
           label={t("New agent")}
+          class={touched}
           onClick={(event) => openMenu(event, launchGroups(shown, focused.value), shown.name)}
         />
       )}
@@ -230,6 +237,7 @@ function TitleBar() {
         <IconButton
           icon="ellipsis-vertical.svg"
           label={t("Pane menu")}
+          class={touched}
           onClick={(event) => openMenu(event, paneGroups(pane, shown), pane.title)}
         />
       )}
@@ -247,7 +255,7 @@ function TitleBar() {
       )}
       <UpdateButton />
       {!narrow.value && shown && <MicButton to={pane?.kind === "terminal" ? { pane: pane.id } : null} />}
-      <IconButton icon="search.svg" label={t("Search")} onClick={() => (paletteOpen.value = true)} />
+      <IconButton icon="search.svg" label={t("Search")} class={touched} onClick={() => (paletteOpen.value = true)} />
       {!narrow.value && (
         <>
           {shown && (
@@ -292,7 +300,7 @@ function ViewButton({ icon, label, to }: { icon: string; label: string; to: View
 }
 
 /** What a phone's title bar has no room for. */
-function drawerItems(): Item[] {
+function drawerItems(): ReturnType<typeof viewRows> {
   return [
     ...viewRows(),
     {
@@ -303,9 +311,9 @@ function drawerItems(): Item[] {
         openPage("");
       },
     },
-    { label: t("Settings"), icon: "settings.svg", act: () => toggleView("settings") },
     { label: t("Workspaces"), icon: "folder-open.svg", act: switchWorkspace },
     ...(signedIn.value ? [{ label: t("Sign out"), icon: "circle-user.svg", act: leaveMuxel }] : []),
+    { label: t("Settings"), icon: "settings.svg", open: view.value === "settings", act: () => toggleView("settings") },
   ];
 }
 
@@ -385,7 +393,9 @@ function Phone() {
         <div class={previewing.value !== null ? "hidden" : "min-h-0 flex-1"}>
           <Middle>
             {pane ? (
-              <PaneBody key={pane.id} pane={pane} active inProject={shown} />
+              <Swiped key={pane.id} pane={pane}>
+                <PaneBody pane={pane} active inProject={shown} />
+              </Swiped>
             ) : shown ? (
               <Panes inProject={shown} />
             ) : (
@@ -396,12 +406,17 @@ function Phone() {
         {previewing.value === null &&
           view.value === "panes" &&
           pane?.kind === "terminal" &&
-          pane.run !== null && <KeyBar pane={pane.id} />}
-        {view.value === "panes" && shown && <PaneStrip inProject={shown} />}
+          pane.run !== null && (
+            <>
+              <KeyBar pane={pane.id} />
+              <Composer key={pane.id} pane={pane} />
+            </>
+          )}
+        {view.value === "panes" && shown && !keyboardUp.value && <PaneStrip inProject={shown} />}
       </main>
       {drawer.value && (
-        <div class="fixed inset-0 z-10 flex pt-10">
-          <div class="w-72 max-w-[85%] border-r border-border shadow-xl">
+        <div class="over-page z-10 flex pt-[calc(3rem+env(safe-area-inset-top))]">
+          <div class="w-80 max-w-[90%] border-r border-border shadow-xl">
             <Sidebar chosen={() => (drawer.value = false)} views={drawerItems()} />
           </div>
           <button
@@ -413,6 +428,19 @@ function Phone() {
         </div>
       )}
     </>
+  );
+}
+
+/** A pane that a swipe leaves for the one beside it. Terminals follow the fingers on their own. */
+function Swiped({ pane: { id, kind }, children }: { pane: Pane; children: ComponentChildren }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (kind !== "terminal" && box.current) return followSwipe(box.current, (by) => goBeside(id, by));
+  }, [id, kind]);
+  return (
+    <div ref={box} class={`size-full ${kind === "terminal" ? "" : "swiped"}`}>
+      {children}
+    </div>
   );
 }
 
@@ -441,7 +469,7 @@ function PaneStrip({ inProject }: { inProject: Project }) {
               type="button"
               role="tab"
               aria-selected={chosen}
-              class={`flex h-10 max-w-40 flex-none items-center gap-1.5 border-t-2 px-3 text-xs ${chosen ? "border-primary bg-tab-active" : "border-transparent text-muted-foreground"}`}
+              class={`flex h-11 max-w-44 flex-none items-center gap-1.5 border-t-2 px-3.5 text-[13px] ${chosen ? "border-primary bg-tab-active" : "border-transparent text-muted-foreground"}`}
               onClick={() => selectPane(inProject, id)}
             >
               <Icon name={pane.icon} class={colorOf(statuses.value[id])} />

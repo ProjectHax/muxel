@@ -2523,6 +2523,36 @@ mod real_tmux_tests {
         }
     }
 
+    /// In a browser the wheel scrolls back, and what is typed next is for the agent. Whoever
+    /// started copy mode with its own keys goes on in it.
+    #[test]
+    fn a_viewer_that_scrolled_back_types_to_the_agent() {
+        let Some(agent) = Agent::start() else { return };
+        agent.tmux(&["set-option", "-g", "mouse", "on"]);
+        let lines: String = (1..=300).map(|n| format!("row {n}\r\n")).collect();
+        std::fs::write(agent.format("#{pane_tty}"), lines).unwrap();
+        agent.until("the rows were there", |agent| agent.shows("row 300"));
+        agent.until("the mouse was on", |agent| agent.session.mouse_reporting());
+        let mode = |agent: &Agent| agent.format("#{pane_in_mode}");
+        for _ in 0..10 {
+            agent.session.viewer_moused(b"\x1b[<64;5;5M");
+        }
+        agent.until("it scrolled back", |agent| {
+            agent.format("#{scroll_position}") == "45" && agent.shows("[45/")
+        });
+        agent.session.viewer_typed("yes").unwrap();
+        agent.until_received(b"yes");
+        assert_eq!(mode(&agent), "0");
+
+        let pane = agent.format("#{pane_id}");
+        agent.tmux(&["copy-mode", "-t", &pane]);
+        agent.until("copy mode showed", |agent| agent.shows("[0/"));
+        agent.session.viewer_typed("k").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(mode(&agent), "1");
+        assert_eq!(agent.received(), b"yes");
+    }
+
     /// `switch-client` leaves the agent's session with no client, and another session's question
     /// on muxel's screen. When the agent's pane is moved to that session, too, it has a client
     /// again, and the question still isn't the agent's.

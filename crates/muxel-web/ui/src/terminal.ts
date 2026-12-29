@@ -14,9 +14,11 @@ import { look } from "./look";
 import { openFile } from "./open";
 import { openPage } from "./preview";
 import type { LinkTo } from "./proto";
+import { byFinger, narrow, resizeText, textSize } from "./screen";
 import { press, run, type } from "./session";
-import { projects, statuses, theme } from "./store";
+import { goBeside, projects, statuses, theme } from "./store";
 import { terminalTheme } from "./theme";
+import { followFinger, scrolledBack, type Shown, Steps, turnedOn, wheelOf } from "./touch";
 import { hasFiles, sendFiles } from "./upload";
 
 /** Below this nobody can read it, so it scrolls sideways instead. */
@@ -25,6 +27,14 @@ const SMALLEST_FONT = 6;
 const SETTLE = 120;
 /** A connection that comes back this soon still has the terminal's size. */
 const KEEP_SIZE = 10_000;
+/** A program that draws nothing for this long after the wheel turned had nowhere to go. */
+const ANSWERS = 500;
+/** How long a finger waits to see how far a turn of the wheel goes. */
+const LOOKS = 150;
+/** More would only keep tmux busy: a turn is five of its rows, unless somebody changed that. */
+const MOST_TURNS = 1000;
+/** Rows at the bottom of the screen where a program says that there is more below. */
+const NOTE_ROWS = 12;
 
 export class PaneTerminal implements Viewer {
   /** Its size isn't the one that fits here. */
@@ -33,6 +43,8 @@ export class PaneTerminal implements Viewer {
   /** The bar to search in is open, and what it found: which one of how many. */
   readonly searching = signal(false);
   readonly found = signal<{ at: number; of: number } | null>(null);
+  /** It shows something older than the end. */
+  readonly back = signal(false);
 
   private readonly terminal: Terminal;
   private readonly fit = new FitAddon();
@@ -43,6 +55,14 @@ export class PaneTerminal implements Viewer {
   private claim: "none" | "asked" | "held" = "none";
   private settle: ReturnType<typeof setTimeout> | undefined;
   private asked = "";
+  private readonly steps = new Steps();
+  /** What the screen says about being scrolled back. */
+  private shown: Shown | null = null;
+  /** How far the wheel was turned back in a program that has the mouse. */
+  private turns = 0;
+  /** The last of those reports, and what a program hasn't answered yet, since when. */
+  private turned = "";
+  private waiting = { turns: 0, since: 0 };
 
   constructor(
     private readonly pane: string,
@@ -78,7 +98,8 @@ export class PaneTerminal implements Viewer {
 
     this.terminal.attachCustomKeyEventHandler((event) => this.key(event));
     this.terminal.onData((data) => this.data(data));
-    this.terminal.onBinary((report) => run({ name: "mouse", pane, report }));
+    this.terminal.onBinary((report) => this.mouse(report));
+    this.terminal.onRender(() => this.see());
     this.listen("paste", (event) => this.paste(event as ClipboardEvent));
     this.listen("click", () => this.takeSize());
     this.listen("dragover", (event) => hasFiles(event as DragEvent) && event.preventDefault());
@@ -94,10 +115,19 @@ export class PaneTerminal implements Viewer {
     this.undo.push(
       () => observer.disconnect(),
       connection.watch(pane, this),
+      followFinger(holder, {
+        scroll: (pixels, at) => this.drag(pixels, at),
+        aside: (by) => narrow.value && goBeside(pane, by),
+        pinch: () => {
+          const size = this.usualSize();
+          return (times) => resizeText(size, times);
+        },
+      }),
       effect(() => {
-        const current = theme.value;
-        if (!current) return;
-        this.terminal.options.theme = terminalTheme(current);
+        if (!theme.value) return;
+        // Between two fingers it shows at once.
+        if (textSize.value && this.claim !== "none") this.terminal.options.fontSize = this.usualSize();
+        this.paint();
         this.terminal.options.fontFamily = fontFamily();
         this.arrangeSoon();
       }),
@@ -157,6 +187,28 @@ export class PaneTerminal implements Viewer {
     this.arrange();
   }
 
+  /** Before something is typed: it is for the program, at the end and in this size. */
+  used(): void {
+    this.takeSize();
+    this.terminal.scrollToBottom();
+  }
+
+  toEnd(): void {
+    const { shown, turns } = this;
+    this.turns = 0;
+    this.terminal.scrollToBottom();
+    if (shown?.by === "keys") {
+      press(this.pane, { key: "end", ctrl: true });
+    } else if (shown || turns > 0) {
+      const on = turnedOn(this.turned || "\x1b[<64;1;2M");
+      // Programs can turn slower downwards, and at the end the rest does nothing.
+      const times = shown ? shown.rows + 1 : turns * 2 + 5;
+      const report = on.repeat(Math.min(times, MOST_TURNS));
+      run({ name: "mouse", pane: this.pane, report });
+    }
+    this.back.value = false;
+  }
+
   reset(cols: number, rows: number): void {
     this.over.value = false;
     // It starts with everything a terminal forgets when it is reset.
@@ -165,6 +217,9 @@ export class PaneTerminal implements Viewer {
   }
 
   output(bytes: Uint8Array, drawn: () => void): void {
+    const { turns, since } = this.waiting;
+    if (turns && performance.now() - since < ANSWERS) this.turns = Math.max(0, this.turns + turns);
+    this.waiting = { turns: 0, since: 0 };
     this.terminal.write(bytes, drawn);
   }
 
@@ -203,8 +258,7 @@ export class PaneTerminal implements Viewer {
     if (what === "browser") return false;
     event.preventDefault();
     if (event.type === "keydown") {
-      this.takeSize();
-      this.terminal.scrollToBottom();
+      this.used();
       press(this.pane, what.press);
     }
     return false;
@@ -214,12 +268,90 @@ export class PaneTerminal implements Viewer {
     // Whether the terminal has the focus is the desktop's to say.
     if (data === "\x1b[I" || data === "\x1b[O") return;
     // Keys never come this way, so this is the mouse or the wheel.
-    if (data.startsWith("\x1b")) {
-      run({ name: "mouse", pane: this.pane, report: data });
+    if (data.startsWith("\x1b")) return this.mouse(data);
+    this.used();
+    type(this.pane, data);
+  }
+
+  private mouse(report: string): void {
+    const way = wheelOf(report);
+    if (way) {
+      if (way === "back") this.turned = report;
+      const turns = this.waiting.turns + (way === "back" ? 1 : -1);
+      this.waiting = { turns, since: performance.now() };
+    }
+    run({ name: "mouse", pane: this.pane, report });
+  }
+
+  /** A finger went down by so many pixels, or up, and pulls the text along. */
+  private drag(pixels: number, at: { x: number; y: number }): void {
+    // First what doesn't fit in here of a terminal with another's size.
+    const before = this.holder.scrollTop;
+    this.holder.scrollTop = before - pixels;
+    this.steps.add(pixels - (before - this.holder.scrollTop));
+    const screen = this.holder.querySelector(".xterm-screen");
+    if (!screen?.clientHeight) return;
+    const row = screen.clientHeight / this.terminal.rows;
+    const { buffer, modes } = this.terminal;
+    if (buffer.active.type === "normal" && modes.mouseTrackingMode === "none") {
+      const rows = this.steps.take(row);
+      if (rows) this.terminal.scrollLines(-rows);
       return;
     }
-    this.takeSize();
-    type(this.pane, data);
+    if (this.waiting.turns && performance.now() - this.waiting.since < LOOKS) return;
+    const turns = this.steps.take(row * this.rowsATurn());
+    const box = screen.getBoundingClientRect();
+    const within = (value: number, from: number, to: number) => Math.max(from, Math.min(value, to));
+    const wheel: WheelEventInit = {
+      deltaY: -Math.sign(turns),
+      deltaMode: WheelEvent.DOM_DELTA_LINE,
+      clientX: within(at.x, box.left + 1, box.right - 1),
+      // In tmux's bar it would go to another window.
+      clientY: within(at.y, box.top + row * 1.5, box.bottom - row * 1.5),
+      bubbles: true,
+      cancelable: true,
+    };
+    // xterm.js knows how the program wants to hear of it.
+    for (let i = 0; i < Math.abs(turns); i++) screen.dispatchEvent(new WheelEvent("wheel", wheel));
+  }
+
+  private rowsATurn(): number {
+    if (this.shown?.by === "tmux") return 5;
+    if (this.terminal.modes.mouseTrackingMode === "none") return 1;
+    const panes = projects.value?.flatMap((project) => project.panes);
+    return panes?.find(({ id }) => id === this.pane)?.icon.includes("claude") ? 1 : 3;
+  }
+
+  /** Whether what was just drawn is older than the end. */
+  private see(): void {
+    const { cols, rows, modes } = this.terminal;
+    const { active } = this.terminal.buffer;
+    let shown: Shown | null = null;
+    if (modes.mouseTrackingMode === "none") {
+      this.turns = 0;
+    } else {
+      const row = (at: number) => active.getLine(active.baseY + at)?.translateToString(true) ?? "";
+      const last = Math.max(3, rows - NOTE_ROWS);
+      const seen = [0, 1, 2, ...Array.from({ length: Math.max(0, rows - last) }, (_, i) => last + i)];
+      shown = scrolledBack(seen.map(row), cols);
+      // What said so and doesn't any longer is at the end.
+      if (this.shown && !shown) this.turns = 0;
+    }
+    const copies = shown?.by === "tmux";
+    const changed = copies !== (this.shown?.by === "tmux");
+    this.shown = shown;
+    if (changed) this.paint();
+    const older = shown ? shown.by === "keys" || shown.rows > 0 : this.turns > 0;
+    this.back.value = active.viewportY < active.baseY || older;
+  }
+
+  private paint(): void {
+    if (!theme.value) return;
+    const colors = terminalTheme(theme.value);
+    // tmux's own cursor stands somewhere in the old text, where nothing can be typed.
+    const { background: cursor, foreground: cursorAccent } = colors;
+    const copies = this.shown?.by === "tmux";
+    this.terminal.options.theme = copies ? { ...colors, cursor, cursorAccent } : colors;
   }
 
   private paste(event: ClipboardEvent): void {
@@ -227,7 +359,7 @@ export class PaneTerminal implements Viewer {
     event.stopPropagation();
     const { clipboardData } = event;
     const text = clipboardData?.getData("text/plain");
-    this.takeSize();
+    this.used();
     if (!text) {
       // A picture, or files: the agent gets their paths.
       void sendFiles({ pane: this.pane }, clipboardData?.files ?? []);
@@ -260,6 +392,10 @@ export class PaneTerminal implements Viewer {
     });
   }
 
+  private usualSize(): number {
+    return (byFinger.value && textSize.value) || (theme.value?.monoSize ?? 14);
+  }
+
   private arrangeSoon(): void {
     clearTimeout(this.settle);
     this.settle = setTimeout(() => this.arrange(), SETTLE);
@@ -267,7 +403,7 @@ export class PaneTerminal implements Viewer {
 
   /** Ask for the size that fits here, or make the size it has fit. */
   private arrange(): void {
-    const font = theme.value?.monoSize ?? 14;
+    const font = this.usualSize();
     this.terminal.options.fontSize = font;
     const fits = this.fit.proposeDimensions();
     if (!fits || !this.holder.offsetWidth) return;

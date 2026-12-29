@@ -10,9 +10,29 @@ message: string,
  */
 own: boolean, };
 
+export type Asked = { text: string, choices: Array<Offered>, };
+
+export type Offered = { label: string, 
+/**
+ * What the agent says about it.
+ */
+more: string, 
+/**
+ * Where several can be taken: whether this one is.
+ */
+ticked: boolean | null, 
+/**
+ * The agent then waits for something to be typed.
+ */
+wantsWords: boolean, };
+
 export type FromPage = { "kind": "watch", feed: number, pane: string, } | { "kind": "unwatch", feed: number, } | { "kind": "drew", feed: number, bytes: number, } | { "kind": "do", id: number, command: Command, };
 
-export type Command = { "name": "type", pane: string, text: string, } | { "name": "press", pane: string, key: Key, } | { "name": "paste", pane: string, text: string, } | { "name": "mouse", pane: string, report: string, } | { "name": "takeSize", pane: string, cols: number, rows: number, } | { "name": "openProject", project: string, } | { "name": "newPane", project: string, beside: string | null, place: Place, preset: string | null, worktree: string | null, } | { "name": "duplicate", pane: string, } | { "name": "close", panes: Array<string>, } | { "name": "undoClose", close: string, } | { "name": "finishClose", close: string, } | { "name": "restart", pane: string, } | { "name": "clearScrollback", pane: string, } | { "name": "togglePin", pane: string, } | { "name": "seen", pane: string, } | { "name": "lookAt", pane: string | null, } | { "name": "checkForUpdates" } | { "name": "downloadUpdate" } | { "name": "restartMuxel" } | { "name": "rename", what: Named, to: string, } | { "name": "moveTab", pane: string, beside: string, to: Spot, } | { "name": "moveGroup", pane: string, beside: string, to: Spot, } | { "name": "resize", project: string, split: string, sizes: Array<number>, } | { "name": "runRunner", runner: string, project: string, beside: string | null, details: string, worktree: string | null, } | { "name": "runSharedRunner", shared: Shared, project: string, beside: string | null, details: string, } | { "name": "sendSharedSnippet", shared: Shared, pane: string, } | { "name": "runSharedLoop", shared: Shared, } | { "name": "sendSnippet", snippet: string, pane: string, } | { "name": "runLoop", id: string, } | { "name": "runWorkflow", id: string, } | { "name": "stopWorkflow", id: string, } | { "name": "pauseWorkflows", paused: boolean, } | { "name": "switchWorkflow", id: string, on: boolean, } | { "name": "dismissWorkflow", id: string, } | { "name": "switchOnTeamWorkflow", of: TeamItem, 
+export type Command = { "name": "type", pane: string, text: string, } | { "name": "press", pane: string, key: Key, } | { "name": "paste", pane: string, text: string, } | { "name": "mouse", pane: string, report: string, } | { "name": "choose", pane: string, 
+/**
+ * The [`Asked::text`] that it was shown with.
+ */
+question: string, choice: number, label: string, } | { "name": "takeSize", pane: string, cols: number, rows: number, } | { "name": "openProject", project: string, } | { "name": "newPane", project: string, beside: string | null, place: Place, preset: string | null, worktree: string | null, } | { "name": "duplicate", pane: string, } | { "name": "close", panes: Array<string>, } | { "name": "undoClose", close: string, } | { "name": "finishClose", close: string, } | { "name": "restart", pane: string, } | { "name": "clearScrollback", pane: string, } | { "name": "togglePin", pane: string, } | { "name": "seen", pane: string, } | { "name": "lookAt", pane: string | null, } | { "name": "checkForUpdates" } | { "name": "downloadUpdate" } | { "name": "restartMuxel" } | { "name": "rename", what: Named, to: string, } | { "name": "moveTab", pane: string, beside: string, to: Spot, } | { "name": "moveGroup", pane: string, beside: string, to: Spot, } | { "name": "resize", project: string, split: string, sizes: Array<number>, } | { "name": "runRunner", runner: string, project: string, beside: string | null, details: string, worktree: string | null, } | { "name": "runSharedRunner", shared: Shared, project: string, beside: string | null, details: string, } | { "name": "sendSharedSnippet", shared: Shared, pane: string, } | { "name": "runSharedLoop", shared: Shared, } | { "name": "sendSnippet", snippet: string, pane: string, } | { "name": "runLoop", id: string, } | { "name": "runWorkflow", id: string, } | { "name": "stopWorkflow", id: string, } | { "name": "pauseWorkflows", paused: boolean, } | { "name": "switchWorkflow", id: string, on: boolean, } | { "name": "dismissWorkflow", id: string, } | { "name": "switchOnTeamWorkflow", of: TeamItem, 
 /**
  * Nothing for one that is as it was when it was switched off.
  */
@@ -201,7 +221,7 @@ label: string, cols: number, rows: number,
 /**
  * The browser whose size it has, if it isn't the desktop's.
  */
-sizedBy: string | null, auto: Auto, };
+sizedBy: string | null, auto: Auto, asked: Asked | null, };
 
 export type Status = "working" | "idle" | "blocked" | "done";
 

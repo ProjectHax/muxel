@@ -1009,6 +1009,23 @@ pub fn new_session_args(
     v
 }
 
+/// How many rows back a pane in copy mode is, from one of the rows of a client `cols` wide. tmux
+/// writes it at the pane's right end, as `[15/281]`, in newer versions after a time.
+pub fn copy_mode_position(row: &str, cols: usize) -> Option<usize> {
+    let row = row.trim_end();
+    if row.chars().count() + 2 < cols {
+        return None;
+    }
+    let (_, place) = row.strip_suffix(']')?.rsplit_once('[')?;
+    let (at, of) = place.split_once('/')?;
+    let number = |digits: &str| {
+        let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        digits.parse::<usize>().ok().filter(|_| plain)
+    };
+    let (at, of) = (number(at)?, number(of)?);
+    (at <= of).then_some(at)
+}
+
 /// Arguments for a single `tmux …` invocation that turns on mouse mode and then
 /// create-or-attaches the session. tmux runs the `;`-separated commands in order:
 /// `set -g mouse on` first, then `new-session -A …`. Enabling mouse mode is what lets
@@ -1903,6 +1920,28 @@ pub fn control_key_steps(keys: &[crate::control::Key]) -> Vec<KeyStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_mode_says_how_far_back_it_is() {
+        let row = |text: &str| format!("{text:>46}");
+        let at = |text: &str| super::copy_mode_position(&row(text), 46);
+        assert_eq!(at("[0/281]"), Some(0));
+        assert_eq!(at("271    21:22:52 [15/281]"), Some(15));
+        assert_eq!(at("(3 results) [280/281]"), Some(280));
+        for other in [
+            "[282/281]",
+            "[/281]",
+            "[+1/9]",
+            "[1/2/3]",
+            "[ok]",
+            "1/2]",
+            "",
+        ] {
+            assert_eq!(at(other), None, "{other}");
+        }
+        // It is at the right end of the pane, unlike the progress of a build.
+        assert_eq!(super::copy_mode_position("Compiling [3/10]", 46), None);
+    }
 
     #[test]
     fn a_session_is_new_only_if_it_was_made_since_the_launch() {

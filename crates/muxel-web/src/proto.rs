@@ -89,6 +89,14 @@ pub enum Command {
         pane: Uuid,
         report: String,
     },
+    /// Take one of the choices of an agent's question, if it still asks that.
+    Choose {
+        pane: Uuid,
+        /// The [`Asked::text`] that it was shown with.
+        question: String,
+        choice: usize,
+        label: String,
+    },
     /// Make the terminal this large, until someone uses it elsewhere.
     TakeSize {
         pane: Uuid,
@@ -978,6 +986,28 @@ pub struct PaneStatus {
     /// The browser whose size it has, if it isn't the desktop's.
     pub sized_by: Option<Uuid>,
     pub auto: Auto,
+    pub asked: Option<Asked>,
+}
+
+/// What an agent asks and waits for, if it has choices.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Asked {
+    pub text: String,
+    pub choices: Vec<Offered>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Offered {
+    pub label: String,
+    /// What the agent says about it.
+    pub more: String,
+    /// Where several can be taken: whether this one is.
+    pub ticked: Option<bool>,
+    /// The agent then waits for something to be typed.
+    pub wants_words: bool,
 }
 
 /// How an agent is kept going when it stops with work left.
@@ -1484,6 +1514,8 @@ mod tests {
         }
         declare!(
             Auto,
+            Asked,
+            Offered,
             FromPage,
             Command,
             Key,

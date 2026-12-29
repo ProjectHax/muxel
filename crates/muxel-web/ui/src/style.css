@@ -229,6 +229,50 @@
   }
 }
 
+/* What is pressed is not text to select, and a phone needs no grey box to show that it was. */
+@media (pointer: coarse) {
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+  button,
+  summary,
+  header,
+  [role="tablist"],
+  [role="menu"],
+  [role="toolbar"] {
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+/* Sideways is to the next pane, and not the browser's way back, except for what is wider than its
+   place. What scrolls has to say so itself. */
+.swiped,
+.swiped * {
+  touch-action: pan-y pinch-zoom;
+}
+.swiped :is(pre, table),
+.swiped :is(pre, table) * {
+  touch-action: auto;
+}
+
+/* Over all of the page that a phone's keyboard leaves free (see screen.ts). */
+@utility over-page {
+  position: fixed;
+  inset: var(--free-top, 0px) 0 var(--free-below, 0px);
+}
+
+/* An iPhone zooms in on a field with smaller letters than these, and stays there. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select,
+  .cm-editor:has([contenteditable="true"]),
+  .xterm .xterm-helper-textarea {
+    font-size: 16px !important;
+  }
+}
+
 .xterm-viewport {
   overscroll-behavior: contain;
 }

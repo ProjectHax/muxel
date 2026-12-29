@@ -436,4 +436,8 @@ fn only_the_mouse_passes_for_the_mouse() {
     ] {
         assert_eq!(kind(other), None, "{other:?}");
     }
+    let back = [&b"\x1b[<64;5;5M"[..], b"\x1b[M`!!"];
+    assert!(back.into_iter().all(MouseInput::turns_back));
+    let others = [&b"\x1b[<65;5;5M"[..], b"\x1b[<0;64;5M", b"\x1b[Ma!!"];
+    assert!(!others.into_iter().any(MouseInput::turns_back));
 }

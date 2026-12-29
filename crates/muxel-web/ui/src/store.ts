@@ -140,6 +140,15 @@ export function selectPane(inProject: Project, pane: string): void {
   });
 }
 
+/** Show the pane after `pane`, or the one before, in the order of the layout. */
+export function goBeside(pane: string, by: 1 | -1): void {
+  const inProject = projects.value?.find(({ panes }) => panes.some(({ id }) => id === pane));
+  if (!inProject) return;
+  const all = groups(inProject.layout).flatMap(({ panes }) => panes);
+  const next = all[all.indexOf(pane) + by];
+  if (next) selectPane(inProject, next);
+}
+
 /** A pane that this browser opened, until muxel lists it. */
 let opened: string | null = null;
 

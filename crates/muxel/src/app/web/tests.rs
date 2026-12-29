@@ -38,10 +38,21 @@ pub(super) fn open_as(
     window: &mut Window,
     cx: &mut Context<MuxelApp>,
 ) -> (Uuid, Arc<TerminalSession>) {
+    open_with(app, pid, "/bin/cat", Vec::new(), agent, window, cx)
+}
+
+pub(super) fn open_with(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    program: &str,
+    args: Vec<String>,
+    agent: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
     let instance = Instance::shell(pid);
     let iid = instance.id;
-    let spec =
-        CommandSpec::program("/bin/cat", Vec::new()).with_status_program(agent.map(str::to_string));
+    let spec = CommandSpec::program(program, args).with_status_program(agent.map(str::to_string));
     let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
     let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
     app.workspace.add_instance(instance);

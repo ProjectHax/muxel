@@ -84,12 +84,13 @@ function tasks(): Entry[] {
   ];
 }
 
-/** The same as rows, for a menu. */
-export const viewRows = (): Item[] =>
+/** The same as rows, for a phone's menu. `open` is for the one that is shown. */
+export const viewRows = (): (Item & { open?: boolean })[] =>
   views().map((entry) => ({
     label: entry.label,
     icon: entry.icon,
-    mark: entry.alerts || entry.count ? String(entry.alerts || entry.count) : view.value === entry.view ? "✓" : "",
+    mark: String(entry.alerts || entry.count || ""),
+    open: view.value === entry.view,
     disabled: entry.ofProject && !project.value,
     act: () => toggleView(entry.view),
   }));

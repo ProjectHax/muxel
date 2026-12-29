@@ -853,9 +853,10 @@ feature is added or changed, update the matching entry here in the same change**
   Grok's unanswered question card reports **blocked** in a pane without a tmux
   status bar. A Codex approval or question, and a Claude form with numbered
   choices, reports **blocked** from the screen as well, for a pane whose tmux passes
-  on neither their status reports nor their titles. A menu you opened yourself, such
-  as Claude's `/model`, isn't taken for one. A marker-based agent whose turn finishes
-  is held at **done** until the agent works again — even if it never rang the bell —
+  on neither their status reports nor their titles. That includes a question with
+  several to tick and a plan to approve, whichever choice the cursor is on. A menu you
+  opened yourself, such as Claude's `/model`, isn't taken for one. A marker-based agent
+  whose turn finishes is held at **done** until the agent works again — even if it never rang the bell —
   and that completion survives a muxel restart. Focusing the pane marks its
   notification read without rewriting lifecycle state or age. Sidebar badges include
   coarse age while work is blocked or done, show recent idle activity briefly
@@ -3005,6 +3006,21 @@ feature is added or changed, update the matching entry here in the same change**
   tabs and splits, and live terminals with colors, links, mouse and scrollback, in
   muxel's own theme and language. You can type, paste and click in every terminal, and a
   click on a file, a page or an issue that one names opens it.
+- **Scrolling back there** — with the wheel, or with a finger, which also throws the text
+  along. It works the same in tmux, and in agents that scroll their own transcript.
+  **Scroll to bottom** shows while you look at something older. Whatever you type goes to
+  the program at the end, also when tmux had scrolled back in its copy mode.
+- **On a phone** — one pane at a time, in the phone's own width, so that nothing is cut
+  off; the desktop takes the size back with a click or a key. A message field below the
+  terminal corrects and dictates like any other, and a row of keys has what a phone's
+  keyboard lacks. Swiping sideways goes to the next pane, and two fingers change the size
+  of the text, which the phone remembers. The page keeps above the keyboard. Added to the
+  home screen it opens full screen, as an app of its own.
+- **Answering agents from a phone** — while an agent waits with a question, its choices
+  are buttons over the terminal: permission requests with the command they are about,
+  questions with what the agent says about each choice, several to tick with **Submit**,
+  and whether to trust a folder. A tap answers only the question it was shown for. The
+  card can be hidden to read what is under it.
 - **Who can connect to it** — besides a password, a list of allowed addresses and
   networks, such as `192.168.1.0/24` or `192.168.1.0/255.255.255.0`. Anyone else gets no
   answer at all, neither from the panel nor from the web pages it passes on. On Linux,

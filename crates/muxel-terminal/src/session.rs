@@ -410,6 +410,10 @@ pub const PTY_OUTPUT_QUEUE_BYTE_CAPACITY: usize = 256 * 1024;
 /// Maximum number of output/exit envelopes retained for one terminal.
 pub const PTY_OUTPUT_QUEUE_CHUNK_CAPACITY: usize = 64;
 
+/// The rows at the top of a client where tmux's copy mode can say how far back it is.
+const COPY_MODE_ROWS: usize = 3;
+/// How often the wheel is turned at most to get to the end of tmux's history.
+const MAX_TURNS: usize = 1000;
 const PTY_READ_BUFFER_BYTES: usize = 64 * 1024;
 const _: () = assert!(PTY_READ_BUFFER_BYTES <= PTY_OUTPUT_QUEUE_BYTE_CAPACITY);
 
@@ -2359,6 +2363,8 @@ pub struct TerminalSession {
     /// When the user last sent this terminal input themselves (see
     /// [`Self::mark_user_input`]), as opposed to text muxel typed on its own.
     last_user_input: Mutex<Option<Instant>>,
+    /// Somebody at a viewer has turned the wheel back, and typed nothing since.
+    viewer_scrolled: AtomicBool,
     submission_pending: AtomicBool,
     /// The input revision and a conservative draft bit in one atomic word, so
     /// a reader never sees one write's revision paired with another write's
@@ -3037,6 +3043,7 @@ impl TerminalSession {
             focused: AtomicBool::new(false),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
+            viewer_scrolled: AtomicBool::new(false),
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
             prompt_input_rev: AtomicU64::new(0),
@@ -3396,24 +3403,21 @@ impl TerminalSession {
     }
 
     fn viewer_wrote(&self, bytes: &[u8]) -> std::io::Result<()> {
-        self.clear_selection();
+        self.viewer_types();
         if crate::view::is_submission_input(bytes) {
             self.mark_turn_submitted();
         }
-        self.viewer_is_here();
         self.try_write_input(bytes)
     }
 
     pub fn viewer_pasted(&self, text: &str) -> std::io::Result<()> {
-        self.clear_selection();
-        self.viewer_is_here();
+        self.viewer_types();
         self.try_paste(text)
     }
 
     /// Paste where files are, as [`Self::paste_path_strings`] does.
     pub fn viewer_pasted_paths(&self, paths: &[&str]) -> Result<(), PastePathError> {
-        self.clear_selection();
-        self.viewer_is_here();
+        self.viewer_types();
         self.paste_path_strings(paths)
     }
 
@@ -3424,12 +3428,54 @@ impl TerminalSession {
         let wanted = match MouseInput::parse(report) {
             Some(MouseInput::Report) => self.mouse_reporting(),
             // The wheel in a full-screen program that doesn't know the mouse.
-            Some(MouseInput::Arrows) => self.term.lock().mode().contains(TermMode::ALT_SCREEN),
+            Some(MouseInput::Arrows) => {
+                let wheel = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+                self.term.lock().mode().contains(wheel)
+            }
             None => false,
         };
         if wanted {
+            if MouseInput::turns_back(report) {
+                self.viewer_scrolled.store(true, Ordering::Relaxed);
+            }
             self.viewer_is_here();
             self.write_pointer(report, true);
+        }
+    }
+
+    /// What somebody at a viewer types is for the program, as in any terminal that they had
+    /// scrolled back. In tmux it would move about in copy mode, which their wheel started.
+    fn viewer_types(&self) {
+        self.clear_selection();
+        self.viewer_is_here();
+        if !self.viewer_scrolled.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let place = {
+            let term = self.term.lock();
+            let mode = *term.mode();
+            if !mode.contains(TermMode::ALT_SCREEN) || !mode.intersects(TermMode::MOUSE_MODE) {
+                return;
+            }
+            let cols = term.columns();
+            // Below tmux's bar, if that is at the top.
+            (0..term.screen_lines().min(COPY_MODE_ROWS)).find_map(|row| {
+                let cells = &term.grid()[alacritty_terminal::index::Line(row as i32)];
+                let text: String = (0..cols)
+                    .map(|col| cells[alacritty_terminal::index::Column(col)].c)
+                    .collect();
+                let back = muxel_core::tmux::copy_mode_position(&text, cols)?;
+                Some((back, row, cols, mode.contains(TermMode::SGR_MOUSE)))
+            })
+        };
+        if let Some((back, row, cols, sgr)) = place {
+            let mut turns = Vec::new();
+            // At its end, the wheel leaves copy mode. A turn is five rows, unless somebody
+            // changed that, and tmux ignores the ones that are too many.
+            for _ in 0..(back + 1).min(MAX_TURNS) {
+                push_wheel_report(&mut turns, false, cols - 1, row, sgr);
+            }
+            self.write_pointer(&turns, true);
         }
     }
 

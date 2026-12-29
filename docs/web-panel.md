@@ -45,6 +45,33 @@ the same tables.
 Whoever used a pane last decides its size. A browser takes it with `TakeSize`; typing
 or clicking in the pane on the desktop takes it back, and so does the browser leaving.
 
+A phone shows one pane, and takes its size when that is opened, when the page comes back
+to the front and after a lost connection (`TerminalView` in `ui/src/panes.tsx`).
+
+**A phone's keyboard** lies over the page on an iPhone, and only `visualViewport` tells.
+`ui/src/screen.ts` turns that into `--free`, `--free-top` and `--free-below`. Whatever is
+`fixed` has to use them (`over-page` in `ui/src/style.css`), or it ends up behind the keys.
+A text field with letters under 16 px makes an iPhone zoom in, also xterm.js's hidden one.
+xterm.js gives its layers a `z-index`, so what holds a terminal is `isolate`; without that
+they take the touches meant for the buttons over it. A page's swipe needs `touch-action`
+on the element that scrolls, or the browser takes it for its way back.
+
+**Scrolling back.** Only programs without the mouse are scrolled in the page. Others get
+wheel reports, as on the desktop. A finger turns the wheel too (`ui/src/touch.ts`), and
+waits for the program to draw before the next turn, for how far one goes is the program's
+to decide: five rows in tmux, one in Claude Code. Whether a program is scrolled back can
+only be read off the screen: tmux writes `[15/281]` at the top right, Claude Code names the
+key that goes to the end. Copy mode would take what is typed as its own keys. So if a
+viewer's wheel started it, `TerminalSession::viewer_types` first turns the wheel down to
+the end, which leaves it. Copy mode that somebody started with tmux's keys stays.
+
+**An agent's question** is read off its screen by `control::choices_on`, and only while the
+agent counts as blocked and the question is surely its own. It is sent with the pane's
+status. `Choose` names the question and the choice as they were shown, and is refused if
+the screen has something else by then. A choice with a number is typed. For the others muxel
+presses an arrow key, waits until the cursor has moved, and presses Enter only once it is on
+the right one.
+
 ## Doing things for a browser
 
 A command (`app/web/act.rs`) goes through the same code as the desktop's own button.
@@ -248,7 +275,7 @@ A change to one of these belongs in the panel too, or in the last column.
 | Built-in browser | Pages of this computer beside the panes; other sites in a tab of their own | Pages that are in a pane of the layout |
 | Notifications | The list; sounds and the system's notifications for each browser | Which alerts there are, their sounds and volume, the tray, the developer console |
 | Outside control | | All of it |
-| Terminal | Colors, mouse, links, searching, history, pasting pictures and files | Fonts and other preferences |
+| Terminal | Colors, mouse, links, searching, scrolling back, pasting pictures and files | Fonts and other preferences |
 | Editor & tools | Files, diffs, Markdown, pictures, PDFs, finding in files | Showing an HTML file as a page: it would run with the panel's rights |
 | Sidebar & projects | Adding, renaming, ordering, colors, git, startup agents | Projects on other monitors, full screen, showing a file in the file manager |
 | Remote development | Hosts, identities, remote projects, scanning a host, reconnecting, passwords and changed host keys | |

@@ -88,6 +88,24 @@ function Counts({ file: { added, removed } }: { file: Pick<FileDiff, "added" | "
 }
 
 function Unified({ lines }: { lines: Line[] }) {
+  if (narrow.value) {
+    // Nothing is wider than a phone, and one number says enough.
+    return (
+      <div>
+        {lines.map((line, index) => (
+          <div key={index} class={`flex ${paint[line.kind]}`}>
+            {line.kind !== "hunk" && line.kind !== "note" && (
+              <span class="w-8 flex-none pr-1 text-right text-muted-foreground/70 select-none">
+                {line.new ?? line.old ?? ""}
+              </span>
+            )}
+            <span class="w-3 flex-none text-center text-muted-foreground select-none">{sign[line.kind]}</span>
+            <span class="min-w-0 flex-1 pr-1 break-words whitespace-pre-wrap">{line.text || " "}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
   return (
     <div class="w-max min-w-full">
       {lines.map((line, index) => (

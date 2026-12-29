@@ -67,7 +67,7 @@ function BarKey(props: {
       // Taking the focus would put the keyboard away.
       onPointerDown={(event) => event.preventDefault()}
       onClick={() => {
-        typingIn.value?.takeSize();
+        typingIn.value?.used();
         props.onPress();
       }}
     >

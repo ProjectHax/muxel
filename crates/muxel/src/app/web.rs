@@ -26,6 +26,9 @@ mod logs_tests;
 mod outside_tests;
 #[cfg(test)]
 mod parity;
+mod questions;
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod questions_tests;
 mod settings;
 mod shared;
 mod show;

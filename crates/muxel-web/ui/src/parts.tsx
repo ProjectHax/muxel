@@ -23,7 +23,7 @@ export function IconButton(props: { icon: string; label: string; class?: string;
       class={`grid size-7 flex-none place-items-center rounded hover:bg-muted ${props.class ?? ""}`}
       onClick={props.onClick}
     >
-      <Icon name={props.icon} class="text-base" />
+      <Icon name={props.icon} class={props.class?.includes("text-") ? "" : "text-base"} />
     </button>
   );
 }
