@@ -5,27 +5,375 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-29
+
+### Added
+- **Use muxel from a browser, on this computer or another one** — the new **web
+  panel** shows the workspace you have open in a browser, laid out like muxel
+  itself: the sidebar, tabs and splits, and live terminals you can type in. You
+  can open, split and close agents, run tasks, snippets, loops and workflows,
+  look at changes and commit them, edit files, and use Chat, Workflows, Memory
+  and Reminders. Pages an agent serves on `localhost` open there too, and the
+  browser's own microphone and speakers work for dictation and reading aloud. A
+  browser picks its own project and pane, so using it never moves what you're
+  looking at on the desktop. muxel's own preferences and your Cloud account can
+  only be changed on the desktop. Nothing else has to be installed. It is off
+  until you turn it on in Settings → Remote → **Web panel**.
+- **Answer your agents from your phone** — on a small screen the web panel
+  shows one pane at a time in the phone's own width, so nothing is cut off,
+  with a message field and a row of the keys a phone's keyboard lacks. When an
+  agent stops at a question, its choices are buttons, and a tap only answers
+  the question it was shown for. Swipe to go to the next pane, scroll back with
+  a finger, and change the text size with two.
+- **You decide who gets into the web panel** — it listens only on this computer
+  until you pick another address and port. Turning it on asks for a password,
+  which you can skip, and a list of allowed addresses and networks, such as
+  `192.168.1.0/24`, keeps everyone else from getting any answer. It uses HTTPS,
+  with a certificate that muxel makes or one of your own, and plain HTTP only
+  if you allow it. Setting a new password signs every browser out. On Linux,
+  Settings has the firewall command that opens the ports. Anyone who can open
+  the panel can run commands as you, so keep the password on whenever other
+  devices can reach it.
+- **Files that an agent on an SSH host links to open with a click** — agents on
+  a host weren't told how to link to files, and a click on a path they printed
+  looked for it on your own computer. Text, code and Markdown now open in the
+  editor at the right line, pictures show as pictures, and web pages and PDFs
+  open as a preview. If you go on working elsewhere while the host answers, the
+  file opens without taking the keyboard.
+- **A new agent in a remote project gets its own worktree** — with **Create a
+  git worktree** on, an agent in a project on an SSH host started in the main
+  checkout, and nothing said so. The worktree is now made on the host, and
+  stays in the sidebar when its last pane closes. If a worktree can't be made,
+  for a project on your own computer too, no agent starts and a notification
+  says why, where it used to go to work in the main checkout. Windows hosts
+  can't have one yet. Thanks to [@railapex](https://github.com/railapex)
+  ([#294](https://github.com/ProjectHax/muxel/pull/294)).
+- **Scripts can pin a prompt to one conversation** — a script that reads an
+  agent's conversation and then sends to it could type into another one, if the
+  agent had been cleared or had resumed something else in between. `muxel ctl
+  status`, `panes` and `show` now name the conversation, and `muxel ctl send
+  --session-id` types only while the agent is still in it. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#261](https://github.com/ProjectHax/muxel/pull/261)).
+- **Let an agent have Cmd+A and Cmd+C on macOS** — **Forward agent editing
+  shortcuts**, in an agent's settings, passes them on as keys that an agent can
+  use to select and copy its draft. It is off by default, and only for agents
+  that know these keys. Text you select in the terminal is still copied first,
+  and other shortcuts with Cmd no longer type their letter into the terminal.
+  Thanks to [@YauheniPo](https://github.com/YauheniPo)
+  ([#196](https://github.com/ProjectHax/muxel/pull/196)).
+- **The licenses of everything in muxel** — **Open-source licenses**, at the
+  end of the list in Settings, opens the notices of every package muxel is made
+  of. `muxel --licenses` prints them.
+
 ### Fixed
-- **muxel Cloud no longer freezes the window while the disk is busy** — every
-  sync rewrote its files and waited for the disk each time, even when nothing
-  had changed. During a heavy build that could stop muxel for seconds. A sync
-  now writes only what changed.
-- **Moving or resizing the window no longer freezes it while the disk is busy** —
-  saving where the window is could wait for the disk to finish the save before
-  it.
-- **Closing the command palette or Find in project gives the keyboard back** —
-  to the pane, or a box in it, that you were typing in. It was left on nothing
-  until you clicked a pane, also after a command that opens nothing.
-- **A pane you click while its project is being restored has the keyboard once
-  it starts** — only the project's first pane got it.
-- **Popped-out agents know when you are looking at them** — an agent in another
-  window than the one it started in was told that it lost the keyboard, and not
-  that it had it again.
-- **A workflow run whose worktree takes too long to make leaves nothing behind** —
-  a slow checkout, such as a large Git LFS download, left its branch and a
-  locked worktree that git refused to remove.
+- **muxel asks before it drops text you haven't saved** — quitting, switching
+  to another workspace, and removing a project or a workspace threw away what
+  you had typed in an editor, without a word. The question now names each file
+  with unsaved text. An editor with unsaved text also stays open when its pane
+  is closed on another computer that shares the project, and when its project
+  moves back to a minimized window. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#290](https://github.com/ProjectHax/muxel/pull/290),
+  [#308](https://github.com/ProjectHax/muxel/pull/308),
+  [#314](https://github.com/ProjectHax/muxel/pull/314),
+  [#315](https://github.com/ProjectHax/muxel/pull/315)).
+- **Saving no longer goes over what an agent just wrote** — when a file had
+  changed on disk while you were editing it, a save wrote your text over the
+  change, and the pane looked saved. It now writes nothing and shows **Reload**
+  and **Keep mine**, as files on a host already did. An empty editor also can't
+  empty a file that it can't show any more. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#251](https://github.com/ProjectHax/muxel/pull/251),
+  [#272](https://github.com/ProjectHax/muxel/pull/272)).
+- **Renaming a file can't replace another one** — a name that was taken in the
+  file browser replaced the other file without asking. It is now refused. The
+  editor of a renamed file keeps its unsaved edits, and saves to the new name
+  on Windows as well. Thanks to [@railapex](https://github.com/railapex)
+  ([#249](https://github.com/ProjectHax/muxel/pull/249)).
+- **Deleting a worktree says what goes with it** — a worktree could be listed
+  as clean when git couldn't read it, when the branch it came from was gone, or
+  when an agent had switched branches in it, and **Delete** then took its
+  commits along. The question now counts the files and commits that aren't in
+  the project yet, and gives the reason when muxel can't tell. A worktree that
+  git refuses to remove stays in the list. On Windows and macOS, commits on a
+  branch that git spells with other capitals are no longer overlooked. Thanks
+  to [@railapex](https://github.com/railapex)
+  ([#280](https://github.com/ProjectHax/muxel/pull/280),
+  [#281](https://github.com/ProjectHax/muxel/pull/281)).
+- **Deleting one worktree leaves the others alone** — muxel also cleaned up
+  every worktree whose folder git couldn't find at that moment. With one
+  repository used from Windows and from WSL, or a worktree on a drive that
+  wasn't connected, that broke worktrees with work in them. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#266](https://github.com/ProjectHax/muxel/pull/266)).
+- **What you choose for a worktree happens only when you mean it** — a
+  **Discard** that you had answered for one close could be carried out by a
+  later one, after you had gone on working there. An answer now belongs to its
+  own close. **Discard** pressed with the keyboard asks once more. And the box
+  for the commit message starts empty for each worktree, where it held the
+  message of the one before. Thanks to [@railapex](https://github.com/railapex)
+  ([#297](https://github.com/ProjectHax/muxel/pull/297),
+  [#316](https://github.com/ProjectHax/muxel/pull/316),
+  [#321](https://github.com/ProjectHax/muxel/pull/321)).
+- **A workflow run doesn't take a submodule's commits with it** — a run that
+  seemed to have changed nothing had its worktree removed by force, along with
+  what an agent had committed in a submodule there. Such a worktree now stays,
+  and a notification says how to remove it. After five of them the workflow
+  waits until you have discarded one. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#278](https://github.com/ProjectHax/muxel/pull/278)).
+- **A merge that a hook refuses keeps what you had staged** — undoing it
+  dropped everything that was staged, also what you or an agent had added while
+  the hook ran. If the merge can't be taken back without that, muxel now leaves
+  it open, touches nothing and says how to go on. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#268](https://github.com/ProjectHax/muxel/pull/268)).
+- **Git's conflict markers no longer end up in a commit** — **Commit all**, the
+  Commit dialog and workflow runs could commit a file that was still in
+  conflict. muxel now looks for the markers first, commits nothing, and names
+  the files. Thanks to [@railapex](https://github.com/railapex)
+  ([#286](https://github.com/ProjectHax/muxel/pull/286)).
+- **Discard and Add to git take only the file you chose** — a file named
+  `[id].tsx` could take its neighbours along when you added it. And if a
+  project's folder became a repository of its own while **Discard** was asking,
+  the answer could delete another file with the same name. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#287](https://github.com/ProjectHax/muxel/pull/287),
+  [#311](https://github.com/ProjectHax/muxel/pull/311)).
+- **Actions on a host's worktree stay off this computer** — for a worktree on
+  an SSH host, **Discard changes…**, **Discard worktree…** and **Push branch**
+  ran on this computer instead, if a repository was at the same path here. They
+  now say that the worktree is on the host. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#245](https://github.com/ProjectHax/muxel/pull/245)).
+- **Delete, Save and Run act on the item you picked** — when a Cloud sync or
+  another window changed a list in Settings while a question or an editor was
+  open, the action went to whatever had moved into that place. You could delete
+  a different runner than the one named, or have a password tried on another
+  host. Thanks to [@railapex](https://github.com/railapex)
+  ([#242](https://github.com/ProjectHax/muxel/pull/242)).
+- **When a pane closes by itself, your typing doesn't go to the next one** — if
+  an agent ended while you were typing to it, the rest of your sentence went to
+  the agent beside it, Enter included. It now goes nowhere until you pick a
+  pane, and shortcuts go on working. When you close a pane yourself, the next
+  one has the keyboard right away. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#283](https://github.com/ProjectHax/muxel/pull/283),
+  [#328](https://github.com/ProjectHax/muxel/pull/328)).
+- **Keys meant for a dialog don't reach the terminal behind it** — with a
+  reminder or the shortcut list in front, letters and Escape went to the agent
+  below. A held Enter or Escape closed a question and then carried on in the
+  terminal, Tab could reach and press buttons behind the palette, and text from
+  an input method or the emoji panel slipped past a question. All of that now
+  stays with the dialog. A reminder that comes up while you are typing waits
+  until you pause. Thanks to [@railapex](https://github.com/railapex)
+  ([#298](https://github.com/ProjectHax/muxel/pull/298),
+  [#322](https://github.com/ProjectHax/muxel/pull/322),
+  [#325](https://github.com/ProjectHax/muxel/pull/325),
+  [#329](https://github.com/ProjectHax/muxel/pull/329)).
+- **A pane you pick is ready to type in** — after a click on a project, a
+  notification or an agent in the Dashboard, you had to click into the pane as
+  well. The pane now has the keyboard as soon as it shows. The same goes for
+  panes that you pop out or dock, or click while their project is being
+  restored, and for the details field of **Run task**. Closing the command
+  palette or Find in project gives the keyboard back to where you were typing.
+  Shortcuts also work while a pane still says “Starting terminal…”. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#257](https://github.com/ProjectHax/muxel/pull/257),
+  [#258](https://github.com/ProjectHax/muxel/pull/258),
+  [#264](https://github.com/ProjectHax/muxel/pull/264),
+  [#299](https://github.com/ProjectHax/muxel/pull/299),
+  [#303](https://github.com/ProjectHax/muxel/pull/303)).
+- **An SSH password goes only where it belongs** — the password prompt could
+  show in the main window while the agent behind it had the keyboard, so the
+  password was typed into the agent. The prompt now has the keyboard. A
+  password you typed is also used only for the host it was asked for, even if
+  that host is changed in Settings meanwhile. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#275](https://github.com/ProjectHax/muxel/pull/275),
+  [#320](https://github.com/ProjectHax/muxel/pull/320)).
+- **Snippets and commands from the palette go to the pane you opened it on** —
+  if that agent ended while the palette was open, the text, or **Restart
+  agent**, went to the one beside it. A snippet is now not sent, and a
+  notification says so. Thanks to [@railapex](https://github.com/railapex)
+  ([#285](https://github.com/ProjectHax/muxel/pull/285),
+  [#302](https://github.com/ProjectHax/muxel/pull/302)).
+- **Dictation ends when you let go, and reaches the agent you spoke to** —
+  letting go of the key in another app left the microphone on, and what you
+  said there ended up in your agent's prompt. Leaving muxel now ends the
+  recording, and **Stop** turns the microphone off at once. Your words go to
+  the agent you were speaking to, not to the one beside it if yours has ended.
+  A server that stops answering ends the dictation with an error, where it said
+  “Transcribing…” until you restarted muxel. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#243](https://github.com/ProjectHax/muxel/pull/243),
+  [#306](https://github.com/ProjectHax/muxel/pull/306)).
+- **Auto types only into an empty input box** — **Auto** could answer a
+  permission question with Yes, send your half-written prompt with `continue`
+  on its end, or type into a shell after the agent had ended. It now looks at
+  the input box first, and tells you after a minute when it is waiting, and
+  why. Thanks to [@railapex](https://github.com/railapex)
+  ([#324](https://github.com/ProjectHax/muxel/pull/324)).
+- **Agents in tmux show what they're doing** — Codex in tmux, as on most SSH
+  hosts, was always shown as idle, also while it was asking for approval.
+  Working, blocked and done now show, and you are notified. In a tmux session
+  you had imported, questions from Codex and Claude show as blocked too, and so
+  do the ones that the newest Claude asks. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#270](https://github.com/ProjectHax/muxel/pull/270),
+  [#323](https://github.com/ProjectHax/muxel/pull/323)).
+- **A split in tmux isn't taken for the agent** — with a second program beside
+  an agent in the same tmux window, a question there marked the agent as
+  blocked, and muxel could type into the split or resume its conversation. It
+  now reads and types only in the agent's own pane. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#269](https://github.com/ProjectHax/muxel/pull/269),
+  [#292](https://github.com/ProjectHax/muxel/pull/292)).
+- **Detaching from tmux leaves the agent running** — pressing tmux's detach
+  key, or taking the session over from another computer, closed the pane a few
+  seconds later and ended the agent. The pane now stays and says that it is
+  detached, and **Restart** goes back to it. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#271](https://github.com/ProjectHax/muxel/pull/271)).
+- **Restart doesn't end an agent that's still at work** — when a pane couldn't
+  connect to its tmux session, **Restart** ended that session first. It now
+  connects to it again. Thanks to [@railapex](https://github.com/railapex)
+  ([#254](https://github.com/ProjectHax/muxel/pull/254)).
+- **A dropped connection doesn't start the work over** — each time a pane on a
+  host reconnected, muxel typed its startup task into the agent that was still
+  running there. A loop could also start a second agent beside the first, or
+  end one in the middle of its work. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#262](https://github.com/ProjectHax/muxel/pull/262),
+  [#277](https://github.com/ProjectHax/muxel/pull/277)).
+- **Popped-out agents call you, and reconnect** — an agent in a window of its
+  own finished or asked something without a notification or a chime, and after
+  a lost connection its window stayed dead. It now behaves like a docked one.
+  It is also told when you are looking at it and when you aren't, once each
+  time. Thanks to [@railapex](https://github.com/railapex)
+  ([#259](https://github.com/ProjectHax/muxel/pull/259),
+  [#276](https://github.com/ProjectHax/muxel/pull/276),
+  [#293](https://github.com/ProjectHax/muxel/pull/293)).
+- **A crash isn't called a finish** — an agent that crashed rang the chime for
+  finishing, had its last reply read aloud again and was shown as done. It now
+  shows as ended. Thanks to [@railapex](https://github.com/railapex)
+  ([#310](https://github.com/ProjectHax/muxel/pull/310)).
+- **A running agent isn't replaced because of words on its screen** — if “No
+  conversation found” was written in a conversation that Grok, Oh My Pi or an
+  agent you added yourself had just resumed, muxel could throw the agent out
+  for a new one. Thanks to [@railapex](https://github.com/railapex)
+  ([#307](https://github.com/ProjectHax/muxel/pull/307)).
+- **Claude conversations are followed to the background** — after
+  `/background`, a restart opened the conversation as it was before the move,
+  and after `/fork` it opened the copy, although you had stayed in the
+  original. The pane now goes with you. Conversations in a project folder that
+  is a link to another place are found as well. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#284](https://github.com/ProjectHax/muxel/pull/284),
+  [#305](https://github.com/ProjectHax/muxel/pull/305)).
+- **A host without tmux works** — a new pane there waited for the host forever,
+  and **Restart** always failed. The pane now says that tmux is missing, and
+  once you turn tmux off for the host, panes start and restart. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#267](https://github.com/ProjectHax/muxel/pull/267)).
+- **Two computers sharing a project don't close each other's panes** — a pane
+  you had just opened could close again when the other computer's layout came
+  in, and closing a pane that ran without tmux ended the other computer's
+  agent. Adding a folder again that you had removed also no longer closes what
+  you opened in it. Thanks to [@railapex](https://github.com/railapex)
+  ([#296](https://github.com/ProjectHax/muxel/pull/296),
+  [#300](https://github.com/ProjectHax/muxel/pull/300),
+  [#301](https://github.com/ProjectHax/muxel/pull/301)).
+- **Loops and workflows don't talk over you** — a loop closed its pane while
+  you were still typing a message to Claude or Codex in it. It now waits, for
+  up to 30 minutes. A workflow that asks for a fix no longer types into a menu
+  or a question. It tells you that the run is waiting for you, and goes on once
+  you have answered. Thanks to [@railapex](https://github.com/railapex)
+  ([#279](https://github.com/ProjectHax/muxel/pull/279),
+  [#319](https://github.com/ProjectHax/muxel/pull/319)).
+- **Four shortcuts work that only typed a character** — in a terminal,
+  Ctrl+Shift with `]`, `[`, `,` or `/`, for the next and the previous pane,
+  Settings and the list of shortcuts, typed that character's shifted form
+  instead. The lists now show them as `Ctrl+}`, `Ctrl+{`, `Ctrl+<` and
+  `Ctrl+?`. Thanks to [@railapex](https://github.com/railapex)
+  ([#250](https://github.com/ProjectHax/muxel/pull/250)).
+- **Full-screen programs aren't left cut off** — when a pane had been narrow
+  for a moment, Claude and other full-screen programs could stay cut off at
+  that width until they redrew everything. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#256](https://github.com/ProjectHax/muxel/pull/256)).
+- **Links open what they show** — a web address in one tmux pane could take in
+  text from the pane beside it, which a click then sent to that website. On a
+  Mac, a link to a folder now shows it in Finder, as opening it could start an
+  app. And holding Ctrl or Cmd over some links with an accented letter near the
+  start could crash muxel. Thanks to [@railapex](https://github.com/railapex)
+  ([#248](https://github.com/ProjectHax/muxel/pull/248),
+  [#255](https://github.com/ProjectHax/muxel/pull/255),
+  [#318](https://github.com/ProjectHax/muxel/pull/318)).
+- **An imported tmux session with an accent in its name is the one you get** —
+  muxel could start a new session and say that it had attached to yours. The
+  iPhone app also lists the agents of hosts that don't use UTF-8 correctly.
+  Thanks to [@railapex](https://github.com/railapex)
+  ([#260](https://github.com/ProjectHax/muxel/pull/260)).
+- **Find skills doesn't tick skills you already have** — after switching to a
+  project where you had edited one of the skills found, its checkmark could
+  carry over, and **Install** replaced your edits. Skills that are already
+  there now stay unticked, and so do the ones you unticked yourself. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#327](https://github.com/ProjectHax/muxel/pull/327)).
+- **Worktrees get different names** — on Windows and macOS only nine names ever
+  came up, all starting with amber, fresh or rapid. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#253](https://github.com/ProjectHax/muxel/pull/253)).
+- **Notifications stay in their workspace** — an agent's entry came along when
+  you switched to another workspace, where clicking it led nowhere. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#263](https://github.com/ProjectHax/muxel/pull/263)).
+- **The disk being busy no longer freezes muxel** — every Cloud sync, and
+  moving or resizing the window, could wait for the disk to finish a save.
+  During a heavy build that could stop muxel for seconds. A sync now writes
+  only what changed.
+- **A workflow run whose worktree takes too long to make leaves nothing
+  behind** — a slow checkout, such as a large Git LFS download, left its branch
+  and a locked worktree that git refused to remove.
 - **A very narrow terminal no longer freezes** — one column wide, with a wide
   character on its screen, it used up all memory.
+
+### Changed
+- **muxel does much less while nothing is happening** — it redrew its window
+  every second and asked git about every worktree every ten seconds, whether
+  anything had changed or not. It now redraws when there is something new,
+  counts a worktree's changes when something happened in it, and reads the
+  Changes panel when a file changes and only while you can see it. With many
+  panes in the sidebar, each redraw takes less work too. The first letter you
+  type after clicking a busy pane shows without a delay. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#247](https://github.com/ProjectHax/muxel/pull/247),
+  [#252](https://github.com/ProjectHax/muxel/pull/252),
+  [#274](https://github.com/ProjectHax/muxel/pull/274),
+  [#282](https://github.com/ProjectHax/muxel/pull/282),
+  [#304](https://github.com/ProjectHax/muxel/pull/304),
+  [#309](https://github.com/ProjectHax/muxel/pull/309),
+  [#312](https://github.com/ProjectHax/muxel/pull/312),
+  [#317](https://github.com/ProjectHax/muxel/pull/317)).
+- **Links in rendered Markdown open in the editor** — a link to a file in a
+  README did nothing, or was handed to the system, which could start a program.
+  Files now open in the editor, at the line the link names, and in a remote
+  project they come from the host. Web and mail links open as before, and for
+  anything else a notification shows the address. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#246](https://github.com/ProjectHax/muxel/pull/246)).
+- **`muxel ctl send` types only into an input box it can see** — a prompt sent
+  while an agent was showing a menu was lost, and its Enter picked a choice,
+  such as Codex's **Update now**. It could also go out together with a message
+  you were still writing. Such a send is now refused, with a reason that says
+  whether to try again or to leave it to you; `--force` still types anyway. If
+  tmux or its host doesn't answer in time, nothing is typed either. Scripts
+  should be ready for the new code `draft_present`. Thanks to
+  [@railapex](https://github.com/railapex)
+  ([#273](https://github.com/ProjectHax/muxel/pull/273),
+  [#288](https://github.com/ProjectHax/muxel/pull/288)).
 
 ## [0.4.6] — 2026-12-23
 
