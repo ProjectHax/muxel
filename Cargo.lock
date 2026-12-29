@@ -5405,7 +5405,7 @@ dependencies = [
 
 [[package]]
 name = "muxel"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5462,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-cloud"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5483,7 +5483,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-core"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -5501,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-store"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5514,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-terminal"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5536,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-tray"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ksni",
  "log",
@@ -5546,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "muxel-web"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "anyhow",
  "argon2",

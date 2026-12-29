@@ -5,6 +5,40 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.4.8] — 2026-12-29
+
+### Added
+- **Pick a text size for each device in the web panel** — Settings → **This
+  browser** has a new **Terminals and code** size with a sample to look at, for
+  the text in terminals, files and diffs. Each phone, tablet or computer
+  remembers its own. Two fingers on a terminal still change it too.
+
+### Fixed
+- **Text in the web panel is no longer far too large** — the panel took over
+  the font size and zoom of muxel on your desktop, which are meant for that
+  screen. A phone could show only a few words on a line, and in a laptop's
+  browser the text could jump to almost twice its size when you clicked into a
+  terminal. Every device now starts at a size that suits its own screen,
+  whatever is set on the desktop.
+- **A due reminder no longer covers the web panel's menu on a phone** — its
+  card lay over the lower part of the menu, so you had to answer the reminder
+  before you could get to Settings. The card now waits until the menu is
+  closed, and the menu lists the reminder at the top meanwhile. Tapping the
+  menu button a second time also closes the menu, where it used to do nothing.
+
+### Changed
+- **More room for your projects in the web panel's menu on a phone** — the
+  dashboard, changes, memory and the other views are behind one **Views**
+  button at the bottom, and folded away again each time you open the menu. A
+  number on the button tells you when something in there needs you. Settings
+  stays right beside it, also when you hold the phone sideways.
+- **Getting around the web panel on a phone or tablet is easier** — the tabs at
+  the bottom stay in every view, so your panes are always one tap away, and the
+  title bar says which view you're in. Files open for reading, and **Edit**
+  brings up the keyboard when you want to change something. Small buttons are
+  larger under a finger, and settings no longer squeeze their text into a
+  narrow column on a tablet.
+
 ## [0.4.7] — 2026-12-29
 
 ### Added
