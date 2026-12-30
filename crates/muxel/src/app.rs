@@ -236,6 +236,7 @@ mod workflows_ui;
 mod worktree_discard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
+mod worktree_users;
 
 use failed_launches::FailedLaunches;
 use front_dialog::{ByYou, FrontDialog};
@@ -18061,12 +18062,27 @@ impl MuxelApp {
         if self.pane_keeps_worktree(wid, &w.name, cx) {
             return;
         }
-        let done = self.when_done();
         let Some(loc) = self.repo_loc(w.project_id) else {
             let why = t("The remote host for this project is not configured.");
             self.add_event(NotifKind::Error, t("Delete worktree failed"), why);
             return cx.notify();
         };
+        if matches!(loc, integrations::RepoLoc::Local(_)) {
+            return self.when_unused(Some(wid), w.path.clone(), cx, move |app, cx| {
+                app.delete_unused_worktree(w, loc, cx)
+            });
+        }
+        self.delete_unused_worktree(w, loc, cx);
+    }
+
+    fn delete_unused_worktree(
+        &mut self,
+        w: Worktree,
+        loc: integrations::RepoLoc,
+        cx: &mut Context<Self>,
+    ) {
+        let wid = w.id;
+        let done = self.when_done();
         self.worktrees_going.insert(wid);
         cx.spawn(async move |this, cx| {
             let delete = async move {
@@ -25604,8 +25620,10 @@ impl MuxelApp {
                             path.display()
                         ));
                     } else {
-                        let left = integrations::remove_clean_worktree(&root, &path);
-                        self.report_worktree_removal(&path, left, None, None);
+                        self.when_unused(None, path.clone(), cx, move |app, _| {
+                            let left = integrations::remove_clean_worktree(&root, &path);
+                            app.report_worktree_removal(&path, left, None, None);
+                        });
                     }
                 }
             }
@@ -26487,10 +26505,13 @@ impl MuxelApp {
             return;
         };
         let root = project.root_path.clone();
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        let branch_gone =
-            !integrations::removal_refused(&left) && integrations::delete_branch(&root, &w.branch);
-        self.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        let w = w.clone();
+        self.when_unused(Some(w.id), w.path.clone(), cx, move |app, cx| {
+            let left = integrations::remove_clean_worktree(&root, &w.path);
+            let branch_gone = !integrations::removal_refused(&left)
+                && integrations::delete_branch(&root, &w.branch);
+            app.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        });
     }
 
     /// Manually re-open the dispose modal for an existing (kept) worktree so the
@@ -26840,17 +26861,20 @@ impl MuxelApp {
         else {
             return;
         };
-        let loc = integrations::RepoLoc::Local(root.clone());
-        let left = integrations::left_behind(&loc, &w.path, &w.branch, target);
-        if !self.worktree_has_landed(&w.name, target, left) {
-            return self.keep_worktree(wid, cx);
-        }
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        // Also when only the folder is left: git no longer has the branch checked
-        // out there.
-        let branch_gone = !integrations::removal_refused(&left)
-            && integrations::delete_landed_branch(&root, &w.branch, target);
-        self.finish_worktree_removal(wid, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        let target = target.to_owned();
+        self.when_unused(Some(wid), w.path.clone(), cx, move |app, cx| {
+            let loc = integrations::RepoLoc::Local(root.clone());
+            let left = integrations::left_behind(&loc, &w.path, &w.branch, &target);
+            if !app.worktree_has_landed(&w.name, &target, left) {
+                return app.keep_worktree(wid, cx);
+            }
+            let left = integrations::remove_clean_worktree(&root, &w.path);
+            // Also when only the folder is left: git no longer has the branch checked
+            // out there.
+            let branch_gone = !integrations::removal_refused(&left)
+                && integrations::delete_landed_branch(&root, &w.branch, &target);
+            app.finish_worktree_removal(wid, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        });
     }
 
     /// Remove worktree `wid`, at `path` in `root`, and its `branch`, whatever they
@@ -26864,9 +26888,12 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let loc = integrations::RepoLoc::Local(root.to_path_buf());
-        let (left, branch_gone) = integrations::delete_worktree(&loc, path, branch);
-        let branch = Some((branch, branch_gone.unwrap_or(false)));
-        self.finish_worktree_removal(wid, path, left, branch, cx);
+        let (path, branch) = (path.to_path_buf(), branch.to_owned());
+        self.when_unused(Some(wid), path.clone(), cx, move |app, cx| {
+            let (left, branch_gone) = integrations::delete_worktree(&loc, &path, &branch);
+            let branch = Some((branch.as_str(), branch_gone.unwrap_or(false)));
+            app.finish_worktree_removal(wid, &path, left, branch, cx);
+        });
     }
 
     /// Say what removing worktree `wid` didn't do (see
@@ -27044,8 +27071,10 @@ impl MuxelApp {
         }
         // Not forced: a commit doesn't hold what is inside a submodule, or in a
         // repository cloned into the worktree, and git refuses.
-        let left = integrations::remove_clean_worktree(&d.root, &d.path);
-        self.finish_worktree_removal(d.wid, &d.path, left, None, cx);
+        self.when_unused(Some(d.wid), d.path.clone(), cx, move |app, cx| {
+            let left = integrations::remove_clean_worktree(&d.root, &d.path);
+            app.finish_worktree_removal(d.wid, &d.path, left, None, cx);
+        });
     }
 
     /// Say what removing the worktree at `path` (`left`) and its branch

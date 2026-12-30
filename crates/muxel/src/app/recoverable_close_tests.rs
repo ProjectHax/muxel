@@ -5137,6 +5137,12 @@ fn close_only_the_idle_ones_runs_the_answer_when_it_takes_the_whole_worktree() {
                 assert!(app.is_closing(quiet));
                 assert!(!app.is_closing(busy));
                 app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+            })
+            .unwrap();
+        // The busy outsider's folder is checked off the UI thread.
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(!path.exists(), "the answer covered every member");
                 assert!(app.workspace.worktree(wid).is_none());
                 assert!(app.workspace.instance(busy).is_some());

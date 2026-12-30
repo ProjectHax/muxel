@@ -104,6 +104,116 @@ fn a_landed_worktree_goes_by_itself() {
     }
 }
 
+/// Claude can move to a different folder without moving its pane into the
+/// worktree. Its transcript can also have moved since we last saw it.
+#[test]
+fn a_sleeping_agent_keeps_the_worktree_its_conversation_is_in() {
+    for remove in [last_pane_closed as Step, BY_FORCE[0], BY_FORCE[1]] {
+        for known in [true, false] {
+            with_app(|cx, main, fx| {
+                let wt = worktree_of_a(cx, main, fx, Some("main"));
+                fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+                let home = muxel_store::data_dir().unwrap().join("home");
+                let _home = super::claude_test_home(Some(home.clone()));
+                let id = Uuid::new_v4().to_string();
+                let transcript = muxel_core::claude_session_path(&home, &wt.path, &id);
+                let before = muxel_core::claude_session_path(&home, fx.a.path(), &id);
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                let entry = serde_json::json!({ "cwd": wt.path });
+                std::fs::write(&transcript, format!("{entry}\n")).unwrap();
+                let mut pane = Instance::from_preset(fx.pid, &muxel_core::AgentPreset::claude());
+                pane.session_id = Some(id);
+                pane.session_started = true;
+                pane.session_path = Some(if known { transcript } else { before });
+                let iid = pane.id;
+                main.update(cx, |app, _, _| app.workspace.add_instance(pane));
+                remove(cx, main, &wt);
+                cx.run_until_parked();
+                assert_eq!(there(cx, main, fx, &wt), [true; 3], "known: {known}");
+                assert!(last_notice(cx, main).contains("Claude"));
+                main.update(cx, |app, _, _| app.workspace.remove_instance_meta(iid));
+                review(cx, main, &wt);
+                cx.run_until_parked();
+                assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_live_claude_can_have_left_its_launch_folder_for_the_worktree() {
+    use gpui::AppContext;
+    use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
+
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let home = muxel_store::data_dir().unwrap().join("home");
+        let _home = super::claude_test_home(Some(home.clone()));
+        let id = Uuid::new_v4().to_string();
+        // /cd moved the transcript to the new project store. The live
+        // terminal and the pane's last saved path still name the old one.
+        let before = muxel_core::claude_session_path(&home, fx.a.path(), &id);
+        let transcript = muxel_core::claude_session_path(&home, &wt.path, &id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let original = serde_json::json!({"cwd": fx.a.path()});
+        let moved = serde_json::json!({"relocatedCwd": wt.path});
+        std::fs::write(&transcript, format!("{original}\n{moved}\n")).unwrap();
+        main.update(cx, |app, window, cx| {
+            let mut pane = Instance::from_preset(fx.pid, &muxel_core::AgentPreset::claude());
+            pane.session_started = true;
+            pane.session_id = Some(id);
+            pane.session_path = Some(before);
+            let spec = CommandSpec::program("cmd.exe", vec!["/D".into(), "/K".into()])
+                .with_cwd(fx.a.path().to_string_lossy());
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            let view = cx.new(|cx| {
+                TerminalView::new(launch, pane.id, std::time::Instant::now(), window, cx)
+            });
+            app.terminals.insert(pane.id, view);
+            app.workspace.add_instance(pane);
+        });
+        last_pane_closed(cx, main, &wt);
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(last_notice(cx, main).contains("Claude"));
+    });
+}
+
+#[test]
+fn a_clean_run_leaves_another_panes_conversation_and_worktree_alone() {
+    use crate::workflow_engine::Host as _;
+    use muxel_core::workflow::run::RunWorktree;
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        main.update(cx, |app, window, cx| {
+            let mut pane = Instance::from_preset(fx.pid, &muxel_core::AgentPreset::claude());
+            pane.worktree_id = Some(wt.wid);
+            pane.session_id = Some(Uuid::new_v4().to_string());
+            pane.session_started = true;
+            let id = pane.id;
+            app.workspace.add_instance(pane);
+            app.workspace.project_mut(fx.pid).unwrap().layout = Some(PaneNode::leaf(id));
+            let worktree = RunWorktree {
+                id: wt.wid,
+                path: wt.path.clone(),
+                branch: "muxel/wt".into(),
+            };
+            let gone = app
+                .with_workflow_engine(window, cx, |_, host, _| {
+                    host.discard_worktree(&worktree, [None; 2])
+                })
+                .unwrap();
+            assert!(!gone);
+            assert!(app.workspace.instance(id).is_some());
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
 /// The branch's own commit isn't among those of what the agent switched to, and
 /// deleting the branch would leave it on none.
 #[test]

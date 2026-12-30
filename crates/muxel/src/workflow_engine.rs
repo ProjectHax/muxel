@@ -287,7 +287,7 @@ pub(crate) trait Host {
     /// The run saw nothing in the worktree; remove it and its panes. `false` when it
     /// holds work after all, or that can't be told, or one of its panes
     /// [holds a draft](Self::holds_draft): nothing was removed.
-    fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool;
+    fn discard_worktree(&mut self, worktree: &RunWorktree, owned: [Option<Uuid>; 2]) -> bool;
     fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid>;
     fn notify(&mut self, notice: Notice);
 }
@@ -686,7 +686,9 @@ impl ActiveRun {
             }
             RunAction::DiscardWorktree => {
                 if let Some(worktree) = self.worktree().cloned() {
-                    self.worktree_gone = io.host.discard_worktree(&worktree);
+                    self.worktree_gone = io
+                        .host
+                        .discard_worktree(&worktree, [self.author_pane(), self.review_pane()]);
                     if !self.worktree_gone {
                         // Kept as after a run that changed something, and like the
                         // discard it stands in for, without the author's pane.
@@ -1475,7 +1477,7 @@ impl Engine {
                 worktree: Some(worktree),
                 ..
             })) = delivery
-                && !host.discard_worktree(&worktree)
+                && !host.discard_worktree(&worktree, [None; 2])
             {
                 host.release_worktree(&worktree);
             }
@@ -1788,6 +1790,23 @@ impl Engine {
                 }
             }
             self.store.remove_request(&path);
+        }
+    }
+
+    /// A check of other panes can finish after the run has written its
+    /// record. Mark it gone only once git actually removed the worktree.
+    pub fn worktree_removed(&mut self, wid: Uuid) {
+        for file in self.files.values_mut() {
+            let mut changed = false;
+            for record in &mut file.history {
+                if !record.worktree_gone && record.worktree.as_ref().is_some_and(|w| w.id == wid) {
+                    record.worktree_gone = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                save(&self.store, file);
+            }
         }
     }
 
@@ -2265,7 +2284,7 @@ mod tests {
             self.calls.push(Call::ReleaseWorktree(worktree.clone()));
         }
 
-        fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool {
+        fn discard_worktree(&mut self, worktree: &RunWorktree, _owned: [Option<Uuid>; 2]) -> bool {
             self.calls.push(Call::DiscardWorktree(worktree.clone()));
             !self.holds_work
         }

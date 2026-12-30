@@ -752,12 +752,16 @@ fn a_workflow_discarding_its_unchanged_worktree_keeps_enter_out_of_the_main_wind
         });
         let own = pop_out(cx, &panes.app, main, step.iid);
         cx.simulate_input(own, "half a sen");
+        // Removal waits for the check of the other terminal's folder.
+        panes.app.update(cx, |app, cx| {
+            app.discard_run_worktree(wid, cx);
+        });
+        cx.run_until_parked();
         assert!(
             panes
                 .app
-                .update(cx, |app, cx| app.discard_run_worktree(wid, cx))
+                .read_with(cx, |app, _| app.workspace.worktree(wid).is_none())
         );
-        cx.run_until_parked();
         assert_eq!(panes.closed(cx), "closed: two");
         to_front(cx, main);
         let session = &panes.get("one").session;
