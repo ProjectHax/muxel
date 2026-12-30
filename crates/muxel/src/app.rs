@@ -8830,6 +8830,8 @@ struct PopoutAppState {
     reconnecting: bool,
     session_left: Option<SessionLeft>,
     claude_advice: Option<SharedString>,
+    /// A terminal's Auto switch, what its button reads and its tooltip.
+    auto: Option<(bool, SharedString, String)>,
     confirm: Option<PopoutConfirmState>,
 }
 
@@ -8843,7 +8845,7 @@ struct PopoutConfirmState {
 }
 
 impl PopoutAppState {
-    fn read(app: &MuxelApp, iid: Uuid) -> Self {
+    fn read(app: &MuxelApp, iid: Uuid, cx: &App) -> Self {
         let confirm = app
             .confirm
             .as_ref()
@@ -8862,6 +8864,14 @@ impl PopoutAppState {
             reconnecting: app.reconnecting.contains_key(&iid),
             session_left: app.session_left.get(&iid).copied(),
             claude_advice: app.claude_advice(iid),
+            auto: app
+                .popouts
+                .get(&iid)
+                .and_then(PopOut::terminal_view)
+                .map(|view| {
+                    let tip = app.auto_tooltip(iid, Some(view.read(cx)), false);
+                    (app.auto_continue_on(iid), app.auto_label(iid), tip)
+                }),
             confirm,
         }
     }
@@ -8887,7 +8897,7 @@ impl PopoutView {
         {
             cx.observe(&app, |this, app, cx| {
                 let app = app.read(cx);
-                let state = PopoutAppState::read(app, this.iid);
+                let state = PopoutAppState::read(app, this.iid, cx);
                 if this.app_state.as_ref() != Some(&state) {
                     this.close_confirm = app
                         .confirm
@@ -10062,6 +10072,7 @@ impl Render for PopoutView {
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
         let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
+        let auto = self.app_state.as_ref().and_then(|state| state.auto.clone());
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -10190,6 +10201,25 @@ impl Render for PopoutView {
                                             .tooltip(t("Save"))
                                             .on_click(cx.listener(|this, _e, window, cx| {
                                                 this.save(window, cx)
+                                            }))
+                                    }))
+                                    .children(auto.map(|(on, label, tip)| {
+                                        Button::new("auto")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(on)
+                                            .label(label)
+                                            .tooltip(tip)
+                                            .on_click(cx.listener(|this, _e, _window, cx| {
+                                                let iid = this.iid;
+                                                if let Some(app) = cx
+                                                    .try_global::<MuxelHandle>()
+                                                    .and_then(|h| h.0.upgrade())
+                                                {
+                                                    app.update(cx, |app, cx| {
+                                                        app.toggle_auto_continue(iid, cx)
+                                                    });
+                                                }
                                             }))
                                     }))
                                     .child(
@@ -20219,6 +20249,8 @@ impl MuxelApp {
         self.last_activity_labels
             .retain(|iid, _| live.contains(iid));
         self.exit_logged.retain(|iid| live.contains(iid));
+        self.auto.retain(|iid, _| live.contains(iid));
+        self.readings.retain(&live);
         let closed_mid_outage: Vec<Uuid> = self
             .reconnecting
             .keys()
@@ -20241,7 +20273,7 @@ impl MuxelApp {
             .retain(|iid, _| workspace.instance(*iid).is_some());
         self.attaching
             .retain(|iid| workspace.instance(*iid).is_some());
-        // Auto, the popup for its message and reading aloud are for docked panes only.
+        // Only docked panes have a popup for editing the Auto message.
         if self
             .auto_message_popup
             .is_some_and(|iid| !self.terminals.contains_key(&iid))
@@ -20257,9 +20289,6 @@ impl MuxelApp {
                 self.note_cut_off(window);
             }
         }
-        let docked: HashSet<Uuid> = self.terminals.keys().copied().collect();
-        self.auto.retain(|iid, _| docked.contains(iid));
-        self.readings.retain(&docked);
         // Auto-continue: nudge armed panes whose agent has stalled with work left.
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
@@ -20274,6 +20303,46 @@ impl MuxelApp {
             }
             cx.notify();
         }
+    }
+
+    /// “Auto*” means the pane is using its own message.
+    fn auto_label(&self, iid: Uuid) -> SharedString {
+        if self.auto_continue_on(iid) && self.has_own_continue_message(iid) {
+            SharedString::from(format!("{}*", t("Auto")))
+        } else {
+            t("Auto")
+        }
+    }
+
+    /// The Auto button's tooltip, and whether a right-click on it changes the message.
+    fn auto_tooltip(&self, iid: Uuid, view: Option<&TerminalView>, menu: bool) -> String {
+        let message = self.continue_message_for(iid);
+        let args = [("message", message.as_str())];
+        let tip = match (self.auto_continue_on(iid), menu) {
+            (true, true) => tf(
+                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
+                &args,
+            ),
+            (true, false) => tf(
+                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off.",
+                &args,
+            ),
+            (false, true) => tf(
+                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
+                &args,
+            ),
+            (false, false) => tf(
+                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen.",
+                &args,
+            ),
+        };
+        if !view.is_some_and(Self::auto_goes_by_keys) {
+            return tip;
+        }
+        let limit = t(
+            "muxel can't read this agent's input box. Auto-continue can't see its questions, and only waits for text that you typed here and haven't sent.",
+        );
+        format!("{tip} {limit}")
     }
 
     /// Whether pane `iid` has auto-continue switched on.
@@ -20307,8 +20376,7 @@ impl MuxelApp {
             return;
         }
         let Some(session) = self
-            .terminals
-            .get(&iid)
+            .terminal_view(iid)
             .map(|v| v.read(cx).session().clone())
         else {
             return;
@@ -20365,7 +20433,7 @@ impl MuxelApp {
         let Some(auto) = self.auto.get(&iid).filter(|auto| auto.enabled) else {
             return false;
         };
-        let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return false;
         };
         if !Arc::ptr_eq(view.session(), session) || view.exited() {
@@ -20557,7 +20625,8 @@ impl MuxelApp {
             .collect();
 
         for iid in armed {
-            let (Some(v), Some(a)) = (self.terminals.get(&iid), self.auto.get_mut(&iid)) else {
+            let v = terminal_view_in(iid, &self.terminals, &self.popouts, PopOut::terminal_view);
+            let (Some(v), Some(a)) = (v, self.auto.get_mut(&iid)) else {
                 continue;
             };
             let v = v.read(cx);
@@ -33761,8 +33830,7 @@ impl MuxelApp {
             self.read_aloud_speech = None;
             while let Some(iid) = self.readings.queue.pop_front() {
                 // Another tmux window can have come in front since it finished.
-                let there = self.terminals.contains_key(&iid) && !self.reply_out_of_sight(iid, cx);
-                if there && self.read_aloud_pane(iid, cx) {
+                if !self.reply_out_of_sight(iid, cx) && self.read_aloud_pane(iid, cx) {
                     break;
                 }
             }
@@ -36575,38 +36643,13 @@ impl MuxelApp {
                     // button; diff panes get a "refresh" button instead.
                     .children((kind == InstanceKind::Terminal).then(|| {
                         let on = self.auto_continue_on(iid);
-                        let message = self.continue_message_for(iid);
-                        // "Auto*": on, and typing this pane's own message rather
-                        // than the default from Settings.
-                        let own_message = self.has_own_continue_message(iid);
-                        let label = if on && own_message {
-                            SharedString::from(format!("{}*", t("Auto")))
-                        } else {
-                            t("Auto")
-                        };
-                        let mut tip = if on {
-                            tf(
-                                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
-                                &[("message", &message)],
-                            )
-                        } else {
-                            tf(
-                                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
-                                &[("message", &message)],
-                            )
-                        };
-                        let by_keys = |view: &Entity<TerminalView>| {
-                            Self::auto_goes_by_keys(view.read(cx))
-                        };
-                        if self.terminals.get(&iid).is_some_and(by_keys) {
-                            let limit = t("muxel can't read this agent's input box. Auto-continue can't see its questions, and only waits for text that you typed here and haven't sent.");
-                            tip = format!("{tip} {limit}");
-                        }
+                        let view = self.terminals.get(&iid).map(|view| view.read(cx));
+                        let tip = self.auto_tooltip(iid, view, true);
                         Button::new(SharedString::from(format!("auto-{sid}")))
                             .ghost()
                             .xsmall()
                             .selected(on)
-                            .label(label)
+                            .label(self.auto_label(iid))
                             .tooltip(tip)
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.toggle_auto_continue(iid, cx)
@@ -36626,9 +36669,9 @@ impl MuxelApp {
                             Icon::empty().path("icons/diff.svg"),
                             t("Show changes (git diff)"),
                         )
-                        .on_click(cx.listener(move |this, _e, window, cx| {
-                            this.open_diff_for(iid, window, cx)
-                        }))
+                        .on_click(cx.listener(
+                            move |this, _e, window, cx| this.open_diff_for(iid, window, cx),
+                        ))
                     }))
                     // This pane's own read-aloud: read, pause/resume, start over, stop.
                     .children(
@@ -36644,9 +36687,11 @@ impl MuxelApp {
                             .xsmall()
                             .label("↻")
                             .tooltip(t("Refresh diff"))
-                            .on_click(cx.listener(move |this, _e, _window, cx| {
-                                this.request_diff(iid, cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _e, _window, cx| {
+                                    this.request_diff(iid, cx)
+                                }),
+                            )
                     }))
                     .children(
                         self.editors
@@ -36658,9 +36703,9 @@ impl MuxelApp {
                                     Icon::empty().path("icons/save.svg"),
                                     t("Save"),
                                 )
-                                .on_click(cx.listener(move |this, _e, window, cx| {
-                                    this.save_editor(iid, window, cx)
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _e, window, cx| this.save_editor(iid, window, cx),
+                                ))
                             }),
                     )
                     // Image/markdown editors get a rendered/raw toggle.
@@ -36730,10 +36775,10 @@ impl MuxelApp {
                                         // project, which a secondary window may show
                                         // while another project is active.
                                         #[cfg(not(target_os = "linux"))]
-                                        if let Some(path) = this
-                                            .editors
-                                            .get(&iid)
-                                            .and_then(|editor| editor.read(cx).path().map(PathBuf::from))
+                                        if let Some(path) =
+                                            this.editors.get(&iid).and_then(|editor| {
+                                                editor.read(cx).path().map(PathBuf::from)
+                                            })
                                             && let Some(pid) =
                                                 this.workspace.instance(iid).map(|i| i.project_id)
                                         {
@@ -36767,9 +36812,9 @@ impl MuxelApp {
                             IconName::ExternalLink,
                             t("Pop out"),
                         )
-                        .on_click(cx.listener(move |this, _e, window, cx| {
-                            this.pop_out_instance(iid, window, cx)
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _e, window, cx| this.pop_out_instance(iid, window, cx),
+                        )),
                     )
                     .child(
                         StripIconButton::new(
@@ -36777,9 +36822,11 @@ impl MuxelApp {
                             IconName::Close,
                             t("Close"),
                         )
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.request_close_instance(iid, cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _e, _w, cx| {
+                                this.request_close_instance(iid, cx)
+                            }),
+                        ),
                     );
 
                 // The tab strip is the pane's title bar: a pill per tab (click to

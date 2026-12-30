@@ -1,5 +1,6 @@
 use super::codex_capture_tests::{TempRoot, stop_app_processes};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
+use crate::test_support::show_output;
 use crate::theme;
 use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, WindowHandle};
 use gpui_component::input::InputState;
@@ -302,6 +303,67 @@ fn wait_for_exit(cx: &mut TestAppContext, child: &StopChild) {
 }
 
 #[test]
+fn auto_continue_goes_on_in_a_popped_out_window() {
+    with_app(|cx, window| {
+        // It echoes nothing, so only the test draws.
+        let line = "echo ready& ping -n 600 127.0.0.1 >nul";
+        let args = ["/d", "/q", "/c", line];
+        let (pane, view, child) = popout_fixture_with_args(cx, window, Some("claude"), &args);
+        let session = child.session.clone();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !view.read_with(cx, |view, _| view.visible_text().contains("ready")) {
+            assert!(Instant::now() < deadline, "the program never started");
+            std::thread::sleep(Duration::from_millis(20));
+            show_output(cx, &session);
+        }
+        let edge = "─".repeat(20);
+        let screen = format!("3 pending, 1 completed\r\n{edge}\r\n❯ \r\n{edge}\x1b[3;3H");
+        session.process_probe_output(
+            format!("\x1b]7501;state=idle\x07\x1b[?2004h\x1b[2J\x1b[H{screen}").as_bytes(),
+        );
+        session.clear_bell();
+        show_output(cx, &session);
+        let before = session.input_rev();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.toggle_auto_continue(pane, cx);
+                for _ in 0..10 {
+                    app.tick(window, cx);
+                }
+                assert!(app.auto_continue_on(pane), "popping out switched it off");
+            })
+            .unwrap();
+        assert_ne!(session.input_rev(), before, "it typed nothing");
+        assert!(!session.has_submitted_turn());
+        session.process_probe_output(b"continue");
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        show_output(cx, &session);
+        assert!(session.has_submitted_turn(), "Enter never followed");
+    });
+}
+
+#[test]
+fn a_paused_reading_stays_with_a_popped_out_pane() {
+    with_app(|cx, window| {
+        let (pane, _view, _child) = popout_fixture(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let reading = super::PaneReading {
+                    pieces: vec!["First.".into(), "Second.".into()],
+                    next: 1,
+                };
+                app.readings.panes.insert(pane, reading);
+                app.tick(window, cx);
+                let kept = app.readings.panes.get(&pane).map(|reading| reading.next);
+                assert_eq!(kept, Some(1), "it would start over");
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn unrelated_app_updates_do_not_render_three_quiet_popouts() {
     with_app_drawing(true, |cx, window| {
         let fixtures: Vec<_> = (0..3).map(|_| popout_fixture(cx, window)).collect();
@@ -456,6 +518,15 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
         reset();
         window
             .update(cx, |app, _, cx| app.cancel_confirm(cx))
+            .unwrap();
+        draw(cx);
+        assert!(count(pane) > 0);
+        assert_eq!(count(other), 0);
+
+        // Its Auto switch.
+        reset();
+        window
+            .update(cx, |app, _, cx| app.toggle_auto_continue(pane, cx))
             .unwrap();
         draw(cx);
         assert!(count(pane) > 0);
