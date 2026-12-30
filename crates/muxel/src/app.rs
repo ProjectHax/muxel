@@ -177,6 +177,8 @@ mod restart_pending;
 mod restart_refused_launch_tests;
 #[cfg(all(test, windows))]
 mod restart_retry_tests;
+#[cfg(test)]
+mod terminal_link_menu_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
@@ -4575,8 +4577,11 @@ fn terminal_pane_element(
         .size_full()
         .child(terminal)
         .context_menu(move |mut menu, window, cx| {
-            if let Some(url) = view.read(cx).link_at_pointer(cx) {
-                let foreground_url = url.clone();
+            if view.read(cx).take_right_click_copied() {
+                return menu;
+            }
+            if let Some(link) = view.read(cx).link_at_pointer(cx) {
+                let foreground_url = link.url.clone();
                 menu = menu.item(
                     PopupMenuItem::new(t("Open link")).on_click(window.listener_for(
                         &view,
@@ -4585,17 +4590,26 @@ fn terminal_pane_element(
                         },
                     )),
                 );
-                let background_url = url.clone();
+                let background_url = link.url.clone();
                 menu = menu.item(PopupMenuItem::new(t("Open in new tab")).on_click(
                     window.listener_for(&view, move |this, _e, window, cx| {
                         open_link_from_menu(this, background_url.clone(), true, window, cx);
                     }),
                 ));
-                return menu.item(
+                let copy_url = link.url;
+                menu = menu.item(
                     PopupMenuItem::new(t("Copy link"))
                         .icon(IconName::Copy)
                         .on_click(window.listener_for(&view, move |_this, _e, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        })),
+                );
+                let copy_text = link.text;
+                return menu.item(
+                    PopupMenuItem::new(t("Copy link text"))
+                        .icon(IconName::Copy)
+                        .on_click(window.listener_for(&view, move |_this, _e, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                         })),
                 );
             }
