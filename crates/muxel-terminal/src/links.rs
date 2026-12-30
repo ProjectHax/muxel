@@ -57,6 +57,29 @@ pub struct StitchedRows {
     pub row_base: usize,
     pub row_start: usize,
     pub row_len: usize,
+    /// Where each row starts: its first character here, and the column that it's in.
+    rows: Vec<(usize, usize)>,
+}
+
+impl StitchedRows {
+    /// The columns that the characters `start..end` have on each of their rows, and the first of
+    /// those rows.
+    pub fn columns(&self, start: usize, end: usize) -> (usize, Vec<(usize, usize)>) {
+        let mut first = 0;
+        let mut spans = Vec::new();
+        for (index, &(base, column)) in self.rows.iter().enumerate() {
+            let next = self.rows.get(index + 1);
+            let row_end = next.map_or(self.chars.len(), |&(base, _)| base).min(end);
+            let row_start = start.max(base);
+            if row_start < row_end {
+                if spans.is_empty() {
+                    first = index;
+                }
+                spans.push((row_start - base + column, row_end - base + column));
+            }
+        }
+        (first, spans)
+    }
 }
 
 /// Blank the chrome outside a TUI row's paired vertical box borders.
@@ -96,6 +119,7 @@ pub fn stitch_rows(
     let mut row_start = 0;
     let mut row_len = 0;
     let mut clicked_in_content = false;
+    let mut starts = Vec::with_capacity(rows.len());
     for (index, (row, soft_wraps_to_next)) in rows.iter().enumerate() {
         let hard_continuation = index > 0 && !rows[index - 1].1;
         let start = if hard_continuation {
@@ -119,6 +143,7 @@ pub fn stitch_rows(
             row_len = end.saturating_sub(start);
             clicked_in_content = clicked_col >= start && clicked_col < end;
         }
+        starts.push((chars.len(), start));
         chars.extend(row[start..end].iter().copied());
     }
     StitchedRows {
@@ -128,6 +153,7 @@ pub fn stitch_rows(
         row_base,
         row_start,
         row_len,
+        rows: starts,
     }
 }
 

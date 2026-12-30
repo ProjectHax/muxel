@@ -70,7 +70,7 @@ pub use startup::{StartupQuestion, TaskNotStarted};
 pub use view::{
     AgentStatus, DisplayEpoch, LocalPaste, LocalPasteHandler, OpenLink, OpenLinkBackground,
     PathPasteErrorHandler, PromptSubmission, PromptSubmissionState, TerminalCursorShape,
-    TerminalFocusObserver, TerminalFocusProfile, TerminalLaunch, TerminalMouseMode,
+    TerminalFocusObserver, TerminalFocusProfile, TerminalLaunch, TerminalLink, TerminalMouseMode,
     TerminalNotifyCause, TerminalRuntimeSnapshot, TerminalStatusCoverage, TerminalStatusReason,
     TerminalView, TextPasteErrorHandler, clean_agent_title, pane_grid,
     paste_clipboard_into_session,

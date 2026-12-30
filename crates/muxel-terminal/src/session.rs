@@ -2071,6 +2071,8 @@ pub(crate) struct HoveredLink {
     pub end: usize,
     /// What a click opens: an `http(s)://` URL or a `file://` URI.
     pub url: String,
+    /// Visible text of the link in the terminal (unwrapped across lines).
+    pub text: String,
 }
 
 /// Last known pointer position inside the terminal grid (for re-hit-testing when
@@ -2343,6 +2345,9 @@ pub struct TerminalSession {
     hovered_link: Mutex<Option<HoveredLink>>,
     /// Latest pointer position over this terminal (for Ctrl-down re-hit-test).
     pointer_hit: Mutex<Option<PointerHit>>,
+    /// Set when a right-click immediately copied an active selection, so the
+    /// wrapping context menu stays closed on that click, and the program isn't told of it.
+    right_click_copied: AtomicBool,
     /// When output was last processed (for idle/status detection). A batch
     /// that only repainted a status bar (`redraws_only_a_status_bar`) doesn't
     /// count.
@@ -3036,6 +3041,7 @@ impl TerminalSession {
             issue_hover_wait_spawned: AtomicBool::new(false),
             hovered_link: Mutex::new(None),
             pointer_hit: Mutex::new(None),
+            right_click_copied: AtomicBool::new(false),
             last_output: Mutex::new(Instant::now()),
             output_seen: AtomicBool::new(false),
             output_held: AtomicBool::new(false),
@@ -4793,6 +4799,18 @@ impl TerminalSession {
 
     pub(crate) fn pointer_hit(&self) -> Option<PointerHit> {
         *self.pointer_hit.lock()
+    }
+
+    pub(crate) fn set_right_click_copied(&self, copied: bool) {
+        self.right_click_copied.store(copied, Ordering::SeqCst);
+    }
+
+    pub(crate) fn right_click_copied(&self) -> bool {
+        self.right_click_copied.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_right_click_copied(&self) -> bool {
+        self.right_click_copied.swap(false, Ordering::SeqCst)
     }
 
     /// Buffer-line indices (negative = history) containing `needle`

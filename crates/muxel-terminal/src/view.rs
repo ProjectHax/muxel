@@ -3972,6 +3972,14 @@ impl TerminalLaunch {
     }
 }
 
+/// A link under the pointer in a terminal pane: its resolved target URL and the
+/// visible text displayed in the terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub url: String,
+    pub text: String,
+}
+
 impl TerminalView {
     /// Notify now or arm one trailing-edge notify. A leading-edge throttle alone
     /// can leave the final output batch stale forever when output stops inside
@@ -5354,7 +5362,7 @@ impl TerminalView {
     /// Link under the last pointer position, if the terminal grid can resolve one.
     /// Used by the right-click context menu, so issue numbers are excluded and
     /// right-clicking `#N` keeps its ordinary terminal behavior.
-    pub fn link_at_pointer(&self, cx: &App) -> Option<String> {
+    pub fn link_at_pointer(&self, cx: &App) -> Option<TerminalLink> {
         let hit = self.session.pointer_hit()?;
         crate::element::link_at(
             &self.session,
@@ -5366,7 +5374,16 @@ impl TerminalView {
             crate::element::LinkScope::Standard,
             cx.background_executor(),
         )
-        .map(|link| link.url)
+        .map(|link| TerminalLink {
+            url: link.url,
+            text: link.text,
+        })
+    }
+
+    /// Returns `true` once when the most recent right-click already copied an
+    /// active text selection so the wrapping context menu stays closed.
+    pub fn take_right_click_copied(&self) -> bool {
+        self.session.take_right_click_copied()
     }
 
     /// Take the underline off a link the pointer is on, until it moves.
