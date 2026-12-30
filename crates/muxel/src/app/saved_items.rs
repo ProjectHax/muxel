@@ -244,7 +244,7 @@ impl MuxelApp {
     fn edited_preset(&self, cx: &App) -> Option<AgentPreset> {
         let ui = &self.settings_ui;
         let before = self.presets.get(ui.selected_preset?)?.clone();
-        let args = typed(&ui.p_args, cx);
+        let args = ui.p_args.read(cx).value();
         let delay = typed(&ui.p_startup_delay, cx);
         Some(AgentPreset {
             name: typed(&ui.p_name, cx),
@@ -255,9 +255,13 @@ impl MuxelApp {
             model_flag: Some(typed(&ui.p_model_flag, cx)),
             effort: Some(typed(&ui.p_effort, cx)),
             effort_flag: Some(typed(&ui.p_effort_flag, cx)),
-            // One with an unbalanced quote is split at spaces: see `save_preset`.
-            args: split_preset_args(&args)
-                .unwrap_or_else(|| args.split_whitespace().map(str::to_owned).collect()),
+            args: if args == ui.loaded_preset_args {
+                before.args
+            } else {
+                // An unbalanced quote falls back to splitting at spaces (see save_preset).
+                split_preset_args(&args)
+                    .unwrap_or_else(|| args.split_whitespace().map(str::to_owned).collect())
+            },
             system_prompt: Some(typed(&ui.p_prompt, cx)),
             injection: match &ui.p_injection {
                 InjectionMode::CliFlag { .. } => InjectionMode::CliFlag {

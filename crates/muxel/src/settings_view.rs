@@ -151,9 +151,24 @@ pub enum SettingsSection {
     Cloud,
 }
 
+/// Return what the field actually shows. A single-line input can remove
+/// line breaks or tabs even on load, before the user has edited anything.
+pub fn load_command(
+    input: &Entity<InputState>,
+    words: &[String],
+    window: &mut Window,
+    cx: &mut App,
+) -> SharedString {
+    let text = muxel_core::join_preset_args(words);
+    input.update(cx, |s, cx| s.set_value(text, window, cx));
+    input.read(cx).value()
+}
+
 /// Editable widgets + selection state for the settings page.
 pub struct SettingsUi {
     pub section: SettingsSection,
+    pub loaded_shell_command: SharedString,
+    pub loaded_preset_args: SharedString,
 
     // Agent preset editor.
     pub selected_preset: Option<usize>,
@@ -507,6 +522,8 @@ impl SettingsUi {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
             section: SettingsSection::Appearance,
+            loaded_shell_command: SharedString::default(),
+            loaded_preset_args: SharedString::default(),
             selected_preset: None,
             p_injection: InjectionMode::None,
             p_kind: PresetKind::Terminal,

@@ -374,9 +374,7 @@ impl MuxelApp {
                 }
             }
             TextSetting::DefaultShellCommand => {
-                if ui.default_shell_command.read(cx).value().as_ref()
-                    != muxel_core::join_preset_args(&self.settings.default_shell_command)
-                {
+                if ui.default_shell_command.read(cx).value() != ui.loaded_shell_command {
                     self.apply_default_shell_command(window, cx);
                 }
             }
