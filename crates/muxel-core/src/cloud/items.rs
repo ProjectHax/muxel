@@ -1101,7 +1101,7 @@ mod tests {
         let presets_b = [preset("Claude", 99)];
         let carry = HashMap::new();
         let mut a = Settings::default();
-        a.runners.truncate(0);
+        a.runners.clear();
         let mut r = crate::Runner::defaults().remove(0);
         r.preset_id = Some(Uuid::from_u128(1));
         a.runners.push(r.clone());

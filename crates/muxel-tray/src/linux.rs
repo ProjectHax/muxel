@@ -26,7 +26,7 @@ struct MuxelTray {
 /// Convert RGBA8 pixels to an SNI icon (ARGB32, network byte order).
 fn to_sni_icon(rgba: &super::TrayIconRgba) -> ksni::Icon {
     let mut data = rgba.bytes.clone();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         // [R, G, B, A] -> [A, R, G, B]
         px.rotate_right(1);
     }

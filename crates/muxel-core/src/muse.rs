@@ -148,10 +148,8 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .unwrap();
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
+        let (pairs, _) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         assert_eq!(
             String::from_utf16(&units).unwrap(),
             format!(

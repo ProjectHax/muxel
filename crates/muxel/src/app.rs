@@ -2892,11 +2892,11 @@ pub(crate) fn program_on_path(program: &str) -> bool {
     // A bare program name like "claude" is installed as claude.exe / claude.cmd on
     // Windows, so the extension-less join would otherwise never match.
     fn exec_with_ext(p: &std::path::Path) -> bool {
-        if is_exec(p) {
-            return true;
-        }
         #[cfg(windows)]
         {
+            if is_exec(p) {
+                return true;
+            }
             let exts =
                 std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
             exts.split(';').filter(|e| !e.is_empty()).any(|ext| {
@@ -2906,7 +2906,7 @@ pub(crate) fn program_on_path(program: &str) -> bool {
             })
         }
         #[cfg(not(windows))]
-        false
+        is_exec(p)
     }
     if program.contains('/') || program.contains('\\') {
         return exec_with_ext(std::path::Path::new(program));
@@ -4952,33 +4952,18 @@ fn keybinding_for(action: &str, keystroke: &str, context: Option<&str>) -> Optio
         "NewWindow" => KeyBinding::new(keystroke, NewWindow, context),
         // NewAgent1..9 — the trailing digit is the 1-based preset index.
         a if a.starts_with("NewAgent") => {
-            match a
-                .strip_prefix("NewAgent")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, NewAgent(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("NewAgent")?.parse().ok()?;
+            KeyBinding::new(keystroke, NewAgent(n), context)
         }
         // JumpToTab1..9 — the trailing digit is the tab index.
         a if a.starts_with("JumpToTab") => {
-            match a
-                .strip_prefix("JumpToTab")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToTab(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("JumpToTab")?.parse().ok()?;
+            KeyBinding::new(keystroke, JumpToTab(n), context)
         }
         // JumpToProject1..9 — the trailing digit is the project index.
         a if a.starts_with("JumpToProject") => {
-            match a
-                .strip_prefix("JumpToProject")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToProject(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("JumpToProject")?.parse().ok()?;
+            KeyBinding::new(keystroke, JumpToProject(n), context)
         }
         _ => return None,
     })

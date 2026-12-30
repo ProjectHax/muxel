@@ -2244,11 +2244,8 @@ mod tests {
                 root.to_str().unwrap(),
                 endpoint.to_str().unwrap(),
             ];
-            for ((pair, name), value) in args[..expected.len() * 2]
-                .chunks_exact(2)
-                .zip(expected)
-                .zip(actual_values)
-            {
+            let (pairs, _) = args[..expected.len() * 2].as_chunks::<2>();
+            for ((pair, name), value) in pairs.iter().zip(expected).zip(actual_values) {
                 assert_eq!(pair[0], "-c");
                 let prefix = format!("shell_environment_policy.set.{name}=");
                 let encoded = pair[1].strip_prefix(&prefix).unwrap();
