@@ -396,6 +396,83 @@ fn pr136_shared_policy_grok_title_turn_finishes_beside_shell_monitor_panel() {
     assert_eq!(stable.completion_revision, ended.completion_revision);
 }
 
+// Grok 1.0.116 draws square corners and puts the model in the lower edge.
+fn finished_grok_panel(panel: &str) -> TerminalRuntimeSnapshot {
+    let mut probe = Probe::new();
+    probe.session.mark_turn_submitted();
+    let screen = format!(
+        "     ok
+
+     Worked for 12s
+
+   {panel}
+
+  ┌───────────────────────────────────┐
+  │ >                                 │
+  └───────────────── Grok 4.7 (high) ─┘
+  [>_>] pane · grok
+  Shift+Tab:mode  │  Ctrl+x:shortcuts"
+    );
+    probe.sample_provider_screen(
+        Duration::ZERO,
+        &screen,
+        b"",
+        TitleProvider::Grok,
+        "⠦ - Responding - Review task - grok",
+    );
+    probe.sample_provider_screen(
+        Duration::from_secs(1),
+        &screen,
+        b"",
+        TitleProvider::Grok,
+        "Review task - grok",
+    )
+}
+
+#[test]
+fn grok_square_panel_lists_a_task_and_warns_on_close() {
+    use muxel_core::AgentActivityState;
+    use muxel_core::control::AgentState;
+    use muxel_core::pane_work::{PaneFacts, Report, close_reading};
+    use muxel_core::recoverable_close::CloseEvidence;
+
+    let ended = finished_grok_panel("v Tasks 1\n   · Run Build                     4s");
+    assert_eq!(ended.status, AgentStatus::Done);
+    assert_eq!(ended.reason, super::TerminalStatusReason::ProviderTitle);
+    assert_eq!(ended.background, Some(SHELL));
+    let facts = PaneFacts::Agent(Report {
+        level: AgentActivityState::Done,
+        source: CloseEvidence::Title,
+        attributable: ended.attributable,
+        background: ended.background.is_some(),
+        startup_working: false,
+    });
+    assert_eq!(
+        close_reading(&facts),
+        (AgentState::Working, CloseEvidence::Background, true)
+    );
+}
+
+#[test]
+fn grok_square_panel_holds_a_finished_turn_for_a_subagent() {
+    let ended = finished_grok_panel("v Subagents 1\n   . Subagent Build");
+    assert_eq!(ended.status, AgentStatus::Working);
+    assert_eq!(ended.reason, super::TerminalStatusReason::BackgroundWork);
+    assert_eq!(ended.background, Some(SUBAGENTS));
+}
+
+#[test]
+fn grok_status_line_square_corner_below_round_box_keeps_the_task() {
+    let screen = "v Tasks 1\n· Run Build\n╭──────────╮\n│ >        │\n╰──────────╯\n┌─ main\nShift+Tab:mode  │  Ctrl+x:shortcuts";
+    assert_eq!(super::grok_panel_background(screen), SHELL);
+}
+
+#[test]
+fn grok_status_line_round_corner_below_square_box_keeps_the_task() {
+    let screen = "v Tasks 1\n· Run Build\n┌──────────┐\n│ > draft  │\n│   line 2 │\n└──────────┘\n╭─ main\nShift+Tab:mode  │  Ctrl+x:shortcuts";
+    assert_eq!(super::grok_panel_background(screen), SHELL);
+}
+
 #[test]
 fn pr136_shared_reconcile_coalesced_turn_restarts_its_hold_clock_once() {
     let mut probe = Probe::new();
