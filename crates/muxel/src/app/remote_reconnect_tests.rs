@@ -1,7 +1,7 @@
 use super::diff_refresh_tests::draws;
 use super::remote_editor_tests;
 use super::{
-    ClaudeBackgroundLaunch, LoopLaunch, LoopRun, MuxelApp, SessionLeft, SttState,
+    ClaudeBackgroundLaunch, LoopLaunch, LoopRun, MuxelApp, NotifKind, SessionLeft, SttState,
     TerminalSpawnMeta, launch_token_current,
 };
 use crate::theme;
@@ -31,6 +31,18 @@ thread_local! {
     static ASKED: RefCell<Vec<async_channel::Sender<StillRuns>>> =
         const { RefCell::new(Vec::new()) };
     static TMUX_CLIENTS: Cell<bool> = const { Cell::new(false) };
+    static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
+    static PROGRAM_ON_PATH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub(super) fn program_on_path_override() -> Option<bool> {
+    PROGRAM_ON_PATH.get()
+}
+
+#[derive(Clone, Copy)]
+enum Client {
+    Missing,
+    Working,
 }
 
 /// Replace only remote I/O. Dispatch, ticks, ownership and result landing still
@@ -71,7 +83,23 @@ impl Drop for TmuxClients {
 }
 
 /// What the app starts with `spec`.
-pub(super) fn launched(spec: CommandSpec) -> CommandSpec {
+pub(super) fn launched(mut spec: CommandSpec) -> CommandSpec {
+    if let Some(client) = CLIENT.get() {
+        assert!(matches!(spec.program.as_str(), "sshpass" | "ssh"));
+        spec.program = match client {
+            // A file cannot also be the directory holding this executable.
+            Client::Missing => std::env::current_exe()
+                .unwrap()
+                .join("sshpass.exe")
+                .display()
+                .to_string(),
+            Client::Working => "cmd.exe".into(),
+        };
+        spec.args = ["/d", "/k"].map(String::from).to_vec();
+        if spec.tmux_input.is_some() {
+            return tmux_client(spec);
+        }
+    }
     if TMUX_CLIENTS.get() {
         tmux_client(spec)
     } else {
@@ -111,6 +139,8 @@ impl Probes {
 
 impl Drop for Probes {
     fn drop(&mut self) {
+        CLIENT.set(None);
+        PROGRAM_ON_PATH.set(None);
         PROBES.with_borrow_mut(|slot| *slot = None);
         ASKED.with_borrow_mut(Vec::clear);
     }
@@ -1394,7 +1424,7 @@ fn a_popped_out_pane_that_cannot_start_docks_with_its_error() {
         assert_eq!(probes.count(), 1, "it waits for Restart");
         window
             .read_with(cx, |app, _| {
-                assert_eq!(app.failed_launches[&iid], "no terminal left");
+                assert!(app.failed_launches[&iid].starts_with("no terminal left"));
                 let pid = app.workspace.instance(iid).unwrap().project_id;
                 let layout = &app.workspace.project(pid).unwrap().layout;
                 assert!(layout.as_ref().unwrap().find_path(iid).is_some());
@@ -1949,4 +1979,704 @@ fn a_popped_out_pane_that_cannot_start_takes_the_keyboard_only_from_its_own_wind
                 .unwrap();
         });
     }
+}
+
+const NOON: u64 = 12 * 60 * 60;
+const NOON_TOD: u32 = 12 * 60 * 60;
+
+fn host_without_client(app: &mut MuxelApp, tmux: bool) -> Uuid {
+    CLIENT.set(Some(Client::Missing));
+    app._loop_timer = gpui::Task::ready(());
+    app._status_timer = gpui::Task::ready(());
+    app.remote_branch_poll_inflight = true;
+    app.notifications_enabled = false;
+    let mut host = RemoteHost::new("fixture", "unused.invalid");
+    host.auth = SshAuth::Password;
+    host.default_use_tmux = tmux;
+    app.session_passwords.insert(host.id, "fixture".into());
+    let mut project = Project::new("On a host", "/srv/app");
+    project.remote = Some(RemoteRef {
+        host_id: host.id,
+        remote_root: "/srv/app".into(),
+    });
+    app.remotes.push(host);
+    let pid = app.workspace.add_project(project);
+    app.workspace.active_project = Some(pid);
+    app.current_workspace = Some(Uuid::new_v4());
+    pid
+}
+
+fn start_five_minute_loop(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    tmux: bool,
+) -> Uuid {
+    let pid = window
+        .update(cx, |app, window, cx| {
+            let pid = host_without_client(app, tmux);
+            let agent = AgentPreset::amp();
+            let mut lp = muxel_core::Loop::new("Nightly", pid);
+            lp.preset_id = Some(agent.id);
+            lp.prompt = "echo submitted".into();
+            lp.schedule = muxel_core::LoopSchedule::EveryMinutes { minutes: 5 };
+            app.presets.push(agent);
+            app.loops.push(lp);
+            app.fire_loop(app.loops.len() - 1, NOON, window, cx);
+            pid
+        })
+        .unwrap();
+    cx.run_until_parked();
+    pid
+}
+
+fn host_answers(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    probes: &Probes,
+    index: usize,
+) {
+    let target = SessionTarget::new("fixture", Some(crate::integrations::profile_tmux_socket()));
+    probes.0.lock().unwrap()[index]
+        .take()
+        .unwrap()
+        .try_send(Ok(target))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let launching = window
+            .read_with(cx, |app, _| !app.terminal_launching.is_empty())
+            .unwrap();
+        if !launching {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deferred host launch never landed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FailedRoadScreen {
+    panes: usize,
+    layout_leaves: usize,
+    terminals: usize,
+    failed_launches: usize,
+    armed_tasks: usize,
+    error_notices: usize,
+    started_notices: usize,
+    dev_errors: usize,
+}
+
+fn capture_screen(app: &MuxelApp, pid: Uuid) -> FailedRoadScreen {
+    let panes: Vec<_> = app
+        .workspace
+        .instances
+        .iter()
+        .filter(|i| i.project_id == pid)
+        .collect();
+    let layout_leaves = app
+        .workspace
+        .project(pid)
+        .and_then(|p| p.layout.as_ref())
+        .map_or(0, |l| l.collect_instances().len());
+    let error_notices = app
+        .notifications
+        .iter()
+        .filter(|n| matches!(n.kind, NotifKind::Error))
+        .count();
+    let started_notices = app
+        .notifications
+        .iter()
+        .filter(|n| matches!(n.kind, NotifKind::Success))
+        .count();
+    FailedRoadScreen {
+        panes: panes.len(),
+        layout_leaves,
+        terminals: app.terminals.len(),
+        failed_launches: app.failed_launches.len(),
+        armed_tasks: panes.iter().filter(|i| i.auto_submit).count(),
+        error_notices,
+        started_notices,
+        dev_errors: app.dev_log.len(),
+    }
+}
+
+fn tick_at(
+    app: &mut MuxelApp,
+    now_epoch: u64,
+    now_tod: u32,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    app.process_running_loops(cx);
+    app.tick_loops_at(now_epoch, now_tod, window, cx);
+}
+
+fn wait_for_submission_on(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid) {
+    let session = window
+        .read_with(cx, |app, cx| {
+            app.terminals
+                .get(&iid)
+                .expect("expected live terminal for pane")
+                .read(cx)
+                .session()
+                .clone()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !session.has_submitted_turn() {
+        assert!(
+            Instant::now() < deadline,
+            "the recovered loop never got its task"
+        );
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_submission(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    let iid = window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.terminals.len(),
+                1,
+                "recovered run did not open its terminal"
+            );
+            *app.terminals.keys().next().unwrap()
+        })
+        .unwrap();
+    wait_for_submission_on(cx, window, iid);
+}
+
+fn reload_saved_project(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pid: Uuid) {
+    window
+        .update(cx, |app, window, cx| {
+            let path = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+            let saved = muxel_store::load_workspace_from(&path).unwrap();
+            for view in app.terminals.values() {
+                view.read(cx).session().kill();
+            }
+            app.terminals.clear();
+            app.failed_launches.clear();
+            app.running_loops.clear();
+            app.terminal_launching.clear();
+            app.terminal_launches.clear();
+            app.workspace = saved;
+            app.spawn_project_terminals_now(pid, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[test]
+fn a_missing_ssh_client_never_opens_a_local_shell() {
+    with_app_drawing(true, |cx, window, _| {
+        let marker = std::env::temp_dir().join(format!("muxel-ssh-guard-{}.txt", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&marker);
+        let iid = window
+            .update(cx, |app, window, cx| {
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                let pid = host_without_client(app, false);
+                let instance = Instance::shell(pid);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                let (spec, _) = app.command_for(iid, None).unwrap();
+                assert!(
+                    !spec.allow_shell_fallback,
+                    "a local shell could be attempted"
+                );
+                app.spawn_terminal(iid, window, cx);
+                app.focus_instance(iid, window, cx);
+                window.activate_window();
+                iid
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(
+            window.into(),
+            &format!("echo ran > \"{}\"", marker.display()),
+        );
+        cx.simulate_keystrokes(window.into(), "enter");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!ran, "typing reached a local shell");
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    !app.terminals.contains_key(&iid),
+                    "a local shell opened in the host's pane"
+                );
+                assert!(
+                    app.failed_launches.get(&iid).is_some_and(|e| !e.is_empty()),
+                    "the pane shows no launch error"
+                );
+            })
+            .unwrap();
+    });
+}
+
+fn failed_ssh_pane(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    tmux: bool,
+) -> (Uuid, Uuid) {
+    window
+        .update(cx, |app, window, cx| {
+            app.main_window = Some(window.window_handle());
+            let pid = host_without_client(app, tmux);
+            let mut pane = Instance::shell(pid);
+            let iid = pane.id;
+            // Another computer runs this pane in tmux. We know the session's
+            // name and socket, so launching needs no owner lookup.
+            pane.use_tmux = tmux;
+            pane.tmux_session = Some("elsewhere".into());
+            pane.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+            app.workspace.add_instance(pane);
+            app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+            app.spawn_terminal(iid, window, cx);
+            assert!(app.failed_launches.contains_key(&iid));
+            assert!(app.terminal_view(iid).is_none());
+            (pid, iid)
+        })
+        .unwrap()
+}
+
+#[test]
+fn closing_a_failed_ssh_pane_never_queues_a_kill_on_the_host() {
+    for undo in [false, true] {
+        with_app(|cx, window, _| {
+            let (pid, iid) = failed_ssh_pane(cx, window, false);
+            window
+                .update(cx, |app, window, cx| {
+                    if undo {
+                        let group = app.hold_closes(vec![(iid, false)], None, cx).unwrap();
+                        CLIENT.set(Some(Client::Working));
+                        app.undo_close(group, window, cx);
+                        assert!(!app.is_closing(iid));
+                        assert!(app.failed_launches.contains_key(&iid));
+                    }
+                    let pane = app.workspace.instance(iid).unwrap();
+                    assert_eq!(pane.tmux_session.as_deref(), Some("elsewhere"));
+                    assert!(app.failed_launches[&iid].contains(
+                        "Closing this pane won't stop any agent already running on the host."
+                    ));
+                    app.hold_closes(vec![(iid, false)], None, cx).unwrap();
+                    // The countdown's final close, after the shared layout check.
+                    app.close_instance_inner(iid, "close (countdown)", cx);
+                    assert!(app.workspace.instance(iid).is_none());
+                    assert!(app.closed_sessions_of(pid).is_empty(), "kill queued");
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn closing_after_cancelling_the_restart_password_leaves_the_session_alone() {
+    with_app(|cx, window, _| {
+        let (pid, iid) = failed_ssh_pane(cx, window, true);
+        window
+            .update(cx, |app, window, cx| {
+                let host = app.remote_host_for_instance(iid).unwrap();
+                app.session_passwords.remove(&host.id);
+                CLIENT.set(Some(Client::Working));
+                app.restart_agent(iid, window, cx);
+                assert!(app.password_prompt.is_some());
+                app.close_password_prompt(window, cx);
+                app.close_instance(iid, cx);
+                assert!(app.workspace.instance(iid).is_none());
+                assert!(app.closed_sessions_of(pid).is_empty(), "kill queued");
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn closing_after_a_successful_ssh_restart_ends_the_tmux_session_once() {
+    with_app(|cx, window, _| {
+        let (pid, iid) = failed_ssh_pane(cx, window, true);
+        CLIENT.set(Some(Client::Working));
+        window
+            .update(cx, |app, window, cx| app.restart_agent(iid, window, cx))
+            .unwrap();
+        wait_until(cx, window, "the new tmux client", |app, cx| {
+            app.runs_in_tmux(iid, cx)
+        });
+        window
+            .update(cx, |app, _, cx| {
+                assert!(app.closed_sessions_of(pid).is_empty());
+                app.close_instance(iid, cx);
+                // Stop the queued close before it connects to the fixture host.
+                app.current_workspace = None;
+                let pending = app.closed_sessions_of(pid);
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].instance, iid);
+                assert_eq!(pending[0].name, "elsewhere");
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_host_loop_keeps_firing_when_ssh_client_fails_and_runs_when_it_returns() {
+    for tmux in [false, true] {
+        with_app(|cx, window, probes| {
+            let pid = start_five_minute_loop(cx, window, tmux);
+            if tmux {
+                assert_eq!(probes.count(), 1);
+                host_answers(cx, window, probes, 0);
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    assert!(app.terminals.is_empty(), "a fallback shell opened");
+                    assert_eq!(app.failed_launches.len(), 1);
+                    let path =
+                        muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+                    let saved = muxel_store::load_workspace_from(&path).unwrap();
+                    let pane = saved
+                        .instances
+                        .iter()
+                        .find(|i| i.project_id == pid)
+                        .unwrap();
+                    assert!(
+                        !pane.auto_submit,
+                        "failed SSH spawn left auto_submit armed for reopen"
+                    );
+                    assert_eq!(
+                        pane.system_prompt.as_deref(),
+                        Some("echo submitted"),
+                        "failed SSH spawn erased task text"
+                    );
+                    // 12:01 is not due yet.
+                    tick_at(app, NOON + 60, NOON_TOD + 60, window, cx);
+                    assert_eq!(
+                        app.workspace
+                            .instances
+                            .iter()
+                            .filter(|i| i.project_id == pid)
+                            .count(),
+                        1
+                    );
+                    // 12:05 fires again.
+                    tick_at(app, NOON + 300, NOON_TOD + 300, window, cx);
+                    assert_eq!(
+                        app.workspace
+                            .instances
+                            .iter()
+                            .filter(|i| i.project_id == pid)
+                            .count(),
+                        2,
+                        "12:05 fire was skipped (tmux={tmux})"
+                    );
+                })
+                .unwrap();
+            if tmux {
+                assert_eq!(probes.count(), 2);
+                host_answers(cx, window, probes, 1);
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    assert!(app.terminals.is_empty());
+                    assert_eq!(app.failed_launches.len(), 2);
+                    // Client returns before 12:10; the next fire runs on the host.
+                    CLIENT.set(Some(Client::Working));
+                    tick_at(app, NOON + 600, NOON_TOD + 600, window, cx);
+                })
+                .unwrap();
+            if tmux {
+                assert_eq!(probes.count(), 3);
+                host_answers(cx, window, probes, 2);
+            }
+            wait_for_submission(cx, window);
+        });
+    }
+}
+
+#[test]
+fn three_failed_ssh_fires_leave_the_same_screen_as_three_failed_lookups() {
+    let run_failed_lookup_road = || {
+        let mut screen = None;
+        with_app(|cx, window, probes| {
+            let pid = start_five_minute_loop(cx, window, true);
+            for (step, offset) in [(0usize, 0u64), (1, 300), (2, 600)] {
+                if step > 0 {
+                    window
+                        .update(cx, |app, window, cx| {
+                            tick_at(app, NOON + offset, NOON_TOD + offset as u32, window, cx);
+                        })
+                        .unwrap();
+                }
+                assert_eq!(probes.count(), step + 1);
+                probes.fail(step, "the host can't be reached");
+                cx.run_until_parked();
+            }
+            screen = Some(
+                window
+                    .read_with(cx, |app, _| capture_screen(app, pid))
+                    .unwrap(),
+            );
+            window
+                .update(cx, |app, window, cx| {
+                    CLIENT.set(Some(Client::Working));
+                    tick_at(app, NOON + 900, NOON_TOD + 900, window, cx);
+                })
+                .unwrap();
+            assert_eq!(probes.count(), 4);
+            host_answers(cx, window, probes, 3);
+            wait_for_submission(cx, window);
+        });
+        screen.unwrap()
+    };
+
+    let lookup_screen = run_failed_lookup_road();
+    assert_eq!(
+        lookup_screen,
+        FailedRoadScreen {
+            panes: 3,
+            layout_leaves: 3,
+            terminals: 0,
+            failed_launches: 3,
+            armed_tasks: 3,
+            error_notices: 3,
+            started_notices: 3,
+            dev_errors: 3,
+        }
+    );
+
+    let expected_ssh_screen = FailedRoadScreen {
+        armed_tasks: 0,
+        ..lookup_screen
+    };
+
+    for tmux in [false, true] {
+        let mut ssh_screen = None;
+        with_app(|cx, window, probes| {
+            let pid = start_five_minute_loop(cx, window, tmux);
+            for (step, offset) in [(0usize, 0u64), (1, 300), (2, 600)] {
+                if step > 0 {
+                    window
+                        .update(cx, |app, window, cx| {
+                            tick_at(app, NOON + offset, NOON_TOD + offset as u32, window, cx);
+                        })
+                        .unwrap();
+                }
+                if tmux {
+                    assert_eq!(probes.count(), step + 1);
+                    host_answers(cx, window, probes, step);
+                }
+            }
+            ssh_screen = Some(
+                window
+                    .read_with(cx, |app, _| capture_screen(app, pid))
+                    .unwrap(),
+            );
+            window
+                .update(cx, |app, window, cx| {
+                    CLIENT.set(Some(Client::Working));
+                    tick_at(app, NOON + 900, NOON_TOD + 900, window, cx);
+                })
+                .unwrap();
+            if tmux {
+                assert_eq!(probes.count(), 4);
+                host_answers(cx, window, probes, 3);
+            }
+            wait_for_submission(cx, window);
+        });
+        assert_eq!(
+            ssh_screen.unwrap(),
+            expected_ssh_screen,
+            "SSH failure road differed from expected screen (tmux={tmux})"
+        );
+    }
+
+    // Extend the three-fire non-tmux SSH failure through a real workspace
+    // reload once the client is back: with the loop off, none of the three old
+    // panes submits; with the loop on, only the next scheduled fire submits.
+    for loop_enabled in [false, true] {
+        with_app(|cx, window, _| {
+            let pid = start_five_minute_loop(cx, window, false);
+            for offset in [300u64, 600] {
+                window
+                    .update(cx, |app, window, cx| {
+                        tick_at(app, NOON + offset, NOON_TOD + offset as u32, window, cx);
+                    })
+                    .unwrap();
+            }
+            let old_ids: Vec<Uuid> = window
+                .update(cx, |app, _, _| {
+                    app.loops[0].enabled = loop_enabled;
+                    CLIENT.set(Some(Client::Working));
+                    app.workspace
+                        .instances
+                        .iter()
+                        .filter(|i| i.project_id == pid)
+                        .map(|i| i.id)
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(old_ids.len(), 3);
+
+            reload_saved_project(cx, window, pid);
+            // Advance well past the startup pre-type + submit delays so any
+            // still-armed restored pane would submit.
+            for _ in 0..20 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    assert_eq!(app.terminals.len(), 3);
+                    for &iid in &old_ids {
+                        assert!(
+                            !app.terminals[&iid].read(cx).session().has_submitted_turn(),
+                            "reloaded failed pane submitted old task (loop={loop_enabled})"
+                        );
+                        assert_eq!(
+                            app.workspace
+                                .instance(iid)
+                                .and_then(|i| i.system_prompt.as_deref()),
+                            Some("echo submitted")
+                        );
+                    }
+                    tick_at(app, NOON + 900, NOON_TOD + 900, window, cx);
+                })
+                .unwrap();
+
+            if loop_enabled {
+                let fresh_id = window
+                    .read_with(cx, |app, _| {
+                        let ids: Vec<Uuid> = app
+                            .workspace
+                            .instances
+                            .iter()
+                            .filter(|i| i.project_id == pid && !old_ids.contains(&i.id))
+                            .map(|i| i.id)
+                            .collect();
+                        assert_eq!(ids.len(), 1, "expected exactly one 12:15 fire");
+                        ids[0]
+                    })
+                    .unwrap();
+                wait_for_submission_on(cx, window, fresh_id);
+                window
+                    .read_with(cx, |app, cx| {
+                        for &iid in &old_ids {
+                            assert!(
+                                !app.terminals[&iid].read(cx).session().has_submitted_turn(),
+                                "old pane submitted while loop ran"
+                            );
+                        }
+                    })
+                    .unwrap();
+            } else {
+                for _ in 0..8 {
+                    cx.executor().advance_clock(Duration::from_millis(250));
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                window
+                    .read_with(cx, |app, cx| {
+                        assert_eq!(app.terminals.len(), 3, "disabled loop opened a new pane");
+                        for &iid in &old_ids {
+                            assert!(
+                                !app.terminals[&iid].read(cx).session().has_submitted_turn(),
+                                "reloaded failed pane submitted with loop off"
+                            );
+                        }
+                    })
+                    .unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn missing_sshpass_error_keeps_original_and_adds_hint() {
+    with_app(|cx, window, _| {
+        window
+            .update(cx, |app, window, cx| {
+                let pid = host_without_client(app, false);
+                let instance = Instance::shell(pid);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                PROGRAM_ON_PATH.set(Some(false));
+                let meta = TerminalSpawnMeta {
+                    instance_id: iid,
+                    token: 0,
+                    program: "sshpass".into(),
+                    cwd: String::new(),
+                    was_resume: false,
+                    task_launch_hash: None,
+                    started: Instant::now(),
+                };
+                app.install_terminal_spawn(
+                    meta,
+                    Err(anyhow::anyhow!("permission denied")),
+                    window,
+                    cx,
+                );
+                let shown = &app.failed_launches[&iid];
+                assert!(shown.contains("permission denied"), "{shown}");
+                assert!(shown.contains("Password auth needs `sshpass`."), "{shown}");
+                let notice = app.notifications.last().expect("error notice");
+                assert!(notice.subtitle.contains("permission denied"));
+                assert!(notice.subtitle.contains("Password auth needs `sshpass`."));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn missing_ssh_error_keeps_original_and_adds_hint() {
+    with_app(|cx, window, _| {
+        window
+            .update(cx, |app, window, cx| {
+                let pid = host_without_client(app, false);
+                let instance = Instance::shell(pid);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                let make_meta = || TerminalSpawnMeta {
+                    instance_id: iid,
+                    token: 0,
+                    program: "ssh".into(),
+                    cwd: String::new(),
+                    was_resume: false,
+                    task_launch_hash: None,
+                    started: Instant::now(),
+                };
+                PROGRAM_ON_PATH.set(Some(false));
+                app.install_terminal_spawn(
+                    make_meta(),
+                    Err(anyhow::anyhow!("permission denied")),
+                    window,
+                    cx,
+                );
+                let shown = &app.failed_launches[&iid];
+                assert!(shown.contains("permission denied"), "{shown}");
+                assert!(
+                    shown.contains("Install the OpenSSH client (`ssh`)."),
+                    "{shown}"
+                );
+
+                // When `ssh` is on PATH, keep only the original error.
+                PROGRAM_ON_PATH.set(Some(true));
+                app.install_terminal_spawn(
+                    make_meta(),
+                    Err(anyhow::anyhow!("too many open files")),
+                    window,
+                    cx,
+                );
+                assert_eq!(app.failed_launches[&iid], "too many open files");
+            })
+            .unwrap();
+    });
 }
