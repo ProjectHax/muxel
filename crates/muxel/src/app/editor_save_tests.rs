@@ -327,17 +327,56 @@ fn a_rename_leaves_an_editor_that_shows_another_file() {
     ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
 )]
 fn a_popped_out_pane_saves_under_its_files_new_name() {
-    in_project(|app, root, window, cx| {
+    with_editor_window(|app, root, docked| {
         std::fs::write(root.join("a.txt"), "saved").unwrap();
-        let (iid, editor) = open(app, root.join("a.txt"), window, cx);
-        type_in(&editor, window, cx);
-        app.pop_out_instance(iid, window, cx);
-        assert!(app.popouts.contains_key(&iid));
-        rename(app, as_picked(root).join("a.txt"), "b.txt", window, cx);
-        app.save_editor(iid, window, cx);
+        let iid = docked.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let (iid, editor) = open(app, root.join("a.txt"), window, cx);
+                app.pop_out_instance(iid, window, cx);
+                // Typing before the new window arrives must travel with the pane.
+                type_in(&editor, window, cx);
+                iid
+            })
+        });
+        docked.run_until_parked();
+        docked.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.popouts.contains_key(&iid));
+                rename(app, as_picked(root).join("a.txt"), "b.txt", window, cx);
+                app.save_editor(iid, window, cx);
+            })
+        });
         let saved = std::fs::read_to_string(root.join("b.txt")).unwrap();
         assert_eq!(saved, "typed saved");
         assert!(!root.join("a.txt").exists(), "saved under the old name");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn typing_braces_and_newlines_only_inserts_the_characters_typed() {
+    super::popout_lifecycle_tests::with_visual_app(|app, cx| {
+        let editor = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                app.current_workspace = Some(Uuid::new_v4());
+                let root = muxel_store::data_dir().unwrap();
+                let pid = app.workspace.add_project(Project::new("project", &root));
+                app.workspace.active_project = Some(pid);
+                let (iid, editor) = open(app, root.join("main.rs"), window, cx);
+                app.focus_instance(iid, window, cx);
+                editor
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_input("{");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{");
+        cx.simulate_input("}");
+        cx.simulate_keystrokes("left enter");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{\n}");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{\n\n}");
     });
 }
 
@@ -347,8 +386,80 @@ fn a_popped_out_pane_saves_under_its_files_new_name() {
     ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
 )]
 fn the_save_keys_save_a_pane_docked_and_popped_out() {
+    with_editor_window(|app, root, docked| {
+        let path = root.join("notes.txt");
+        let iid = docked.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let (iid, _) = open(app, path.clone(), window, cx);
+                app.focus_instance(iid, window, cx);
+                iid
+            })
+        });
+        let types_and_saves = |visual: &mut VisualTestContext, shown: &str| {
+            let keys = [
+                "ctrl-s",
+                #[cfg(target_os = "macos")]
+                "cmd-s",
+            ];
+            for key in keys {
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                let before = std::fs::read_to_string(&path).unwrap_or_default();
+                visual.simulate_input("x");
+                visual.simulate_keystrokes(key);
+                let after = std::fs::read_to_string(&path).unwrap_or_default();
+                assert_eq!(after.len(), before.len() + 1, "{key}, {shown}");
+            }
+        };
+        types_and_saves(docked, "docked");
+        docked.update(|window, cx| app.update(cx, |app, cx| app.pop_out_instance(iid, window, cx)));
+        docked.run_until_parked();
+        let popped_out = app.read_with(docked, |app, _| app.popouts[&iid].window);
+        let mut popped_out = VisualTestContext::from_window(popped_out.into(), &docked.cx);
+        types_and_saves(&mut popped_out, "popped out");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn secondary_enter_bound_to_save_writes_the_file_without_adding_a_line() {
+    with_editor_window(|app, root, docked| {
+        let path = root.join("notes.txt");
+        let key = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let editor = docked.update(|window, cx| {
+            let mut settings = Settings::default();
+            settings.keybindings.push(muxel_core::KeyBindingCfg {
+                action: "SaveFile".into(),
+                keystroke: key.into(),
+            });
+            super::rebind_keys(&Settings::default(), &settings, cx);
+            app.update(cx, |app, cx| {
+                let (iid, editor) = open(app, path.clone(), window, cx);
+                app.focus_instance(iid, window, cx);
+                editor
+            })
+        });
+        docked.run_until_parked();
+        docked.simulate_input("draft");
+        docked.simulate_keystrokes(key);
+        assert_eq!(editor.read_with(docked, |ed, cx| ed.text(cx)), "draft");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "draft");
+    });
+}
+
+fn with_editor_window(run: impl FnOnce(&Entity<MuxelApp>, &Path, &mut VisualTestContext)) {
     let root = std::env::temp_dir().join(format!("muxel-editor-keys-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     let storage = muxel_store::test_support::set_root(root.clone());
     let mut cx = TestAppContext::single();
     cx.update(|cx| {
@@ -367,48 +478,16 @@ fn the_save_keys_save_a_pane_docked_and_popped_out() {
     });
     let app = app.unwrap();
     let mut docked = VisualTestContext::from_window(window.into(), &cx);
-    let path = root.join("notes.txt");
-    let iid = docked.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.show_terms = false;
-            app.show_workspace_selector = false;
-            app.current_workspace = Some(Uuid::new_v4());
-            let pid = app.workspace.add_project(Project::new("project", &root));
-            app.workspace.active_project = Some(pid);
-            let (iid, _) = open(app, path.clone(), window, cx);
-            app.focus_instance(iid, window, cx);
-            iid
-        })
+    app.update(&mut docked, |app, _| {
+        app.show_terms = false;
+        app.show_workspace_selector = false;
+        app.current_workspace = Some(Uuid::new_v4());
+        let pid = app.workspace.add_project(Project::new("project", &root));
+        app.workspace.active_project = Some(pid);
     });
-    let types_and_saves = |visual: &mut VisualTestContext, shown: &str| {
-        let keys = [
-            "ctrl-s",
-            #[cfg(target_os = "macos")]
-            "cmd-s",
-        ];
-        for key in keys {
-            visual.run_until_parked();
-            visual.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            let before = std::fs::read_to_string(&path).unwrap_or_default();
-            visual.simulate_input("x");
-            visual.simulate_keystrokes(key);
-            let after = std::fs::read_to_string(&path).unwrap_or_default();
-            assert_eq!(after.len(), before.len() + 1, "{key}, {shown}");
-        }
-    };
-    types_and_saves(&mut docked, "docked");
-    let popped_out = docked.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.pop_out_instance(iid, window, cx);
-            app.popouts[&iid].window
-        })
-    });
-    let mut popped_out = VisualTestContext::from_window(popped_out.into(), &cx);
-    types_and_saves(&mut popped_out, "popped out");
+    run(&app, &root, &mut docked);
     // The app and its tasks go first, then its files, then the lease.
-    drop((app, docked, popped_out, cx));
+    drop((app, docked, cx));
     std::fs::remove_dir_all(root).unwrap();
     drop(storage);
 }

@@ -38,8 +38,16 @@ mod tests {
     fn everything_in_muxel_is_listed() {
         let text = text();
         let line = |start: &str| text.lines().any(|line| line.starts_with(start));
-        // A package, one from a git repository, the icons, and one of the page's.
-        for name in ["serde 1.", "gpui 0.", "Lucide icons", "preact "] {
+        // A package, the UI framework and its components, the icons and the web page.
+        for name in [
+            "serde 1.",
+            "gpui 0.",
+            "gpui-component 1.",
+            "gpui-webview 1.",
+            "wry 0.",
+            "Lucide icons",
+            "preact ",
+        ] {
             assert!(line(name), "{name} is missing");
         }
         // What only some systems need, and C code inside a package.
@@ -47,7 +55,7 @@ mod tests {
             assert!(line(name), "{name} is missing");
         }
         assert!(text.contains("The ggml authors"));
-        // GPL-licensed, and replaced by crates/ztracing.
+        // Keep the older GPL-only packages out of the program.
         assert!(!line("ztracing") && !line("zlog"));
     }
 

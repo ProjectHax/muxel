@@ -4,7 +4,7 @@
 
 use crate::settings_model::{Rgb, ThemeInputs};
 use gpui::{Action, App, Global, Hsla, Rgba, SharedString, px};
-use gpui_component::{ActiveTheme, Theme, ThemeRegistry};
+use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeRegistry};
 use muxel_terminal::TerminalPalette;
 use rust_embed::RustEmbed;
 
@@ -34,23 +34,26 @@ fn ui_font_size(cx: &App) -> f32 {
 /// Re-apply the interface font size × zoom to the active theme's font size.
 /// Called after every theme/mode change (which resets `font_size`) and whenever
 /// the UI font size or zoom changes. The terminal font is sized separately.
-fn apply_scale(cx: &mut App) {
+fn apply_scaled_theme(config: Option<&std::rc::Rc<ThemeConfig>>, cx: &mut App) {
     let size = ui_font_size(cx) * ui_scale(cx);
-    Theme::global_mut(cx).font_size = px(size);
+    Theme::update(cx, |theme| {
+        if let Some(config) = config {
+            theme.apply_config(config);
+        }
+        theme.font_size = px(size);
+    });
 }
 
 /// Set the whole-app UI scale (zoom) and refresh.
 pub fn set_ui_scale(scale: f32, cx: &mut App) {
     cx.set_global(UiScale(scale));
-    apply_scale(cx);
-    cx.refresh_windows();
+    apply_scaled_theme(None, cx);
 }
 
 /// Set the interface (non-terminal) base font size and refresh.
 pub fn set_ui_font_size(size: f32, cx: &mut App) {
     cx.set_global(UiFontSize(size));
-    apply_scale(cx);
-    cx.refresh_windows();
+    apply_scaled_theme(None, cx);
 }
 
 /// Dispatched by the theme-switcher menu items; applies the named theme.
@@ -100,17 +103,14 @@ pub fn apply_initial_theme(name: &str, cx: &mut App) {
             .cloned()
             .unwrap_or_else(|| registry.default_dark_theme().clone())
     };
-    Theme::global_mut(cx).apply_config(&config);
-    apply_scale(cx);
+    apply_scaled_theme(Some(&config), cx);
 }
 
 /// Apply a theme by name at runtime and refresh open windows.
 pub fn apply_theme(name: &str, cx: &mut App) {
     let config = ThemeRegistry::global(cx).themes().get(name).cloned();
     if let Some(config) = config {
-        Theme::global_mut(cx).apply_config(&config);
-        apply_scale(cx);
-        cx.refresh_windows();
+        apply_scaled_theme(Some(&config), cx);
     }
 }
 

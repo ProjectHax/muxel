@@ -609,8 +609,8 @@ mod short_window {
     use super::super::{BusyWorkspace, MuxelApp, SettingsProblem, WorkspaceMeta};
     use crate::theme;
     use gpui::{
-        Bounds, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
-        px, size,
+        Bounds, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+        size,
     };
     use uuid::Uuid;
 
@@ -673,7 +673,7 @@ mod short_window {
 
     /// One turn of the wheel with the pointer over the card, `y` down the window.
     fn wheel(visual: &mut VisualTestContext, y: Pixels, by: f32) {
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(px(320.0), y),
             delta: ScrollDelta::Pixels(point(px(0.0), px(by))),
             ..Default::default()

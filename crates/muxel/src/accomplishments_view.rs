@@ -86,7 +86,7 @@ pub(crate) fn kind_tag(kind: AccomplishmentKind) -> Tag {
         AccomplishmentKind::Chore => ColorName::Gray,
         AccomplishmentKind::Other => ColorName::Neutral,
     };
-    Tag::color(color).small().child(kind_label(kind))
+    crate::app::compact_tag(Tag::color(color)).child(kind_label(kind))
 }
 
 /// "Today", "Yesterday", or the date, for a day heading.

@@ -1456,7 +1456,7 @@ impl MuxelApp {
             .small()
             .icon(IconName::Plus)
             .label(t("New workflow"))
-            .disabled(no_project)
+            .off(no_project, cx)
             .on_click(cx.listener(|this, _e, window, cx| {
                 this.add_workflow_and_edit(window, cx);
             }));
@@ -1473,7 +1473,7 @@ impl MuxelApp {
             .outline()
             .small()
             .label(t("From template"))
-            .disabled(no_project)
+            .off(no_project, cx)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _w, cx| {
@@ -1508,7 +1508,7 @@ impl MuxelApp {
                     .outline()
                     .small()
                     .label(t("Use"))
-                    .disabled(no_project)
+                    .off(no_project, cx)
                     .on_click(cx.listener(move |this, _e, window, cx| {
                         this.use_workflow_template(template, place, window, cx)
                     }));
@@ -2247,12 +2247,13 @@ impl MuxelApp {
 /// A run's outcome as a coloured tag.
 fn outcome_tag(outcome: RunOutcome) -> Tag {
     let label = outcome_label(outcome);
-    match outcome_tone(outcome) {
-        OutcomeTone::Success => Tag::success().small().child(label),
-        OutcomeTone::Warning => Tag::warning().small().child(label),
-        OutcomeTone::Danger => Tag::danger().small().child(label),
-        OutcomeTone::Neutral => Tag::new().small().child(label),
-    }
+    compact_tag(match outcome_tone(outcome) {
+        OutcomeTone::Success => Tag::success(),
+        OutcomeTone::Warning => Tag::warning(),
+        OutcomeTone::Danger => Tag::danger(),
+        OutcomeTone::Neutral => Tag::new(),
+    })
+    .child(label)
 }
 
 #[cfg(test)]

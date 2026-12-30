@@ -6707,7 +6707,7 @@ mod macos_agent_edit_tests {
         assert_eq!(shell_writes, 0);
     }
 
-    fn key(chord: &str) -> KeyDownEvent {
+    fn key(chord: &'static str) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: Keystroke::parse(chord).unwrap(),
             is_held: false,

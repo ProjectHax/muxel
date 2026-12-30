@@ -93,31 +93,29 @@ impl MuxelApp {
         let hub = self.chat_hub(cx);
         let app = cx.weak_entity();
         let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
-        let opened = cx.open_window(
+        self.request_window(
+            super::Opening::Chat,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(640.0), px(420.0))),
                 ..crate::window_options()
             },
-            move |window, cx| {
+            cx,
+            move |this, handle, window, cx| {
                 ui_profile::register_profile_window(
                     ui_profile::ProfileWindowKind::Auxiliary,
                     window,
                 );
                 window.set_window_title("muxel — chat");
-                // It must not read the app, whose update this runs inside.
                 let view = cx.new(|cx| {
                     let mut view = ChatView::new(hub, app, chat, true, window, cx);
                     view.load_models(cx);
                     view.focus_input(window, cx);
                     view
                 });
-                cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))
+                this.chat_ui.window = Some(handle);
+                Some(view.into())
             },
         );
-        match opened {
-            Ok(handle) => self.chat_ui.window = Some(handle),
-            Err(e) => log::warn!("could not open the chat window: {e:#}"),
-        }
     }
 }

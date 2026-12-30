@@ -91,14 +91,13 @@ doesn't do.
 
 ## Build from source
 
-Requires a recent stable Rust toolchain (pinned in `rust-toolchain.toml`).
+Building from source requires Rust 1.100 or newer. `rust-toolchain.toml` pins 1.100.0.
 
 ```sh
 cargo run -p muxel
 ```
 
-The first build compiles GPUI from source (a git dependency on Zed), so expect it
-to take a while.
+The first build compiles GPUI from crates.io, so expect it to take a while.
 
 On Windows, put the verified console host beside a local debug build with
 `pwsh -File scripts/fetch-conpty.ps1 -Architecture x64 -OutputDirectory target/debug`

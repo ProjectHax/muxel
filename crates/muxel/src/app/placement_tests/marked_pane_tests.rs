@@ -534,6 +534,149 @@ fn check_popout_field_after_workflow(editor: bool) {
         to_front(cx, main);
         to_front(cx, other);
         assert!(in_field(cx), "field lost the keyboard on return");
+        if let PaneView::Editor(file) = &view {
+            cx.simulate_input(other, "needle");
+            check_find(cx, file, "needle");
+        }
+    });
+}
+
+fn check_find(cx: &TestAppContext, file: &Entity<super::super::EditorView>, query: &str) {
+    file.read_with(cx, |file, cx| {
+        assert_eq!(file.text(cx), "notes\n");
+        assert_eq!(file.input_for_test().read(cx).search_session().query, query);
+    });
+}
+
+#[test]
+fn closing_broadcast_returns_typing_to_find() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        open_a_file(cx, &panes.app, one);
+        let file = panes.app.read_with(cx, |app, _| {
+            app.editors[&app.active_instance.unwrap()].clone()
+        });
+        cx.simulate_keystrokes(main, "ctrl-f");
+        cx.simulate_input(main, "nee");
+        check_find(cx, &file, "nee");
+        cx.simulate_keystrokes(main, "ctrl-shift-i");
+        let close = drawn_in(cx, main, "broadcast-close".into()).center();
+        press(cx, one, close, MouseButton::Left);
+        assert!(!panes.app.read_with(cx, |app, _| app.broadcasting));
+        cx.simulate_input(main, "dle");
+        check_find(cx, &file, "needle");
+    });
+}
+
+#[test]
+fn closing_broadcast_after_switching_to_raw_types_in_the_file() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let file = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let path = text_file(app, one.pid, "notes.md");
+                    let near = ResourceOrigin::Pane(one.iid);
+                    let iid = app
+                        .open_editor_at(one.pid, Some(path), near, OpenFocus::Focus, window, cx)
+                        .unwrap();
+                    app.editors[&iid].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(file.read_with(cx, |file, _| file.show_rendered()));
+        cx.simulate_keystrokes(main, "ctrl-shift-i");
+        let raw = drawn_in(cx, main, "toggle-rendered".into()).center();
+        press(cx, one, raw, MouseButton::Left);
+        assert!(!file.read_with(cx, |file, _| file.show_rendered()));
+        let close = drawn_in(cx, main, "broadcast-close".into()).center();
+        press(cx, one, close, MouseButton::Left);
+        cx.simulate_input(main, "typed");
+        assert_eq!(file.read_with(cx, |file, cx| file.text(cx)), "typednotes\n");
+    });
+}
+
+#[test]
+fn closing_the_palette_returns_typing_to_a_file_that_became_readable() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let (path, file) = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let path = text_file(app, one.pid, "notes.txt");
+                    std::fs::write(&path, [0xff]).unwrap();
+                    let near = ResourceOrigin::Pane(one.iid);
+                    let iid = app
+                        .open_editor_at(
+                            one.pid,
+                            Some(path.clone()),
+                            near,
+                            OpenFocus::Focus,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    (path, app.editors[&iid].clone())
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(file.read_with(cx, |file, _| file.unreadable().is_some()));
+        cx.update_window(main, |_, window, cx| {
+            panes
+                .app
+                .update(cx, |app, cx| app.open_search_palette(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        std::fs::write(path, "notes\n").unwrap();
+        cx.update_window(main, |_, window, cx| {
+            file.update(cx, |file, cx| file.reload_if_clean(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "escape");
+        cx.simulate_input(main, "typed");
+        assert_eq!(file.read_with(cx, |file, cx| file.text(cx)), "typednotes\n");
+    });
+}
+
+#[test]
+fn clicking_the_padding_of_a_text_field_accepts_typing() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        cx.simulate_keystrokes(main, "ctrl-shift-i");
+        click_beside_the_panes(cx, main, panes);
+        let field = drawn_in(cx, main, "broadcast-field".into());
+        press(
+            cx,
+            one,
+            point(field.left() + px(3.), field.center().y),
+            MouseButton::Left,
+        );
+        cx.simulate_input(main, "draft");
+        let typed = panes.app.read_with(cx, |app, cx| {
+            app.broadcast_input.read(cx).value().to_string()
+        });
+        assert_eq!(typed, "draft");
+    });
+}
+
+#[test]
+fn a_press_at_the_edge_of_the_editor_frame_keeps_typing_in_the_file() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        open_a_file(cx, &panes.app, one);
+        click_beside_the_panes(cx, main, panes);
+        let frame = drawn_in(cx, main, "editor-frame".into());
+        let edge = point(frame.left() + px(1.), frame.center().y);
+        press(cx, one, edge, MouseButton::Left);
+        cx.simulate_input(main, "typed");
+        panes.app.read_with(cx, |app, cx| {
+            let file = &app.editors[&app.active_instance.unwrap()];
+            assert!(file.read(cx).text(cx).contains("typed"));
+        });
     });
 }
 
@@ -1078,7 +1221,7 @@ fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
 
 fn press_key(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
     let mut visual = VisualTestContext::from_window(window, cx);
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse_with_os(key, cx.read(|cx| cx.platform_info().os)).unwrap();
     visual.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -1108,7 +1251,7 @@ fn restart_button(
     panes: &Panes,
     file: Uuid,
     agent: Uuid,
-) -> FocusHandle {
+) -> gpui::WeakFocusHandle {
     let app = &panes.app;
     let pick = |cx: &mut TestAppContext, iid: Uuid| {
         cx.update_window(main, |_, window, cx| {
@@ -1119,14 +1262,17 @@ fn restart_button(
         click_beside_the_panes(cx, main, panes);
     };
     pick(cx, agent);
-    let stops = stops(cx, main, "tab");
+    let buttons = stops(cx, main, "tab");
     pick(cx, file);
     let root = app.read_with(cx, |app, _| app.focus_handle.clone());
     let off = cx.update_window(main, |_, window, _| {
-        stops.into_iter().find(|stop| !root.contains(stop, window))
+        buttons.iter().position(|stop| !root.contains(stop, window))
     });
+    let index = off.unwrap().expect("every button works on a file");
+    // Restart has a fresh focus handle when it comes back. The test mustn't
+    // keep it alive when the button goes away again.
     pick(cx, agent);
-    off.unwrap().expect("every button works on a file")
+    stops(cx, main, "tab")[index].downgrade()
 }
 
 /// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
@@ -1145,9 +1291,17 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                 assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
             });
             let button = restart_button(cx, main, panes, file, two.iid);
-            cx.update_window(main, |_, window, cx| window.focus(&button, cx))
-                .unwrap();
+            cx.update_window(main, |_, window, cx| {
+                window.focus(&button.upgrade().unwrap(), cx)
+            })
+            .unwrap();
             cx.run_until_parked();
+            let on_restart = |cx: &mut TestAppContext| {
+                button
+                    .upgrade()
+                    .is_some_and(|b| focused(cx, main) == Some(b))
+            };
+            assert!(on_restart(cx));
             if closed {
                 for next in [file, one.iid] {
                     let close = drawn_in(cx, main, "toolbar-close".into()).center();
@@ -1155,6 +1309,7 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                     assert_eq!(active(cx), Some(next));
                 }
             }
+            assert_eq!(on_restart(cx), !closed);
             press_enter(cx, main);
             let still_runs = |on: &OnTerminal| {
                 app.read_with(cx, |app, cx| {
@@ -1273,17 +1428,73 @@ fn show_the_list_of_shortcuts(cx: &mut TestAppContext, app: &Entity<MuxelApp>) {
 }
 
 /// Go to a text field that is drawn in `window`.
-fn go_to(
+fn go_to<M: gpui_component::input::InputModeKind>(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     app: &Entity<MuxelApp>,
-    field: fn(&MuxelApp) -> &Entity<InputState>,
+    field: fn(&MuxelApp) -> &Entity<gpui_base::input::InputBaseState<M>>,
 ) {
     let field = app.read_with(cx, |app, cx| field(app).read(cx).focus_handle(cx));
     cx.update_window(window, |_, window, cx| window.focus(&field, cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(focused(cx, window), Some(field));
+}
+
+#[test]
+fn enter_after_revert_does_not_undo_a_new_settings_change() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let app = &panes.app;
+        open_docked_settings(cx, main, app, SettingsSection::Editor);
+        let wraps = |cx: &TestAppContext| app.read_with(cx, |app, _| app.settings.editor_soft_wrap);
+        let before = wraps(cx);
+        let usual = stops(cx, main, "tab");
+        let toggle = |cx: &mut TestAppContext| {
+            // Revert also restores the font size, so the switch can move.
+            let switch = drawn_in(cx, main, "ed-wrap".into()).center();
+            press(cx, panes.get("one"), switch, MouseButton::Left);
+        };
+        toggle(cx);
+        assert_ne!(wraps(cx), before);
+        // Revert changes is the only new stop.
+        steps_into(|| {
+            cx.simulate_keystrokes(main, "tab");
+            let at = focused(cx, main).unwrap();
+            let new = !usual.contains(&at);
+            (at, new)
+        })
+        .expect("Tab did not reach Revert changes");
+        press_enter(cx, main);
+        assert_eq!(wraps(cx), before);
+        toggle(cx);
+        assert_ne!(wraps(cx), before);
+        press_enter(cx, main);
+        assert_ne!(wraps(cx), before, "Enter reverted the new change");
+    });
+}
+
+#[test]
+fn ctrl_enter_adds_a_line_to_a_snippet() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let app = &panes.app;
+        open_docked_settings(cx, main, app, SettingsSection::Snippets);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_snippet_editor(app.snippets[0].id, window, cx);
+                app.settings_ui
+                    .sn_text
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        go_to(cx, main, app, |app| &app.settings_ui.sn_text);
+        cx.simulate_input(main, "one");
+        cx.simulate_keystrokes(main, "ctrl-enter");
+        cx.simulate_input(main, "two");
+        let text = app.read_with(cx, |app, cx| app.settings_ui.sn_text.read(cx).value());
+        assert_eq!(text, "one\ntwo");
+    });
 }
 
 /// The reminder leaves the keyboard on Commit & close. Discard is underneath as well, and
@@ -1599,7 +1810,7 @@ fn tab_and_space_in_the_palette_dont_restart_the_agent_behind_it() {
         pick(cx, panes, "two");
         cx.simulate_keystrokes(main, PALETTE);
         for _ in 0..=all {
-            if focused(cx, main).as_ref() == Some(&restart) {
+            if focused(cx, main) == Some(restart.upgrade().expect("Restart disappeared")) {
                 break;
             }
             cx.simulate_keystrokes(main, "tab");
@@ -1782,6 +1993,66 @@ fn windows_keep_their_keyboard_after_a_close_in_one_of_them() {
                 "active: three, typed in: three, closed: four"
             ]
         );
+    });
+}
+
+#[test]
+fn picking_a_page_keeps_the_keyboard_on_its_native_child() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        let (page, view, child) = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let page = app
+                        .open_browser_in_project(
+                            one.pid,
+                            "https://example.test/".into(),
+                            ResourceOrigin::Pane(one.iid),
+                            None,
+                            OpenFocus::Focus,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    let view = app.browsers[&page].clone();
+                    let child = view.update(cx, |view, cx| view.install_page_for_test(window, cx));
+                    (page, view, child)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        pick(cx, panes, "one");
+        cx.update_window(main, |_, window, cx| {
+            // The Mac webview takes focus before Muxel reads its click.
+            window.activate_window();
+            window.focus(&child, cx);
+            app.update(cx, |app, cx| app.take_page_focus(page, &view, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main), Some(child));
+        cx.update_window(main, |_, window, cx| {
+            assert_eq!(app.read(cx).pane_with_keyboard(window, cx), Some(page));
+        })
+        .unwrap();
+
+        let mut visual = VisualTestContext::from_window(main, cx);
+        let switch_back = |cx: &mut VisualTestContext| {
+            cx.deactivate_window();
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.native_focus_calls.set(0));
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.native_focus_calls.get())
+        };
+        assert_eq!(
+            switch_back(&mut visual),
+            1,
+            "typing should return to the page"
+        );
+        visual.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        visual.run_until_parked();
+        assert_eq!(switch_back(&mut visual), 0, "the pane keeps its shortcuts");
     });
 }
 
@@ -3654,6 +3925,9 @@ fn tab_leaves_the_keyboard_to_a_pane_that_reconnects_in_a_projects_own_window() 
                 app.update(cx, |app, cx| {
                     app.terminals.remove(&four);
                     app.spawn_terminal_deferred(four, TerminalLaunchReason::Recovery, window, cx);
+                    // The status tick notifies after scheduling recovery. The
+                    // window must draw the empty pane before Tab reaches it.
+                    cx.notify();
                 })
             })
             .unwrap();
@@ -3755,6 +4029,7 @@ fn a_claude_pane_that_reconnected_by_itself_is_still_typed_in() {
     let seen = typed_after(|app, iid, window, cx| {
         app.terminals.remove(&iid);
         app.spawn_terminal_deferred(iid, TerminalLaunchReason::Recovery, window, cx);
+        cx.notify();
     });
     assert_eq!(seen, "active: two, typed in: two, closed: ");
 }

@@ -31,17 +31,7 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    # muxel depends on seven git remotes (gpui and gpui_platform from zed, four
-    # crates from gpui-component, plus zed's forks of font-kit, reqwest, scap,
-    # wasm_thread and xim-rs). Pinning each one's narHash by hand means every gpui
-    # bump — which muxel does regularly — breaks this file until someone runs the
-    # build, reads the mismatch, and pastes new hashes in. `Cargo.lock` already
-    # pins every one of those to an exact rev, so let Nix fetch by that rev and
-    # keep the reproducibility guarantee without the manual bookkeeping.
-    allowBuiltinFetchGit = true;
-  };
+  cargoLock.lockFile = ../Cargo.lock;
 
   inherit (deps) buildInputs;
   nativeBuildInputs = deps.nativeBuildInputs ++ [
