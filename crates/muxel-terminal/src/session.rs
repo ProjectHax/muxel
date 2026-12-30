@@ -2346,7 +2346,7 @@ pub struct TerminalSession {
     /// Latest pointer position over this terminal (for Ctrl-down re-hit-test).
     pointer_hit: Mutex<Option<PointerHit>>,
     /// Set when a right-click immediately copied an active selection, so the
-    /// wrapping context menu stays closed on that click.
+    /// wrapping context menu stays closed on that click, and the program isn't told of it.
     right_click_copied: AtomicBool,
     /// When output was last processed (for idle/status detection). A batch
     /// that only repainted a status bar (`redraws_only_a_status_bar`) doesn't
@@ -4803,6 +4803,10 @@ impl TerminalSession {
 
     pub(crate) fn set_right_click_copied(&self, copied: bool) {
         self.right_click_copied.store(copied, Ordering::SeqCst);
+    }
+
+    pub(crate) fn right_click_copied(&self) -> bool {
+        self.right_click_copied.load(Ordering::SeqCst)
     }
 
     pub(crate) fn take_right_click_copied(&self) -> bool {

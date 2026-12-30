@@ -11,11 +11,11 @@ use crate::profile::{self, PaintMode};
 use crate::session::{CachedRect, CachedRun, PaintDrawList, PaintMetrics, TerminalSession};
 use crate::view::TerminalMouseMode;
 use alacritty_terminal::Term;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
 use gpui::*;
 use std::collections::HashMap;
@@ -1275,6 +1275,102 @@ pub fn links_in_row(
     })
 }
 
+/// Whether the terminal itself wrapped `line`, so that the next row is the rest of it.
+fn wraps(grid: &Grid<Cell>, line: Line) -> bool {
+    grid[line][grid.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE)
+}
+
+/// The characters of row `line`, without a frame around them.
+fn framed_text(grid: &Grid<Cell>, line: Line) -> Vec<char> {
+    let mut chars: Vec<char> = (0..grid.columns())
+        .map(|column| grid[line][Column(column)].c)
+        .collect();
+    crate::links::strip_box_margins(&mut chars);
+    chars
+}
+
+/// What a link reads as that has the columns `spans` of the rows from `first` on.
+///
+/// An agent that wraps its text itself leaves out the space between two words there, so it's put
+/// back, unless a path or address was cut.
+fn link_text(grid: &Grid<Cell>, first: Line, spans: &[(usize, usize)]) -> String {
+    let mut text = String::new();
+    for (row, &(start, end)) in spans.iter().enumerate() {
+        let line = first + row;
+        let mut part = String::new();
+        for cell in (start..end).map(|column| &grid[line][Column(column)]) {
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                part.push(cell.c);
+                part.extend(cell.zerowidth().into_iter().flatten());
+            }
+        }
+        if row == 0 || wraps(grid, line - 1) {
+            text.push_str(&part);
+            continue;
+        }
+        text.truncate(text.trim_end().len());
+        if !crate::links::hard_wraps_to_next(&framed_text(grid, line - 1), start) {
+            text.push(' ');
+        }
+        text.push_str(part.trim_start());
+    }
+    text.trim().to_string()
+}
+
+/// The text of the OSC 8 link at columns `start..end` of `line`, with the rows above and below
+/// that it goes on in: those with the same address where one row ends and the next begins.
+fn hyperlink_text(grid: &Grid<Cell>, line: Line, start: usize, end: usize) -> String {
+    const MAX_ROWS: i32 = 8;
+    let columns = grid.columns();
+    let uri = |line: Line, column: usize| grid[line][Column(column)].hyperlink();
+    let address = uri(line, start);
+    let same = |line: Line, column: usize| match (&address, uri(line, column)) {
+        (Some(here), Some(there)) => here.uri() == there.uri(),
+        _ => false,
+    };
+    // Where the text of `upper` ends and that of the row below it starts.
+    let seam = |upper: Line| {
+        if wraps(grid, upper) {
+            return Some((columns, 0));
+        }
+        let (above, below) = (framed_text(grid, upper), framed_text(grid, upper + 1));
+        let end = above.iter().rposition(|c| !c.is_whitespace())? + 1;
+        Some((end, below.iter().position(|c| !c.is_whitespace())?))
+    };
+    let mut first = line;
+    let mut spans = std::collections::VecDeque::from([(start, end)]);
+    while first > grid.topmost_line()
+        && line.0 - first.0 < MAX_ROWS
+        && let Some((above_end, below_start)) = seam(first - 1)
+        && spans[0].0 <= below_start
+        && same(first - 1, above_end - 1)
+    {
+        first -= 1;
+        let start = (0..above_end).rfind(|&column| !same(first, column));
+        spans.push_front((start.map_or(0, |column| column + 1), above_end));
+    }
+    let mut last = line;
+    let mut last_end = end;
+    while last < grid.bottommost_line()
+        && last.0 - line.0 < MAX_ROWS
+        && let Some((above_end, below_start)) = seam(last)
+        && last_end >= above_end
+        && same(last + 1, below_start)
+    {
+        last += 1;
+        last_end = (below_start..columns)
+            .find(|&column| !same(last, column))
+            .unwrap_or(columns);
+        spans.push_back((below_start, last_end));
+    }
+    link_text(grid, first, spans.make_contiguous())
+}
+
 /// [`link_at`] for one cell.
 fn link_in_cell(
     session: &TerminalSession,
@@ -1294,77 +1390,23 @@ fn link_in_cell(
         let mut osc_link = None;
         if let Some(link) = grid[point].hyperlink() {
             let raw_uri = link.uri().to_string();
-            let same_on = |line: Line, c: usize| {
-                grid[GridPoint::new(line, Column(c))]
+            let same = |c: usize| {
+                grid[GridPoint::new(point.line, Column(c))]
                     .hyperlink()
                     .is_some_and(|h| h.uri() == raw_uri)
             };
             let mut start = point.column.0;
-            while start > 0 && same_on(point.line, start - 1) {
+            while start > 0 && same(start - 1) {
                 start -= 1;
             }
             let mut end = point.column.0 + 1;
-            while end < columns && same_on(point.line, end) {
+            while end < columns && same(end) {
                 end += 1;
             }
             if let CheckedUri::Ready(url) =
                 checked_link_uri(&raw_uri, session, scope, true, executor)
             {
-                let last_col = Column(columns - 1);
-                let mut osc_first_line = point.line;
-                let mut osc_first_start = start;
-                while osc_first_start == 0
-                    && osc_first_line > grid.topmost_line()
-                    && point.line.0 - osc_first_line.0 < 8
-                    && grid[GridPoint::new(osc_first_line - 1, last_col)]
-                        .flags
-                        .contains(Flags::WRAPLINE)
-                    && same_on(osc_first_line - 1, columns - 1)
-                {
-                    osc_first_line -= 1;
-                    let mut s = columns - 1;
-                    while s > 0 && same_on(osc_first_line, s - 1) {
-                        s -= 1;
-                    }
-                    osc_first_start = s;
-                }
-                let mut osc_last_line = point.line;
-                let mut osc_last_end = end;
-                while osc_last_end == columns
-                    && osc_last_line < grid.bottommost_line()
-                    && osc_last_line.0 - point.line.0 < 8
-                    && grid[GridPoint::new(osc_last_line, last_col)]
-                        .flags
-                        .contains(Flags::WRAPLINE)
-                    && same_on(osc_last_line + 1, 0)
-                {
-                    osc_last_line += 1;
-                    let mut e = 1;
-                    while e < columns && same_on(osc_last_line, e) {
-                        e += 1;
-                    }
-                    osc_last_end = e;
-                }
-                let mut text = String::new();
-                for line_number in osc_first_line.0..=osc_last_line.0 {
-                    let row_start = if line_number == osc_first_line.0 {
-                        osc_first_start
-                    } else {
-                        0
-                    };
-                    let row_end = if line_number == osc_last_line.0 {
-                        osc_last_end
-                    } else {
-                        columns
-                    };
-                    for column in row_start..row_end {
-                        let cell = &grid[GridPoint::new(Line(line_number), Column(column))];
-                        if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                            text.push(cell.c);
-                            text.extend(cell.zerowidth().into_iter().flatten());
-                        }
-                    }
-                }
+                let text = hyperlink_text(grid, point.line, start, end);
                 osc_link = Some(HoveredLink {
                     line: point.line.0,
                     start,
@@ -1468,7 +1510,11 @@ fn link_in_cell(
         if !stitched.clicked_in_content {
             return osc_link.map_or(LinkHit::None, LinkHit::Found);
         }
-        let chars = stitched.chars;
+        let label = |start: usize, end: usize| {
+            let (row, spans) = stitched.columns(start, end);
+            link_text(grid, first_line + row, &spans)
+        };
+        let chars = &stitched.chars;
         let logical_column = stitched.clicked_col;
         let row_base = stitched.row_base;
         let row_start = stitched.row_start;
@@ -1494,10 +1540,13 @@ fn link_in_cell(
         };
         let mut pending_remote: Option<(String, String)> = None;
 
-        if let Some((start, end, target)) = crate::links::markdown_link_at(&chars, logical_column) {
+        if let Some((start, end, target)) = crate::links::markdown_link_at(chars, logical_column) {
             match checked_link_uri(&target, session, scope, false, executor) {
                 CheckedUri::Ready(url) => {
-                    return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
+                    return LinkHit::Found(prefer_candidate(HoveredLink {
+                        text: label(start, end),
+                        ..hovered(start, end, url)
+                    }));
                 }
                 CheckedUri::PendingRemote { path, url } => {
                     pending_remote.get_or_insert((path, url));
@@ -1505,25 +1554,26 @@ fn link_in_cell(
                 CheckedUri::None => {}
             }
         }
+        let mut end_of_label = None;
         if let Some((start, end, target)) =
-            crate::links::rendered_markdown_link_at(&chars, logical_column)
+            crate::links::rendered_markdown_link_at(chars, logical_column)
             && let CheckedUri::Ready(url) =
                 checked_link_uri(&target, session, scope, false, executor)
         {
-            return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
+            let link = prefer_candidate(hovered(start, end, url));
+            if chars[end - 1] != ']' {
+                return LinkHit::Found(link);
+            }
+            // `guide](https://…)`: the label may have started in a row above, which the
+            // paragraph below has too.
+            end_of_label = Some(link);
         }
 
         // Literal Markdown can span real TUI rows whose wrap metadata is not
         // recoverable from terminal margins. Scan the surrounding nonblank
         // paragraph as one bounded token so every destination row carries the
         // complete target.
-        let content_chars = |line: Line| {
-            let mut chars: Vec<char> = (0..columns)
-                .map(|column| grid[GridPoint::new(line, Column(column))].c)
-                .collect();
-            crate::links::strip_box_margins(&mut chars);
-            chars
-        };
+        let content_chars = |line: Line| framed_text(grid, line);
         let content_is_empty = |line: Line| content_chars(line).iter().all(|c| c.is_whitespace());
         let mut paragraph_first = point.line;
         while paragraph_first > grid.topmost_line()
@@ -1562,9 +1612,11 @@ fn link_in_cell(
             {
                 match checked_link_uri(&target, session, scope, false, executor) {
                     CheckedUri::Ready(url) => {
-                        return LinkHit::Found(prefer_candidate(paragraph_hovered(
-                            start, end, url,
-                        )));
+                        let (row, spans) = paragraph.columns(start, end);
+                        return LinkHit::Found(prefer_candidate(HoveredLink {
+                            text: link_text(grid, paragraph_first + row, &spans),
+                            ..paragraph_hovered(start, end, url)
+                        }));
                     }
                     CheckedUri::PendingRemote { path, url } => {
                         pending_remote.get_or_insert((path, url));
@@ -1588,7 +1640,10 @@ fn link_in_cell(
                 }
             }
         }
-        if let Some((start, end, url)) = crate::links::url_span_at(&chars, logical_column)
+        if let Some(link) = end_of_label {
+            return LinkHit::Found(link);
+        }
+        if let Some((start, end, url)) = crate::links::url_span_at(chars, logical_column)
             && let CheckedUri::Ready(url) = checked_link_uri(&url, session, scope, false, executor)
         {
             return LinkHit::Found(prefer_candidate(hovered(start, end, url)));
@@ -1596,7 +1651,7 @@ fn link_in_cell(
         if let Some(osc) = osc_link {
             return LinkHit::Found(osc);
         }
-        if let Some((start, end, raw)) = crate::links::path_span_at(&chars, logical_column) {
+        if let Some((start, end, raw)) = crate::links::path_span_at(chars, logical_column) {
             if session.cwd().is_some() {
                 let home = std::env::var_os("HOME")
                     .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1642,7 +1697,7 @@ fn link_in_cell(
         // Discovery runs once in the background; hit tests only read its result.
         if scope == LinkScope::WithIssues
             && let Some((start, end, url)) =
-                crate::links::issue_link_at(&chars, logical_column, || {
+                crate::links::issue_link_at(chars, logical_column, || {
                     session.load_issue_repo(executor);
                     session.issue_sources()
                 })
@@ -2517,8 +2572,12 @@ impl TerminalElement {
                         cx.background_executor(),
                     )
                     .is_some();
+                // It may also have copied a selection just now: that handler is below, so it has
+                // seen the press first.
                 let right_click_owned_by_menu = button == 2
-                    && (mouse_mode == TerminalMouseMode::RightClickMenu || right_click_on_link);
+                    && (mouse_mode == TerminalMouseMode::RightClickMenu
+                        || right_click_on_link
+                        || session.right_click_copied());
                 if session.mouse_reporting() && !e.modifiers.shift && !right_click_owned_by_menu {
                     let _ = session.clear_selection();
                     session.report_mouse_button(
@@ -2766,9 +2825,10 @@ impl TerminalElement {
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     session.clear_selection();
+                    // The press goes on, to focus the pane; the handler above keeps it from
+                    // the program.
                     session.set_right_click_copied(true);
                     cx.notify(view_id);
-                    cx.stop_propagation();
                     return;
                 }
                 // When the app owns the mouse, don't steal right-click for paste
@@ -3219,6 +3279,11 @@ mod tests {
 
     /// The address that a click would open, at `column` of the first row of `screen`.
     fn address_at(screen: &str, column: usize) -> Option<String> {
+        link_on(screen, column, 0).map(|hit| hit.url)
+    }
+
+    /// The link at `column` of row `row` of `screen`, which is 60 columns wide.
+    fn link_on(screen: &str, column: usize, row: usize) -> Option<crate::session::HoveredLink> {
         let cx = TestAppContext::single();
         let executor = cx.background_executor.clone();
         let spec = quiet_spec(&std::env::temp_dir());
@@ -3226,11 +3291,73 @@ mod tests {
         let drawn = format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n"));
         session.process_output(drawn.as_bytes());
         let cell = px(10.0);
-        let pointer = point(cell * (column as f32 + 0.5), cell * 0.5);
+        let pointer = point(cell * (column as f32 + 0.5), cell * (row as f32 + 0.5));
         let scope = LinkScope::WithIssues;
         let hit = link_at(&session, pointer, cell, cell, 60, 6, scope, &executor);
         session.kill();
-        hit.map(|hit| hit.url)
+        hit
+    }
+
+    /// `text` as a link to `address`, as a program prints it.
+    fn hyperlink(address: &str, text: &str) -> String {
+        format!("\x1b]8;;{address}\x07{text}\x1b]8;;\x07")
+    }
+
+    /// What "Copy link text" takes from `screen`, wherever in the link it's asked: at each of `at`,
+    /// as (column, row).
+    fn assert_link_text(screen: &str, at: &[(usize, usize)], text: &str) {
+        for &(column, row) in at {
+            let found = link_on(screen, column, row).map(|link| link.text);
+            assert_eq!(
+                found.as_deref(),
+                Some(text),
+                "at {column}, {row} of {screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_links_text_has_no_gaps_after_wide_characters() {
+        let screen = hyperlink("https://example.com/a", "日本語 ガイド");
+        assert_link_text(&screen, &[(0, 0), (8, 0)], "日本語 ガイド");
+        let screen = "[日本語 ガイド](https://example.com/a)";
+        assert_link_text(screen, &[(1, 0), (8, 0)], "日本語 ガイド");
+        // The last column is too narrow for the next character, which goes to the next row.
+        let link = hyperlink("https://example.com/a", "日本語");
+        let screen = format!("{}{link}", "x".repeat(57));
+        assert_link_text(&screen, &[(57, 0), (0, 1)], "日本語");
+    }
+
+    #[test]
+    fn a_links_text_goes_on_where_a_program_wrapped_it() {
+        let part = |text| hyperlink("https://example.com/a", text);
+        let screen = format!("see {}\n  {} now", part("Read the"), part("guide"));
+        assert_link_text(&screen, &[(5, 0), (3, 1)], "Read the guide");
+        // Without ending the link at the end of the row.
+        let screen = format!("see {}", part("Read the \n  guide"));
+        assert_link_text(&screen, &[(5, 0), (3, 1)], "Read the guide");
+        let screen = "see [Read the\nguide](https://example.com/a)";
+        assert_link_text(screen, &[(5, 0), (1, 1)], "Read the guide");
+        // In a frame.
+        let screen = format!(
+            "│ {:<56} │\n│ {:<56} │",
+            "[Read the", "guide](https://example.com/a)"
+        );
+        assert_link_text(&screen, &[(4, 0), (3, 1)], "Read the guide");
+        // A path that didn't fit was cut inside a word.
+        let start = format!("crates/{}/", "a".repeat(50));
+        let screen = format!("{}\n{}", part(&start), part("src/app.rs"));
+        assert_link_text(&screen, &[(5, 0), (3, 1)], &format!("{start}src/app.rs"));
+    }
+
+    #[test]
+    fn a_links_text_leaves_out_other_links_to_the_same_address() {
+        let link = hyperlink("https://example.com/a", "page");
+        // Two in a table, or beside a line to another tmux pane.
+        let screen = format!("1 {link} new\n2 {link} old");
+        assert_link_text(&screen, &[(3, 0), (3, 1)], "page");
+        let screen = format!("{link} │ left\n{link} │ right");
+        assert_link_text(&screen, &[(1, 0), (1, 1)], "page");
     }
 
     #[test]
@@ -4136,6 +4263,44 @@ mod tests {
             Some("unchanged".into())
         );
 
+        session.kill();
+    }
+
+    /// As any other press in it does.
+    #[test]
+    fn a_right_click_that_copies_still_focuses_the_pane() {
+        use crate::TerminalLaunch;
+        use crate::view::TerminalView;
+        use gpui::{Focusable as _, Modifiers, MouseButton, VisualTestContext};
+        use std::time::Instant;
+
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|window, cx| {
+            let spec = quiet_spec(&std::env::temp_dir());
+            let launch = TerminalLaunch::spawn(spec, (80, 10)).expect("spawn");
+            TerminalView::new(launch, Uuid::new_v4(), Instant::now(), window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let view = window.entity(&cx).unwrap();
+        let session = view.read_with(&cx, |v, _| v.session().clone());
+        let mut visual = VisualTestContext::from_window(handle, &cx);
+        session.process_output(b"\x1b[2J\x1b[Hsome words here");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let (from, to) = (point(px(12.0), px(12.0)), point(px(90.0), px(12.0)));
+        let none = Modifiers::none();
+        visual.simulate_mouse_down(from, MouseButton::Left, none);
+        visual.simulate_mouse_move(to, Some(MouseButton::Left), none);
+        visual.simulate_mouse_up(to, MouseButton::Left, none);
+        let selected = session.selection_to_string().expect("selected");
+
+        // You went on somewhere else meanwhile.
+        visual.update(|window, _| window.blur());
+        visual.simulate_mouse_down(from, MouseButton::Right, none);
+        visual.simulate_mouse_up(from, MouseButton::Right, none);
+        let copied = visual.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied, Some(selected));
+        let focus = view.read_with(&visual.cx, |v, cx| v.focus_handle(cx));
+        assert!(visual.update(|window, _| focus.is_focused(window)));
         session.kill();
     }
 }

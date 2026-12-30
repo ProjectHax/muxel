@@ -2,6 +2,9 @@
 //! - "Copy link text" alongside "Copy link" for hyperlinks and file URLs/paths
 //! - right-click copying highlighted text in CopyPaste mode instead of opening
 //!   the link context menu (while RightClickMenu mode keeps its menu).
+//!
+//! Not on Windows, where the links would have to come through its console. What a right-click
+//! copies there is covered in muxel-terminal, which can write to the screen itself.
 
 use super::{DisplayEpoch, terminal_pane_element};
 use gpui::{
@@ -40,18 +43,6 @@ fn spawn_host(
     std::fs::write(&payload, output.as_bytes()).unwrap();
     let payload_str = payload.to_string_lossy().into_owned();
 
-    #[cfg(windows)]
-    let spec = CommandSpec::program(
-        "cmd.exe",
-        vec![
-            "/d".into(),
-            "/q".into(),
-            "/c".into(),
-            format!("type \"{payload_str}\" & more"),
-        ],
-    )
-    .with_cwd(cwd.to_string_lossy().into_owned());
-    #[cfg(not(windows))]
     let spec = CommandSpec::program(
         "/bin/sh",
         vec![

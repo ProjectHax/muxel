@@ -2333,9 +2333,10 @@ feature is added or changed, update the matching entry here in the same change**
   middle-click requests stay in the source project and open as Muxel tabs, a
   popped-out terminal's or page's in its project's window. Right-clicking a terminal link
   (hyperlinks, `file://` URLs, and clickable file paths) opens link actions — including
-  **Copy link** and **Copy link text** — instead of pasting through the PTY; when text
-  is highlighted in right-click copy/paste mode, right-clicking copies the selection
-  directly without opening the context menu.
+  **Copy link** and **Copy link text**, the text on screen, whole even where it wraps —
+  instead of pasting through the PTY; when text is highlighted in right-click
+  copy/paste mode, right-clicking copies the selection directly without opening the
+  context menu.
 - **Focus reporting** — forwards focus in/out to the PTY (DECSET 1004) so agents
   know when their pane is active.
 - **IME composition** — in-progress CJK / dead-key IME preedit text renders

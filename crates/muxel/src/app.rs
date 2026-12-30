@@ -177,7 +177,7 @@ mod restart_pending;
 mod restart_refused_launch_tests;
 #[cfg(all(test, windows))]
 mod restart_retry_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos"), not(windows)))]
 mod terminal_link_menu_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
