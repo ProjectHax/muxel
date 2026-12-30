@@ -1528,6 +1528,67 @@ mod restored_activity_tests {
         assert_eq!(booting.activity.work_started_at, Some(100));
     }
 
+    /// After /new, the old reply still has its Done badge. Nothing else
+    /// has finished until the new conversation reports its own reply.
+    #[test]
+    fn a_new_conversation_is_no_finish_of_the_last_one() {
+        use muxel_terminal::{
+            TerminalRuntimeSnapshot, TerminalStatusCoverage, TerminalStatusReason,
+        };
+        let launch = Uuid::new_v4();
+        let ready = TerminalRuntimeSnapshot {
+            background: None,
+            status: AgentStatus::Idle,
+            attributable: true,
+            reason: TerminalStatusReason::ProviderTitle,
+            coverage: TerminalStatusCoverage::ProviderVisible,
+            launch_id: launch,
+            binding_rev: 1,
+            snapshot_seq: 2,
+            input_rev: 0,
+            draft_latched: false,
+            completion_ready: true,
+            completion_revision: 0,
+        };
+        for (unread, watched) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut pane = attended_completion();
+            if unread {
+                // The reply arrived in the background. Alt+Tab alone didn't mark it read.
+                pane.activity.last_attended_at = Some(100);
+            }
+            let mut record = Some(SeenStatus {
+                status: AgentStatus::Done,
+                binding: StatusBinding { launch, rev: 0 },
+                coverage: ready.coverage,
+                completion_revision: 0,
+                held: false,
+            });
+            let shown = persisted_status(ready.status, Some(&pane), false);
+            let idle = StatusSample::from_runtime(ready, 1, shown, watched, false);
+            let effect = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 400);
+            assert_eq!((effect.notify, effect.completed), (None, false));
+            assert_eq!(pane.activity.completed_at, Some(200));
+            let needs_attention =
+                attention_rank(Some(ready.status), Some(&pane.activity)).is_some();
+            assert_eq!(needs_attention, unread && !watched, "watched {watched}");
+            assert_eq!(effect.activity_changed, unread && watched);
+            let again = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 450);
+            assert!(!again.activity_changed);
+
+            // A short turn can finish without a Working sample in between.
+            let reply = TerminalRuntimeSnapshot {
+                status: AgentStatus::Done,
+                snapshot_seq: 3,
+                ..ready
+            };
+            let done = StatusSample::from_runtime(reply, 1, reply.status, false, false);
+            let effect = apply_status_sample(&mut record, Some(&mut pane.activity), done, 500);
+            assert_eq!(effect.notify, Some(super::NotifKind::Done));
+            assert!(effect.completed);
+            assert_eq!(pane.activity.completed_at, Some(500));
+        }
+    }
+
     #[test]
     fn attended_completion_remains_done_when_runtime_returns_idle() {
         let instance = attended_completion();
@@ -1933,6 +1994,8 @@ struct StatusSample {
     held: bool,
     /// The restore guard holds the pane's durable state through this sample.
     preserve_restored: bool,
+    /// Only the saved badge says Done. The agent hasn't reported Done.
+    carried_done: bool,
 }
 
 impl StatusSample {
@@ -1955,6 +2018,7 @@ impl StatusSample {
             attended,
             held: runtime.reason == muxel_terminal::TerminalStatusReason::BackgroundWork,
             preserve_restored,
+            carried_done: status == AgentStatus::Done && runtime.status != AgentStatus::Done,
         }
     }
 }
@@ -1995,6 +2059,7 @@ fn apply_status_sample(
         attended,
         held,
         preserve_restored,
+        carried_done,
     } = sample;
     let (changed, notify, new_binding) =
         match status_attention(*record, binding, status, attributable) {
@@ -2005,6 +2070,20 @@ fn apply_status_sample(
                 new_binding,
             } => (true, notify, new_binding),
         };
+    // After /new or /clear, the old Done can outlast the conversation.
+    // Leave the record alone until the new one has a status of its own.
+    // A completion revision counts even if the agent is already idle again.
+    if new_binding && carried_done && completion_revision == 0 {
+        // Alt+Tab didn't mark the reply read. Starting a new conversation
+        // while looking at the pane does, once, even if Done stays on screen.
+        let activity_changed = attended
+            && !preserve_restored
+            && activity.is_some_and(|a| a.has_unattended_completion() && a.attend(now));
+        return SampleEffect {
+            activity_changed,
+            ..SampleEffect::default()
+        };
+    }
     let previous = record.filter(|_| !new_binding).map(|seen| seen.status);
     let completion_pulse = record
         .filter(|seen| seen.binding == binding)
@@ -2159,6 +2238,7 @@ mod status_attention_tests {
             attended: false,
             held,
             preserve_restored: false,
+            carried_done: false,
         };
         let mut record = seen(AgentStatus::Working, binding);
         let mut activity = muxel_core::AgentActivity::default();
@@ -2231,6 +2311,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            carried_done: false,
         };
         let previous = record;
         let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2281,6 +2362,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            carried_done: false,
         };
         let previous = record;
         let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2341,6 +2423,7 @@ mod status_attention_tests {
                 attended: false,
                 held: false,
                 preserve_restored: false,
+                carried_done: false,
             };
             let previous = record;
             let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2379,6 +2462,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            carried_done: false,
         };
         for (status, revision, should_refresh) in [
             (AgentStatus::Working, 0, false),
@@ -2581,6 +2665,7 @@ mod status_attention_tests {
                     attended,
                     held: false,
                     preserve_restored: false,
+                    carried_done: false,
                 },
                 now,
             )
@@ -46911,6 +46996,7 @@ mod popout_activity_tests {
                 attributable: false,
                 attended: true,
                 preserve_restored: false,
+                carried_done: false,
             },
             300,
         );
@@ -46949,6 +47035,7 @@ mod popout_activity_tests {
             attributable: true,
             attended: false,
             preserve_restored: false,
+            carried_done: false,
         };
         let completed = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 300);
         assert!(completed.changed && completed.activity_changed);

@@ -1608,7 +1608,8 @@ feature is added or changed, update the matching entry here in the same change**
   focused — no toast pops over the app you're already looking at (the in-app feed
   still records it). Clicking the notification raises the window showing the pane
   that fired it, and focuses that pane, even behind a full view such as the
-  Dashboard.
+  Dashboard. Starting a conversation with `/new` or `/clear` can leave the last
+  Done badge in place without announcing or reading that reply again.
 - **Sound alerts** (Settings → Notifications) — a chime when an agent finishes, and a
   different one when it's blocked waiting on you, in a pane you aren't looking at
   (even while muxel is focused, so another pane's agent can call you over). Set
