@@ -40715,10 +40715,13 @@ impl MuxelApp {
 
     /// Seed General's text inputs from the current settings.
     fn load_behavior_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let command = muxel_core::join_preset_args(&self.settings.default_shell_command);
-        self.settings_ui
-            .default_shell_command
-            .update(cx, |s, cx| s.set_value(command, window, cx));
+        let ui = &mut self.settings_ui;
+        ui.loaded_shell_command = settings_view::load_command(
+            &ui.default_shell_command,
+            &self.settings.default_shell_command,
+            window,
+            cx,
+        );
         let message = self.settings.auto_continue_message.clone();
         self.settings_ui
             .auto_continue_message
@@ -40734,6 +40737,7 @@ impl MuxelApp {
                     .first()
                     .is_none_or(|program| !program.trim().is_empty()) =>
             {
+                self.settings_ui.loaded_shell_command = typed;
                 if command != self.settings.default_shell_command {
                     self.settings.default_shell_command = command;
                     self.persist_settings();
@@ -40746,8 +40750,12 @@ impl MuxelApp {
                     t("Invalid default shell command"),
                     t("Enter a program with balanced quotes, or leave the field blank."),
                 );
-                let saved = muxel_core::join_preset_args(&self.settings.default_shell_command);
-                input.update(cx, |s, cx| s.set_value(saved, window, cx));
+                self.settings_ui.loaded_shell_command = settings_view::load_command(
+                    &input,
+                    &self.settings.default_shell_command,
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
         }
@@ -41109,7 +41117,7 @@ impl MuxelApp {
         } else {
             "--append-system-prompt"
         };
-        let ui = &self.settings_ui;
+        let ui = &mut self.settings_ui;
         ui.p_name
             .update(cx, |s, cx| s.set_value(p.name.clone(), window, cx));
         ui.p_url
@@ -41129,11 +41137,7 @@ impl MuxelApp {
         ui.p_effort_flag.update(cx, |s, cx| {
             s.set_value(p.effort_flag.clone().unwrap_or_default(), window, cx)
         });
-        // Quote-aware render so a saved `["-p", "be terse"]` round-trips through
-        // the editor instead of silently re-splitting into three words.
-        ui.p_args.update(cx, |s, cx| {
-            s.set_value(muxel_core::join_preset_args(&p.args), window, cx)
-        });
+        ui.loaded_preset_args = settings_view::load_command(&ui.p_args, &p.args, window, cx);
         ui.p_prompt.update(cx, |s, cx| {
             s.set_value(p.system_prompt.clone().unwrap_or_default(), window, cx)
         });
@@ -41176,8 +41180,10 @@ impl MuxelApp {
     }
 
     fn save_preset(&mut self, cx: &mut Context<Self>) {
-        let args = self.settings_ui.p_args.read(cx).value();
-        if self.settings_ui.selected_preset.is_some()
+        let ui = &self.settings_ui;
+        let args = ui.p_args.read(cx).value();
+        if ui.selected_preset.is_some()
+            && args != ui.loaded_preset_args
             && muxel_core::split_preset_args(&args).is_none()
         {
             // Unbalanced quote: the preset still saves (whitespace split), but
@@ -41188,7 +41194,9 @@ impl MuxelApp {
                 tf("saved by splitting on spaces: {args}", &[("args", &args)]),
             );
         }
-        self.save_edited(SavedKind::Preset, cx);
+        if self.save_edited(SavedKind::Preset, cx).is_some() {
+            self.settings_ui.loaded_preset_args = args;
+        }
     }
 
     /// Save what the editor of `kind` holds in place of what it was opened on.

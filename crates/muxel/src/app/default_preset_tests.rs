@@ -291,6 +291,71 @@ fn new_default_shell_pane_keeps_the_configured_command_and_arguments() {
 }
 
 #[test]
+fn untouched_shell_command_keeps_a_line_break() {
+    let command = ["fish", "--init-command", "echo first\necho second"];
+    untouched_shell_command(command);
+}
+
+#[test]
+fn untouched_shell_command_keeps_a_tab() {
+    untouched_shell_command(["fish", "--init-command", "echo\thello"]);
+}
+
+fn untouched_shell_command(command: [&str; 3]) {
+    let settings = Settings {
+        default_shell_command: command.map(str::to_owned).into(),
+        ..Settings::default()
+    };
+    with_app(&settings, |app, window, cx| {
+        app.toggle_settings(window, cx);
+        app.dismiss_settings(window, cx);
+        let saved = muxel_store::try_load_settings().unwrap().unwrap();
+        assert_eq!(saved.default_shell_command, command);
+    });
+}
+
+#[test]
+fn untouched_preset_arguments_keep_a_tab() {
+    check_preset_arguments("echo\thello", None);
+}
+
+#[test]
+fn untouched_preset_arguments_keep_a_line_break() {
+    check_preset_arguments("echo first\necho second", None);
+}
+
+#[test]
+fn untouched_arguments_survive_renaming_the_preset() {
+    check_preset_arguments("echo\tfirst\necho second", Some("Other shell"));
+}
+
+fn check_preset_arguments(command: &str, rename: Option<&str>) {
+    let mut settings = Settings::default();
+    let mut preset = AgentPreset::shell();
+    let id = preset.id;
+    preset.name = "Fish".into();
+    preset.program = Some("fish".into());
+    preset.args = vec!["--init-command".into(), command.into()];
+    settings.presets.push(preset);
+    with_app(&settings, |app, window, cx| {
+        app.toggle_settings(window, cx);
+        let index = app.presets.iter().position(|p| p.id == id).unwrap();
+        app.open_preset_editor(index, window, cx);
+        if let Some(name) = rename {
+            app.settings_ui
+                .p_name
+                .update(cx, |field, cx| field.set_value(name, window, cx));
+        }
+        app.save_preset(cx);
+        app.dismiss_settings(window, cx);
+        let saved = muxel_store::try_load_settings().unwrap().unwrap();
+        let preset = saved.presets.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(preset.name, rename.unwrap_or("Fish"));
+        assert_eq!(preset.args, ["--init-command", command]);
+    });
+}
+
+#[test]
 fn default_shell_command_editor_saves_quoted_arguments_and_rejects_invalid_input() {
     use super::settings_shell::TextSetting;
 
