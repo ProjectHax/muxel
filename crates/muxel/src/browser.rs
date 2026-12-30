@@ -365,6 +365,8 @@ mod imp {
         /// Set once the deferred build finished *and* failed, so `render` can
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
+        /// Enter in the address bar while the native page was still starting.
+        focus_when_ready: bool,
         address: Entity<InputState>,
         /// The window `address` was made for. gpui-component stops a box's blink
         /// when that window takes focus from it, and in no other.
@@ -474,6 +476,7 @@ mod imp {
                             // Navigation is done. Return GPUI focus to the pane,
                             // then hand OS keyboard focus back to the page.
                             this.focus_handle.focus(window, cx);
+                            this.focus_when_ready = this.webview.is_none();
                             this.focus_native(cx);
                         }
                     }
@@ -611,22 +614,25 @@ mod imp {
                 let built = match parent.as_ref() {
                     Some(parent) => {
                         #[cfg(target_os = "windows")]
-                        let Some(builder) = web_context
-                            .as_mut()
-                            .map(wry::WebViewBuilder::new_with_web_context)
-                        else {
+                        let Some(context) = web_context.as_mut() else {
                             let _ = this.update_in(cx, |this, _window, cx| {
                                 this.webview_failed = true;
                                 cx.notify();
                             });
                             return;
                         };
+                        #[cfg(target_os = "windows")]
+                        let builder = wry::WebViewBuilder::new_with_attributes(
+                            crate::browser_storage::windows_attributes(context),
+                        );
                         #[cfg(target_os = "macos")]
                         let builder = wry::WebViewBuilder::new_with_attributes(
                             crate::browser_storage::unix_attributes(
                                 crate::user_data_dir::is_isolated(),
                             ),
-                        );
+                        )
+                        .with_focused(false)
+                        .with_visible(false);
 
                         let builder = builder
                             .with_url(&requested)
@@ -703,8 +709,8 @@ mod imp {
                     let wv = cx.new(|cx2| gpui_wry::WebView::new(wv, window, cx2));
                     // Re-apply whatever the pane changed while the build ran.
                     let visible = this.native_visible;
-                    if !visible {
-                        wv.update(cx, |wv, _| wv.hide());
+                    if visible {
+                        wv.update(cx, |wv, _| wv.show());
                     }
                     #[cfg(target_os = "windows")]
                     if crate::ui_profile::is_enabled() {
@@ -733,6 +739,12 @@ mod imp {
                         wv.update(cx, |wv, _| wv.load_url(&current));
                     }
                     this.webview = Some(wv);
+                    if std::mem::take(&mut this.focus_when_ready)
+                        && this.focus_handle.is_focused(window)
+                        && window.is_window_active()
+                    {
+                        this.focus_native(cx);
+                    }
                     cx.notify();
                 });
             })
@@ -745,6 +757,7 @@ mod imp {
                 focus_handle: cx.focus_handle(),
                 webview: None,
                 webview_failed: false,
+                focus_when_ready: false,
                 address,
                 address_window: Window::window_handle(window).window_id(),
                 other_addresses: Vec::new(),
