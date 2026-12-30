@@ -113,6 +113,16 @@ pub fn is_agent_program(program: Option<&str>) -> bool {
 /// read, and nor is its thinking. A turn with no text yet — a slash command, a
 /// prompt only just sent — reads the turn before it instead.
 pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Option<String> {
+    transcript_reply(jsonl, scope, None)
+}
+
+/// Only use a transcript whose final message is on this pane's screen.
+/// Earlier messages in the turn can be separated from it by tool output.
+pub fn visible_claude_reply(jsonl: &str, screen: &str, scope: ReadAloudScope) -> Option<String> {
+    transcript_reply(jsonl, scope, Some(screen))
+}
+
+fn transcript_reply(jsonl: &str, scope: ReadAloudScope, screen: Option<&str>) -> Option<String> {
     #[derive(PartialEq)]
     enum Item {
         Text(String),
@@ -180,23 +190,30 @@ pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Optio
     }
 
     let turn = if has_text(&turn) { turn } else { previous };
-    let texts: Vec<&str> = match scope {
-        ReadAloudScope::WholeTurn => turn.iter().filter_map(text).collect(),
-        ReadAloudScope::FinalMessage => {
-            // Back from the last text to the tool call before it: a turn that ends
-            // on a tool call (still working) reads what it said before that call.
-            let last = turn
-                .iter()
-                .rposition(|item| matches!(item, Item::Text(_)))?;
-            let first = turn[..=last]
-                .iter()
-                .rposition(|item| *item == Item::Tool)
-                .map_or(0, |tool| tool + 1);
-            turn[first..=last].iter().filter_map(text).collect()
-        }
+    // Ignore trailing tool calls while the turn is still running.
+    let last = turn
+        .iter()
+        .rposition(|item| matches!(item, Item::Text(_)))?;
+    let first = turn[..last]
+        .iter()
+        .rposition(|item| *item == Item::Tool)
+        .map_or(0, |tool| tool + 1);
+    let words = |from: usize| {
+        turn[from..=last]
+            .iter()
+            .filter_map(text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     };
-    let reply = texts.join("\n\n");
-    (!reply.is_empty()).then_some(reply)
+    let message = words(first);
+    if screen.is_some_and(|screen| !reply_on_screen(&message, screen)) {
+        return None;
+    }
+    Some(if scope == ReadAloudScope::WholeTurn && first > 0 {
+        words(0)
+    } else {
+        message
+    })
 }
 
 /// Whether the end of `reply` can be seen in `screen` — the check that a transcript
@@ -212,9 +229,16 @@ pub fn reply_on_screen(reply: &str, screen: &str) -> bool {
             .collect()
     }
     let reply = letters(&strip_link_targets(reply));
-    let tail: String = reply[reply.len().saturating_sub(TAIL)..].iter().collect();
+    // A short acknowledgement like "OK" can occur inside another word,
+    // tool output or an older turn. Match the entire current answer.
+    if reply.len() <= TAIL {
+        return !reply.is_empty()
+            && screen_reply(screen, ReadAloudScope::FinalMessage, true)
+                .is_some_and(|message| letters(&message) == reply);
+    }
+    let tail: String = reply[reply.len() - TAIL..].iter().collect();
     let screen: String = letters(screen).into_iter().collect();
-    !tail.is_empty() && screen.contains(&tail)
+    screen.contains(&tail)
 }
 
 /// `[label](target)` → `[label]`: the target is never rendered on screen.
@@ -259,6 +283,10 @@ const RIGHT_ALIGNED: usize = 24;
 /// A pane with no bullets to go by — an agent that prints plain text — has no
 /// message boundaries to find, so its final message is its last paragraph.
 pub fn reply_from_screen(screen: &str, scope: ReadAloudScope) -> Option<String> {
+    screen_reply(screen, scope, false)
+}
+
+fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     // Right-aligned chrome (`◉ xhigh · /effort`) belongs to no message.
     let region: Vec<&str> = last_turn(&lines)
@@ -282,12 +310,18 @@ pub fn reply_from_screen(screen: &str, scope: ReadAloudScope) -> Option<String> 
                 .collect(),
             ReadAloudScope::FinalMessage => final_message(&blocks, &kinds),
         };
+        if require_bullet && !chosen.first()?.head.trim_start().starts_with(BULLETS) {
+            return None;
+        }
         chosen
             .iter()
             .map(|&block| block_text(block))
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n")
+    } else if require_bullet {
+        // A plain paragraph can be read aloud, but can't identify a Claude turn.
+        return None;
     } else {
         match scope {
             ReadAloudScope::WholeTurn => region.join("\n"),
