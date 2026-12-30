@@ -3996,8 +3996,7 @@ mod tests {
         let view = window.entity(&cx).unwrap();
         let session = view.read_with(&cx, |v, _| v.session().clone());
 
-        // Draw once first so the terminal resizes to the test window's actual
-        // grid dimensions, then write content calibrated to that column count.
+        // Draw once first, so the pointer finds the terminal.
         cx.update_window(handle, |_, window, cx| {
             window.draw(cx).clear(cx);
         })
@@ -4007,7 +4006,8 @@ mod tests {
             visual.simulate_mouse_move(point(px(20.0), px(20.0)), None, Modifiers::none());
         }
         let hit = session.pointer_hit().expect("pointer hit recorded");
-        let cols = hit.cols as usize;
+        // Not the pointer's column count: that is the size the grid is about to be given.
+        let cols = usize::from(session.size().0);
         assert!(cols >= 20, "unexpectedly narrow grid: {cols}");
         let pad_len = cols.saturating_sub(10);
         let pad = "a".repeat(pad_len);
@@ -4015,15 +4015,18 @@ mod tests {
 
         // Row 0: OSC 8 web hyperlink with custom label
         // Row 1: OSC 8 file:// hyperlink with custom label
-        // Row 2: plain file:// URL (followed by a word so TUI hard-wrap doesn't join Row 3)
-        // Row 3: plain https:// URL
-        // Row 4: plain relative file path with line suffix
-        // Row 5-6: soft-wrapped OSC 8 hyperlink spanning two rows
+        // Row 2: plain file:// URL (followed by a word so TUI hard-wrap doesn't join the next
+        // line). It takes more rows where the temp folder's path is long, as on macOS.
+        // Then: plain https:// URL
+        // Then: plain relative file path with line suffix
+        // Last two: soft-wrapped OSC 8 hyperlink spanning two rows
+        let plain_file = format!("{file_url} ok");
+        let below = 2 + plain_file.chars().count().div_ceil(cols);
         let screen = format!(
             "\x1b[2J\x1b[H\
              \x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\n\
              \x1b]8;;{file_url}\x07My Notes\x1b]8;;\x07\r\n\
-             {file_url} ok\r\n\
+             {plain_file}\r\n\
              https://example.com/plain\r\n\
              see notes.txt:12 here\r\n\
              prefix \x1b]8;;https://example.com/wrap\x07{wrapped_text}\x1b]8;;\x07"
@@ -4071,14 +4074,14 @@ mod tests {
             })
         );
         assert_eq!(
-            link_at_cell(&mut cx, 10, 3),
+            link_at_cell(&mut cx, 10, below),
             Some(TerminalLink {
                 url: "https://example.com/plain".into(),
                 text: "https://example.com/plain".into(),
             })
         );
         assert_eq!(
-            link_at_cell(&mut cx, 6, 4),
+            link_at_cell(&mut cx, 6, below + 1),
             Some(TerminalLink {
                 url: format!("{file_url}#L12"),
                 text: "notes.txt:12".into(),
@@ -4086,14 +4089,14 @@ mod tests {
         );
         // Wrapped OSC 8 link should return its full visible text from either row.
         assert_eq!(
-            link_at_cell(&mut cx, 10, 5),
+            link_at_cell(&mut cx, 10, below + 2),
             Some(TerminalLink {
                 url: "https://example.com/wrap".into(),
                 text: wrapped_text.clone(),
             })
         );
         assert_eq!(
-            link_at_cell(&mut cx, 2, 6),
+            link_at_cell(&mut cx, 2, below + 3),
             Some(TerminalLink {
                 url: "https://example.com/wrap".into(),
                 text: wrapped_text,
