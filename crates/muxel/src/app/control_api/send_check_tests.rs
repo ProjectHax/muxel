@@ -541,7 +541,10 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
                     instance.worktree_id = Some(worktree.id);
                     app.with_workflow_engine(window, cx, |_, host, _| {
                         let draft = host.holds_draft(agent.pane);
-                        (draft, host.discard_worktree(&worktree))
+                        (
+                            draft,
+                            host.discard_worktree(&worktree, [Some(agent.pane), None]),
+                        )
                     })
                     .unwrap()
                 })

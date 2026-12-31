@@ -1113,9 +1113,13 @@ impl Host for AppHost<'_, '_> {
         }
     }
 
-    fn discard_worktree(&mut self, worktree: &RunWorktree) -> bool {
+    fn discard_worktree(&mut self, worktree: &RunWorktree, owned: [Option<Uuid>; 2]) -> bool {
         let panes = self.app.workspace.instances_using(worktree.id);
-        !panes.into_iter().any(|pane| self.holds_draft(pane))
+        // A clean branch grants the run no right to close somebody else's
+        // tab, including one with no terminal or draft to inspect.
+        panes
+            .into_iter()
+            .all(|pane| owned.contains(&Some(pane)) && !self.holds_draft(pane))
             && self.app.discard_run_worktree(worktree.id, self.cx)
     }
 

@@ -1015,7 +1015,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Sidebar grouping** — panes are grouped under colored worktree subheaders;
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
-  clean worktree is removed silently; otherwise a modal offers **Commit & close**,
+  clean worktree is removed silently unless another local pane uses its folder.
+  This includes a Claude conversation that will resume there, even after a move.
+  A workflow keeps a clean worktree if someone opened another tab in it.
+  For outstanding work a modal offers **Commit & close**,
   **Merge & close**, **Discard**, or **Keep**. Each worktree has a commit message of its
   own. If you keep one, or cancel closing its panes, what you typed is there when muxel
   asks about its files again, until it's committed, the worktree is removed or muxel
