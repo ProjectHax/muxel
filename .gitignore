@@ -15,6 +15,7 @@
 /ui-prof*.log.[0-9]*
 
 # local-only dev config (per-developer; not part of the public repo)
+/.agents/
 /.claude/
 /.githooks/
 /target/tools/

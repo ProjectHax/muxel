@@ -10,6 +10,15 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  secrets:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Scan repository for secrets with Betterleaks
+        run: scripts/check-secrets.sh --all
+
   lint:
     runs-on: ubuntu-22.04
     steps:

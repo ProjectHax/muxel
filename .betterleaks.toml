@@ -1,0 +1,51 @@
+title = "muxel betterleaks config"
+minVersion = "2.0.0"
+
+# Additive with Betterleaks's built-in prefilter (v2+).
+# Skips git internals (scanned properly via `betterleaks git`) and git-ignored
+# local build/runtime/private directories during filesystem scans. The repo-root
+# anchor keeps `crates/muxel-core/src/cloud/` in scope.
+prefilter = '''
+matchesAny(attributes["path"], [
+  `(?:^|[/\\])\.git(?:[/\\].*)?$`,
+  `(?:^|[/\\])__pycache__(?:[/\\].*)?$`,
+  `^(?:\.[/\\])?(?:target|cloud|\.muxel|\.muxel-dev|\.muxel-local|\.perf-analysis|\.agents|\.claude|\.githooks)(?:[/\\].*)?$`,
+  `^(?:\.[/\\])?(?:term-prof|ui-prof)[^/\\]*\.log(?:\.[0-9]+)?$`,
+  `^(?:\.[/\\])?ios[/\\](?:build|DerivedData|Muxel\.xcodeproj|\.build|\.swiftpm|\.spm)(?:[/\\].*)?$`,
+  `^(?:\.[/\\])?ios[/\\][^/\\]*\.xcresult(?:[/\\].*)?$`
+])
+'''
+
+# Additive with Betterleaks's built-in filter (v2+).
+# Narrowly scoped to verified false positives (UI translation strings and
+# deterministic unit-test fixtures) by rule ID, path, and exact value so real
+# secrets added to these same files are still detected.
+filter = '''
+(
+  finding["rule_id"] == "generic-password"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])crates[/\\]muxel[/\\]assets[/\\]i18n[/\\][^/\\]+\.json$`])
+) || (
+  finding["rule_id"] == "generic-api-key"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])crates[/\\]muxel-web[/\\]tests[/\\]panel\.rs$`])
+  && finding["secret"] == "dGhlIHNhbXBsZSBub25jZQ=="
+) || (
+  finding["rule_id"] == "generic-credential-uri"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])crates[/\\]muxel-terminal[/\\]src[/\\]git_remote\.rs$`])
+  && finding["secret"] == "not-a-token"
+) || (
+  finding["rule_id"] == "generic-credential-uri"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])crates[/\\]muxel-core[/\\]src[/\\]cloud[/\\]project_key\.rs$`])
+  && finding["secret"] == "pw"
+) || (
+  finding["rule_id"] == "generic-password"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])ios[/\\]Muxel[/\\]Models[/\\]Store\.swift$`])
+  && finding["secret"] == "SSH key"
+) || (
+  finding["rule_id"] == "generic-password"
+  && matchesAny(attributes["path"], [`(?:^|[/\\])ios[/\\]MuxelTests[/\\]DraftConnectionTests\.swift$`])
+  && finding["secret"] == "hunter2"
+)
+'''
+
+[extend]
+useDefault = true
