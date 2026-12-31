@@ -20660,7 +20660,10 @@ impl MuxelApp {
         {
             return true;
         }
-        let alone = match view.input_box() {
+        let Some((input_box, screen)) = view.auto_continue_screen() else {
+            return false;
+        };
+        let alone = match input_box {
             Some(InputBox::Text(text)) => is_message(&text, message),
             Some(_) => false,
             // The menu of commands takes away what muxel knows Codex's box by. In one before
@@ -20668,9 +20671,7 @@ impl MuxelApp {
             None if view.codex_holds(message) => true,
             // A choice can replace the prompt after Auto typed its message.
             None => {
-                !auto.box_read()
-                    && Self::auto_goes_by_keys(view)
-                    && !cursor_on_a_choice(&view.visible_text())
+                !auto.box_read() && Self::auto_goes_by_keys(view) && !cursor_on_a_choice(&screen)
             }
         };
         if alone {
@@ -20849,13 +20850,20 @@ impl MuxelApp {
             };
             let v = v.read(cx);
             let session = v.session().clone();
+            let keyboard = session.keys_reach_agent();
+            // What the screen doesn't show yet can be a question.
+            if keyboard && (v.exited() || session.output_unparsed()) {
+                continue;
+            }
+            let Some((input_box, screen)) = v.auto_continue_screen() else {
+                continue;
+            };
             // In tmux another pane can have the keyboard.
-            if !session.keys_reach_agent() {
+            if !keyboard {
                 // One that has ended waits for nothing.
                 let waiting = matches!(v.status(), AgentStatus::Idle | AgentStatus::Done)
                     && !v.exited()
                     && !session.agent_is_gone();
-                let screen = v.visible_text();
                 let in_sight = !screen.trim().is_empty();
                 let action = a.without_keyboard(waiting, in_sight.then_some(screen.as_str()));
                 if action == AutoAction::WaitsForKeyboard {
@@ -20865,11 +20873,6 @@ impl MuxelApp {
                 }
                 continue;
             }
-            // What the screen doesn't show yet can be a question.
-            if v.exited() || session.output_unparsed() {
-                continue;
-            }
-            let (input_box, screen) = v.input_box_and_rest();
             let seen = match &input_box {
                 Some(InputBox::Empty) => BoxSeen::Empty,
                 Some(InputBox::Settling) => BoxSeen::Settling,

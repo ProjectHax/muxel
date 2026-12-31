@@ -1209,6 +1209,36 @@ impl Screen {
         Some(self.context_without_rows(composer))
     }
 
+    /// Claude owns the next turn while its footer or latest message offers Esc to cancel it.
+    pub(crate) fn claude_continues_automatically(&self) -> bool {
+        if !self.text.contains("automatically at ") {
+            return false;
+        }
+        let notice = |line: &str, prefix: &str, suffix: &str| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .is_some_and(|at| !at.is_empty() && !at.contains(char::is_whitespace))
+        };
+        let rows: Vec<_> = self.text.lines().map(str::trim).collect();
+        let (above, below) = match self.composer_rows_inner(None) {
+            Some(input) => (&rows[..input.start - 1], &rows[input.end + 1..]),
+            None => (&rows[..], &[][..]),
+        };
+        if below
+            .iter()
+            .any(|row| notice(row, "Continuing automatically at ", " · Esc to cancel"))
+        {
+            return true;
+        }
+        // The limit detail and elapsed time can follow the message. A new turn supersedes it.
+        let latest = above.iter().rfind(|row| row.starts_with(['●', '❯']));
+        matches!(
+            latest.and_then(|row| row.split_once(" · ")),
+            Some(("● Usage limit reached" | "● Usage limit reached again", rest))
+                if notice(rest, "continuing automatically at ", " · esc to cancel")
+        )
+    }
+
     fn context_without_rows(&self, composer: std::ops::Range<usize>) -> String {
         self.text
             .lines()

@@ -1010,8 +1010,9 @@ feature is added or changed, update the matching entry here in the same change**
   goes elsewhere before its Enter and isn't back within those three seconds, the text
   stays in the agent's input box. When an agent with work left has waited for the
   keyboard for a minute, a notification says so, and Auto goes on once the agent has it
-  back. If
-  `continue` fires a few times and the screen never changes at all — a dead loop,
+  back. While Claude says it will continue automatically after a usage limit,
+  Auto stays on, sends nothing and doesn't count the pause as a stall.
+  If `continue` fires a few times and the screen never changes at all — a dead loop,
   like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
   hammering forever; but an agent that keeps answering with fresh work (even when
   its remaining tasks are blocked on you and no checkbox moves) is left running.

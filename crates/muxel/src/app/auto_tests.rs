@@ -306,7 +306,8 @@ impl Pane {
             .with_markers(working, blocked);
         let id = Uuid::new_v4();
         let view = main.update(cx, |app, window, cx| {
-            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+            // The repeat-limit message fills 80 columns. Leave room to erase to end of line.
+            let launch = TerminalLaunch::spawn(spec, (100, 24)).unwrap();
             let view = cx.new(|cx| TerminalView::new(launch, id, Instant::now(), window, cx));
             app.terminals.insert(id, view.clone());
             view
@@ -446,6 +447,82 @@ fn auto_types_into_an_empty_box_and_presses_enter() {
             });
         }
     }
+}
+
+const RESUMING: &str = "● Usage limit reached · continuing automatically at 2:19pm · esc to cancel";
+const RESET: &str = "⚠ Usage limit reached · limit resets 2:19pm";
+const RESUME_FOOTER: &str = "Continuing automatically at 2:19pm · Esc to cancel";
+
+#[test]
+fn auto_leaves_claude_to_continue_on_its_own() {
+    with_pane(Some("claude"), |cx, main, pane| {
+        let mut history = vec![
+            "  ☐ Phase 2",
+            "● Read(plan.md)",
+            "  ⎿  You've hit your 5-hour limit · resets 9:30pm (America/Phoenix)",
+            "     /usage-credits to finish what you're working on.",
+            "✻ Worked for 2m 3s",
+        ];
+        let prompt = &PROMPT[4..];
+        pane.draw(
+            cx,
+            &[&history[..], prompt, &[RESET, RESUME_FOOTER]].concat(),
+        );
+        pane.switch_auto_on(cx, main);
+        assert_eq!(pane.waits(cx, main, 0), None);
+
+        history.push(RESUMING);
+        pane.draw(cx, &[&history[..], prompt].concat());
+        assert_eq!(pane.waits(cx, main, 0), None);
+        assert!(main.update(cx, |app, _, _| app.auto_continue_on(pane.id)));
+
+        // The old notice and a reset time alone don't promise another turn.
+        history.push("● Phase 1 is done.");
+        let resumed = [&history[..], prompt, &[RESET]].concat();
+        pane.draw(cx, &resumed);
+        assert!(pane.acts(cx, main, 2 * STABLE_TICKS_REQUIRED));
+        pane.show(&holding(&resumed, "continue"));
+        assert!(pane.enters(cx));
+    });
+}
+
+#[test]
+fn auto_leaves_claude_to_continue_again_even_without_the_footer() {
+    with_pane(Some("claude"), |cx, main, pane| {
+        let mut history = vec![
+            "  ☐ Phase 2",
+            "● Usage limit reached again · continuing automatically at 5:30am · esc to cancel",
+            "  ⎿  You've hit your 5-hour limit · resets 5:30am (America/Phoenix)",
+            "✻ Churned for 0s",
+        ];
+        let prompt = &PROMPT[4..];
+        let footer = [
+            "⚠ Usage limit reached · limit resets 5:30am",
+            "Continuing automatically at 5:30am · Esc to cancel",
+        ];
+        pane.draw(cx, &[&history[..], prompt, &footer].concat());
+        pane.switch_auto_on(cx, main);
+        assert_eq!(pane.waits(cx, main, 0), None);
+        pane.draw(cx, &[&history[..], prompt].concat());
+        assert_eq!(pane.waits(cx, main, 0), None);
+
+        history.push("❯ Go on with the plan.");
+        pane.draw(cx, &[&history[..], prompt].concat());
+        assert!(pane.acts(cx, main, 2 * STABLE_TICKS_REQUIRED));
+    });
+}
+
+#[test]
+fn auto_leaves_claude_to_continue_even_between_typing_and_enter() {
+    with_pane(Some("claude"), |cx, main, pane| {
+        pane.gets_the_message(cx, main, PROMPT);
+        let mut rows = holding(PROMPT, "continue");
+        rows.push(RESET.into());
+        rows.push(RESUME_FOOTER.into());
+        pane.show(&rows);
+        assert!(!pane.enters(cx));
+        assert!(!pane.enters_late(cx));
+    });
 }
 
 /// A custom launcher gives Auto no Claude markers and no earlier input box.
