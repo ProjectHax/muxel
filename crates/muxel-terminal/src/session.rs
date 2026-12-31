@@ -4001,15 +4001,15 @@ impl TerminalSession {
     }
 
     fn scroll_input_to_bottom(&self) {
-        // Skip scroll work when already pinned to the live row — every key
-        // otherwise takes the term mutex for a no-op scroll under load.
-        {
-            let mut term = self.term.lock();
-            if term.grid().display_offset() != 0 {
-                term.scroll_display(Scroll::Bottom);
-                self.pending_damage.lock().merge(ContentDamage::Full);
-                self.bump_content();
-            }
+        self.set_display_offset(0);
+    }
+
+    fn scrolled(&self, returned_to_bottom: bool) {
+        self.bump_content();
+        // A reply may have finished in scrollback with no more output to
+        // wake the status reader once the live prompt is visible again.
+        if returned_to_bottom {
+            self.trigger_runtime();
         }
     }
 
@@ -4432,7 +4432,7 @@ impl TerminalSession {
 
         // Decide what the wheel means, reading every relevant mode under one lock.
         enum Wheel {
-            Scrolled,
+            Scrolled { returned_to_bottom: bool },
             MouseReport { sgr: bool },
             Arrows { app_cursor: bool },
         }
@@ -4450,16 +4450,17 @@ impl TerminalSession {
                     app_cursor: mode.contains(TermMode::APP_CURSOR),
                 }
             } else {
+                let in_history = term.grid().display_offset() != 0;
                 term.scroll_display(Scroll::Delta(lines));
-                Wheel::Scrolled
+                Wheel::Scrolled {
+                    returned_to_bottom: in_history && term.grid().display_offset() == 0,
+                }
             }
         };
 
         let count = lines.unsigned_abs().min(100) as usize;
         match action {
-            Wheel::Scrolled => {
-                self.bump_content();
-            }
+            Wheel::Scrolled { returned_to_bottom } => self.scrolled(returned_to_bottom),
             Wheel::MouseReport { sgr } => {
                 let mut buf = Vec::with_capacity(count * 16);
                 for _ in 0..count {
@@ -4606,12 +4607,13 @@ impl TerminalSession {
     /// to the bottom.
     pub fn clear_scrollback(&self) {
         let mut term = self.term.lock();
+        let in_history = term.grid().display_offset() != 0;
         term.grid_mut().clear_history();
         term.scroll_display(Scroll::Bottom);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
         self.viewers.changed();
-        self.bump_content();
+        self.scrolled(in_history);
     }
 
     /// Set the search needle the element highlights (empty string clears it).
@@ -4872,7 +4874,7 @@ impl TerminalSession {
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
             drop(term);
-            self.bump_content();
+            self.scrolled(target == 0);
         }
     }
 

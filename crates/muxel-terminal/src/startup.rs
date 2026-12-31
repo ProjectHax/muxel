@@ -1232,6 +1232,33 @@ impl Screen {
         self.composer_rows_marked(Some(at_start), &['❯', SHELL_MARK])
     }
 
+    /// A send can race the next status scan. Read the live footer even if
+    /// tmux has the cursor elsewhere. Quoted hints above the box don't count.
+    pub(crate) fn claude_interrupt_hint(&self) -> bool {
+        self.text.contains("esc to interrupt")
+            && self
+                .composer_rows_marked(None, &['❯', SHELL_MARK])
+                .is_some_and(|rows| self.claude_footer_busy(rows.end) == Some(true))
+    }
+
+    /// An optional status line and then the mode line, immediately under
+    /// the lower rule. Nothing after the mode line belongs to the prompt.
+    pub(crate) fn claude_footer_busy(&self, bottom: usize) -> Option<bool> {
+        self.text
+            .lines()
+            .skip(bottom + 1)
+            .take(2)
+            .map(str::trim)
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                if line.contains("esc to interrupt") {
+                    Some(true)
+                } else {
+                    claude_mode_line(line).then_some(false)
+                }
+            })
+    }
+
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
     fn composer_rows_marked(
@@ -1293,6 +1320,11 @@ impl Screen {
             .is_none_or(|empty| cursor_at_start == empty)
             .then_some(top + 1..bottom)
     }
+}
+
+pub(crate) fn claude_mode_line(line: &str) -> bool {
+    let mode = line.trim().split(" · ").next().unwrap_or_default();
+    mode.starts_with('⏵') || mode.starts_with('⏸') || mode.ends_with("for shortcuts")
 }
 
 /// The top edge of Claude's input box whose bottom edge is `rows[bottom]`: the

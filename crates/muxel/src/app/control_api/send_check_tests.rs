@@ -95,6 +95,14 @@ impl Agent {
         );
     }
 
+    fn claude_busy(&self, input: &str) {
+        let rule = "─".repeat(40);
+        self.draw(
+            &format!("{rule}\n❯ {input}\n{rule}\n  ⏵⏵ auto mode on · esc to interrupt"),
+            (2, 3 + input.len()),
+        );
+    }
+
     /// The agent's input box with `input` in it.
     fn draw_box(&self, input: &str) {
         let rule = "─".repeat(40);
@@ -573,6 +581,73 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
         let reply = answered(cx, reply);
         assert_eq!(agent.session.input_rev(), before, "it typed: {reply:?}");
         assert_eq!(reply.reason.as_deref(), Some("prompt_hidden"), "{reply:?}");
+    });
+}
+
+#[test]
+fn claude_shell_review_live_interrupt_hint_stops_the_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        agent.claude_busy("");
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "it typed: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+        assert!(refused.get("pasted").is_none(), "{refused}");
+    });
+}
+
+#[test]
+fn claude_shell_review_live_interrupt_hint_after_paste_stops_enter() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        // The same words above the box have no bearing on the send.
+        agent.draw(
+            &format!("● Try esc to interrupt\n{rule}\n❯ \n{rule}\n  ? for shortcuts"),
+            (3, 3),
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.claude_busy("a prompt");
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+    });
+}
+
+#[test]
+fn claude_shell_settle_auto_withholds_enter_while_the_live_footer_is_busy() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        let session = &agent.session;
+        session.write_input(b"continue");
+        let typed = session.prompt_input_rev();
+        window
+            .update(cx, |app, _, cx| {
+                app.auto.entry(agent.pane).or_default().enable();
+                let check = |footer: &str| {
+                    agent.draw(
+                        &format!("{rule}\n❯ continue\n{rule}\n  [project]\n  {footer}"),
+                        (2, 11),
+                    );
+                    app.press_continue_enter(agent.pane, session, typed, "continue", cx)
+                };
+                assert!(check("⏵⏵ auto mode on · esc to interrupt"));
+                assert_eq!(session.prompt_input_rev(), typed);
+                assert!(!check("⏵⏵ auto mode on\n  stale esc to interrupt"));
+                assert!(session.prompt_input_rev() > typed);
+            })
+            .unwrap();
     });
 }
 

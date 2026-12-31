@@ -20375,6 +20375,7 @@ impl MuxelApp {
         if !session.keys_reach_agent()
             || view.status() == AgentStatus::Blocked
             || session.output_unparsed()
+            || view.claude_interrupt_hint()
         {
             return true;
         }

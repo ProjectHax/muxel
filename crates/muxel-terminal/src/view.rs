@@ -283,6 +283,7 @@ struct RuntimeStatusState {
     program_status_active: bool,
     program_explicit_completions: u64,
     program_idle_completions: u64,
+    claude_turn_end: ClaudeTurnEnd,
     completion_revision: u64,
     codex_idle_done: bool,
     snapshot_seq: u64,
@@ -356,6 +357,7 @@ impl RuntimeStatusState {
             program_status_active: false,
             program_explicit_completions: 0,
             program_idle_completions: 0,
+            claude_turn_end: ClaudeTurnEnd::default(),
             completion_revision: 0,
             codex_idle_done: false,
             snapshot_seq: 0,
@@ -439,7 +441,8 @@ impl RuntimeStatusState {
         let binding_rev = session.binding_revision();
         let binding_changed = binding_rev != self.binding_rev;
         let program_root = (!exited).then_some(program_status.root.as_ref()).flatten();
-        let program_status_cleared = program_status.clear_revision > self.program_status_revision;
+        let previous_report = self.program_status_revision;
+        let program_status_cleared = program_status.clear_revision > previous_report;
         let program_status_changed_source =
             program_root.is_some() != self.program_status_active || program_status_cleared;
         self.program_status_revision = program_status.revision;
@@ -463,6 +466,7 @@ impl RuntimeStatusState {
             self.background_hold = BackgroundHold::default();
             self.program_explicit_completions = 0;
             self.program_idle_completions = 0;
+            self.claude_turn_end = ClaudeTurnEnd::default();
             self.completion_revision = 0;
             self.codex_idle_done = false;
             // Read the new binding's title edges from its start: from the
@@ -660,6 +664,7 @@ impl RuntimeStatusState {
             || !blocked_markers.is_empty()
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
+        let mut claude_frame = None;
         let away = session.agent_place() == PanePlace::Away;
         if away {
             // tmux shows something else, so what the agent's screen said last still holds,
@@ -730,6 +735,15 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                if title_provider == TitleProvider::Claude
+                    && program_root.is_some_and(|root| root.state == ProgramState::Working)
+                    && matches!(screen, Cow::Owned(_))
+                    && session.launch_work() != muxel_core::pane_work::LaunchWork::Client
+                    && !session.delivers_through_tmux()
+                    && session.grid_metrics().1 == 0
+                {
+                    claude_frame = claude_prompt_status(&captured);
+                }
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -764,14 +778,76 @@ impl RuntimeStatusState {
             activity_fallback,
             idle,
         );
-        let new_explicit = program_status
+        let mut new_explicit = program_status
             .explicit_completions
             .saturating_sub(self.program_explicit_completions);
-        let new_idle = program_status
+        let mut new_idle = program_status
             .idle_completions
             .saturating_sub(self.program_idle_completions);
+        // Claude can leave its root Working until a background shell exits.
+        // A new report or Enter restarts the timer even on a quiet screen.
+        let mut screen_done = false;
+        let mut prompt_gap = false;
+        if title_provider == TitleProvider::Claude {
+            let end = &mut self.claude_turn_end;
+            if program_status_cleared || program_root.is_none() {
+                *end = ClaudeTurnEnd::default();
+            }
+            // The first native end acknowledges the screen count. Any
+            // subsequent Working starts fresh, even in this same read.
+            if end.counted && (new_explicit > 0 || new_idle > 0) {
+                if new_idle > 0 {
+                    new_idle -= 1;
+                } else {
+                    new_explicit -= 1;
+                }
+                end.counted = false;
+            }
+            if claude_frame == Some(AgentStatus::Working) {
+                end.counted = false;
+            }
+            if program_root.is_some_and(|root| root.state == ProgramState::Working)
+                && !settling
+                && !self.screen_held
+                && self.silent_switch_until.is_none()
+                && !self.blocked_marker
+                && self.provider_screen.is_none()
+                && fresh_title != Some(AgentStatus::Blocked)
+            {
+                let restart = program_status.revision != previous_report
+                    || end.submission != evidence.submission_seq;
+                end.submission = evidence.submission_seq;
+                let finished = match plan {
+                    StatusScreenCapture::Now => claude_frame == Some(AgentStatus::Done),
+                    _ => end.deadline.is_some(),
+                };
+                if !finished {
+                    end.deadline = None;
+                } else if restart || end.deadline.is_none() {
+                    end.deadline = Some(now + CLAUDE_DONE_SETTLE);
+                }
+                if let Some(deadline) = end.deadline {
+                    if now < deadline {
+                        next_deadline =
+                            Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
+                    } else if self.content_generation == content_generation
+                        || self.status == AgentStatus::Done
+                    {
+                        // A throttled scan must run before a new release.
+                        screen_done = true;
+                        new_explicit += u64::from(!end.counted);
+                        end.counted = true;
+                    }
+                }
+                prompt_gap = end.counted && !screen_done;
+            } else {
+                end.deadline = None;
+            }
+        }
         let turn_over = match program_root {
-            Some(root) => matches!(root.state, ProgramState::Done | ProgramState::Idle),
+            Some(root) => {
+                screen_done || matches!(root.state, ProgramState::Done | ProgramState::Idle)
+            }
             None => {
                 !matches!(title, Some(AgentStatus::Working | AgentStatus::Blocked))
                     && self.provider_screen.is_none()
@@ -986,7 +1062,7 @@ impl RuntimeStatusState {
                 AgentStatus::Blocked
             } else if background_held {
                 AgentStatus::Working
-            } else if root.state == ProgramState::Idle && self.codex_idle_done {
+            } else if screen_done || root.state == ProgramState::Idle && self.codex_idle_done {
                 AgentStatus::Done
             } else {
                 program_status_state(root)
@@ -994,6 +1070,7 @@ impl RuntimeStatusState {
         });
         let raw_reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1082,6 +1159,7 @@ impl RuntimeStatusState {
 
         let reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1109,14 +1187,17 @@ impl RuntimeStatusState {
         } else {
             reason
         };
-        let attributable = status_is_attributable(settling, self.screen_held, reason);
+        // The root guards send and close while the prompt is covered. Don't
+        // record a new turn in the gap and ring again on the same finish.
+        let attributable =
+            !prompt_gap && status_is_attributable(settling, self.screen_held, reason);
         if exited {
             next_deadline = None;
         }
         // A report that the provider isn't working settles it, as an Idle
         // title does. A Working report alone is not readiness: Codex reports
         // Working while it boots a resumed session, with no prompt.
-        if program_root.is_some_and(|root| root.state != ProgramState::Working) {
+        if screen_done || program_root.is_some_and(|root| root.state != ProgramState::Working) {
             self.provider_settled = true;
         }
         let completion_ready = self.provider_settled || submitted_turn;
@@ -1770,6 +1851,46 @@ fn is_grok_question(screen: &str) -> bool {
             >= 2
 }
 
+/// A redraw between tools can briefly leave Claude without an interrupt hint.
+const CLAUDE_DONE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ClaudeTurnEnd {
+    submission: u64,
+    deadline: Option<Instant>,
+    /// A finish has already counted and no new work has been seen.
+    counted: bool,
+}
+
+/// Only the last activity above the live prompt and its own footer count.
+/// A covered box says nothing about whether work resumed.
+fn claude_prompt_status(screen: &crate::startup::Screen) -> Option<AgentStatus> {
+    let rows = screen
+        .claude_input_rows(true)
+        .or_else(|| screen.claude_input_rows(false))?;
+    let busy = screen.claude_footer_busy(rows.end);
+    if busy == Some(true) {
+        return Some(AgentStatus::Working);
+    }
+    // Claude can add a wrapped recap below the finish.
+    let mut finished = None;
+    let mut recap = false;
+    for line in screen.text.lines().take(rows.start - 1).map(str::trim) {
+        if line.is_empty() {
+            recap = false;
+        } else if finished == Some(true) && line.starts_with("※ recap: ") {
+            recap = true;
+        } else if !recap {
+            finished = Some(is_claude_completed_foreground_row(line));
+        }
+    }
+    if finished? {
+        busy.map(|_| AgentStatus::Done)
+    } else {
+        Some(AgentStatus::Working)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ClaudeScreenWork {
     foreground: bool,
@@ -1829,13 +1950,11 @@ fn claude_screen_work(screen: &str) -> ClaudeScreenWork {
 /// agents`. `← 4 agents` is on every footer and is not a running count. Outer
 /// `None` when this isn't the footer, inner when it lists nothing.
 fn claude_mode_footer(line: &str) -> Option<Option<BackgroundWork>> {
-    let mut segments = line.trim().split(" · ").peekable();
-    let mode = segments.peek()?;
-    if !(mode.starts_with('⏵') || mode.starts_with('⏸') || mode.ends_with("for shortcuts")) {
+    if !crate::startup::claude_mode_line(line) {
         return None;
     }
     let mut work = BackgroundWork::default();
-    for segment in segments.skip(1) {
+    for segment in line.trim().split(" · ").skip(1) {
         let segment = segment.trim();
         if segment == "/tasks to see subagents" {
             work.subagents = true;
@@ -1979,6 +2098,10 @@ fn is_claude_completed_foreground_row(line: &str) -> bool {
     };
     let Some((activity, elapsed)) = summary.rsplit_once(" for ") else {
         return false;
+    };
+    let finished_at = match finished_at.rsplit_once(" · ") {
+        Some((time, _)) if claude_background_row_work(line).is_some() => time,
+        _ => finished_at,
     };
     !activity.trim().is_empty()
         && is_claude_elapsed(elapsed.trim())
@@ -5048,12 +5171,17 @@ impl TerminalView {
     /// for it. A question may have come up over its input box. Never for another program,
     /// a shell too, whichever agent somebody started there.
     pub fn takes_enter(&self, prompt: &str) -> bool {
-        self.send_agent().is_some_and(|agent| {
-            let through_tmux = self.session.delivers_through_tmux();
-            self.session
-                .send_screen()
-                .takes_enter(agent, through_tmux, prompt)
-        })
+        self.checks_sends() && self.enter_refusal(prompt).is_none()
+    }
+
+    /// Check the live prompt and footer together, just before pressing Enter.
+    pub fn enter_refusal(&self, prompt: &str) -> Option<crate::SendRefusal> {
+        let agent = self.send_agent()?;
+        self.session.send_screen().enter_refusal(
+            agent,
+            self.session.delivers_through_tmux(),
+            prompt,
+        )
     }
 
     /// The agent that muxel started here, if it's one whose input box it can read.
@@ -5062,6 +5190,14 @@ impl TerminalView {
             crate::send_check::Agent::Claude => "Claude",
             crate::send_check::Agent::Codex => "Codex",
         })
+    }
+
+    /// Auto can also see Claude started in a shell.
+    pub fn claude_interrupt_hint(&self) -> bool {
+        matches!(
+            self.title_provider,
+            TitleProvider::Claude | TitleProvider::Other
+        ) && self.session.send_screen().screen.claude_interrupt_hint()
     }
 
     /// Whether `text` is all that's in Codex's prompt, also where [`Self::input_box`] can't
@@ -12595,6 +12731,323 @@ mod provider_switch_tests {
             assert_eq!(failed.status, AgentStatus::Done);
             assert_eq!(failed.reason, TerminalStatusReason::ProgramStatusError);
             session.kill();
+        }
+
+        // Claude 2.1.358. The count on the finished row can outlive the
+        // shell. Only the footer below the live box says what's running now.
+        const SHELL_DONE: &str = "✻ Worked for 23s · done 6:36 AM · 1 shell still running";
+        const SHELL_FOOTER: &str = "⏵⏵ auto mode on · 1 shell · ← 5 agents · ↓ to manage";
+        const SHELL_BUSY: &str = "⏵⏵ auto mode on · 1 shell · esc to interrupt";
+
+        fn shell_screen(activity: &str, footer: &str) -> String {
+            format!(
+                "❯ Check the build.\n\n● Checked.\n\n{activity}\n\n{}",
+                input_box("", &format!("  [project]\n  {footer}"))
+            )
+        }
+
+        fn shell_reader(
+            session: &TerminalSession,
+        ) -> impl FnMut(u64, Option<&str>) -> (crate::view::TerminalRuntimeSnapshot, Option<Instant>) + '_
+        {
+            use std::time::Duration;
+            let (working, blocked) = builtin();
+            let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible);
+            let start = Instant::now();
+            session.mark_turn_submitted();
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            move |ms, screen| {
+                if let Some(screen) = screen {
+                    draw(session, None, screen);
+                }
+                let (_, deadline) = runtime.reconcile(
+                    session,
+                    TitleProvider::Claude,
+                    &working,
+                    &blocked,
+                    false,
+                    start + Duration::from_millis(ms),
+                );
+                (runtime.snapshot(session), deadline)
+            }
+        }
+
+        #[test]
+        fn claude_shell_turn_releases_the_prompt_once_after_a_stable_finish() {
+            use crate::send_check::Agent;
+            use crate::view::TerminalStatusReason;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            read(0, Some(&busy));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            // The interrupt hint returns just as the timer fires, inside
+            // the scan throttle. The older screen can't free the prompt.
+            read(5100, Some(&done));
+            read(8099, Some(&done));
+            assert_eq!(read(8100, Some(&busy)).0.status, AgentStatus::Working);
+            assert_eq!(read(9000, None).0.completion_revision, 0);
+            let (pending, deadline) = read(9100, Some(&done));
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(deadline.is_some(), "a silent pane needs a wake");
+            assert_eq!(read(12099, None).0.status, AgentStatus::Working);
+            let (finished, deadline) = read(12100, None);
+            assert_eq!(finished.status, AgentStatus::Done);
+            assert_eq!(finished.reason, TerminalStatusReason::ProviderScreen);
+            assert!(finished.is_attributable_to(session.binding_revision()));
+            assert!(finished.completion_ready);
+            assert_eq!(finished.completion_revision, 1);
+            assert_eq!(finished.background.unwrap().shells, 1);
+            assert_eq!(deadline, None);
+            assert_eq!(
+                session
+                    .send_screen()
+                    .refusal(Agent::Claude, false, session.since_enter()),
+                None
+            );
+            let same = read(13000, Some(&done)).0;
+            assert_eq!(same.snapshot_seq, finished.snapshot_seq);
+            let recap = done.replace("1 shell", "2 shells").replace(
+                "still running",
+                "still running\n\n※ recap: The checks\npassed.",
+            );
+            let updated = read(13100, Some(&recap)).0;
+            assert_eq!(updated.status, AgentStatus::Done);
+            assert_eq!(updated.background.unwrap().shells, 2);
+            assert_eq!(updated.completion_revision, 1);
+
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_return_to_the_live_prompt_wakes_a_quiet_pane() {
+            let (session, _receiver) = fixture();
+            let events = session.runtime_events();
+            let mut read = shell_reader(&session);
+            session.process_output("\r\n".repeat(40).as_bytes());
+            session.set_display_offset(2);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            assert_eq!(read(0, Some(&done)).0.status, AgentStatus::Working);
+            assert_ne!(session.grid_metrics().1, 0);
+            let _ = events.try_recv();
+            session.set_display_offset(1);
+            assert!(events.is_empty());
+            session.set_display_offset(0);
+            assert_eq!(events.try_recv(), Ok(()), "scrollbar");
+            read(100, None);
+            assert_eq!(read(3100, None).0.status, AgentStatus::Done);
+
+            session.scroll_wheel(2.0, 1.0, 0, 0);
+            assert_eq!(read(3200, None).0.status, AgentStatus::Working);
+            session.scroll_wheel(-1.0, 1.0, 0, 0);
+            assert!(events.is_empty());
+            session.scroll_wheel(-5.0, 1.0, 0, 0);
+            assert_eq!(events.try_recv(), Ok(()), "wheel past the bottom");
+            session.scroll_wheel(-1.0, 1.0, 0, 0);
+            assert!(events.is_empty());
+            assert_eq!(read(3300, None).0.status, AgentStatus::Working);
+            let back = read(6300, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_live_footer_stops_a_send_before_the_next_status_scan() {
+            use crate::send_check::Agent;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            read(3000, Some(&done));
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            assert_eq!(read(3001, Some(&busy)).0.status, AgentStatus::Done);
+            let screen = session.send_screen();
+            assert!(
+                screen
+                    .refusal(Agent::Claude, false, session.since_enter())
+                    .is_some()
+            );
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_bare_enter_does_not_count_a_late_done_twice() {
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for intervening_read in [true, false] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&done));
+                assert_eq!(read(3000, None).0.completion_revision, 1);
+                session.mark_turn_submitted();
+                if intervening_read {
+                    assert_eq!(read(3100, None).0.status, AgentStatus::Working);
+                    assert_eq!(read(3200, Some(&done)).0.status, AgentStatus::Working);
+                }
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                let late = read(3300, None).0;
+                assert_eq!(late.status, AgentStatus::Done);
+                assert_eq!(late.completion_revision, 1);
+                session.test_program_status(b"\x1b]7501;state=working\x07");
+                read(3400, None);
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                assert_eq!(read(3500, None).0.completion_revision, 2);
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_settle_a_new_report_restarts_the_three_seconds() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            read(1000, Some(&done));
+            assert_eq!(read(3999, None).0.status, AgentStatus::Working);
+            assert_eq!(read(4000, None).0.status, AgentStatus::Done);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_turn_needs_a_current_finish_and_a_live_prompt() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for (i, screen) in [
+                shell_screen(SHELL_DONE, ""),
+                shell_screen(&format!("{SHELL_DONE}\n❯ Next task."), SHELL_FOOTER),
+                shell_screen("✻ Reading… (12s · ↑ 45 tokens)", SHELL_FOOTER),
+                done.replace("❯ \n", "Menu\n"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ms = i as u64 * 6000;
+                read(ms, Some(screen));
+                assert_eq!(read(ms + 5000, None).0.status, AgentStatus::Working);
+            }
+            session.process_output("\r\n".repeat(40).as_bytes());
+            read(24000, Some(&done));
+            session.set_display_offset(2);
+            assert_ne!(session.grid_metrics().1, 0);
+            read(25000, None);
+            assert_eq!(read(30000, None).0.status, AgentStatus::Working);
+            session.set_display_offset(0);
+            read(31000, None);
+            assert_eq!(read(35000, None).0.status, AgentStatus::Done);
+            session.kill();
+
+            let (tmux, _receiver) = super::fixture_in_tmux();
+            let mut read = shell_reader(&tmux);
+            read(0, Some(&done));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            tmux.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_text_after_the_footer_does_not_block_a_send() {
+            use crate::send_check::Agent;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(
+                SHELL_DONE,
+                &format!("{SHELL_FOOTER}\n  stale esc to interrupt"),
+            );
+            read(0, Some(&done));
+            assert_eq!(read(3000, None).0.status, AgentStatus::Done);
+            let screen = session.send_screen();
+            assert_eq!(
+                screen.refusal(Agent::Claude, false, session.since_enter()),
+                None
+            );
+            assert_eq!(screen.enter_refusal(Agent::Claude, false, "continue"), None);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_bare_enter_needs_no_redraw_or_native_done() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            read(0, Some(&shell_screen(SHELL_DONE, SHELL_FOOTER)));
+            assert_eq!(read(3000, None).0.completion_revision, 1);
+            session.mark_turn_submitted();
+            let (pending, wake) = read(3100, None);
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(wake.is_some());
+            assert_eq!(read(6099, None).0.status, AgentStatus::Working);
+            let back = read(6100, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_a_report_under_a_cover_cannot_rearm_attention() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            assert_eq!(read(3000, None).0.completion_revision, 1);
+            assert!(!read(3100, Some("Loading…")).0.attributable);
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            let covered = read(3200, None).0;
+            read(7000, Some(&done));
+            let pending = read(9999, None).0;
+            let back = read(10000, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(!covered.attributable && !pending.attributable);
+            assert!(back.attributable);
+            session.test_program_status(b"\x1b]7501;state=done\x07");
+            assert_eq!(read(11000, None).0.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_identical_replies_count_when_work_was_visible() {
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for work in [
+                shell_screen(SHELL_DONE, SHELL_BUSY),
+                shell_screen(&format!("{SHELL_DONE}\n❯ Next task."), SHELL_FOOTER),
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&done));
+                assert_eq!(read(3000, None).0.completion_revision, 1);
+                assert_eq!(read(3100, Some(&work)).0.status, AgentStatus::Working);
+                read(3200, Some(&done));
+                let second = read(6200, None).0;
+                assert_eq!(second.status, AgentStatus::Done);
+                assert_eq!(second.completion_revision, 2);
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                assert_eq!(read(6300, None).0.completion_revision, 2);
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_settle_only_a_start_after_a_native_end_is_new_work() {
+            for (reports, expected) in [
+                ("working\x07\x1b]7501;state=done", 1),
+                ("done\x07\x1b]7501;state=working", 1),
+                ("idle\x07\x1b]7501;state=working", 1),
+                ("done\x07\x1b]7501;state=working\x07\x1b]7501;state=done", 2),
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&shell_screen(SHELL_DONE, SHELL_FOOTER)));
+                assert_eq!(read(4000, None).0.completion_revision, 1);
+                session.test_program_status(format!("\x1b]7501;state={reports}\x07").as_bytes());
+                assert_eq!(
+                    read(5000, None).0.completion_revision,
+                    expected,
+                    "{reports:?}"
+                );
+                session.kill();
+            }
         }
 
         /// Shell and monitor listings finish normally; only subagents get a hold.
