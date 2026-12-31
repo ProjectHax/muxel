@@ -1066,6 +1066,218 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
     });
 }
 
+/// How many of the app's notifications have `what` in their title.
+fn told(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, what: &str) -> usize {
+    window
+        .update(cx, |app, window, cx| {
+            app.tick(window, cx);
+            app.tick(window, cx);
+            let titles = app.notifications.iter().map(|n| &n.title);
+            titles.filter(|title| title.contains(what)).count()
+        })
+        .unwrap()
+}
+
+/// Its Enter would send the draft. Clicking into the pane sends no keys.
+#[test]
+fn a_startup_task_stays_out_of_a_persons_draft() {
+    for draft in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let spec = CommandSpec::program("cmd.exe", args).with_startup_input("echo submitted");
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            if draft {
+                session.write_input(b"half a prompt");
+            } else {
+                session.process_probe_output(b"\x1b[?1004h\x1b[?1000h\x1b[?1006h");
+                session.report_focus(false);
+                session.report_focus(true);
+                session.report_mouse_button(0, 0, 0, true, false, false, false);
+                session.report_mouse_button(0, 0, 0, false, false, false, false);
+            }
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.has_submitted_turn(), !draft, "draft: {draft}");
+            let told = told(cx, window, "startup input wasn't sent");
+            assert_eq!(told, usize::from(draft), "draft: {draft}");
+        });
+    }
+}
+
+#[test]
+fn codex_history_search_keeps_its_keyboard_through_the_pty_and_tmux() {
+    for tmux in [false, true] {
+        with_app_drawing(true, |cx, window| {
+            let (spec, _) = agent_that_writes("codex", "ready\r\n", "");
+            let mut spec = spec.with_startup_input("new task").with_submit(true);
+            if tmux {
+                spec =
+                    spec.with_tmux_input(TmuxInputRoute::new("muxel_fixture", true, |args, _| {
+                        let stdout = match args[0].as_str() {
+                            "list-panes" => "muxel_fixture:%7:1::3.4\n",
+                            "display-message" => "%7\n",
+                            _ => "",
+                        };
+                        Ok(std::process::Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout: stdout.as_bytes().to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }));
+            }
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, "ready");
+            assert!(session.keys_reach_agent());
+            if tmux {
+                let write = session.control_write(ControlInput::Keys {
+                    keys: vec![ctl::Key::Ctrl('r')],
+                    app_cursor: false,
+                });
+                let progress = write.queued_progress().unwrap();
+                poll_app(cx, |_| !session.pending_tmux_input());
+                progress.departure_result().unwrap().unwrap();
+            } else {
+                session.write_user_input(b"\x12");
+            }
+            let before = session.prompt_input_rev();
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                session.prompt_input_rev(),
+                before,
+                "startup typed into search, tmux={tmux}"
+            );
+            assert!(!session.has_submitted_turn());
+            assert_eq!(told(cx, window, "startup input wasn't sent"), 1);
+        });
+    }
+}
+
+#[test]
+fn answering_a_card_leaves_the_startup_task_to_run() {
+    let permission = "Do you want to create note.txt?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend";
+    for (agent, card, key, presses) in [
+        ("codex", CODEX_TRUST, b"\r", 0),
+        ("claude", permission, b"1", 1),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let (spec, _) = agent_that_writes(agent, "ready\r\n", "");
+            let spec = spec
+                .with_auto_mode(presses)
+                .with_startup_input("new task")
+                .with_submit(true);
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, "ready");
+            // Navigation doesn't answer. The next card can follow before a status tick.
+            session.process_probe_output(format!("\x1b[2J\x1b[H{card}").as_bytes());
+            session.write_user_input(b"\x1b[B");
+            session.write_user_input(b"\x1b[A");
+            if key == b"\r" {
+                session.mark_turn_submitted();
+            }
+            session.write_user_input(key);
+            if agent == "codex" {
+                let approval = "Allow this command?\r\n› 1. Yes\r\n  2. No\r\n\r\n  Press enter to confirm or esc to cancel";
+                session.process_probe_output(format!("\x1b[2J\x1b[H{approval}").as_bytes());
+                let answer = session.control_write(ControlInput::Answer {
+                    keys: vec![ctl::Key::Char('1')],
+                    session: None,
+                });
+                answer.ready().unwrap().unwrap();
+            }
+            session.process_probe_output(b"\x1b[2J\x1b[Hready");
+            let before = session.prompt_input_rev();
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                session.prompt_input_rev(),
+                before + if presses == 0 { 2 } else { 4 },
+                "startup after {agent} card, including the mode switch if requested"
+            );
+            assert_eq!(told(cx, window, "startup input wasn't sent"), 0);
+        });
+    }
+}
+
+#[test]
+fn input_after_a_card_answer_stops_startup_before_the_redraw() {
+    for enter in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let (spec, _) = agent_that_writes("codex", "ready\r\n", "");
+            let spec = spec
+                .with_auto_mode(1)
+                .with_startup_input("new task")
+                .with_submit(true);
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, "ready");
+            session.process_probe_output(format!("\x1b[2J\x1b[H{CODEX_TRUST}").as_bytes());
+            if enter {
+                session.mark_turn_submitted();
+                session.write_user_input(b"\r");
+                session.try_paste("my draft").unwrap();
+            } else {
+                session.write_user_input(b"\x1b[B");
+                session.viewer_typed("1").unwrap();
+                // The earlier Down arrow's highlight arrives late.
+                let moved = CODEX_TRUST.replace("› 1.", "  1.").replace("  2.", "› 2.");
+                session.process_probe_output(format!("\x1b[2J\x1b[H{moved}").as_bytes());
+                session.viewer_typed("x").unwrap();
+            }
+            session.process_probe_output(b"\x1b[2J\x1b[Hready");
+            let before = session.prompt_input_rev();
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                session.prompt_input_rev(),
+                before,
+                "startup wrote after the answer, enter={enter}"
+            );
+            assert_eq!(told(cx, window, "startup input wasn't sent"), 1);
+        });
+    }
+}
+
+#[test]
+fn recalling_a_prompt_stops_startup_before_even_the_mode_switch() {
+    for (up, presses) in [(b"\x1b[A", 0), (b"\x1bOA", 1)] {
+        with_app_drawing(true, |cx, window| {
+            let (spec, folder) = agent_that_writes("claude", "ready\r\n", "❯ previous prompt\r\n");
+            let spec = spec
+                .with_auto_mode(presses)
+                .with_startup_input("new task")
+                .with_submit(true);
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, "ready");
+            // Only the arrow goes through muxel. The program supplies the text.
+            session.write_input(up);
+            std::fs::write(folder.join("ask"), "").unwrap();
+            poll_drawn(cx, window, pane, "previous prompt");
+            let before = session.prompt_input_rev();
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                session.prompt_input_rev(),
+                before,
+                "startup wrote after {up:?}"
+            );
+            assert!(!session.has_submitted_turn());
+            assert_eq!(told(cx, window, "startup input wasn't sent"), 1);
+        });
+    }
+}
+
 #[test]
 fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
     for popped_out in [false, true] {
@@ -1088,16 +1300,7 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
             }
             assert_eq!(session.prompt_input_rev(), before, "startup answered it");
             assert!(!session.has_submitted_turn());
-            let told = window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    titles
-                        .filter(|title| title.contains("wasn't started"))
-                        .count()
-                })
-                .unwrap();
+            let told = told(cx, window, "task wasn't started");
             assert_eq!(told, 1, "popped out: {popped_out}");
         });
     }
@@ -1170,10 +1373,13 @@ fn add_agent_in_tmux(
     add_terminal(cx, window, agent_in_tmux(program, titles_of, blocked))
 }
 
-fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
-    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+fn tmux_route() -> TmuxInputRoute {
+    TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
         Err(std::io::Error::other("nothing is typed here"))
-    });
+    })
+}
+
+fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
     CommandSpec::program(
         "cmd.exe",
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
@@ -1181,7 +1387,7 @@ fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> Co
     .with_status_program(Some(program.into()))
     .with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
     .with_titles_of(titles_of.map(String::from))
-    .with_tmux_input(route)
+    .with_tmux_input(tmux_route())
 }
 
 /// The titles of its own session start with `$1:own:`.
@@ -1615,11 +1821,19 @@ fn auto_tells_once_what_it_waits_for_while_the_keyboard_moves_in_tmux() {
 fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
     let [agent, split, ..] = claude_in_tmux();
     with_app_drawing(true, |cx, window| {
-        let spec = agent_in_tmux("claude", Some("own"), &[])
+        // Have the child print the marker after the resize. Typing it into
+        // the console would leave a draft and stop startup for another reason.
+        let (spec, folder) = agent_that_writes("claude", "", "ready\r\n");
+        let spec = spec
+            .with_titles_of(Some("own".into()))
+            .with_tmux_input(tmux_route())
             .with_startup_input("echo submitted")
             .with_submit(true);
         let (pane, session) = add_terminal(cx, window, spec);
-        pass_console_start(cx, window, pane, &session);
+        settle_size(cx, window, &session);
+        std::fs::write(folder.join("ask"), "").unwrap();
+        poll_drawn(cx, window, pane, "ready");
+        assert!(!session.unsent_text());
         let before = session.prompt_input_rev();
         // Each longer than startup waits for quiet, and all its pauses after that.
         for title in [&split, &agent] {
@@ -1628,16 +1842,10 @@ fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
                 cx.executor().advance_clock(Duration::from_millis(250));
                 cx.run_until_parked();
             }
-            window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    let given_up = titles.filter(|title| title.contains("its task wasn't started"));
-                    assert_eq!(given_up.count(), 1);
-                })
-                .unwrap();
+            assert_eq!(told(cx, window, "its task wasn't started"), 1, "{title}");
+            assert_eq!(session.prompt_input_rev(), before);
+            assert!(!session.has_submitted_turn());
         }
-        assert_eq!(session.prompt_input_rev(), before);
     });
 }
 
