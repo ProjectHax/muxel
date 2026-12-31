@@ -1967,6 +1967,124 @@ fn another_conversation_in_a_tmux_title_has_the_pane_asked() {
     });
 }
 
+/// tmux keeps the launch and the terminal binding across a Codex /resume.
+#[test]
+fn codex_background_tmux_resume_leaves_the_running_child_with_its_parent() {
+    use super::send_check_tests::poll_codex;
+    use muxel_core::recoverable_close::{CloseDecision, CloseEvidence, close_reason, decide};
+    use serde_json::json;
+    use std::fs;
+
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        let root = muxel_store::data_dir().unwrap();
+        let home = root.join("home");
+        let _home = super::super::claude_test_home(Some(home.clone()));
+        let now = chrono::Local::now();
+        let day = home
+            .join(".codex/sessions")
+            .join(now.format("%Y/%m/%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        let [a, b, child] = [1_u128, 2, 3].map(|n| {
+            Uuid::from_u128(
+                ((now.timestamp_millis() as u128) << 80) | 0x7000_8000_0000_0000_0000 | n,
+            )
+            .to_string()
+        });
+        let path = |id: &str| day.join(format!("rollout-{id}.jsonl"));
+        for id in [&a, &b] {
+            let header = json!({"type":"session_meta","payload":{"id":id,"cwd":root.join("quit-control-send")}});
+            fs::write(path(id), format!("{header}\n")).unwrap();
+        }
+        let header = json!({"type":"session_meta","payload":{"id":child,"parent_thread_id":a}});
+        let start = json!({"timestamp":now.to_rfc3339(),"type":"event_msg","payload":{"type":"task_started","turn_id":"helper"}});
+        fs::write(path(&child), format!("{header}\n{start}\n")).unwrap();
+        window
+            .update(cx, |app, _, _| {
+                app.terminal_launches.insert(pane, (Instant::now(), true));
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                instance.program = Some("codex".into());
+                instance.preset = muxel_core::AgentPreset::codex().name;
+                instance.use_tmux = true;
+                instance.session_started = true;
+                instance.session_id = Some(a.clone());
+                instance.session_path = Some(path(&a));
+                instance.tmux_session = Some("own".into());
+                instance.tmux_socket = Some(muxel_core::tmux::Socket::Private);
+            })
+            .unwrap();
+        let binding = session.binding_revision();
+        let resume = |cx: &mut TestAppContext, id: &str| {
+            let title = format!("{id} | Ready");
+            let _reader = inject_codex_tmux_title_reader(Arc::new(move |_, _| Some(title.clone())));
+            show_title(cx, &session, &format!("$1:own:{id} | Ready"));
+            window
+                .update(cx, |app, _, cx| app.sync_provider_session_ids(cx))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    assert_eq!(
+                        app.workspace.instance(pane).unwrap().session_id.as_deref(),
+                        Some(id)
+                    );
+                })
+                .unwrap();
+            assert_eq!(session.binding_revision(), binding);
+        };
+        let turn = |cx: &mut TestAppContext, id: &str| {
+            session.mark_prompt_submitted();
+            show_title(cx, &session, &format!("$1:own:{id} | Working ⠋"));
+            poll_codex(cx, window);
+            show_title(cx, &session, &format!("$1:own:{id} | Ready"));
+        };
+        let read = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |app, cx| {
+                    let view = app.terminals[&pane].read(cx);
+                    (
+                        view.runtime_snapshot().status,
+                        view.background_work(),
+                        app.close_facts(pane, cx),
+                    )
+                })
+                .unwrap()
+        };
+        show_title(cx, &session, &format!("$1:own:{a} | Ready"));
+        turn(cx, &a);
+        let (status, work, close) = read(cx);
+        assert_eq!(status, AgentStatus::Working);
+        assert!(work.is_some_and(|work| work.subagents));
+        assert_eq!(close.evidence, CloseEvidence::Background);
+
+        resume(cx, &b);
+        let (status, work, _) = read(cx);
+        assert_eq!(work, None);
+        assert_ne!(status, AgentStatus::Working, "B inherited A's wake grace");
+        turn(cx, &b);
+        let (status, work, close) = read(cx);
+        assert_eq!(status, AgentStatus::Done);
+        assert_eq!(work, None);
+        assert_eq!(close.status, ctl::AgentState::Done);
+        assert_ne!(close.evidence, CloseEvidence::Background);
+
+        // A forwarded title alone still needs confirmation. With a direct
+        // program report and one client, nothing should prompt on close.
+        session.process_probe_output(b"\x1b]7501;state=done\x07");
+        session.clear_bell();
+        cx.run_until_parked();
+        let (_, _, mut close) = read(cx);
+        close.another_tmux_client = false;
+        assert_eq!(close_reason(close), None);
+        assert_eq!(decide(close, true), CloseDecision::Hold { forced: false });
+
+        resume(cx, &a);
+        assert_eq!(read(cx).1, None, "wait for A's log before reattaching");
+        poll_codex(cx, window);
+        assert!(read(cx).1.is_some_and(|work| work.subagents));
+    });
+}
+
 #[test]
 fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
     with_app_drawing(true, |cx, window| {

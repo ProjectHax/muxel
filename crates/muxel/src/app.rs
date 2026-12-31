@@ -78,6 +78,7 @@ mod claude_launch;
 mod claude_loop_tests;
 mod close_probes;
 mod cloud_ui;
+mod codex_background;
 #[cfg(all(test, windows))]
 mod codex_capture_tests;
 #[cfg(all(test, windows))]
@@ -3048,6 +3049,7 @@ const PROGRAM_SCAN_BACKSTOP: Duration = Duration::from_secs(60);
 /// What `refresh_status`'s probes last saw, so a quiet workspace starts no `git`
 /// and scans no `PATH` on most one-second ticks.
 struct StatusPolls {
+    codex: codex_background::Index,
     branches: RefreshGate<Uuid, integrations::GitRefStamp>,
     worktrees: RefreshGate<Uuid, PathBuf>,
     programs: RefreshGate<(), ProgramStamp>,
@@ -3056,6 +3058,7 @@ struct StatusPolls {
 impl Default for StatusPolls {
     fn default() -> Self {
         Self {
+            codex: Default::default(),
             // An unchanged project's branches wait for the stamp's own backstop.
             branches: RefreshGate::per_stamp(integrations::GitRefStamp::backstop),
             worktrees: RefreshGate::new(QUIET_WORKTREE_CHANGES_EVERY),
@@ -18508,11 +18511,12 @@ impl MuxelApp {
             })
             .then(home_dir)
             .flatten();
+        let mut parents = self.codex_parents(codex_home.as_deref(), cx);
         let mut codex_name_index = std::mem::take(&mut self.codex_name_index);
         let mut polls = std::mem::take(&mut self.status_polls);
         let writes = std::mem::take(&mut self.worktree_writes);
         cx.spawn(async move |this, cx| {
-            let (programs, branches, changes, codex_names, codex_name_index, polls) = cx
+            let (programs, branches, changes, codex_names, codex_name_index, polls, parents) = cx
                 .background_executor()
                 .spawn(async move {
                     let now = Instant::now();
@@ -18585,6 +18589,7 @@ impl MuxelApp {
                             Some((id, count))
                         })
                         .collect();
+                    parents.refresh(&mut polls.codex);
                     let codex_names = codex_home.map(|home| {
                         codex_name_index
                             .refresh(&home)
@@ -18597,12 +18602,14 @@ impl MuxelApp {
                         codex_names,
                         codex_name_index,
                         polls,
+                        parents,
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.status_refresh_in_flight = false;
                 this.status_polls = polls;
+                parents.apply(this, cx);
                 this.codex_name_index = codex_name_index;
                 let mut changed = false;
                 if let Some((available, gh, sshpass, tmux)) = programs {
