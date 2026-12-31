@@ -832,7 +832,15 @@ fn normalize(name: &str) -> String {
 
 /// Whether `query` can be an id: a full UUID, or at least four hex digits.
 pub(crate) fn id_like(query: &str) -> bool {
-    query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    let mut digits = 0;
+    for byte in query.bytes() {
+        if byte.is_ascii_hexdigit() {
+            digits += 1;
+        } else if byte != b'-' {
+            return false;
+        }
+    }
+    digits >= 4
 }
 
 pub(crate) fn id_matches(id: Uuid, query: &str) -> bool {
@@ -3725,6 +3733,10 @@ mod tests {
                 .contains("more than one")
         );
         assert_eq!(resolve_agent("panebench", &agents, None), Ok(a));
+        for query in ["pane----", "pane1-a2", "----", "1a2-"] {
+            assert!(resolve_agent(query, &agents[..1], None).is_err(), "{query}");
+        }
+        assert_eq!(resolve_agent("pane1a-2b", &agents[..1], None), Ok(a));
     }
 
     #[test]
