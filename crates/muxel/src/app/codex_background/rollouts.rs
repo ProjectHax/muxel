@@ -168,7 +168,14 @@ impl CodexSubagents {
                 }
                 Some(Err(_)) => return false,
                 None => {
-                    if let Some(stamp) = stamp {
+                    // Leave freshly-modified directories uncached until their
+                    // mtime ages past coarse filesystem timer granularity so a
+                    // child created in the same tick isn't skipped.
+                    if let Some(stamp) = stamp
+                        && SystemTime::now()
+                            .duration_since(stamp)
+                            .is_ok_and(|age| age >= Duration::from_secs(2))
+                    {
                         self.directories.insert(day, stamp);
                     }
                     return true;
@@ -263,9 +270,17 @@ impl Child {
         };
         let payload = record.payload;
         if self.ordinal == 0 {
-            if record.kind == "session_meta" && payload.id.as_deref() == Some(&self.id) {
-                self.parent = payload.parent_thread_id;
-                self.history_start = payload.subagent_history_start_ordinal;
+            if record.kind == "session_meta"
+                && payload
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&self.id))
+            {
+                let history_start = payload.subagent_history_start_ordinal;
+                self.parent = payload
+                    .parent_thread_id()
+                    .filter(|parent| !parent.is_empty() && !parent.eq_ignore_ascii_case(&self.id));
+                self.history_start = history_start;
             }
             return;
         }
@@ -321,8 +336,22 @@ struct Payload {
     kind: Option<String>,
     id: Option<String>,
     parent_thread_id: Option<String>,
+    source: Option<serde_json::Value>,
     subagent_history_start_ordinal: Option<u64>,
     turn_id: Option<String>,
+}
+
+impl Payload {
+    fn parent_thread_id(self) -> Option<String> {
+        self.parent_thread_id.or_else(|| {
+            self.source?
+                .get("subagent")?
+                .get("thread_spawn")?
+                .get("parent_thread_id")?
+                .as_str()
+                .map(str::to_owned)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -757,5 +786,69 @@ mod tests {
             child.active.as_ref().map(|(turn, _)| turn.as_str()),
             Some("child-turn")
         );
+    }
+
+    #[test]
+    fn codex_background_nested_thread_spawn_source_links_child_to_parent() {
+        let fixture = Fixture::new();
+        let header = serde_json::json!({
+            "timestamp": "2026-11-08T14:57:27.591Z",
+            "type": "session_meta",
+            "payload": {
+                "id": CHILD,
+                "session_id": PARENT,
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}
+            }
+        });
+        let start = serde_json::json!({
+            "timestamp": "2026-11-08T14:57:27.700Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "nested-turn"}
+        });
+        let end = serde_json::json!({
+            "timestamp": "2026-11-08T14:59:08.094Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "nested-turn"}
+        });
+        fs::write(&fixture.child, format!("{header}\n{start}\n")).unwrap();
+        let mut index = CodexSubagents::default();
+        let parents = fixture.parents();
+        let started = fixture.read(&mut index, &parents);
+        assert!(started.observed.contains(&parents[0]));
+        assert!(started.running.contains(&parents[0]));
+        fs::write(&fixture.child, format!("{header}\n{start}\n{end}\n")).unwrap();
+        let done = fixture.read(&mut index, &parents);
+        assert!(done.observed.contains(&parents[0]));
+        assert!(done.running.is_empty());
+
+        // A self-referential parent_thread_id cannot pin a rollout to itself.
+        let mut self_child = Child {
+            id: CHILD.into(),
+            ..Default::default()
+        };
+        let bogus = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": CHILD,
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": CHILD}}}
+            }
+        });
+        self_child.record(bogus.to_string().as_bytes());
+        assert_eq!(self_child.parent, None);
+    }
+
+    #[test]
+    fn codex_background_freshly_modified_day_directory_is_not_cached_prematurely() {
+        let fixture = Fixture::new();
+        let mut index = CodexSubagents::default();
+        let parents = fixture.parents();
+        // First poll sees an empty, just-created day directory and must not
+        // cache its mtime while it is still within the racy-mtime window.
+        assert!(fixture.read(&mut index, &parents).running.is_empty());
+        assert!(index.directories.is_empty());
+        let rows: Vec<_> = ROWS.split_inclusive('\n').collect();
+        fs::write(&fixture.child, rows[..6].concat()).unwrap();
+        let found = fixture.read(&mut index, &parents);
+        assert!(found.running.contains(&parents[0]));
     }
 }
