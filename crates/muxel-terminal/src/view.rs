@@ -301,6 +301,8 @@ struct RuntimeStatusState {
     /// Only its choices tell that `provider_screen` is Blocked.
     choice_card: bool,
     provider_background: Option<BackgroundWork>,
+    /// Only a confirmed running Codex child marks its parent's binding.
+    codex_child_binding: Option<u64>,
     background_hold: BackgroundHold,
     background: Option<BackgroundWork>,
     prev_raw: Option<AgentStatus>,
@@ -374,6 +376,7 @@ impl RuntimeStatusState {
             provider_screen: None,
             choice_card: false,
             provider_background: None,
+            codex_child_binding: None,
             background_hold: BackgroundHold::default(),
             background: None,
             prev_raw: None,
@@ -892,6 +895,13 @@ impl RuntimeStatusState {
                     && !self.blocked_marker
             }
         };
+        let mut background = self.provider_background;
+        if !gone
+            && title_provider == TitleProvider::Codex
+            && self.codex_child_binding == Some(binding_rev)
+        {
+            background.get_or_insert_default().subagents = true;
+        }
         // A switch doesn't change this. Until a new turn says otherwise the pane has
         // nothing running in its foreground. Only a title reading Working would end the
         // screen hold, and between turns Claude's title reads Idle, or has no glyph at all
@@ -899,7 +909,7 @@ impl RuntimeStatusState {
         // life. The screen hold still keeps it from alerting, and work that ends under it
         // gets no wake grace: this conversation has run no turn.
         let ended_before_a_turn =
-            self.provider_background.is_none() && self.screen_held && program_root.is_none();
+            background.is_none() && self.screen_held && program_root.is_none();
         // Ordered parser facts retain a Working turn that ended in one batch.
         // A repeated Done or a Blocked-only menu cannot reopen a released turn.
         let turn_ran = if program_root.is_some() {
@@ -931,16 +941,15 @@ impl RuntimeStatusState {
             }
             (false, None)
         } else {
-            self.background_hold
-                .observe(self.provider_background, false, now)
+            self.background_hold.observe(background, false, now)
         };
         if let Some(deadline) = background_deadline {
             next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
         }
         // Returning metadata cannot reopen a released turn. Foreground evidence
         // still reports Working independently of the background hold.
-        let background_reads_working = background_holds
-            || (self.provider_background.is_some_and(|work| work.subagents) && !turn_over);
+        let background_reads_working =
+            background_holds || (background.is_some_and(|work| work.subagents) && !turn_over);
         let provider_screen = self
             .provider_screen
             .or(background_reads_working.then_some(AgentStatus::Working));
@@ -1247,7 +1256,7 @@ impl RuntimeStatusState {
         } else {
             self.fallback_coverage
         };
-        let background = self.provider_background.filter(|_| !exited);
+        let background = background.filter(|_| !exited);
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -5631,6 +5640,37 @@ impl TerminalView {
 
     pub fn runtime_snapshot(&self) -> TerminalRuntimeSnapshot {
         self.runtime.snapshot(&self.session)
+    }
+
+    /// A saved tmux /resume can change conversations on the same binding.
+    /// The child's wake grace can still be running after its flag is gone.
+    pub fn clear_codex_subagents(&mut self, cx: &mut Context<Self>) {
+        if self.title_provider == TitleProvider::Codex
+            && (self.runtime.codex_child_binding.is_some() || self.runtime.background_hold.holding)
+        {
+            self.runtime.codex_child_binding = None;
+            self.runtime.background_hold = BackgroundHold::default();
+            self.refresh_runtime(cx);
+        }
+    }
+
+    /// A delayed observation cannot apply to a new process or conversation.
+    pub fn set_codex_subagents(
+        &mut self,
+        launch: Uuid,
+        binding: u64,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.exited
+            && self.title_provider == TitleProvider::Codex
+            && self.session.id == launch
+            && self.session.binding_revision() == binding
+            && (self.runtime.codex_child_binding == Some(binding)) != running
+        {
+            self.runtime.codex_child_binding = running.then_some(binding);
+            self.refresh_runtime(cx);
+        }
     }
 
     /// Current-binding background metadata, without capturing the input state.

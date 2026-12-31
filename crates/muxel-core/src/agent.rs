@@ -17,7 +17,8 @@ pub use claude_sessions::{
 };
 pub use codex_sessions::{
     CodexHintMiss, CodexLaunchRollout, CodexResumePath, CodexSession, CodexSessionNames,
-    codex_latest_sessions, codex_resume_path, codex_rollout_by_walk, codex_session_from_hint,
+    codex_latest_sessions, codex_resume_path, codex_rollout_by_walk, codex_rollout_identity,
+    codex_session_from_hint,
 };
 
 #[cfg(test)]

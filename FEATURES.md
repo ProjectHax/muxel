@@ -830,6 +830,15 @@ feature is added or changed, update the matching entry here in the same change**
   because tmux does not forward OSC 7501 reports. Once Claude has reported in a
   launch, its glyph-less title names the pane for the rest of that launch without
   supplying lifecycle status; a title in the current root report takes precedence.
+
+  Local Codex panes stay **working** while a direct child agent is running, for
+  up to three hours after the foreground reply. muxel checks uncompressed session
+  logs and allows five seconds for the parent to wake after a child finishes.
+  Only a confirmed running child delays completion. An incomplete read leaves
+  the last confirmed state alone. A pane without children finishes immediately.
+  After `/resume`, only children of the newly validated conversation count, even
+  when tmux keeps the same terminal session.
+
   An Antigravity Working report after Enter can confirm `ctl send`.
   With no reports, as under tmux, an Antigravity pane reads its footer instead:
   **working** while `esc to cancel` sits under the composer, **done** when the

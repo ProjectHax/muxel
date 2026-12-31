@@ -362,6 +362,140 @@ fn a_send_waits_a_moment_for_the_input_box() {
     });
 }
 
+fn with_codex_rollout(
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, &Agent, &std::path::Path, &str),
+) {
+    use std::fs;
+    with_agent("codex", true, |cx, window, agent| {
+        let home = muxel_store::data_dir().unwrap().join("home");
+        let _home = super::super::claude_test_home(Some(home.clone()));
+        let now = chrono::Utc::now();
+        let day = home
+            .join(".codex/sessions")
+            .join(now.format("%Y/%m/%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let child =
+            Uuid::from_u128(((now.timestamp_millis() as u128) << 80) | 0x7000_8000_0000_0000_0001);
+        let header =
+            json!({"type":"session_meta","payload":{"id":child,"parent_thread_id":parent}});
+        let started = json!({"timestamp":now.to_rfc3339(),"type":"event_msg","payload":{"type":"task_started","turn_id":"helper"}});
+        let rollout = day.join(format!("rollout-{child}.jsonl"));
+        let path = day.join(format!("rollout-{parent}.jsonl"));
+        fs::write(&path, "{}\n").unwrap();
+        agent.draw_box("");
+        window
+            .update(cx, |app, _, _| {
+                let pane = app.workspace.instance_mut(agent.pane).unwrap();
+                pane.session_id = Some(parent);
+                pane.session_path = Some(path);
+            })
+            .unwrap();
+        test(
+            cx,
+            window,
+            &agent,
+            &rollout,
+            &format!("{header}\n{started}\n"),
+        );
+    });
+}
+
+// The fixture turns off the status timer. Give the reader another tick in
+// case the first poll used its time slice on directory discovery.
+pub(super) fn poll_codex(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    for _ in 0..2 {
+        window
+            .update(cx, |app, _, cx| app.refresh_status(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[test]
+fn codex_background_child_keeps_the_finished_parent_working() {
+    with_codex_rollout(|cx, window, agent, path, started| {
+        std::fs::write(path, started).unwrap();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        poll_codex(cx, window);
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+
+        let check = |cx: &mut TestAppContext| {
+            let held = window
+                .read_with(cx, |app, cx| {
+                    app.terminals[&agent.pane].read(cx).runtime_snapshot()
+                })
+                .unwrap();
+            assert_eq!(held.status, AgentStatus::Working);
+            assert!(held.attributable);
+            assert!(held.background.is_some_and(|work| work.subagents));
+        };
+        check(cx);
+        // An incomplete end, an empty file and a failed read cannot retire known work.
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"helper"}});
+        std::fs::write(path, format!("{started}{end}")).unwrap();
+        poll_codex(cx, window);
+        check(cx);
+        std::fs::write(path, "").unwrap();
+        poll_codex(cx, window);
+        check(cx);
+        std::fs::remove_file(path).unwrap();
+        poll_codex(cx, window);
+        check(cx);
+    });
+}
+
+#[test]
+fn codex_background_short_turn_during_catch_up_rings_once() {
+    use super::super::{NotifKind, StatusSample, apply_status_sample};
+    with_codex_rollout(|cx, window, agent, path, started| {
+        let mut seen = None;
+        let mut tick = |cx: &mut TestAppContext| {
+            let runtime = window
+                .read_with(cx, |app, cx| {
+                    app.terminals[&agent.pane].read(cx).runtime_snapshot()
+                })
+                .unwrap();
+            assert_eq!(runtime.status, AgentStatus::Done);
+            assert!(runtime.attributable);
+            assert_eq!(runtime.background, None);
+            let sample = StatusSample::from_runtime(
+                runtime,
+                agent.session.binding_revision(),
+                runtime.status,
+                false,
+                false,
+            );
+            apply_status_sample(&mut seen, None, sample, 100).notify
+        };
+        let short = b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07";
+        agent.session.process_probe_output(short);
+        agent.read_status(cx);
+        assert_eq!(tick(cx), Some(NotifKind::Done));
+
+        // Leave a start record without its newline. The entire next turn
+        // runs between samples, so only the completion revision can ring.
+        std::fs::write(path, started.trim_end()).unwrap();
+        poll_codex(cx, window);
+        agent.session.process_probe_output(short);
+        agent.read_status(cx);
+        assert_eq!(tick(cx), Some(NotifKind::Done));
+        assert_eq!(tick(cx), None);
+
+        // Once the log catches up there is still no running child.
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"helper"}});
+        std::fs::write(path, format!("{started}{end}\n")).unwrap();
+        poll_codex(cx, window);
+        assert_eq!(tick(cx), None);
+    });
+}
+
 /// It shows nothing under its prompt that a menu's choice couldn't have as well.
 #[test]
 fn a_codex_that_has_just_started_gets_an_enter_only_for_the_prompt() {
