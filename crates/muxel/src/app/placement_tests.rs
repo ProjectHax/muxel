@@ -2542,27 +2542,31 @@ fn terminal_beside(
 /// window is typed in as after Escape.
 #[test]
 fn terminal_search_opens_in_the_window_it_is_pressed_in() {
-    with_visual_app(|app, cx| {
-        let main = cx.update(|window, _| window.window_handle());
-        let cx: &mut TestAppContext = cx;
-        let windows = two_terminals(cx, &app, main);
-        let received = || windows.each_ref().map(|on| on.session.input_rev());
-        for (on, word) in windows.iter().zip(own_words(&windows)) {
-            to_front(cx, on.window);
-            let before = received();
-            cx.simulate_keystrokes(on.window, "ctrl-shift-f");
-            cx.simulate_input(on.window, word);
-            assert_eq!(searched_for(cx, &app), (word.to_string(), 3));
-            assert_eq!(received(), before, "an agent got what was typed");
-            // Also from one of its buttons.
-            cx.simulate_keystrokes(on.window, "tab");
-        }
-        let [here, there] = windows;
-        assert_eq!(focused(cx, here.window), Some(here.keyboard));
-        cx.simulate_keystrokes(there.window, "escape");
-        assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
-        assert_eq!(focused(cx, there.window), Some(there.keyboard));
-    });
+    for move_to_button in [false, true] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let windows = two_terminals(cx, &app, main);
+            let received = || windows.each_ref().map(|on| on.session.input_rev());
+            for (on, word) in windows.iter().zip(own_words(&windows)) {
+                to_front(cx, on.window);
+                let before = received();
+                cx.simulate_keystrokes(on.window, "ctrl-shift-f");
+                cx.simulate_input(on.window, word);
+                assert_eq!(searched_for(cx, &app), (word.to_string(), 3));
+                assert_eq!(received(), before, "an agent got what was typed");
+                if move_to_button {
+                    // Also from one of its buttons.
+                    cx.simulate_keystrokes(on.window, "tab");
+                }
+            }
+            let [here, there] = windows;
+            assert_eq!(focused(cx, here.window), Some(here.keyboard));
+            cx.simulate_keystrokes(there.window, "escape");
+            assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+            assert_eq!(focused(cx, there.window), Some(there.keyboard));
+        });
+    }
 }
 
 /// You can click another pane while the bar is open, to read or copy something.

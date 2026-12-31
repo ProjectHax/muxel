@@ -9317,9 +9317,10 @@ impl Render for WorkspaceWindow {
             let shown = self.shown.clone();
             app.update(cx, |app, cx| {
                 // Here as well as in the main window's render: a minimized main
-                // window draws nothing, and a diff pane this window shows
-                // still refreshes as it comes into view.
+                // window draws nothing, and a diff pane or overlay in this window
+                // still needs to refresh and hide native browser panes.
                 app.sync_diff_visibility(cx);
+                app.sync_browser_visibility(cx);
                 app.render_secondary_content(pid, &focus, &shown, window, cx)
             })
         } else {
@@ -29915,15 +29916,28 @@ impl MuxelApp {
     fn give_keyboard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let drawn =
             self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
-        let topmost = [
-            (self.password_prompt.is_some(), &self.password_prompt_input),
-            (self.git_modal.is_some(), &self.git_action_input),
-            (self.show_find_panel, &self.find_input),
-            (self.show_search_palette, &self.search_input),
-        ]
-        .into_iter()
-        .find(|(open, _)| drawn && *open)
-        .map(|(_, input)| input.read(cx).focus_handle(cx));
+        let topmost = if drawn {
+            [
+                (self.show_keys, None),
+                (
+                    self.password_prompt.is_some(),
+                    Some(&self.password_prompt_input),
+                ),
+                (self.import.is_some(), None),
+                (self.show_new_remote, None),
+                (self.git_modal.is_some(), Some(&self.git_action_input)),
+                (self.main_draws_quit(), None),
+                (self.tmux_install_shown(), None),
+                (self.show_update_modal, None),
+                (self.show_find_panel, Some(&self.find_input)),
+                (self.show_search_palette, Some(&self.search_input)),
+            ]
+            .into_iter()
+            .find(|(open, _)| *open)
+            .and_then(|(_, input)| input.map(|input| input.read(cx).focus_handle(cx)))
+        } else {
+            None
+        };
         match topmost {
             Some(field) => window.focus(&field, cx),
             None => self.pass_keyboard_on(window, cx),
@@ -31741,7 +31755,7 @@ impl MuxelApp {
                 (remote_fields, &self.nr_name),
                 (commit_field, &self.dispose_commit_input),
                 (run_field, &self.runner_input),
-                (self.searched_terminal().is_some(), &self.term_search_input),
+                (self.term_search_in(window), &self.term_search_input),
                 (self.broadcasting, &self.broadcast_input),
             ]
             .into_iter()
@@ -32924,19 +32938,11 @@ impl MuxelApp {
         };
         let terminal = view.entity_id();
         let here = window.window_handle();
-        // There is one search, so a bar in another window goes. That window goes on as
-        // after Escape.
-        if let Some(other) = self.term_search.as_ref().filter(|s| s.window != here) {
-            let (there, bar) = (other.window, other.bar.clone());
-            let app = cx.weak_entity();
-            cx.defer(move |cx| {
-                Self::update_in_window(&app, there, cx, |this, window, cx| {
-                    if bar.contains_focused(window, cx) {
-                        this.give_keyboard_back(window, cx);
-                    }
-                });
-            });
-        }
+        let moved_from = self
+            .term_search
+            .as_ref()
+            .filter(|s| s.window != here)
+            .map(|s| (s.window, s.bar.clone()));
         self.end_term_search(cx);
         self.term_search = Some(TermSearch {
             window: here,
@@ -32946,7 +32952,24 @@ impl MuxelApp {
             matches: Vec::new(),
             idx: 0,
         });
-        self.term_search_input = Self::term_search_box(window, cx);
+        let old_input = std::mem::replace(
+            &mut self.term_search_input,
+            Self::term_search_box(window, cx),
+        );
+        // There is one search, so a bar in another window goes. Keep the old
+        // input alive until the deferred check runs so its focus handle stays
+        // intact while returning focus in that window.
+        if let Some((there, bar)) = moved_from {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, there, cx, |this, window, cx| {
+                    if bar.contains_focused(window, cx) {
+                        this.give_keyboard_back(window, cx);
+                    }
+                });
+                drop(old_input);
+            });
+        }
         self.sync_browser_visibility(cx);
         let handle = self.term_search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
