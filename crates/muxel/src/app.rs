@@ -7834,6 +7834,8 @@ pub struct MuxelApp {
     /// Live browser panes, keyed by instance id (parallel to `editors`). On
     /// Linux these are placeholder views — the real browser is a separate window.
     browsers: HashMap<Uuid, Entity<crate::browser::BrowserView>>,
+    /// Tabs added by ctl open in this workspace that have never had a view.
+    waiting_pages: HashSet<Uuid>,
     /// One visibility update after a change, even when it moves several tabs.
     browser_visibility_pending: bool,
     /// The pane the toolbar actions target.
@@ -11557,6 +11559,7 @@ impl MuxelApp {
             rich_clipboard: None,
             rich_copy_convert: muxel_core::rich_copy::markdown_to_html,
             browsers: HashMap::new(),
+            waiting_pages: HashSet::new(),
             browser_visibility_pending: false,
             active_instance: None,
             presets,
@@ -14711,6 +14714,7 @@ impl MuxelApp {
                 }) && !self.terminals.contains_key(&iid)
                     && !self.editors.contains_key(&iid)
                     && !self.browsers.contains_key(&iid)
+                    && !self.waiting_pages.contains(&iid)
                     && !self.popouts.contains_key(&iid)
             });
         if !needs && !first_sync {
@@ -16212,6 +16216,17 @@ impl MuxelApp {
             }
             InstanceKind::Browser => {
                 if !self.is_closing(iid) && !self.browsers.contains_key(&iid) {
+                    if self.waiting_pages.contains(&iid) {
+                        // Even creating a hidden native child can activate the app.
+                        if !window.is_window_active()
+                            || !self.shows_project(pid, window)
+                            || !self.on_screen(iid)
+                        {
+                            return;
+                        }
+                        self.waiting_pages.remove(&iid);
+                        cx.notify();
+                    }
                     let instance = self.workspace.instance(iid);
                     let url = instance.and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
@@ -16413,6 +16428,7 @@ impl MuxelApp {
         }
         self.pending_editor_redock.clear();
         self.pending_browser_redock.clear();
+        self.waiting_pages.clear();
         // Drop the native webviews with their workspace. Left alive, they keep
         // instance ids the new workspace will reuse, and the orphaned WebView2
         // children outlive the panes they belonged to.
@@ -17293,6 +17309,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if self.waiting_pages.contains(&iid) {
+            self.spawn_project_pane(iid, window, cx);
         }
         let mut has_view = true;
         if let Some(view) = self.terminals.get(&iid) {
@@ -19188,6 +19207,7 @@ impl MuxelApp {
             }
             self.editors.remove(&iid);
             self.browsers.remove(&iid);
+            self.waiting_pages.remove(&iid);
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
             self.unstarted_ssh.remove(&iid);
@@ -22898,6 +22918,38 @@ impl MuxelApp {
         });
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn browser_showing(&self, pid: Uuid, url: &str, cx: &App) -> Option<Uuid> {
+        // Web resources require an exact URL match. Local files reuse by decoded
+        // path so raw/file URI spellings and source fragments share one pane.
+        // A popped-out page has left the layout but is still open. A page is
+        // matched by the page it's on now, as its webview reports it, which a
+        // link clicked in it or a redirect changes before the tick syncs the
+        // instance's URL; an address-bar navigation that hasn't committed
+        // counts as where it is going.
+        self.workspace
+            .project(pid)
+            .map(|p| p.instances())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.workspace.instance(*iid).is_some_and(|instance| {
+                    instance.kind == InstanceKind::Browser
+                        && instance.project_id == pid
+                        && match self.browser_view(*iid) {
+                            Some(view) => {
+                                same_browser_resource(&view.read(cx).current_url(cx), url)
+                            }
+                            None => instance
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|existing| same_browser_resource(existing, url)),
+                        }
+                })
+            })
+    }
+
     /// Open the embedded browser pane on `url` in `pid`, placed as `placement`
     /// asks or else by where `origin` is (or seeding an empty project), or
     /// refresh the pane already showing it; either is then focused or brought
@@ -22916,36 +22968,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        // Web resources require an exact URL match. Local files reuse by decoded
-        // path so raw/file URI spellings and source fragments share one pane.
-        // A popped-out page has left the layout but is still open. A page is
-        // matched by the page it's on now, as its webview reports it, which a
-        // link clicked in it or a redirect changes before the tick syncs the
-        // instance's URL; an address-bar navigation that hasn't committed
-        // counts as where it is going.
-        if let Some(iid) = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.popouts.keys().copied())
-            .find(|iid| {
-                self.workspace.instance(*iid).is_some_and(|instance| {
-                    instance.kind == InstanceKind::Browser
-                        && instance.project_id == pid
-                        && match self.browser_view(*iid) {
-                            Some(view) => {
-                                same_browser_resource(&view.read(cx).current_url(cx), &url)
-                            }
-                            None => instance
-                                .browser_url
-                                .as_deref()
-                                .is_some_and(|existing| same_browser_resource(existing, &url)),
-                        }
-                })
-            })
-        {
+        if let Some(iid) = self.browser_showing(pid, &url, cx) {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
@@ -26606,6 +26629,7 @@ impl MuxelApp {
         self.pending_editor_redock.retain(|(id, ..)| *id != iid);
         // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
         self.browsers.remove(&iid);
+        self.waiting_pages.remove(&iid);
 
         // Tear down tmux (local or remote) + worktree (capture info before drop).
         let info = self.workspace.instance(iid).map(|i| {
@@ -28433,9 +28457,10 @@ impl MuxelApp {
             self.workspace.put_back_only_here(pid, before);
         }
         // A pull replaces even panes it keeps. Forget only those actually gone.
-        if !self.unstarted_ssh.is_empty() {
+        if !self.unstarted_ssh.is_empty() || !self.waiting_pages.is_empty() {
             let present: HashSet<_> = self.workspace.instances.iter().map(|i| i.id).collect();
             self.unstarted_ssh.retain(|iid| present.contains(iid));
+            self.waiting_pages.retain(|iid| present.contains(iid));
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -36946,6 +36971,25 @@ impl MuxelApp {
                         )
                         .child(bv.clone())
                         .into_any_element()
+                } else if self.waiting_pages.contains(&iid) {
+                    // Both project windows redraw on activation. A close can
+                    // also reveal a tab without focusing it.
+                    if let Some(owner) = self
+                        .workspace
+                        .instance(iid)
+                        .and_then(|inst| self.window_showing(inst.project_id))
+                        && cx.active_window() == Some(owner)
+                    {
+                        let app = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            Self::update_in_window(&app, owner, cx, |app, window, cx| {
+                                if app.waiting_pages.contains(&iid) {
+                                    app.spawn_project_pane(iid, window, cx);
+                                }
+                            });
+                        });
+                    }
+                    div().size_full().into_any_element()
                 } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                     && !self.terminal_launching.contains_key(&iid)
                 {

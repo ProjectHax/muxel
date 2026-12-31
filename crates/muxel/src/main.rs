@@ -370,7 +370,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "--browser") {
         match args.get(1).and_then(|arg| arg.to_str()) {
-            Some(url) => browser_helper::run(url),
+            Some(url) => {
+                browser_helper::run(url, args.get(2).is_some_and(|arg| arg == "--background"))
+            }
             None => {
                 eprintln!("usage: muxel --browser <url>");
                 std::process::exit(2);

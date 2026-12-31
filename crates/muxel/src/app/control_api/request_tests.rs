@@ -28,11 +28,26 @@ pub(super) fn ask_during(
     window: WindowHandle<MuxelApp>,
     version: u32,
     command: Value,
+    before_wait: impl FnMut(&mut TestAppContext),
+) -> Value {
+    let app = window.entity(cx).unwrap();
+    ask_from(cx, &app, version, command, None, before_wait)
+}
+
+pub(in crate::app) fn ask_from(
+    cx: &mut TestAppContext,
+    app: &gpui::Entity<MuxelApp>,
+    version: u32,
+    command: Value,
+    caller: Option<Uuid>,
     mut before_wait: impl FnMut(&mut TestAppContext),
 ) -> Value {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let line = json!({ "version": version, "token": "test", "command": command });
+    let mut line = json!({ "version": version, "token": "test", "command": command });
+    if let Some(caller) = caller {
+        line["caller_instance_id"] = json!(caller);
+    }
     writeln!(client, "{line}").unwrap();
     let (tx, rx) = async_channel::unbounded();
     let worker = std::thread::spawn(move || {
@@ -43,9 +58,7 @@ pub(super) fn ask_during(
     while !worker.is_finished() {
         assert!(Instant::now() < deadline, "muxel did not answer {line}");
         if let Ok(incoming) = rx.try_recv() {
-            window
-                .update(cx, |app, _, cx| app.answer_control(incoming, cx))
-                .unwrap();
+            app.update(cx, |app, cx| app.answer_control(incoming, cx));
         }
         cx.run_until_parked();
         before_wait(cx);
@@ -122,6 +135,119 @@ fn a_send_whose_caller_has_given_up_types_nothing() {
 }
 
 #[test]
+fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone() {
+    use muxel_core::{Instance, SplitDirection, split};
+
+    with_app_drawing(false, |cx, window| {
+        let (pane, _session) = add_shell(cx, window);
+        let (pid, beside, focus) = window
+            .update(cx, |app, window, cx| {
+                app.settings.browser_enabled = true;
+                app.settings.control_allow_new = muxel_core::control::CreationPolicy::Off;
+                app.settings.control_allow_shells = false;
+                let pid = app.workspace.active_project.unwrap();
+                let editor = Instance::editor(pid, None);
+                let beside = editor.id;
+                app.workspace.add_instance(editor);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                assert!(split(layout, pane, SplitDirection::Horizontal, beside));
+                app.focus_instance(pane, window, cx);
+                (pid, beside, window.focused(cx).unwrap())
+            })
+            .unwrap();
+        let command = json!({"cmd":"open","project":"control","url":"https://example.test/@x?y#z"});
+        let app = window.entity(cx).unwrap();
+        let opened = ask_from(cx, &app, 17, command.clone(), Some(beside), |_| {});
+        assert_eq!(opened["ok"], true, "{opened}");
+        let page: Uuid = serde_json::from_value(opened["result"]["uuid"].clone()).unwrap();
+        assert_eq!(
+            opened["result"]["agent"],
+            muxel_core::control::short_id(page)
+        );
+        let again = ask(cx, window, 17, command);
+        assert_eq!(again["result"]["uuid"], page.to_string(), "{again}");
+        window
+            .update(cx, |app, window, _| {
+                let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+                assert_eq!(layout.tab_group(beside).unwrap(), &[beside, page]);
+                assert_eq!(layout.shown_tabs(Some(pane), None), [pane, beside]);
+                assert!(app.browser_view(page).is_none());
+                let tab = app.workspace.instance(page).unwrap();
+                assert_eq!(tab.title, "example.test");
+                assert_eq!(
+                    tab.browser_url.as_deref(),
+                    Some("https://example.test/@x?y#z")
+                );
+                assert_eq!(app.active_instance, Some(pane));
+                assert!(focus.is_focused(window));
+            })
+            .unwrap();
+        assert_eq!(opened["result"]["waiting"], true, "{opened}");
+        assert_eq!(again["result"]["waiting"], true, "{again}");
+    });
+}
+
+#[test]
+fn ctl_open_checks_the_address_and_browser_setting_on_the_host() {
+    with_app_drawing(false, |cx, window| {
+        let _shell = add_shell(cx, window);
+        let open = |url: &str| json!({"cmd":"open","project":"active","url":url});
+        window
+            .update(cx, |app, _, _| app.settings.browser_enabled = true)
+            .unwrap();
+        let host = "@example.test/";
+        let no_user = format!("https://:pass{host}");
+        let with_user = format!("http://user:pass{host}");
+        for url in [
+            "file:///example.txt",
+            "about:blank",
+            "example.test",
+            "https://",
+            "http://bad host",
+            "https://user@example.test/",
+            no_user.as_str(),
+            with_user.as_str(),
+            "https://@example.test/",
+        ] {
+            let reply = ask(cx, window, 17, open(url));
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(
+                reply["error"],
+                "open accepts only http and https web addresses"
+            );
+        }
+        window
+            .update(cx, |app, _, _| app.settings.browser_enabled = false)
+            .unwrap();
+        let reply = ask(cx, window, 17, open("http://example.test/"));
+        assert_eq!(reply["ok"], false, "{reply}");
+        window
+            .read_with(cx, |app, _| assert!(app.browsers.is_empty()))
+            .unwrap();
+        let missing = ask(
+            cx,
+            window,
+            17,
+            json!({"cmd":"open","project":"missing","url":"https://example.test/"}),
+        );
+        assert_eq!(missing["code"], "unknown_project", "{missing}");
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .add_project(muxel_core::Project::new("control", "other"));
+            })
+            .unwrap();
+        let ambiguous = ask(
+            cx,
+            window,
+            17,
+            json!({"cmd":"open","project":"control","url":"https://example.test/"}),
+        );
+        assert_eq!(ambiguous["code"], "ambiguous_project", "{ambiguous}");
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
         {"name":"new","version":2},
@@ -131,6 +257,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"send.launch_id","version":2},
         {"name":"send.session_id","version":5},
         {"name":"close","version":9},
+        {"name":"open","version":17},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
     with_app_drawing(false, |cx, window| {

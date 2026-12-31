@@ -29,6 +29,7 @@ mod approval;
 mod close;
 mod conversation;
 mod new;
+mod open;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
 #[cfg(all(test, windows))]
@@ -359,6 +360,11 @@ pub(super) enum Answer {
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
     Close(close::CloseRequest),
+    Page {
+        project: Uuid,
+        url: String,
+        caller: Option<Uuid>,
+    },
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
@@ -1243,6 +1249,27 @@ impl MuxelApp {
                 .detach();
             }
             Answer::Close(request) => self.control_close(request, reply, cx),
+            Answer::Page {
+                project,
+                url,
+                caller,
+            } => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                cx.defer(move |cx| {
+                    let result =
+                        Self::in_project_or_main(&app, Some(project), cx, |app, window, cx| {
+                            if app.current_workspace != workspace {
+                                return Err(
+                                    "the workspace changed before the page could open".into()
+                                );
+                            }
+                            app.control_open_page(project, url, caller, window, cx)
+                        })
+                        .unwrap_or_else(|| Err("the project window is unavailable".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
@@ -1381,6 +1408,14 @@ impl MuxelApp {
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
+            Command::Open { project, url } => match self.control_new_destination(&project) {
+                Ok(project) => Answer::Page {
+                    project,
+                    url,
+                    caller: caller_instance_id,
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
             Command::Close { agents, force } => {
                 self.control_close_request(agents, force, caller_instance_id, cx)
             }
@@ -1476,7 +1511,7 @@ impl MuxelApp {
         }
     }
 
-    fn control_new_destination(&self, query: &str) -> Result<Uuid, String> {
+    fn control_new_destination(&self, query: &str) -> CtlResult<Uuid> {
         let named: Vec<_> = self
             .workspace
             .projects
@@ -1792,7 +1827,7 @@ impl MuxelApp {
                     .collect();
                 match ctl::resolve_project(query, &named, self.workspace.active_project) {
                     Ok(pid) => vec![pid],
-                    Err(error) => return Answer::Now(Err(error.into())),
+                    Err(error) => return Answer::Now(Err(error)),
                 }
             }
             None => self.workspace.projects.iter().map(|p| p.id).collect(),
