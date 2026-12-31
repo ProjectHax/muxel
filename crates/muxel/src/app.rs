@@ -2958,6 +2958,29 @@ mod page_icon_tests {
     }
 }
 
+/// Format a failed terminal launch error, preserving the original cause and
+/// adding an actionable hint when a remote pane's SSH client isn't on PATH.
+fn ssh_client_launch_error(
+    is_remote: bool,
+    program: &str,
+    on_path: bool,
+    error: &anyhow::Error,
+) -> String {
+    let original = format!("{error:#}");
+    if !is_remote || on_path {
+        return original;
+    }
+    let hint = match program {
+        "sshpass" => Some("Password auth needs `sshpass`. Use a key file or ssh-agent instead."),
+        "ssh" => Some("Install the OpenSSH client (`ssh`)."),
+        _ => None,
+    };
+    match hint {
+        Some(hint) => format!("{original}\n{hint}"),
+        None => original,
+    }
+}
+
 /// Whether `program` resolves to an executable: a path is checked directly,
 /// otherwise each `PATH` entry is searched (so the agent picker can hide agents
 /// whose binary isn't installed).
@@ -8059,6 +8082,9 @@ pub struct MuxelApp {
     /// couldn't spawn), with the error. The pane shows it in place; Restart
     /// retries.
     failed_launches: FailedLaunches,
+    /// No SSH client started here. Restart clears the error before it can
+    /// ask for a password or find tmux. Neither gives Close a session to end.
+    unstarted_ssh: HashSet<Uuid>,
     /// Local save failures already reported (per target), so a persistent
     /// failure (disk full, read-only config dir) notifies once per cause
     /// instead of on every autosave. Cleared when that target saves again.
@@ -11690,6 +11716,7 @@ impl MuxelApp {
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
             failed_launches: FailedLaunches::default(),
+            unstarted_ssh: HashSet::new(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
             memory_ensured: HashSet::new(),
@@ -12248,9 +12275,11 @@ impl MuxelApp {
 
     /// Whether closing `iid` ends the tmux session on record for it: only if its terminal
     /// here was started in tmux. Otherwise that can be another computer's, which runs the
-    /// pane in tmux. Without a terminal here muxel can't tell.
+    /// pane in tmux. A failed SSH spawn never attached here. With no terminal
+    /// and no such failure, muxel can't tell.
     fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
-        self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx)
+        !self.unstarted_ssh.contains(&iid)
+            && (self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx))
     }
 
     /// Whether an agent can still be at work in the session on record for `iid` after a
@@ -12930,6 +12959,8 @@ impl MuxelApp {
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec =
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            // A fallback shell would run commands meant for the host on this computer.
+            spec.allow_shell_fallback = false;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -14057,15 +14088,56 @@ impl MuxelApp {
             Ok(launch) => launch,
             Err(error) => {
                 self.terminal_launches.remove(&instance_id);
-                if self.workspace.set_task_launch_hash(instance_id, None) {
+                let is_remote = self.remote_host_for_instance(instance_id).is_some();
+                let on_path = {
+                    #[cfg(all(test, windows))]
+                    {
+                        remote_reconnect_tests::program_on_path_override()
+                            .unwrap_or_else(|| program_on_path(&program))
+                    }
+                    #[cfg(not(all(test, windows)))]
+                    {
+                        program_on_path(&program)
+                    }
+                };
+                let message = ssh_client_launch_error(is_remote, &program, on_path, &error);
+                let task_launch_changed = self.workspace.set_task_launch_hash(instance_id, None);
+                let mut state_changed = task_launch_changed;
+                // Reopening a failed host pane after SSH returns must not send
+                // old tasks from a loop that's now off. Keep the task text
+                // so Restart still types it for the user to send.
+                if is_remote
+                    && let Some(inst) = self.workspace.instance_mut(instance_id)
+                    && !inst.control_prompt
+                    && inst.consume_runner_prompt()
+                {
+                    state_changed = true;
+                }
+                if state_changed {
                     self.persist();
+                }
+                if task_launch_changed {
                     self.sync_control(cx);
                 }
-                self.show_failed_launch(instance_id, format!("{error:#}"), cx);
+                let mut pane_error = message.clone();
+                if is_remote {
+                    self.unstarted_ssh.insert(instance_id);
+                    if self
+                        .workspace
+                        .instance(instance_id)
+                        .is_some_and(|i| !i.literal_argv && i.tmux_session.is_some())
+                    {
+                        pane_error.push('\n');
+                        pane_error.push_str(&t(
+                            "Closing this pane won't stop any agent already running on the host.",
+                        ));
+                    }
+                }
+                self.show_failed_launch(instance_id, pane_error, cx);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
-                    format!("tried `{program}` in `{cwd}` — {error:#}"),
+                    format!("tried `{program}` in `{cwd}` — {message}"),
                 );
                 cx.notify();
                 return;
@@ -14078,6 +14150,7 @@ impl MuxelApp {
         }
         muxel_terminal::startup_event(instance_id, &program, "pty-spawn", started.elapsed(), 0);
         self.failed_launches.remove(&instance_id);
+        self.unstarted_ssh.remove(&instance_id);
         self.session_left.remove(&instance_id);
         let task_launch_hash = if let Some(error) = launch.launch_error().map(str::to_string) {
             self.add_event(
@@ -16157,6 +16230,7 @@ impl MuxelApp {
         self.show_close_list = false;
 
         self.failed_launches.clear();
+        self.unstarted_ssh.clear();
         self.control_turns.clear();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
@@ -18936,6 +19010,7 @@ impl MuxelApp {
             self.browsers.remove(&iid);
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
+            self.unstarted_ssh.remove(&iid);
             self.claude_background.remove(&iid);
             self.claude_left.remove(&iid);
             if let Some(data_dir) = muxel_store::data_dir() {
@@ -20648,6 +20723,16 @@ impl MuxelApp {
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
@@ -25384,6 +25469,7 @@ impl MuxelApp {
         closed_worktree: muxel_core::tmux::ClosedWorktree,
         cx: &mut Context<Self>,
     ) {
+        self.unstarted_ssh.remove(&iid);
         if let muxel_core::WorktreeCleanup::Registered(wid) = &worktree_cleanup
             && let Some(answers) = self.deferred_worktree_dispose.get_mut(&project_id)
             && let Some(answer) = answers.get_mut(wid)
@@ -28025,6 +28111,11 @@ impl MuxelApp {
         }
         if let Some(before) = &old_layout {
             self.workspace.put_back_only_here(pid, before);
+        }
+        // A pull replaces even panes it keeps. Forget only those actually gone.
+        if !self.unstarted_ssh.is_empty() {
+            let present: HashSet<_> = self.workspace.instances.iter().map(|i| i.id).collect();
+            self.unstarted_ssh.retain(|iid| present.contains(iid));
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
