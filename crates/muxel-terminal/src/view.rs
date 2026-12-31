@@ -13398,6 +13398,34 @@ mod provider_switch_tests {
         }
 
         #[test]
+        fn claude_shell_settle_wrapped_interrupt_hint_keeps_working_and_blocks_send() {
+            use crate::send_check::{Agent, SendRefusal};
+            for footer in [
+                "⏵⏵ auto mode on (shift+tab to cycle) · 1 shell\n  · esc to interrupt",
+                "⏵⏵ auto mode on (shift+tab to cycle) · 1 shell ·\n  esc to interrupt",
+                "⏵⏵ auto mode on (shift+tab to cycle)\n  · 1 shell\n  · esc to interrupt",
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                let busy = shell_screen(SHELL_DONE, footer);
+                read(0, Some(&busy));
+                assert_eq!(read(5000, None).0.status, AgentStatus::Working, "{footer}");
+                let screen = session.send_screen();
+                assert_eq!(
+                    screen.refusal(Agent::Claude, false, session.since_enter()),
+                    Some(SendRefusal::Working),
+                    "{footer}"
+                );
+                assert_eq!(
+                    screen.enter_refusal(Agent::Claude, false, "continue"),
+                    Some(SendRefusal::Working),
+                    "{footer}"
+                );
+                session.kill();
+            }
+        }
+
+        #[test]
         fn claude_shell_settle_bare_enter_needs_no_redraw_or_native_done() {
             let (session, _receiver) = fixture();
             let mut read = shell_reader(&session);

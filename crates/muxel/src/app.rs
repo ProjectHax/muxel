@@ -20800,6 +20800,9 @@ impl MuxelApp {
             let activity = match v.status() {
                 AgentStatus::Working => a.working(seen, typed),
                 AgentStatus::Blocked => PaneActivity::Blocked,
+                AgentStatus::Idle | AgentStatus::Done if v.claude_interrupt_hint() => {
+                    a.working(seen, typed)
+                }
                 AgentStatus::Idle | AgentStatus::Done => a.paused(seen, typed),
             };
             let box_agent = v.box_agent();

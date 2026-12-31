@@ -654,6 +654,51 @@ fn claude_shell_settle_auto_withholds_enter_while_the_live_footer_is_busy() {
     });
 }
 
+#[test]
+fn claude_shell_settle_auto_does_not_type_while_the_live_footer_is_busy() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        let session = &agent.session;
+        agent.draw(
+            &format!("3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on"),
+            (3, 3),
+        );
+        session.process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        // Simulate Claude resuming work inside the 50ms status scan throttle:
+        // status still reads Done, while the live footer already says esc to interrupt.
+        agent.draw(
+            &format!(
+                "3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on · esc to interrupt"
+            ),
+            (3, 3),
+        );
+        let before = session.input_rev();
+        window
+            .update(cx, |app, _, cx| {
+                app.toggle_auto_continue(agent.pane, cx);
+                for _ in 0..10 {
+                    app.tick_auto_continue(cx);
+                }
+            })
+            .unwrap();
+        assert_eq!(session.input_rev(), before, "Auto typed into working Claude");
+
+        agent.draw(
+            &format!("3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on"),
+            (3, 3),
+        );
+        window
+            .update(cx, |app, _, cx| {
+                for _ in 0..10 {
+                    app.tick_auto_continue(cx);
+                }
+            })
+            .unwrap();
+        assert_ne!(session.input_rev(), before, "Auto should type once idle");
+    });
+}
+
 /// A person can open a menu between a send's paste and its Enter.
 #[test]
 fn a_menu_that_opens_after_the_paste_gets_no_enter() {
