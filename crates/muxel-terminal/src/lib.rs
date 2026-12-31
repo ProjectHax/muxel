@@ -44,6 +44,7 @@ pub use control_input::{
     ControlInput, ControlWrite, ControlWriteError, QueuedWriteProgress, TmuxInputRoute, TmuxRunner,
     TmuxTaskTarget,
 };
+pub use element::{LINUX_MONO_FONTS, default_mono_font, select_linux_mono_font};
 pub use element::{RowLink, TalkKeys, links_in_row};
 pub use git_remote::{IssueRepo, IssueRepoLookup, issue_repo_of};
 pub use keymap::KeyModifiers;

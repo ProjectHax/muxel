@@ -133,21 +133,73 @@ impl TermLayout {
     }
 }
 
+/// Preferred monospace families on Linux/Unix, in priority order.
+pub const LINUX_MONO_FONTS: &[&str] = &[
+    "Source Code Pro",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+];
+
+/// Pick the first installed Linux monospace family, falling back to
+/// `"DejaVu Sans Mono"` when none of the probes report installed (e.g. a
+/// headless test stub).
+pub fn select_linux_mono_font(is_installed: impl Fn(&str) -> bool) -> &'static str {
+    LINUX_MONO_FONTS
+        .iter()
+        .copied()
+        .find(|family| is_installed(family))
+        .unwrap_or("DejaVu Sans Mono")
+}
+
+/// Resolve the platform's default monospace family (cached once per process on
+/// Linux/Unix). Uses the same missing-family probe sentinel as gpui-component
+/// so it hits GPUI's font cache without emitting extra startup warnings.
+fn resolve_default_mono_font(resolve: impl Fn(&Font) -> gpui::FontId) -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = resolve;
+        "Menlo".into()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = resolve;
+        "Consolas".into()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        use std::sync::OnceLock;
+        const MISSING: &str = "gpui-kit-font-that-is-not-installed";
+        static RESOLVED: OnceLock<SharedString> = OnceLock::new();
+        RESOLVED
+            .get_or_init(|| {
+                let missing = resolve(&gpui::font(MISSING));
+                let chosen =
+                    select_linux_mono_font(|family| resolve(&gpui::font(family)) != missing);
+                SharedString::from(chosen)
+            })
+            .clone()
+    }
+}
+
+/// The platform's default monospace family: `"Source Code Pro"` first on Linux
+/// when installed (falling back to `"DejaVu Sans Mono"`, `"Liberation Mono"`,
+/// `"Noto Sans Mono"`), `"Menlo"` on macOS, `"Consolas"` on Windows.
+pub fn default_mono_font(cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    resolve_default_mono_font(|font| text_system.resolve_font(font))
+}
+
 /// The regular face a terminal grid is measured and drawn in: `family`, or the
 /// platform's monospace default when it's empty.
-pub(crate) fn terminal_font(family: &SharedString) -> Font {
+pub(crate) fn terminal_font(family: &SharedString, window: &Window) -> Font {
     // Use a concrete, installed monospace face. The generic "monospace"
     // family does not resolve in gpui's font database and silently falls
     // back to a proportional font, which breaks fixed-width cell layout
     // (glyphs get force-spread to a wrong advance width).
-    #[cfg(target_os = "macos")]
-    let default_family = "Menlo";
-    #[cfg(target_os = "windows")]
-    let default_family = "Consolas";
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let default_family = "DejaVu Sans Mono";
     let family: SharedString = if family.is_empty() {
-        default_family.into()
+        let text_system = window.text_system();
+        resolve_default_mono_font(|font| text_system.resolve_font(font))
     } else {
         family.clone()
     };
@@ -155,10 +207,10 @@ pub(crate) fn terminal_font(family: &SharedString) -> Font {
         family,
         features: FontFeatures::disable_ligatures(),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Source Code Pro".into(),
             "DejaVu Sans Mono".into(),
             "Liberation Mono".into(),
             "Noto Sans Mono".into(),
-            "Source Code Pro".into(),
             "Menlo".into(),
             "Consolas".into(),
         ])),
@@ -209,7 +261,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let font_size = self.font_size;
-        let font = terminal_font(&self.font_family);
+        let font = terminal_font(&self.font_family, window);
         let font_bold = Font {
             weight: FontWeight::BOLD,
             ..font.clone()
@@ -4308,5 +4360,28 @@ mod tests {
         let focus = view.read_with(&visual.cx, |v, cx| v.focus_handle(cx));
         assert!(visual.update(|window, _| focus.is_focused(window)));
         session.kill();
+    }
+
+    #[test]
+    fn linux_mono_font_prefers_source_code_pro_then_falls_back() {
+        use super::select_linux_mono_font;
+
+        assert_eq!(
+            select_linux_mono_font(|f| matches!(f, "Source Code Pro" | "DejaVu Sans Mono")),
+            "Source Code Pro"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| matches!(f, "DejaVu Sans Mono" | "Liberation Mono")),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| f == "Liberation Mono"),
+            "Liberation Mono"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| f == "Noto Sans Mono"),
+            "Noto Sans Mono"
+        );
+        assert_eq!(select_linux_mono_font(|_| false), "DejaVu Sans Mono");
     }
 }

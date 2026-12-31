@@ -666,8 +666,9 @@ impl SettingsUi {
                 InputState::new(window, cx).placeholder(t("/path/to/project on the remote host"))
             }),
             proj_root_check: RemoteTestState::Idle,
-            font_family: cx
-                .new(|cx| InputState::new(window, cx).placeholder(t("DejaVu Sans Mono"))),
+            font_family: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(muxel_terminal::default_mono_font(cx))
+            }),
             cloud_api_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)

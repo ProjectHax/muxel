@@ -36,9 +36,17 @@ fn ui_font_size(cx: &App) -> f32 {
 /// the UI font size or zoom changes. The terminal font is sized separately.
 fn apply_scaled_theme(config: Option<&std::rc::Rc<ThemeConfig>>, cx: &mut App) {
     let size = ui_font_size(cx) * ui_scale(cx);
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let linux_mono = config
+        .filter(|cfg| cfg.mono_font_family.is_none())
+        .map(|_| muxel_terminal::default_mono_font(cx));
     Theme::update(cx, |theme| {
         if let Some(config) = config {
             theme.apply_config(config);
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        if let Some(mono) = linux_mono {
+            theme.mono_font_family = mono;
         }
         theme.font_size = px(size);
     });
