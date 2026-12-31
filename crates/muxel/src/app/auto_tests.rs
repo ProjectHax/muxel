@@ -32,6 +32,32 @@ const QUESTION: &[&str] = &[
     "Enter to select · ↑/↓ to navigate · Esc to cancel",
 ];
 
+/// Four wrapped descriptions put the highlight 19 nonempty rows from the bottom.
+const LONG_QUESTION: &[&str] = &[
+    " ☐ Order",
+    "Which comes first?",
+    "",
+    "❯ 1. Parser",
+    "     Read the input",
+    "     and report any",
+    "     syntax errors.",
+    "  2. Editor",
+    "     Show errors",
+    "     beside each",
+    "     affected line.",
+    "  3. Tests",
+    "     Cover errors",
+    "     in the first",
+    "     and last lines.",
+    "  4. Docs",
+    "     Explain how",
+    "     to fix each",
+    "     kind of error.",
+    "Enter to select ·",
+    "↑/↓ to navigate ·",
+    "Esc to cancel",
+];
+
 /// It asks for permission, and what it said before is still on the screen.
 const PERMISSION: &[&str] = &[
     "● Phase 1 is done. Want me to continue?",
@@ -420,6 +446,28 @@ fn auto_types_into_an_empty_box_and_presses_enter() {
             });
         }
     }
+}
+
+/// A custom launcher gives Auto no Claude markers and no earlier input box.
+#[test]
+fn auto_skips_numbered_choices_under_a_custom_launcher() {
+    with_pane(Some("cmd.exe"), |cx, main, pane| {
+        pane.draw(cx, PLAN);
+        pane.switch_auto_on(cx, main);
+        assert!(!pane.acts(cx, main, 10), "typed into the plan");
+        pane.draw(cx, LONG_QUESTION);
+        assert!(!pane.acts(cx, main, 10), "typed into the question");
+    });
+}
+
+#[test]
+fn auto_withholds_enter_from_a_choice_under_a_custom_launcher() {
+    with_pane(Some("cmd.exe"), |cx, main, pane| {
+        pane.gets_the_message(cx, main, OTHER_AGENT);
+        pane.show(LONG_QUESTION);
+        assert!(!pane.enters(cx));
+        assert!(!pane.enters_late(cx));
+    });
 }
 
 /// Enter takes the first choice, and that's for a person to say, whoever started the agent and

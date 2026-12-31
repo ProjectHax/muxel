@@ -27,6 +27,7 @@ use gpui_component::tag::Tag;
 use gpui_component::{button::*, *};
 use muxel_core::accomplishments::{self, Accomplishment};
 use muxel_core::autopilot::{self, AutoAction, AutoContinue, BoxSeen, PaneActivity};
+use muxel_core::control::cursor_on_a_choice;
 use muxel_core::import::ImportCandidate;
 use muxel_core::library::menu::menu_list_max_height;
 use muxel_core::library::resolve::{SnippetStep, snippet_send_action};
@@ -20552,7 +20553,7 @@ impl MuxelApp {
             return tip;
         }
         let limit = t(
-            "muxel can't read this agent's input box. Auto-continue can't see its questions, and only waits for text that you typed here and haven't sent.",
+            "muxel can't read this agent's input box. Auto-continue skips highlighted numbered choices and unsent text, but can miss other questions.",
         );
         format!("{tip} {limit}")
     }
@@ -20665,8 +20666,12 @@ impl MuxelApp {
             // The menu of commands takes away what muxel knows Codex's box by. In one before
             // 0.179 any text can.
             None if view.codex_holds(message) => true,
-            // There's nothing to read in this agent's pane.
-            None => !auto.box_read() && Self::auto_goes_by_keys(view),
+            // A choice can replace the prompt after Auto typed its message.
+            None => {
+                !auto.box_read()
+                    && Self::auto_goes_by_keys(view)
+                    && !cursor_on_a_choice(&view.visible_text())
+            }
         };
         if alone {
             session.mark_prompt_submitted();
@@ -20871,8 +20876,9 @@ impl MuxelApp {
                 Some(InputBox::Text(text)) => BoxSeen::Text(text),
                 None => BoxSeen::Unread,
             };
-            let typed = Self::auto_goes_by_keys(v)
-                .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
+            let typed =
+                (input_box.is_none() && Self::auto_goes_by_keys(v) && !cursor_on_a_choice(&screen))
+                    .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
             let activity = match v.status() {
                 AgentStatus::Working => a.working(seen, typed),
                 AgentStatus::Blocked => PaneActivity::Blocked,

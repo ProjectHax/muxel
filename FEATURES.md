@@ -981,9 +981,11 @@ feature is added or changed, update the matching entry here in the same change**
   and presses Enter for you. In Claude and Codex, also when you started them from a
   shell or at a host, it types only into an input box that it has read as empty, and
   presses Enter only when its message is all that's in there. So it doesn't answer
-  their questions, send a prompt that you're still writing or type into a shell. The
-  box of other agents muxel can't read. There it waits only for text that you typed
-  and haven't sent. If it has waited for a minute, a notification says for what, and
+  their questions, send a prompt that you're still writing or type into a shell.
+  With some custom launchers muxel can't read the input box. Auto still
+  protects unsent text and checks the whole screen for a highlighted numbered
+  choice before typing and again before Enter. It can miss other questions.
+  If it has waited for a minute, a notification says for what, and
   it goes on by itself. Enter follows the text after a short pause, so an
   agent that reads text and Enter arriving together as a paste (pi under Windows'
   console, for one) still submits it. If you press a key in the pane first, or the

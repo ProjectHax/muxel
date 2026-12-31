@@ -1171,13 +1171,29 @@ fn option_line(line: &str) -> Option<QuestionOption> {
         Some(rest) => (true, rest.trim_start()),
         None => (false, s),
     };
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+    let (digits, row) = numbered_option(s)?;
+    let (label, description) = match row.find("  ") {
+        Some(at) => (&row[..at], Some(row[at..].trim().to_string())),
+        None => (row, None),
+    };
+    (!label.is_empty()).then(|| QuestionOption {
+        key: digits.to_string(),
+        label: label.to_string(),
+        description,
+        selected,
+    })
+}
+
+/// The label may wrap onto the next row. The number alone is enough to
+/// keep Auto out, though the answer menu still needs a label.
+fn numbered_option(s: &str) -> Option<(&str, &str)> {
+    let after = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = &s[..s.len() - after.len()];
     if digits.is_empty() || digits.len() > 2 {
         return None;
     }
-    let after = &s[digits.len()..];
     let row = match after.strip_prefix(['.', ')']) {
-        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim(),
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
         Some(_) => return None,
         None => after
             .strip_prefix(" (○) ")
@@ -1185,16 +1201,17 @@ fn option_line(line: &str) -> Option<QuestionOption> {
             .trim_start()
             .trim_end_matches(|c: char| c == '█' || c.is_whitespace()),
     };
-    let (label, description) = match row.find("  ") {
-        Some(at) => (&row[..at], Some(row[at..].trim().to_string())),
-        None => (row, None),
-    };
-    (!label.is_empty()).then(|| QuestionOption {
-        key: digits,
-        label: label.to_string(),
-        description,
-        selected,
-    })
+    Some((digits, row))
+}
+
+/// A highlighted numbered choice anywhere on the visible screen. A numbered
+/// draft looks the same, so only use this when the input box can't be read.
+pub fn cursor_on_a_choice(screen: &str) -> bool {
+    screen
+        .lines()
+        .map(unbox)
+        .filter_map(|row| row.strip_prefix(['❯', '›', '»']))
+        .any(|row| numbered_option(row.trim_start()).is_some())
 }
 
 /// The question at the bottom of a blocked agent's screen: its numbered options,
