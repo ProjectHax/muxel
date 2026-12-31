@@ -1128,10 +1128,16 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
-  other question Claude has up stops the task the same way, told by the hints
-  under it (`Enter to confirm · Esc to cancel`). The exception is a question
-  that muxel's own Shift+Tab opened, which its next Enter answers.
+  closes panes after a run. A key or paste at the prompt, even an arrow or a
+  history search, stops the pending task with one notification. Clicking into
+  the pane or navigating a recognized trust or permission card leaves the task
+  pending. After you answer with Enter or a numbered choice, the next key or
+  paste stops startup even if the card is still on screen. If you only answer
+  and the card has cleared when startup is ready, the task goes ahead.
+  If you press a key after muxel pastes the task, it leaves Enter to you.
+  Other recognized questions still on screen also stop startup. The exception
+  is Claude's mode question after muxel's own Shift+Tab, which its next Enter
+  answers.
   For an agent that muxel started in tmux, the task is also given up when a split, another
   window or copy mode has the keyboard, which would get the keys. The notification says
   whether the task was typed by then.
