@@ -362,7 +362,7 @@ pub(super) enum Answer {
     Held(HeldSend),
     Open {
         project: String,
-        options: ctl::NewOptions,
+        options: Box<ctl::NewOptions>,
     },
 }
 
@@ -1239,7 +1239,7 @@ impl MuxelApp {
                 .detach();
             }
             Answer::Open { project, options } => {
-                self.admit_control_new(project, options, reply, cx);
+                self.admit_control_new(project, *options, reply, cx);
             }
             Answer::Now(result) => {
                 let _ = reply.send(respond(result));
@@ -1375,7 +1375,10 @@ impl MuxelApp {
         self.control_turns.retain(|id, _| live.contains(id));
         let now = now_ms();
         match command {
-            Command::New { project, options } => Answer::Open { project, options },
+            Command::New { project, options } => Answer::Open {
+                project,
+                options: Box::new(options),
+            },
             Command::Capabilities | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }

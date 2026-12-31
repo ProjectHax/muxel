@@ -5,6 +5,14 @@ All notable changes to muxel are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- **Give an outside pane its own system prompt** — `muxel ctl new` takes
+  `--system-prompt TEXT` or `--system-prompt-file PATH`, with or without
+  `--prompt`. It replaces the preset's system prompt for that pane, stays with
+  it across restarts and is shown in full on the approval card. It works with
+  agents that take instructions apart from the conversation, such as Claude,
+  Codex, Grok and Muse.
+
 ## [0.4.8] — 2026-12-29
 
 ### Added

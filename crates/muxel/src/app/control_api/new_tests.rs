@@ -262,6 +262,40 @@ fn control_new_parameters_validate_before_mutation_and_preserve_allow_policy() {
     assert_eq!(app.launches, 1);
 }
 
+#[test]
+fn a_system_prompt_is_refused_before_a_pane_opens_when_the_launch_cannot_carry_it() {
+    let mut app = MuxelApp::fixture();
+    app.presets = vec![AgentPreset::claude()];
+    app.current_preset = 0;
+    let rules = |text: &str| ctl::NewOptions {
+        system_prompt: Some(text.into()),
+        ..Default::default()
+    };
+    app.presets[0].injection = muxel_core::InjectionMode::TypeIn;
+    app.refuses_without_mutation(rules("be terse"), "no channel");
+    app.presets[0] = AgentPreset::claude();
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join(format!("muxel-rules-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(&shim, "@echo off\r\n").unwrap();
+        app.presets[0].program = Some(shim.display().to_string());
+        for syntax in ["say \"hi\"", "100%", "a & b", "a | b", "<b>", "a ^ b"] {
+            app.refuses_without_mutation(rules(syntax), "batch file");
+        }
+        app.open(rules("be terse\nand kind"), &mut Window::default())
+            .unwrap();
+        assert_eq!(app.launches, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+        app.presets[0] = AgentPreset::claude();
+        app.presets[0].program = Some(std::env::current_exe().unwrap().display().to_string());
+        app.open(rules("say \"hi\" & <b>"), &mut Window::default())
+            .unwrap();
+        assert_eq!(app.launches, 2);
+    }
+}
+
 const COMMAND_SETTING: &str = "Also allow typing into shell panes";
 
 fn target_project(app: &mut MuxelApp, empty: bool) -> (Uuid, Option<Uuid>) {

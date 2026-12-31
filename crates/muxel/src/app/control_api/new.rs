@@ -130,6 +130,16 @@ impl MuxelApp {
                     .map_err(|error| error.to_string())?,
             );
         }
+        if let (Some(text), Some(program)) = (&options.system_prompt, &instance.program)
+            && !muxel_terminal::launch_carries_instructions(program, text)
+        {
+            return Err(ctl::Error::new(
+                ErrorCode::ParameterUnsupported,
+                format!(
+                    "'{program}' runs through a Windows batch file, which can't take this --system-prompt: remove \" % & | < > ^ from it, or put the instructions in a file and have it name that file"
+                ),
+            ));
+        }
         // A pane's own request opens in its group, where the agent asking can
         // be seen beside what it started; any other caller gets the group the
         // user has focused. The caller's id is declared, not verified, so it

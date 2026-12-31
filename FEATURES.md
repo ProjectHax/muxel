@@ -1691,7 +1691,8 @@ feature is added or changed, update the matching entry here in the same change**
   containing `{}` substitute
   the value into one argument. New Claude presets use `--effort`; new Codex
   presets use `--config=model_reasoning_effort={}`. Existing presets are unchanged.
-  Parameterized creation uses control protocol v3 so older hosts refuse it;
+  Parameterized creation uses control protocol v3, and a system prompt v4, so
+  older hosts refuse it;
   plain creation and status polling remain v2. Hosts require the exact command version.
   Choose `--preset NAME` (or its id), or pass
   `-- PROGRAM ARGS...` to launch literal argv, including spaces, quotes and empty
@@ -1709,7 +1710,20 @@ feature is added or changed, update the matching entry here in the same change**
   Restart, restore and resume neither re-type nor resubmit it, including launches without a resumable
   conversation. A duplicate of the pane starts without it, and the phone never
   types or submits it. Literal, shell and browser launches refuse prompts with
-  `prompt_unsupported`. `--cwd`
+  `prompt_unsupported`. `--system-prompt TEXT` (`-` for stdin) or
+  `--system-prompt-file PATH` gives the pane the caller's own instructions in
+  place of the preset's system prompt, with or without `--prompt`. muxel's
+  file-link, memory and similar instructions follow them. They are limited to
+  10,000 characters, shown whole on the approval card, saved with the pane and
+  passed again on restart as a preset's are. The preset must run an agent and
+  pass instructions apart from the conversation (Claude, Codex, Grok, Muse and
+  Oh My Pi do), and its Extra args must not set them already; otherwise the reply is
+  `parameter_unsupported`. So is a Windows batch-file agent given characters
+  `cmd.exe` reads as syntax. Line breaks become spaces, except for Muse.
+  The text is on the agent's command line while it runs, which other programs on
+  the computer can read, even when it came from stdin or a file. To keep it
+  private, put it in a file and have the system prompt name that file. The phone
+  keeps a `--prompt` pane's system prompt but doesn't apply it. `--cwd`
   accepts an existing absolute directory, including a linked worktree outside
   the project root; it defaults to the root. Automatic memory and accomplishments
   instructions still address the project's files when the launch directory differs.
@@ -1772,7 +1786,7 @@ feature is added or changed, update the matching entry here in the same change**
   scripts to poll with `ctl new-status ID`. The floating card shows declared
   caller/pane information (`--from LABEL` and `MUXEL_INSTANCE_ID`), the
   destination project, preset with the program and arguments it runs, cwd,
-  pane name and the whole prompt, or full literal argv. Long details scroll,
+  pane name and the whole system prompt and prompt, or full literal argv. Long details scroll,
   with arguments shown one per line, including empty arguments. Every value
   shows control, bidi and zero-width characters as visible escapes
   (`\u{202e}`); leading or repeated blank lines, long blank runs and stacked
@@ -1797,7 +1811,7 @@ feature is added or changed, update the matching entry here in the same change**
   while the original may still wait.
   Finished replies remain available for ten minutes (latest 256); at most 64
   approvals wait, and approvals do not survive a host restart. Creation requests
-  use protocol v2, or v3 when selecting model/effort, so older hosts refuse
+  use protocol v2, v3 when selecting model/effort, or v4 with a system prompt, so older hosts refuse
   unsupported fields.
   Turning creation off leaves existing panes and typing permissions unchanged
   and does not cancel launches already admitted for spawning. Deferred requests

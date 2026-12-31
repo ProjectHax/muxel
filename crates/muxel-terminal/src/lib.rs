@@ -63,8 +63,8 @@ pub use session::{
     CommandSpec, InputFence, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY,
     PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, RemoteCwd,
     RemoteFileProbe, ShellCloseCheck, ShellCloseReading, TerminalSession, TitleSource,
-    literal_program_for_spawn, muse_config_supported, resolve_program_for_spawn,
-    sanitize_appimage_command_env, spawning_task,
+    launch_carries_instructions, literal_program_for_spawn, muse_config_supported,
+    resolve_program_for_spawn, sanitize_appimage_command_env, spawning_task,
 };
 pub use startup::{StartupQuestion, TaskNotStarted};
 pub use view::{

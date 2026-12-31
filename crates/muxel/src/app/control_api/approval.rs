@@ -324,6 +324,12 @@ impl MuxelApp {
             // `ssh me@devbox`): show the program and its arguments as well.
             details.push((t("Command"), ctl::card_lines(&preset_argv(preview))));
         }
+        if let Some(text) = &request.options.system_prompt {
+            // It steers the whole conversation, so it is shown in full as well.
+            let shown = ctl::card_prompt(text, ctl::MAX_PROMPT_CHARS);
+            debug_assert_eq!(shown.omitted_chars, 0);
+            details.push((t("System prompt"), shown.text));
+        }
         if let Some(prompt) = &request.options.prompt {
             // The task is what is being approved: all of it, in the scrolling
             // details. Validation refuses a task longer than the card shows.

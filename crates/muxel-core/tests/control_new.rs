@@ -366,6 +366,157 @@ fn parameterized_creation_requires_v3_without_changing_plain_creation_or_status(
 }
 
 #[test]
+fn a_system_prompt_parses_and_needs_v4_so_an_older_host_refuses_it() {
+    use muxel_core::control::{Command, MAX_PROMPT_CHARS, request_version};
+    let parse = |args: &[&str]| parse_cli(&words(&[&["new", "repo"], args].concat()));
+    let CliCommand::Request(command) =
+        parse(&["--system-prompt", "be terse", "--prompt", "-"]).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(request_version(&command), 4);
+    let json = serde_json::to_value(&command).unwrap();
+    assert_eq!(json["system_prompt"], "be terse");
+    assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+
+    // The path is the client's business and never reaches the host.
+    let CliCommand::Request(command) = parse(&["--system-prompt-file", "rules.md"]).unwrap() else {
+        panic!()
+    };
+    let Command::New { options, .. } = &command else {
+        panic!()
+    };
+    assert_eq!(options.system_prompt_file, Some("rules.md".into()));
+    let json = serde_json::to_value(&command).unwrap();
+    for field in ["system_prompt", "system_prompt_file"] {
+        assert!(json.get(field).is_none(), "sent {field}: {json}");
+    }
+
+    let longest = "é".repeat(MAX_PROMPT_CHARS);
+    parse(&["--system-prompt", &format!("{longest}\n")]).unwrap();
+    for refused in [
+        vec!["--system-prompt"],
+        vec!["--system-prompt-file"],
+        vec!["--system-prompt", " \n"],
+        vec!["--system-prompt", "nul\0"],
+        vec!["--system-prompt", &format!("{longest}x")],
+        vec!["--system-prompt", "a", "--system-prompt-file", "b"],
+        vec!["--system-prompt", "-", "--prompt", "-"],
+    ] {
+        assert!(parse(&refused).is_err(), "accepted {:?}", refused[0]);
+    }
+}
+
+#[test]
+fn a_system_prompt_replaces_the_presets_and_outlives_the_task() {
+    let project = Project::new("repo", std::env::current_dir().unwrap());
+    let mut preset = AgentPreset::claude();
+    preset.system_prompt = Some("preset rules".into());
+    let options = NewOptions {
+        system_prompt: Some("caller rules\n".into()),
+        ..Default::default()
+    };
+    let plain = options
+        .instance(&project, std::slice::from_ref(&preset), 0)
+        .unwrap();
+    assert_eq!(plain.system_prompt.as_deref(), Some("caller rules"));
+    assert_eq!(plain.control_instructions, None);
+
+    let mut task = NewOptions {
+        prompt: Some("the task".into()),
+        ..options
+    }
+    .instance(&project, &[preset], 0)
+    .unwrap();
+    assert_eq!(task.system_prompt.as_deref(), Some("the task"));
+    assert!(task.consume_runner_prompt());
+    task.reset_conversation_for_duplicate();
+    let restored: Instance = serde_json::from_value(serde_json::to_value(&task).unwrap()).unwrap();
+    assert_eq!(restored.system_prompt, None);
+    assert_eq!(
+        restored.control_instructions.as_deref(),
+        Some("caller rules")
+    );
+    let mut older = serde_json::to_value(Instance::shell(project.id)).unwrap();
+    older
+        .as_object_mut()
+        .unwrap()
+        .remove("control_instructions");
+    assert!(
+        serde_json::from_value::<Instance>(older)
+            .unwrap()
+            .control_instructions
+            .is_none()
+    );
+}
+
+#[test]
+fn a_system_prompt_is_refused_where_it_could_only_be_typed_or_would_clash() {
+    use muxel_core::InjectionMode;
+    use muxel_core::control::ErrorCode;
+    let project = Project::new("repo", std::env::current_dir().unwrap());
+    let with_args = |mut preset: AgentPreset, args: &[&str]| {
+        preset.args = words(args);
+        preset
+    };
+    let off = AgentPreset {
+        injection: InjectionMode::None,
+        ..AgentPreset::claude()
+    };
+    // A shell given a flag of its own would run the text as a command.
+    let shell = AgentPreset {
+        program: Some("pwsh.exe".into()),
+        injection: InjectionMode::CliFlag {
+            flag: "-Command".into(),
+        },
+        ..AgentPreset::shell()
+    };
+    for prompt in [None, Some("task".to_string())] {
+        let options = NewOptions {
+            system_prompt: Some("rules".into()),
+            prompt,
+            ..Default::default()
+        };
+        for preset in [
+            AgentPreset::claude(),
+            AgentPreset::codex(),
+            AgentPreset::grok(),
+            AgentPreset::muse(),
+        ] {
+            let name = preset.name.clone();
+            assert!(options.instance(&project, &[preset], 0).is_ok(), "{name}");
+        }
+        for (preset, why) in [
+            (AgentPreset::opencode(), "no channel"),
+            (off.clone(), "injection is off"),
+            (shell.clone(), "doesn't run an agent"),
+            (AgentPreset::shell(), "doesn't run an agent"),
+            (
+                with_args(AgentPreset::claude(), &["--append-system-prompt", "x"]),
+                "Extra args",
+            ),
+            (
+                with_args(AgentPreset::codex(), &["-c", "developer_instructions=x"]),
+                "Extra args",
+            ),
+        ] {
+            let error = options.instance(&project, &[preset], 0).unwrap_err();
+            assert_eq!(error.code, Some(ErrorCode::ParameterUnsupported));
+            assert!(error.message.contains(why), "{why}: {}", error.message);
+        }
+    }
+    let literal = NewOptions {
+        system_prompt: Some("rules".into()),
+        argv: Some(words(&["claude"])),
+        ..Default::default()
+    };
+    assert_eq!(
+        literal.instance(&project, &[], 0).unwrap_err().code,
+        Some(ErrorCode::ParameterUnsupported)
+    );
+}
+
+#[test]
 fn new_preserves_literal_argv_in_protocol() {
     let args = words(&[
         "new",

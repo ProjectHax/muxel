@@ -5745,6 +5745,24 @@ pub fn resolve_program_for_spawn(program: &str) -> String {
     }
 }
 
+/// Whether launching `program` can hand it `text` as instructions. A Windows
+/// batch file takes no hook configuration, which is how Muse gets its own, and
+/// its runner refuses characters cmd.exe would read as syntax (`BATCH_RUNNER`).
+/// Line breaks aren't among them here: they become spaces on the way.
+pub fn launch_carries_instructions(program: &str, text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        !is_windows_batch_program(&resolve_program_for_spawn(program))
+            || !(muxel_core::muse::is_program(Some(program))
+                || text.contains(['"', '%', '&', '|', '<', '>', '^']))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, text);
+        true
+    }
+}
+
 /// Hook configuration contains JSON and must never cross cmd.exe reparsing.
 pub fn muse_config_supported(program: &str) -> bool {
     #[cfg(windows)]

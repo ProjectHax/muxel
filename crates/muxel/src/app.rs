@@ -3113,7 +3113,11 @@ fn resolve_agent_launch(
             .instruction_injection
             .clone()
             .unwrap_or(InjectionMode::None);
-        instance.system_prompt.take()
+        let task = instance.system_prompt.take();
+        // The caller's own system prompt goes where a preset's would, ahead of
+        // muxel's instructions.
+        instance.system_prompt = instance.control_instructions.take();
+        task
     } else {
         None
     };
@@ -3128,6 +3132,11 @@ fn resolve_agent_launch(
         // A TypeIn-only preset has no separate instruction channel. Keep the
         // caller's task exact rather than joining instructions onto its turn.
         instance.injection = InjectionMode::None;
+    }
+    if control_prompt {
+        // The task was taken out above, so what is left here is rules, which
+        // `take_codex_rules_prompt` would leave a runner to type.
+        instance.is_runner = false;
     }
     if is_codex && let Some(custom) = take_codex_rules_prompt(&mut instance, resuming) {
         codex_instructions.push(custom);
@@ -3304,6 +3313,69 @@ mod launch_instruction_transport_tests {
             let resumed = resolve_agent_launch(&instance, Some(&project), true);
             assert!(resumed.startup_input.is_none());
             assert!(!resumed.submit);
+        }
+    }
+
+    /// The caller's system prompt goes ahead of muxel's own instructions in the
+    /// one place the agent reads them, never into the task, and is still there
+    /// once the task has been erased.
+    #[test]
+    fn ctl_system_prompt_leads_the_instructions_and_never_reaches_the_task() {
+        let mut project = Project::new("repo", std::env::current_dir().unwrap());
+        project.memory_enabled = true;
+        for mut preset in [
+            AgentPreset::claude(),
+            AgentPreset::codex(),
+            AgentPreset::muse(),
+        ] {
+            preset.system_prompt = Some("preset rules".into());
+            let name = preset.name.clone();
+            let instructions = |launch: &muxel_core::ResolvedLaunch| match name.as_str() {
+                "Claude" => {
+                    let flags = launch
+                        .args
+                        .iter()
+                        .filter(|arg| *arg == "--append-system-prompt")
+                        .count();
+                    assert!(flags <= 1, "{:?}", launch.args);
+                    (flags == 1).then(|| launch.args.last().unwrap().clone())
+                }
+                "Codex" => launch.args.iter().find_map(|arg| {
+                    arg.strip_prefix("developer_instructions=")
+                        .map(str::to_owned)
+                }),
+                _ => launch.session_context.clone(),
+            };
+            for task in [None, Some("the task".to_string())] {
+                let has_task = task.is_some();
+                let mut instance = muxel_core::control::NewOptions {
+                    system_prompt: Some("caller rules".into()),
+                    prompt: task.clone(),
+                    ..Default::default()
+                }
+                .instance(&project, std::slice::from_ref(&preset), 0)
+                .unwrap();
+                let launch = resolve_agent_launch(&instance, Some(&project), false);
+                assert_eq!(launch.startup_input, task, "{name}");
+                let sent = instructions(&launch).expect(&name);
+                assert!(sent.starts_with("caller rules"), "{name}: {sent}");
+                assert!(sent.contains("MEMORY.md"), "{name}: {sent}");
+                assert!(!sent.contains("preset rules"), "{name}: {sent}");
+                assert!(!sent.contains("the task"), "{name}: {sent}");
+
+                instance.consume_runner_prompt();
+                let fresh = resolve_agent_launch(&instance, Some(&project), false);
+                assert_eq!(fresh.startup_input, None);
+                assert_eq!(instructions(&fresh), Some(sent), "{name}, {has_task}");
+                // A resumed Codex would take them as a new turn.
+                let resumed = resolve_agent_launch(&instance, Some(&project), true);
+                assert_eq!(resumed.startup_input, None);
+                assert_eq!(
+                    instructions(&resumed).as_deref(),
+                    (name != "Codex").then_some("caller rules"),
+                    "{name}, {has_task}"
+                );
+            }
         }
     }
 

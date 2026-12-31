@@ -1,9 +1,9 @@
 //! Pure validation, launch selection and placement for outside pane creation.
 
 use super::{CliCommand, Command, Error, ErrorCode, creation_refusal};
-use crate::agent::{LaunchParam, OverrideError, launch_value_ok};
+use crate::agent::{LaunchParam, OverrideError, launch_value_ok, parameter_in_args};
 use crate::pane::{PaneNode, add_tab, set_active_tab, split};
-use crate::{AgentPreset, Instance, PresetKind, Project, SplitDirection};
+use crate::{AgentPreset, InjectionMode, Instance, PresetKind, Project, SplitDirection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -37,6 +37,12 @@ pub struct NewOptions {
     pub argv: Option<Vec<String>>,
     /// A user task delivered through the existing one-shot runner path.
     pub prompt: Option<String>,
+    /// Replaces the preset's system prompt for this pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// Client behavior only: the file `system_prompt` is read from.
+    #[serde(skip)]
+    pub system_prompt_file: Option<PathBuf>,
     /// Caller-supplied display label, never authenticated identity.
     pub from: Option<String>,
     /// Caller-supplied pane UUID; displayed only when it names a live pane.
@@ -97,6 +103,16 @@ impl NewOptions {
                 "--prompt is limited to {MAX_PROMPT_CHARS} characters, so its approval card can show all of it"
             ));
         }
+        if let Some(text) = &self.system_prompt {
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err("--system-prompt needs non-empty text without NUL".into());
+            }
+            if text.trim().chars().count() > MAX_PROMPT_CHARS {
+                return Err(format!(
+                    "--system-prompt is limited to {MAX_PROMPT_CHARS} characters, so its approval card can show all of it"
+                ));
+            }
+        }
         if self.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err("--cwd must be an absolute directory".into());
         }
@@ -131,6 +147,12 @@ impl NewOptions {
                 return Err(Error::new(
                     ErrorCode::ParameterUnsupported,
                     "--model and --effort require a preset; configure its Model flag / Effort flag in Settings > Agents instead of using -- PROGRAM",
+                ));
+            }
+            if self.system_prompt.is_some() {
+                return Err(Error::new(
+                    ErrorCode::ParameterUnsupported,
+                    "--system-prompt requires a preset; pass the program's own system prompt flag after -- PROGRAM instead",
                 ));
             }
             if self.prompt.is_some() {
@@ -196,6 +218,10 @@ impl NewOptions {
                     "`ctl new` opens terminal panes; browser presets are not supported yet".into(),
                 );
             }
+            let system_prompt = self.system_prompt.as_ref().map(|text| text.trim());
+            if system_prompt.is_some() {
+                check_instruction_channel(&preset)?;
+            }
             if let Some(prompt) = &self.prompt {
                 if !crate::readaloud::is_agent_program(preset.program.as_deref()) {
                     return Err(creation_refusal(ErrorCode::PromptUnsupported));
@@ -215,9 +241,14 @@ impl NewOptions {
                 // newline would be an extra Enter without bracketed paste.
                 instance.system_prompt = Some(prompt.trim_end().to_string());
                 instance.instruction_injection = Some(preset.injection.clone());
+                instance.control_instructions = system_prompt.map(str::to_owned);
                 instance
             } else {
-                Instance::from_preset(project.id, &preset)
+                let mut instance = Instance::from_preset(project.id, &preset);
+                if let Some(text) = system_prompt {
+                    instance.system_prompt = Some(text.to_owned());
+                }
+                instance
             }
         };
         instance.control_created = true;
@@ -229,6 +260,47 @@ impl NewOptions {
         );
         Ok(instance)
     }
+}
+
+/// A caller's system prompt needs a way into the agent that isn't a user turn.
+/// Typing it would submit it, and a flag the preset already passes would leave
+/// the agent to pick one of the two.
+fn check_instruction_channel(preset: &AgentPreset) -> Result<(), Error> {
+    let refuse = |why: &str| {
+        Err(Error::new(
+            ErrorCode::ParameterUnsupported,
+            format!(
+                "preset '{}' cannot take --system-prompt: {why}",
+                preset.name
+            ),
+        ))
+    };
+    if !crate::readaloud::is_agent_program(preset.program.as_deref()) {
+        return refuse("it doesn't run an agent");
+    }
+    let codex = preset
+        .program
+        .as_deref()
+        .is_some_and(crate::is_codex_program);
+    let flag = match &preset.injection {
+        InjectionMode::None => {
+            return refuse("its system prompt injection is off in Settings > Agents");
+        }
+        _ if codex => "--config=developer_instructions={}",
+        InjectionMode::CliFlag { flag } if !flag.trim().is_empty() => flag,
+        InjectionMode::SessionHook if crate::muse::is_program(preset.program.as_deref()) => {
+            return Ok(());
+        }
+        _ => {
+            return refuse(
+                "it has no channel for one apart from the conversation; put the instructions in --prompt",
+            );
+        }
+    };
+    if parameter_in_args(&preset.args, flag) {
+        return refuse("its Extra args already set one");
+    }
+    Ok(())
 }
 
 /// The refusal for a `--model` / `--effort` value that fails [`launch_value_ok`].
@@ -266,6 +338,10 @@ pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
             "--model" => options.model = Some(value()?),
             "--effort" => options.effort = Some(value()?),
             "--prompt" => options.prompt = Some(value()?),
+            "--system-prompt" => options.system_prompt = Some(value()?),
+            "--system-prompt-file" => {
+                options.system_prompt_file = Some(PathBuf::from(value()?));
+            }
             "--from" => options.from = Some(value()?),
             "--no-wait" => options.no_wait = true,
             "--wait-delivery" => options.wait_delivery = true,
@@ -291,6 +367,15 @@ pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
     }
     if options.wait_delivery && (options.no_wait || options.prompt.is_none()) {
         return Err("--wait-delivery waits for a --prompt task, and not with --no-wait".into());
+    }
+    if options.system_prompt.is_some() && options.system_prompt_file.is_some() {
+        return Err("choose either --system-prompt or --system-prompt-file".into());
+    }
+    if options.prompt.as_deref() == Some("-") && options.system_prompt.as_deref() == Some("-") {
+        return Err(
+            "only one of --prompt and --system-prompt can read stdin; use --system-prompt-file"
+                .into(),
+        );
     }
     options.background = !options.focus;
     options.validate()?;

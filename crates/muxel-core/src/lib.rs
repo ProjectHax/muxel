@@ -581,6 +581,11 @@ pub struct Instance {
     /// Older task records omit this and receive no extra typed instructions.
     #[serde(default)]
     pub instruction_injection: Option<InjectionMode>,
+    /// The caller's `ctl new --system-prompt` on a `--prompt` pane, whose
+    /// `system_prompt` holds the task instead. Goes out through
+    /// `instruction_injection`, and stays after the task is erased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_instructions: Option<String>,
     /// Name of the preset this instance was created from (for display).
     #[serde(default)]
     pub preset: String,
@@ -874,6 +879,7 @@ impl Instance {
             is_runner: false,
             control_prompt: false,
             instruction_injection: None,
+            control_instructions: None,
             control_created: false,
             // New instances submit their startup prompt; persisted ones default
             // to false (so restored runners re-type without auto-submitting).
@@ -974,6 +980,7 @@ impl Instance {
             is_runner: false,
             control_prompt: false,
             instruction_injection: None,
+            control_instructions: None,
             auto_submit: false,
             control_created: false,
             pinned: false,
@@ -2284,6 +2291,9 @@ pub fn merge_peer_instances(
                 }
                 if instance.instruction_injection.is_none() {
                     instance.instruction_injection = mine.instruction_injection.clone();
+                }
+                if instance.control_instructions.is_none() {
+                    instance.control_instructions = mine.control_instructions.clone();
                 }
             }
             instance
@@ -6221,6 +6231,7 @@ mod remote_layout_tests {
         task.instruction_injection = Some(InjectionMode::CliFlag {
             flag: "--append-system-prompt".into(),
         });
+        task.control_instructions = Some("caller rules".into());
         task.launch_dir = Some("/srv/external".into());
         let local = vec![literal.clone(), task.clone()];
         // The same panes as an older build writes them back: unknown fields gone.
@@ -6235,6 +6246,7 @@ mod remote_layout_tests {
                     "control_created",
                     "control_prompt",
                     "instruction_injection",
+                    "control_instructions",
                 ] {
                     fields.remove(field);
                 }
@@ -6249,6 +6261,7 @@ mod remote_layout_tests {
             assert_eq!(merged.control_prompt, mine.control_prompt);
             assert_eq!(merged.launch_dir, mine.launch_dir);
             assert_eq!(merged.instruction_injection, mine.instruction_injection);
+            assert_eq!(merged.control_instructions, mine.control_instructions);
         }
         // A pane only the peer has keeps exactly what the peer wrote.
         let added = Instance::shell(pid);
