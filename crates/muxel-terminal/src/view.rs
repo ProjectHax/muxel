@@ -3318,6 +3318,7 @@ const STARTUP_PRE_TYPE_MS: u64 = 300;
 // has finished ingesting the text and treats it as a deliberate submit rather
 // than a newline within a paste.
 const STARTUP_SUBMIT_DELAY_MS: u64 = 400;
+const STARTUP_TMUX_WAIT_MS: u64 = 2_000;
 /// How long a controller task keeps checking for a ready composer after the
 /// settle cap and its own fixed pauses, before it reports `NotReady`.
 const STARTUP_READY_GRACE_MS: u64 = 5_000;
@@ -3358,6 +3359,51 @@ enum StartupKeyboardState {
     Taken,
 }
 
+/// Normalize a recognized question card so moving the highlight cursor
+/// (including on unnumbered cards like Claude's or Antigravity's trust card)
+/// does not make a late redraw look like a second distinct question.
+fn normalized_card(screen: &str, own: bool) -> Option<muxel_core::control::Question> {
+    let mut card = muxel_core::control::question_on(screen, own)?;
+    for option in &mut card.options {
+        option.selected = false;
+    }
+    if card.options.is_empty() {
+        card.text = card
+            .text
+            .lines()
+            .map(|line| {
+                line.trim_start()
+                    .trim_start_matches(['❯', '›', '>', '●', '•', '▸', '▶'])
+                    .trim_start()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    Some(card)
+}
+
+fn card_accepts_yes(
+    provider: TitleProvider,
+    kind: StartupQuestion,
+    screen: &str,
+    card: Option<&muxel_core::control::Question>,
+) -> bool {
+    if kind == StartupQuestion::FolderTrust && provider == TitleProvider::Grok {
+        return true;
+    }
+    let has_yes_hint = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("(y)")
+            || lower.contains("(y/n)")
+            || lower.contains("[y/n]")
+            || lower.contains("y to trust")
+    };
+    has_yes_hint(screen)
+        || card.is_some_and(|q| {
+            has_yes_hint(&q.text) || q.options.iter().any(|opt| has_yes_hint(&opt.label))
+        })
+}
+
 impl StartupKeyboard {
     pub(crate) fn taken(&self) -> bool {
         matches!(*self.state.lock(), StartupKeyboardState::Taken)
@@ -3383,32 +3429,41 @@ impl StartupKeyboard {
         };
         // Enter can reach the program before the last arrow's redraw reaches
         // us. Moving the highlight doesn't make this a new question.
-        let mut card = muxel_core::control::question_on(&screen.text, own);
-        if let Some(card) = &mut card {
-            for option in &mut card.options {
-                option.selected = false;
-            }
-        }
-        if let Answered(previous, answered) = &*state
-            && *previous == kind
-            && answered.as_deref() == card.as_ref()
-        {
+        let card = normalized_card(&screen.text, own);
+        let same_card = matches!(
+            &*state,
+            Answered(previous, answered)
+                if *previous == kind
+                    && (kind == StartupQuestion::FolderTrust
+                        || answered.as_deref() == card.as_ref())
+        );
+        if same_card {
             *state = Taken;
             return;
         }
-        let answers = match key {
-            StartupKey::Answer => true,
-            StartupKey::Digit(digit) => card.as_ref().is_some_and(|q| {
-                q.options
-                    .iter()
-                    .any(|option| option.key.as_bytes() == [digit])
-            }),
-            StartupKey::Other | StartupKey::Text => false,
-        };
-        *state = if answers {
-            Answered(kind, card.map(Box::new))
-        } else {
-            Waiting
+        *state = match key {
+            StartupKey::Navigate => Waiting,
+            StartupKey::Answer => Answered(kind, card.map(Box::new)),
+            StartupKey::Digit(digit) => {
+                let valid = card.as_ref().is_some_and(|q| {
+                    q.options
+                        .iter()
+                        .any(|option| option.key.as_bytes() == [digit])
+                });
+                if valid {
+                    Answered(kind, card.map(Box::new))
+                } else {
+                    Taken
+                }
+            }
+            StartupKey::Yes => {
+                if card_accepts_yes(self.provider, kind, &screen.text, card.as_ref()) {
+                    Answered(kind, card.map(Box::new))
+                } else {
+                    Taken
+                }
+            }
+            StartupKey::Text => Taken,
         };
     }
 }
@@ -3423,6 +3478,9 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
+    fn pending_tmux_input(&self) -> bool {
+        false
+    }
     /// See [`TerminalSession::startup_input_state`].
     fn startup_input_state(&self) -> (u64, bool);
     /// The question `provider` has up, for a person to answer.
@@ -3454,6 +3512,9 @@ impl QuietStartupTarget for TerminalSession {
     }
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
+    }
+    fn pending_tmux_input(&self) -> bool {
+        TerminalSession::pending_tmux_input(self)
     }
     fn startup_input_state(&self) -> (u64, bool) {
         TerminalSession::startup_input_state(self)
@@ -3507,6 +3568,13 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     can_write: &impl Fn() -> bool,
 ) -> bool {
     let known = !matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other);
+    // Give any in-flight tmux control key (such as `ctl answer` or Enter)
+    // a moment to finish landing before deciding whether someone intervened.
+    let mut waited_tmux = 0;
+    while target.pending_tmux_input() && waited_tmux < STARTUP_TMUX_WAIT_MS {
+        timer(STARTUP_POLL_MS).await;
+        waited_tmux += STARTUP_POLL_MS;
+    }
     // Give output that has arrived a moment to reach the screen.
     let mut waited = 0;
     while known && target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
@@ -3519,9 +3587,10 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     // Before pasting, leave the keyboard to the person who took it.
     // After the paste any key can edit the task. Enter sent it already.
     let (revision, taken) = target.startup_input_state();
+    let busy = target.pending_tmux_input();
     let intervened = match typed {
-        Typed::Task(pasted) => taken || revision != pasted,
-        Typed::Nothing | Typed::ModeKey => taken,
+        Typed::Task(pasted) => taken || busy || revision != pasted,
+        Typed::Nothing | Typed::ModeKey => taken || busy,
     };
     let pasted = matches!(typed, Typed::Task(_));
     // If the keyboard also moved in tmux, don't suggest pressing Enter
@@ -7406,6 +7475,8 @@ mod startup_readiness_tests {
         gone: bool,
         /// A person's input and when it happens.
         person: Option<(u64, &'static [u8])>,
+        /// Until when an in-flight tmux control key is still landing.
+        tmux_busy_until: Option<u64>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
@@ -7442,6 +7513,10 @@ mod startup_readiness_tests {
         }
         fn output_unparsed(&self) -> bool {
             false
+        }
+        fn pending_tmux_input(&self) -> bool {
+            self.tmux_busy_until
+                .is_some_and(|until| self.clock.get() < until)
         }
         fn startup_input_state(&self) -> (u64, bool) {
             let writes = self.writes.borrow().len() as u64;
@@ -7875,6 +7950,108 @@ mod startup_readiness_tests {
             };
             assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
         }
+    }
+
+    #[test]
+    fn in_flight_tmux_answer_waits_instead_of_aborting_startup() {
+        let ui = FakeUi {
+            output_at: Some(0),
+            tmux_busy_until: Some(2_300),
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_asked(&ui, Some(TASK)),
+            ["\x1b[Z", "\r", TASK, "\r"]
+        );
+        assert!(ui.submitted.get());
+        assert!(ui.given_up.borrow().is_empty());
+    }
+
+    #[test]
+    fn startup_keyboard_card_rules_cover_yes_ascii_escape_and_unnumbered_redraws() {
+        use super::{StartupKeyboard, StartupKeyboardState};
+        use crate::session::{CommandSpec, TerminalSession};
+
+        fn new_session(
+            provider: TitleProvider,
+        ) -> (
+            std::sync::Arc<TerminalSession>,
+            crate::session::PtyReceiver,
+            crate::startup::PendingInput,
+        ) {
+            #[cfg(windows)]
+            let spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+            );
+            #[cfg(unix)]
+            let spec = CommandSpec::program("/bin/cat", vec![]);
+            let (session, rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn session");
+            let pending = session.begin_startup_input();
+            let _ = session.startup_keyboard.set(StartupKeyboard {
+                provider,
+                state: parking_lot::Mutex::new(StartupKeyboardState::Waiting),
+            });
+            (session, rx, pending)
+        }
+
+        // 1. Grok trust card: `y` answers cleanly; a subsequent key takes the keyboard.
+        let (session, _rx, _pending) = new_session(TitleProvider::Grok);
+        let grok_trust = "Do you trust the contents of this directory?\r\n/work/demo\r\n\r\nGrok Build may run or modify contents in this directory,\r\nposing security risks.\r\n\r\ny Yes, proceed\r\nn No, quit\r\n\r\nEnter or y to trust · n or Esc to quit";
+        session.process_probe_output(format!("\x1b[2J\x1b[H{grok_trust}").as_bytes());
+        session.try_write_input(b"y").unwrap();
+        assert!(!session.startup_input_state().1, "y should answer Grok trust");
+        session.try_write_input(b"f").unwrap();
+        assert!(
+            session.startup_input_state().1,
+            "typing after y on Grok trust must take the keyboard"
+        );
+        session.kill();
+
+        // 2. Claude unnumbered trust card: late highlight redraw after Enter still
+        // counts as the same card so the next key takes the keyboard.
+        let (session, _rx, _pending) = new_session(TitleProvider::Claude);
+        let claude_trust = "────────────────────────────────────────\r\n Trust this folder?\r\n\r\n /work/demo\r\n\r\n Files here can run code without asking.\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n\r\n enter to confirm · esc to cancel";
+        let claude_moved = claude_trust
+            .replace(" ❯ No, exit", "   No, exit")
+            .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+        session.process_probe_output(format!("\x1b[2J\x1b[H{claude_trust}").as_bytes());
+        session.try_write_input(b"\x1b[B").unwrap();
+        assert!(!session.startup_input_state().1, "Down navigates trust card");
+        session.try_write_input(b"\r").unwrap();
+        assert!(!session.startup_input_state().1, "Enter answers trust card");
+        session.process_probe_output(format!("\x1b[2J\x1b[H{claude_moved}").as_bytes());
+        session.try_write_input(b"\x1b[A").unwrap();
+        assert!(
+            session.startup_input_state().1,
+            "key after late highlight redraw on unnumbered trust card must take the keyboard"
+        );
+        session.kill();
+
+        // 3. Single-byte ASCII typing and Esc on a Codex approval card take the keyboard.
+        for key in [b"f".as_slice(), b"\x1b".as_slice(), b"\x03".as_slice()] {
+            let (session, _rx, _pending) = new_session(TitleProvider::Codex);
+            let approval = "Allow this command?\r\n› 1. Yes, proceed (y)\r\n  2. No, tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel";
+            session.process_probe_output(format!("\x1b[2J\x1b[H{approval}").as_bytes());
+            session.try_write_input(key).unwrap();
+            assert!(
+                session.startup_input_state().1,
+                "{key:?} on approval card must take the keyboard"
+            );
+            session.kill();
+        }
+
+        // 4. Refused paste writes zero bytes and must not cancel startup.
+        let (mut session, _rx, _pending) = new_session(TitleProvider::Codex);
+        std::sync::Arc::get_mut(&mut session)
+            .expect("unique session")
+            .control_paste = crate::control_paste::ControlPaste::WindowsCodex;
+        assert!(session.try_paste("bad\x01paste").is_err());
+        assert!(
+            !session.startup_input_state().1,
+            "a refused paste wrote nothing and must leave startup alone"
+        );
+        session.kill();
     }
 
     /// In tmux the keys go to the pane with the focus, and that can be a split.

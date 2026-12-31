@@ -2041,11 +2041,18 @@ fn next_input_state(state: u64, submitted: Option<bool>) -> u64 {
     (revision << 1) | u64::from(draft)
 }
 
-/// Only the key that chooses an option ends a card's claim on the keyboard.
+/// Classification of keyboard input while startup automation is pending.
 pub(crate) enum StartupKey {
+    /// Enter (confirms the current option on a card).
     Answer,
+    /// Single ASCII digit choosing a numbered option on a card.
     Digit(u8),
-    Other,
+    /// `y` / `Y` approving a `y/n` card.
+    Yes,
+    /// Card navigation (arrows, Tab/Shift+Tab, Home/End, PageUp/PageDown, Space).
+    Navigate,
+    /// Any other key (typed text, Esc/Ctrl+C cancel, Ctrl+R, Backspace, paste):
+    /// takes over the keyboard from startup.
     Text,
 }
 
@@ -2054,7 +2061,26 @@ impl StartupKey {
         match bytes {
             b"\r" => Self::Answer,
             [digit] if digit.is_ascii_digit() => Self::Digit(*digit),
-            [0x1b, ..] | [_] => Self::Other,
+            b"y" | b"Y" => Self::Yes,
+            b"\t"
+            | b" "
+            | b"\x1b[A"
+            | b"\x1b[B"
+            | b"\x1b[C"
+            | b"\x1b[D"
+            | b"\x1bOA"
+            | b"\x1bOB"
+            | b"\x1bOC"
+            | b"\x1bOD"
+            | b"\x1b[Z"
+            | b"\x1b[H"
+            | b"\x1b[F"
+            | b"\x1bOH"
+            | b"\x1bOF"
+            | b"\x1b[1~"
+            | b"\x1b[4~"
+            | b"\x1b[5~"
+            | b"\x1b[6~" => Self::Navigate,
             _ => Self::Text,
         }
     }
@@ -2340,7 +2366,7 @@ pub struct TerminalSession {
     path_paste_error: Mutex<Option<crate::PathPasteErrorHandler>>,
     text_paste_error: Mutex<Option<crate::TextPasteErrorHandler>>,
     paste_shell: PasteShell,
-    control_paste: crate::control_paste::ControlPaste,
+    pub(crate) control_paste: crate::control_paste::ControlPaste,
     /// The local working directory the child was spawned in — the base for
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
     /// locally with no cwd set and resolve remote paths via `remote_cwd`.
@@ -3460,8 +3486,8 @@ impl TerminalSession {
             Some(MouseInput::Arrows) => {
                 let wheel = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
                 let sends_keys = self.term.lock().mode().contains(wheel);
-                if sends_keys {
-                    self.note_keyboard_input(StartupKey::Other);
+                if sends_keys && self.check_input_gate().is_ok() {
+                    self.note_keyboard_input(StartupKey::Navigate);
                 }
                 sends_keys
             }
@@ -3684,6 +3710,7 @@ impl TerminalSession {
     /// PTY. An error means the terminal's writer is gone (its program exited and
     /// a write has already failed); `Ok` only means the bytes were queued.
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        self.check_input_gate()?;
         if !data.is_empty() {
             self.note_keyboard_input(StartupKey::from_bytes(data));
         }
@@ -3760,6 +3787,7 @@ impl TerminalSession {
         // This API admits a known prompt after `paste_prompt` has checked
         // the pane and input revision. Generic keyboard Enter uses
         // `mark_turn_submitted` and cannot prove prompt intent.
+        self.check_input_gate()?;
         if !data.is_empty() {
             self.note_keyboard_input(StartupKey::from_bytes(data));
         }
@@ -3825,17 +3853,12 @@ impl TerminalSession {
         self.control_write_inner(input, true)
     }
 
-    fn control_write_inner(
-        self: &Arc<Self>,
-        input: crate::ControlInput,
-        tracked: bool,
-    ) -> crate::ControlWrite {
-        use crate::control_input::Landing;
-        use crate::{ControlInput, ControlWrite, ControlWriteError};
+    fn note_control_input(&self, input: &crate::ControlInput) {
+        use crate::ControlInput;
         // Check the card at dispatch. It may be gone when tmux reports delivery.
         // ctl sends each press separately, except for a numbered answer
         // whose digits together choose one option.
-        match &input {
+        match input {
             ControlInput::Keys { keys, .. } if self.pending_startup_input() => {
                 for key in keys {
                     self.note_keyboard_input(StartupKey::from_bytes(&key.bytes(false)));
@@ -3852,23 +3875,56 @@ impl TerminalSession {
             }
             _ => {}
         }
+    }
+
+    fn control_write_inner(
+        self: &Arc<Self>,
+        input: crate::ControlInput,
+        tracked: bool,
+    ) -> crate::ControlWrite {
+        use crate::control_input::Landing;
+        use crate::{ControlInput, ControlWrite, ControlWriteError};
         let Some(tmux) = &self.tmux_input else {
+            if let Err(error) = self.check_input_gate() {
+                return ControlWrite::done(Err(ControlWriteError::Closed(error.to_string())));
+            }
             let write_keys = |keys: &[muxel_core::control::Key], app_cursor| {
                 let data: Vec<_> = keys.iter().flat_map(|key| key.bytes(app_cursor)).collect();
                 self.try_write_typed(&data, puts_in_text(&data))
             };
             let written = match &input {
                 ControlInput::Paste(text) => match self.control_paste.encode(text) {
-                    Ok(Some(encoded)) => self.try_write_typed(encoded.as_bytes(), !text.is_empty()),
-                    Ok(None) => self.write_paste(text),
+                    Ok(Some(encoded)) => {
+                        self.note_control_input(&input);
+                        self.try_write_typed(encoded.as_bytes(), !text.is_empty())
+                    }
+                    Ok(None) => match self.prepare_paste(text) {
+                        Ok(payload) => {
+                            self.note_control_input(&input);
+                            self.try_write_typed(&payload, !text.is_empty())
+                        }
+                        Err(error) => Err(error),
+                    },
                     Err(why) => {
                         return ControlWrite::done(Err(ControlWriteError::InvalidInput(why)));
                     }
                 },
-                ControlInput::Keys { keys, app_cursor } => write_keys(keys, *app_cursor),
-                ControlInput::Answer { keys, .. } => write_keys(keys, false),
-                ControlInput::Submit => self.try_submit(b"\r", true),
-                ControlInput::SubmitKey => self.try_submit(b"\r", false),
+                ControlInput::Keys { keys, app_cursor } => {
+                    self.note_control_input(&input);
+                    write_keys(keys, *app_cursor)
+                }
+                ControlInput::Answer { keys, .. } => {
+                    self.note_control_input(&input);
+                    write_keys(keys, false)
+                }
+                ControlInput::Submit => {
+                    self.note_control_input(&input);
+                    self.try_submit(b"\r", true)
+                }
+                ControlInput::SubmitKey => {
+                    self.note_control_input(&input);
+                    self.try_submit(b"\r", false)
+                }
             };
             if written.is_ok() && matches!(input, ControlInput::Paste(_)) {
                 self.paste_landed();
@@ -3877,6 +3933,10 @@ impl TerminalSession {
                 written.map_err(|error| ControlWriteError::Closed(error.to_string())),
             );
         };
+        if let Err(error) = self.check_input_gate() {
+            return ControlWrite::done(Err(ControlWriteError::Closed(error.to_string())));
+        }
+        self.note_control_input(&input);
         let epoch = self.input_epoch();
         let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
         let (nonempty, landing) = match &input {
@@ -3917,8 +3977,7 @@ impl TerminalSession {
     /// took over before the paste. Submitting a prompt doesn't undo that.
     pub(crate) fn startup_input_state(&self) -> (u64, bool) {
         let taken = self.startup_keyboard.get().is_some_and(|keys| keys.taken());
-        let busy = self.pending_tmux_input();
-        (self.since_enter.lock().key_rev, taken || busy)
+        (self.since_enter.lock().key_rev, taken)
     }
 
     /// Whether text went in since the last Enter, for an agent whose input box muxel can't
@@ -4412,26 +4471,33 @@ impl TerminalSession {
     /// Paste text and report admission to the PTY writer. Success does not
     /// confirm that the child consumed the text.
     pub fn try_paste(&self, text: &str) -> std::io::Result<()> {
+        self.check_input_gate()?;
+        let payload = self.prepare_paste(text)?;
         if !text.is_empty() {
             self.note_keyboard_input(StartupKey::Text);
         }
-        self.write_paste(text)
+        self.try_write_typed(&payload, !text.is_empty())
     }
 
     pub(crate) fn write_paste(&self, text: &str) -> std::io::Result<()> {
+        let payload = self.prepare_paste(text)?;
+        self.try_write_typed(&payload, !text.is_empty())
+    }
+
+    fn prepare_paste(&self, text: &str) -> std::io::Result<Vec<u8>> {
         if let Some(encoded) = self
             .control_paste
             .clipboard(text)
             .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?
         {
-            return self.try_write_typed(encoded.as_bytes(), !text.is_empty());
+            return Ok(encoded.into_bytes());
         }
         let payload = if self.is_bracketed_paste() {
             format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
-        self.try_write_typed(payload.as_bytes(), !text.is_empty())
+        Ok(payload.into_bytes())
     }
 
     /// Paste filesystem paths into the PTY (drag-drop / clipboard files).
@@ -4551,7 +4617,9 @@ impl TerminalSession {
             }
             Wheel::Arrows { app_cursor } => {
                 // Alternate scroll sends actual keys to the program.
-                self.note_keyboard_input(StartupKey::Other);
+                if self.check_input_gate().is_ok() {
+                    self.note_keyboard_input(StartupKey::Navigate);
+                }
                 let seq: &[u8] = match (lines > 0, app_cursor) {
                     (true, true) => b"\x1bOA", // scroll up → Up arrow
                     (true, false) => b"\x1b[A",
@@ -9335,7 +9403,14 @@ mod runtime_fact_tests {
 
     #[test]
     fn a_paste_encoded_as_windows_codex_keys_is_still_a_draft() {
-        let mut session = fixture();
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let (mut session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn fixture");
         let inner = std::sync::Arc::get_mut(&mut session).expect("fresh session");
         inner.control_paste = crate::control_paste::ControlPaste::WindowsCodex;
         session.try_paste("half a prompt").unwrap();
