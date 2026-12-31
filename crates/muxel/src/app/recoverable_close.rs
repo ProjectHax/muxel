@@ -24,6 +24,7 @@ pub(super) struct HeldClose {
     pub project: Uuid,
     pub facts: CloseFacts,
     pub forced: bool,
+    from_control: bool,
     pub launch: HeldLaunch,
     pub restart_lease: Option<RestartLease>,
 }
@@ -99,7 +100,7 @@ pub(super) struct ClientCount {
 
 /// What an accepted close does with one pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcceptedClose {
+pub(super) enum AcceptedClose {
     Now,
     Hold {
         forced: bool,
@@ -230,6 +231,32 @@ impl MuxelApp {
         self.close_facts_in(iid, cx, &ShellCloseCheck::default())
     }
 
+    /// A provider can report Ready with a draft or a question in place of
+    /// the prompt. Read the box without consuming any pending send receipt.
+    pub(super) fn close_input_refusal(
+        &self,
+        iid: Uuid,
+        cx: &App,
+    ) -> Option<(muxel_core::control::ErrorCode, Option<&'static str>)> {
+        use muxel_core::control::{ErrorCode, PROMPT_HIDDEN, RECENT_INPUT, TYPED_TEXT};
+        use muxel_core::pane_work::LaunchWork;
+        use muxel_terminal::InputBox;
+
+        let view = self.terminal_view(iid)?.read(cx);
+        if view.exited() || view.session().launch_work() != LaunchWork::Agent {
+            return None;
+        }
+        Some(match view.input_box() {
+            Some(InputBox::Empty) => return None,
+            Some(InputBox::Settling) => (ErrorCode::DraftPresent, Some(RECENT_INPUT)),
+            Some(InputBox::Text(_)) => (ErrorCode::DraftPresent, Some(TYPED_TEXT)),
+            None if view.runtime_snapshot().draft_latched => {
+                (ErrorCode::DraftPresent, Some(TYPED_TEXT))
+            }
+            None => (ErrorCode::Blocked, Some(PROMPT_HIDDEN)),
+        })
+    }
+
     pub(super) fn close_facts_in(
         &self,
         iid: Uuid,
@@ -288,17 +315,10 @@ impl MuxelApp {
         if ids.is_empty() {
             return;
         }
-        let jobs: Vec<_> = ids
-            .iter()
-            .filter_map(|&id| {
-                self.close_tmux_site(id, cx)
-                    .map(|(loc, target)| (id, loc, target))
-            })
-            .collect();
-        if jobs.is_empty() {
+        let Some(probe) = self.close_client_probe(&ids, cx) else {
             self.plan_close_request(ids, cx);
             return;
-        }
+        };
         let token = Uuid::new_v4();
         for &iid in &ids {
             self.close_requests.insert(iid, token);
@@ -306,15 +326,7 @@ impl MuxelApp {
         cx.notify();
         let (workspace, asker) = (self.current_workspace, self.asker());
         cx.spawn(async move |this, cx| {
-            let counts = close_probes::collect(
-                cx.background_executor().clone(),
-                jobs,
-                |(iid, loc, target)| async move {
-                    let count = integrations::attached_tmux_clients(&loc, &target).ok();
-                    (iid, ClientCount { target, count })
-                },
-            )
-            .await;
+            let counts = probe.await;
             let _ = this.update(cx, |this, cx| {
                 // A member closed another way, or taken over by a newer request,
                 // leaves this batch; the others still get their decision. Cancel
@@ -335,6 +347,33 @@ impl MuxelApp {
             });
         })
         .detach();
+    }
+
+    /// A fresh client count for each session this close would end. The caller
+    /// checks that the workspace still owns the request before using the counts.
+    pub(super) fn close_client_probe(
+        &self,
+        ids: &[Uuid],
+        cx: &App,
+    ) -> Option<impl std::future::Future<Output = Vec<(Uuid, ClientCount)>> + use<>> {
+        let jobs: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| {
+                self.close_tmux_site(id, cx)
+                    .map(|(loc, target)| (id, loc, target))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        Some(close_probes::collect(
+            cx.background_executor().clone(),
+            jobs,
+            |(iid, loc, target)| async move {
+                let count = integrations::attached_tmux_clients(&loc, &target).ok();
+                (iid, ClientCount { target, count })
+            },
+        ))
     }
 
     fn plan_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
@@ -502,6 +541,33 @@ impl MuxelApp {
         let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
         let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
         let typing = self.windows_typing_in(&going);
+        self.apply_close_steps(steps, None, cx);
+        self.go_on_in_the_next_pane(typing);
+    }
+
+    /// This is a new close, so a file answer from a different close cannot
+    /// authorize it. Nobody here chose to go on typing in the next pane.
+    pub(super) fn accept_control_close(
+        &mut self,
+        steps: Vec<(Uuid, AcceptedClose)>,
+        caller: String,
+        cx: &mut Context<Self>,
+    ) -> Vec<Uuid> {
+        let ids: Vec<_> = steps.iter().map(|&(iid, _)| iid).collect();
+        self.outdate_unaccepted_worktree_answers(&ids);
+        for &iid in &ids {
+            self.guard_popout_handoff(iid, cx);
+        }
+        self.apply_close_steps(steps, Some(caller), cx);
+        ids
+    }
+
+    fn apply_close_steps(
+        &mut self,
+        steps: Vec<(Uuid, AcceptedClose)>,
+        caller: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let mut holds = Vec::new();
         for (iid, step) in steps {
             match step {
@@ -510,8 +576,9 @@ impl MuxelApp {
                 AcceptedClose::Stays => {}
             }
         }
-        self.hold_closes_with_facts(holds, None, cx);
-        self.go_on_in_the_next_pane(typing);
+        if !holds.is_empty() {
+            self.hold_closes_with_facts(holds, caller, cx);
+        }
     }
 
     /// A file answer covers a close only if that close takes every pane it counted.
@@ -659,6 +726,7 @@ impl MuxelApp {
                 iid,
                 HeldClose {
                     group: group.id,
+                    from_control: group.caller.is_some(),
                     project: pid,
                     facts,
                     forced,
@@ -1302,7 +1370,7 @@ impl MuxelApp {
             };
             if self.workspace.instance(iid).is_some() {
                 let now = read(self, iid, cx);
-                if !exit_proves_closed(now) && !may_finalize(held.facts, now, held.forced) {
+                if !self.held_close_can_finish(iid, held, now, cx) {
                     continue;
                 }
             }
@@ -1358,6 +1426,19 @@ impl MuxelApp {
         cx.notify();
     }
 
+    fn held_close_can_finish(
+        &self,
+        iid: Uuid,
+        held: &HeldClose,
+        now: CloseFacts,
+        cx: &App,
+    ) -> bool {
+        held.forced
+            || exit_proves_closed(now)
+            || (may_finalize(held.facts, now, false)
+                && (!held.from_control || self.close_input_refusal(iid, cx).is_none()))
+    }
+
     pub(super) fn departure_can_finish(&self, iid: Uuid, held: &HeldClose, cx: &App) -> bool {
         if held.forced {
             return true;
@@ -1371,7 +1452,7 @@ impl MuxelApp {
         };
         let check = ShellCloseCheck::at_departure(launch, before.shell_child);
         let now = self.close_facts_in(iid, cx, &check);
-        exit_proves_closed(now) || may_finalize(before, now, false)
+        self.held_close_can_finish(iid, held, now, cx)
     }
 
     /// On departure, finish forced closes and recheck quiet closes in

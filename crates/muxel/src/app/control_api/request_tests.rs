@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Send one request and let the app answer it.
-pub(super) fn ask(
+pub(in crate::app) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     version: u32,
@@ -130,6 +130,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new_status","version":2},
         {"name":"send.launch_id","version":2},
         {"name":"send.session_id","version":5},
+        {"name":"close","version":9},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
     with_app_drawing(false, |cx, window| {

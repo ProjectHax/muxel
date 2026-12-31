@@ -1717,6 +1717,18 @@ feature is added or changed, update the matching entry here in the same change**
   `answer` refuse until then, because an agent can drop an Enter that arrives
   while it initializes. `send --force` and `keys --force` type as soon as the
   pane has a terminal.
+- **Close terminals from another tool** — `muxel ctl close AGENT... [--force]`
+  closes only the named terminals. If one refuses, all stay open. The same
+  permissions as typing apply. Running terminals share one 15-second Undo
+  countdown that names the caller. An exited pane with no session left closes
+  immediately. Busy or uncertain panes require `--force`, which skips the final
+  work check for those panes. Quiet panes still get checked. An agent needs a
+  visibly empty input box at admission and expiry. `focused`, `active` and `.`
+  require a pane with the keyboard, including in a pop-out. When a web page
+  has the keyboard, name the pane explicitly. Refusals follow caller order
+  and distinguish `unknown_agent` from `ambiguous_agent`. When the last pane
+  closes, muxel can remove a clean, fully merged worktree. It asks what to do
+  with unmerged work or changed files, even with `--force`.
 - **Open panes from another tool** — `muxel ctl new PROJECT` opens a tab using
   that project's toolbar preset. Run from one of that project's panes, the tab
   joins the caller's own group; otherwise it joins the focused group.

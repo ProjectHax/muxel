@@ -4,7 +4,7 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
+    CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
     PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
@@ -91,6 +91,12 @@ const COMMANDS: &[CommandSpec] = &[
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
+    CommandSpec {
+        name: "close",
+        version: CLOSE_VERSION,
+        fields: &["agents", "force"],
+        versioned: &[],
+    },
     plain("task_list", &[]),
     plain("task_show", &["task"]),
     plain("task_take", &["task"]),
@@ -300,6 +306,10 @@ mod tests {
             Command::Keys {
                 agent: "x".into(),
                 keys: vec!["esc".into()],
+                force: true,
+            },
+            Command::Close {
+                agents: vec!["x".into()],
                 force: true,
             },
             Command::TaskList,

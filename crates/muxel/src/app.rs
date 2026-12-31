@@ -26528,6 +26528,12 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        self.guard_popout_handoff(iid, cx);
+        self.close_pane(iid, reason, ends_session, cx);
+    }
+
+    /// An outside close can also take away the pop-out with the keyboard.
+    fn guard_popout_handoff(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if let Some(popout) = self.popouts.get(&iid)
             && cx.active_window() == Some(popout.window.into())
         {
@@ -26537,7 +26543,6 @@ impl MuxelApp {
                 let _ = this.update(cx, |this, _| this.popout_handoff = None);
             }));
         }
-        self.close_pane(iid, reason, ends_session, cx);
     }
 
     /// [`Self::close_instance_inner`], which leaves tmux alone without `ends_session`.
