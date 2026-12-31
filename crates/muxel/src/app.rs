@@ -16211,7 +16211,7 @@ impl MuxelApp {
                 }
             }
             InstanceKind::Browser => {
-                if !self.browsers.contains_key(&iid) {
+                if !self.is_closing(iid) && !self.browsers.contains_key(&iid) {
                     let instance = self.workspace.instance(iid);
                     let url = instance.and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
@@ -26601,6 +26601,9 @@ impl MuxelApp {
         }
         // Editors just drop (their buffer is in memory); nothing to kill.
         self.editors.remove(&iid);
+        // A clean editor closed during a window move mustn't come back on the next frame.
+        self.pending_editor_rebuild.retain(|(id, _)| *id != iid);
+        self.pending_editor_redock.retain(|(id, ..)| *id != iid);
         // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
         self.browsers.remove(&iid);
 

@@ -1717,9 +1717,14 @@ feature is added or changed, update the matching entry here in the same change**
   `answer` refuse until then, because an agent can drop an Enter that arrives
   while it initializes. `send --force` and `keys --force` type as soon as the
   pane has a terminal.
-- **Close terminals from another tool** — `muxel ctl close AGENT... [--force]`
-  closes only the named terminals. If one refuses, all stay open. The same
-  permissions as typing apply. Running terminals share one 15-second Undo
+- **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
+  closes only the named terminals, pages and editors. If one refuses, all
+  stay open. A file closes immediately unless it has unsaved text, which
+  refuses even with `--force`. Undo reopens a page at its last address, as
+  when moving a page between windows. Page history and form entries are lost.
+  Closing a background page leaves the keyboard with the current page.
+  Terminals require the same permissions as typing.
+  Running terminals and pages share one 15-second Undo
   countdown that names the caller. An exited pane with no session left closes
   immediately. Busy or uncertain panes require `--force`, which skips the final
   work check for those panes. Quiet panes still get checked. An agent needs a

@@ -277,6 +277,97 @@ mod imp {
     use wry::WebViewExtWindows as _;
     use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    // gpui-wry calls focus_parent even when dropping a background page.
+    // Restore only if that parent took focus and the old target is still visible.
+    #[cfg(target_os = "windows")]
+    fn preserve_native_focus(webview: &wry::WebView, cx: &mut App) {
+        use windows_webview::Win32::Foundation::HWND;
+        use windows_webview::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_webview::Win32::UI::WindowsAndMessaging::{
+            GetParent, IsChild, IsWindowVisible,
+        };
+
+        // Windows shares one input queue across our windows. GPUI drops all
+        // released wrappers before deferred effects run. Only the first one
+        // sees the original keyboard target, even when that target is null.
+        struct ReleaseBatch {
+            focus: HWND,
+            parents: Vec<HWND>,
+        }
+        impl Global for ReleaseBatch {}
+
+        if !cx.has_global::<ReleaseBatch>() {
+            cx.set_global(ReleaseBatch {
+                // SAFETY: read the input queue on its UI thread.
+                focus: unsafe { GetFocus() },
+                parents: Vec::new(),
+            });
+            cx.defer(|cx| {
+                let batch = cx.remove_global::<ReleaseBatch>();
+                // SAFETY: still on the UI thread. Restore a surviving target
+                // only if one of the wrappers' parents took the keyboard.
+                unsafe {
+                    let current = GetFocus();
+                    if batch.focus != HWND::default()
+                        && current != batch.focus
+                        && batch.parents.contains(&current)
+                        && IsWindowVisible(batch.focus).as_bool()
+                    {
+                        let _ = SetFocus(Some(batch.focus));
+                    }
+                }
+            });
+        }
+
+        let batch = cx.global_mut::<ReleaseBatch>();
+        if batch.focus == HWND::default() {
+            return;
+        }
+        // SAFETY: the controller and its container are live until this
+        // release callback returns. Never restore focus into a closing page.
+        unsafe {
+            let mut child = HWND::default();
+            if webview.controller().ParentWindow(&mut child).is_err() {
+                return;
+            }
+            if batch.focus == child || IsChild(child, batch.focus).as_bool() {
+                batch.focus = HWND::default();
+            } else if let Ok(parent) = GetParent(child) {
+                batch.parents.push(parent);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preserve_native_focus(webview: &wry::WebView, cx: &mut App) {
+        use objc2::rc::Retained;
+        use wry::WebViewExtMacOS as _;
+
+        let page = webview.webview();
+        let Some(window) = page.window() else { return };
+        // SAFETY: the child is still attached to this window. Retain its
+        // superview, the view that wry will make first responder on hide.
+        let Some(parent) = (unsafe { page.superview() }) else {
+            return;
+        };
+        let Some(focus) = window.firstResponder().and_then(|r| r.downcast().ok()) else {
+            return;
+        };
+        if Retained::as_ptr(&parent) == Retained::as_ptr(&focus) || focus.isDescendantOf(&page) {
+            return;
+        }
+        cx.defer(move |_| {
+            if window
+                .firstResponder()
+                .is_some_and(|r| Retained::as_ptr(&r).cast() == Retained::as_ptr(&parent))
+                && focus.isDescendantOf(&parent)
+                && !focus.isHiddenOrHasHiddenAncestor()
+            {
+                window.makeFirstResponder(Some(&focus));
+            }
+        });
+    }
+
     /// The gpui window's native handle, detached from the `&Window` it came from.
     ///
     /// The webview is built from a spawned task (see [`BrowserView::new`]), where
@@ -888,6 +979,16 @@ mod imp {
                 focused = Some(next);
             }
             focused
+        }
+
+        /// GPUI may keep the wrapper alive past removal from the layout.
+        /// Observe its actual release. Deferred effects run after the drop,
+        /// before the UI thread returns to the event loop.
+        pub(crate) fn keep_other_page_focused(&self, cx: &App) {
+            if let Some(child) = &self.webview {
+                cx.observe_release(child, |view, cx| preserve_native_focus(view.raw(), cx))
+                    .detach();
+            }
         }
 
         /// Hand the OS keyboard focus to the native webview, so typing (and paste)

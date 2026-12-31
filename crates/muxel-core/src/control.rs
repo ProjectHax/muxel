@@ -1798,7 +1798,7 @@ usage: muxel ctl <command> [args]
   answer AGENT OPTION [--force]  pick a numbered option of a pending question
   keys AGENT KEY... [--force]    press keys: enter esc tab shift-tab up down
                                  left right backspace space ctrl-c, or a character
-  close AGENT... [--force]       close named terminals together, with Undo
+  close AGENT... [--force]       close named terminals, pages and saved files
   task list                      open tasks in the Tasks panel
   task show TASK                 one task and its notes
   task take TASK                 assign a task to yourself and start it
@@ -1899,7 +1899,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl keys AGENT KEY... [--force]\nPress keys such as enter, esc, tab, arrows, backspace and ctrl-c. --force permits your own pane, and one that hasn't drawn anything yet."
         }
         "close" => {
-            "usage: muxel ctl close AGENT... [--force]\nClose only the named terminals, all or none. `focused` means the pane muxel has focused, even while another app is in front. The user has 15 seconds to Undo a running terminal's close. An exited terminal with no session left closes immediately. A busy pane or one muxel can't confirm is idle needs --force, which skips the final work check for that pane. The same permissions as typing apply. Check refused for the panes that kept the batch open."
+            "usage: muxel ctl close AGENT... [--force]\nClose named terminals, pages and editors, all or none. `focused` means the pane muxel has focused, even while another app is in front. The user has 15 seconds to Undo a running terminal or page close. Undo restores only the page address. An exited terminal with no session left and a saved file close immediately. Unsaved text refuses even with --force. Terminals need the same permissions as typing. A busy or uncertain terminal needs --force, which skips its final work check. Check refused for the panes that kept the batch open."
         }
         "task" => {
             "usage: muxel ctl task list | show TASK | take TASK | progress TASK TEXT [--percent N] [--status in_progress|blocked|done]\nWork with the Tasks panel. TASK is a task id or the start of one. With outside control off, a local task pane may use these on its own task if its environment reaches the agent's tools. The CLI reads the pane ID and per-launch proof from that environment. Relaunch older task panes to get a proof. progress adds a note; agents should report every meaningful step, and --status done when the task is finished."
@@ -2670,10 +2670,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   the agent is blocked on.
 - `muxel ctl keys AGENT KEY...` - press keys: enter, esc, tab, shift-tab, up, down,
   left, right, backspace, space, ctrl-c, or any single character.
-- `muxel ctl close AGENT... [--force]` - close only the named terminals. If any
-  refuse, all stay open and `refused` lists the reasons. The same permissions as
-  typing apply. An exited terminal with no session left closes immediately.
-  For running panes the user gets 15 seconds to Undo in muxel. The reply gives
+- `muxel ctl close AGENT... [--force]` - close named terminals, pages and editors.
+  If any refuse, all stay open and `refused` lists the reasons. A saved file
+  closes immediately. Unsaved text refuses even with `--force` (`unsaved_text`).
+  Terminals need the same permissions as typing. An exited terminal with no
+  session left closes immediately. Running terminals and pages give the user
+  15 seconds to Undo. A page gets only its address back. The reply gives
   `undo_until` in Unix milliseconds, or null for an immediate close. Use
   `--force` only if willing to interrupt work. A busy or uncertain pane then
   closes without a final work check. Quiet panes are checked again.

@@ -3643,6 +3643,124 @@ fn review_close_dirty_worktree_keep_preserves_the_busy_agent_and_undo() {
 }
 
 #[test]
+fn ctl_close_undo_reopens_the_current_page_but_a_saved_file_closes_at_once() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let address = "https://example.test/second";
+        let (file, page) = window
+            .update(cx, |app, window, cx| {
+                let path = app
+                    .workspace
+                    .project(pid)
+                    .unwrap()
+                    .root_path
+                    .join("saved.txt");
+                std::fs::write(&path, "saved").unwrap();
+                let file = Instance::editor(pid, Some(path));
+                let page = Instance::browser(pid, "https://example.test/first".into());
+                let ids = (file.id, page.id);
+                app.workspace.add_instance(file);
+                app.workspace.add_instance(page);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(ids.0));
+                assert!(add_tab(layout, ids.0, ids.1));
+                app.spawn_project_terminals_now(pid, window, cx);
+                app.browsers[&ids.1].update(cx, |view, _| view.commit_for_test(address));
+                ids
+            })
+            .unwrap();
+        let reply = ask(cx, window, 9, json!({"cmd":"close","agents":[page,file]}));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        assert!(reply["result"]["panes"][0]["undo_until"].is_number());
+        assert!(reply["result"]["panes"][1]["undo_until"].is_null());
+        window
+            .update(cx, |app, window, cx| {
+                assert!(app.browser_view(page).is_none());
+                assert!(app.workspace.instance(file).is_none());
+                assert!(app.is_closing(page));
+                app.undo_latest_close(window, cx);
+                assert_eq!(app.workspace.project(pid).unwrap().instances(), [page]);
+                assert_eq!(app.browsers[&page].read(cx).url(), address);
+                assert!(!app.terminals.contains_key(&page));
+            })
+            .unwrap();
+        let reply = ask(cx, window, 9, json!({"cmd":"close","agents":[page]}));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        window
+            .update(cx, |app, _, cx| {
+                app.expire_closes(app.close_groups[0].deadline, cx);
+                assert!(app.workspace.instance(page).is_none());
+                assert!(app.close_groups.is_empty());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_cannot_discard_composing_text_even_between_windows() {
+    use gpui::EntityInputHandler;
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (quiet, _child) = quiet_departure_terminal(cx, window, pid);
+        let file = window
+            .update(cx, |app, window, cx| {
+                let file = Instance::editor(pid, None);
+                let id = file.id;
+                app.workspace.add_instance(file);
+                assert!(add_tab(
+                    &mut app.workspace.project_mut(pid).unwrap().layout,
+                    quiet,
+                    id
+                ));
+                app.spawn_project_pane(id, window, cx);
+                let input = app.editors[&id].read(cx).input_for_test();
+                input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "あ", None, window, cx);
+                });
+                id
+            })
+            .unwrap();
+        for moving in [false, true] {
+            if moving {
+                window
+                    .update(cx, |app, _, cx| {
+                        let editor = app.editors.remove(&file).unwrap();
+                        app.pending_editor_rebuild
+                            .push((file, EditorSnapshot::capture(&editor, cx)));
+                    })
+                    .unwrap();
+            }
+            let close = json!({"cmd":"close","agents":[quiet,file],"force":true});
+            let refused = ask(cx, window, 9, close);
+            assert_eq!(refused["refused"][0]["reason"], "unsaved_text", "{refused}");
+            window
+                .read_with(cx, |app, cx| {
+                    assert!(!app.is_closing(quiet));
+                    assert!(app.has_unsaved_text(file, cx));
+                })
+                .unwrap();
+        }
+        window
+            .update(cx, |app, window, cx| {
+                app.drain_editor_redocks(window, cx);
+                app.pop_out_instance(file, window, cx);
+                assert!(app.popouts.contains_key(&file));
+            })
+            .unwrap();
+        let close = json!({"cmd":"close","agents":[file],"force":true});
+        let refused = ask(cx, window, 9, close);
+        assert_eq!(refused["refused"][0]["reason"], "unsaved_text", "{refused}");
+        window
+            .read_with(cx, |app, _| assert!(app.popouts.contains_key(&file)))
+            .unwrap();
+    });
+}
+
+#[test]
 fn ime_text_requires_confirmation_before_editor_close() {
     use gpui::EntityInputHandler;
 

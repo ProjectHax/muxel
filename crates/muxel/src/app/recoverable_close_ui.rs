@@ -94,11 +94,11 @@ impl MuxelApp {
                 .first()
                 .and_then(|&iid| self.workspace.instance(iid))
                 .map(|instance| SharedString::from(instance.display_name().to_string()))
-                .unwrap_or_else(|| t("Terminal"))
+                .unwrap_or_else(|| t("Pane"))
         } else {
             tn(
-                "{n} terminal",
-                "{n} terminals",
+                "{n} pane",
+                "{n} panes",
                 group.members.len(),
                 &[("n", &group.members.len().to_string())],
             )
@@ -116,7 +116,7 @@ impl MuxelApp {
             )
             .into()
         } else {
-            t("Review before closing these terminals")
+            t("Review before closing these panes")
         }
     }
 
@@ -325,7 +325,7 @@ impl MuxelApp {
                     .xsmall()
                     .label(button)
                     .disabled(latest.undoing)
-                    .tooltip(t("Restore the closed terminals (Ctrl+Alt+Z)"))
+                    .tooltip(t("Restore the closed panes (Ctrl+Alt+Z)"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if several {
                             this.undo_latest_close(window, cx);
@@ -340,7 +340,7 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::ChevronDown)
                     .selected(self.show_close_list)
-                    .tooltip(t("Review closing terminals"))
+                    .tooltip(t("Review closing panes"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_close_list = !this.show_close_list;
                         cx.notify();
@@ -466,12 +466,7 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .child(t("Closing terminals")),
-                    )
+                    .child(div().text_lg().font_semibold().child(t("Closing panes")))
                     .child(
                         div()
                             .id("recoverable-close-list")

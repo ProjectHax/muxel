@@ -185,8 +185,48 @@ impl MuxelApp {
             );
         }
         let inst = self.workspace.instance(iid).ok_or_else(just_closed)?;
-        if inst.kind != InstanceKind::Terminal {
-            return Err(format!("'{}' isn't a terminal", inst.display_name()).into());
+        match inst.kind {
+            InstanceKind::Browser => {
+                if self
+                    .pending_browser_redock
+                    .iter()
+                    .any(|(id, ..)| *id == iid)
+                {
+                    return Err(ctl::Error::new(
+                        ErrorCode::Busy,
+                        "this page is moving between windows",
+                    ));
+                }
+                return Ok(());
+            }
+            InstanceKind::Editor => {
+                // Layout adoption handles docked editors only. An explicit
+                // close can also name a pop-out or a pane between windows.
+                if self
+                    .close_editor(iid)
+                    .is_some_and(|view| view.read(cx).is_dirty(cx))
+                    || self
+                        .pending_editor_rebuild
+                        .iter()
+                        .any(|(id, editor)| *id == iid && editor.dirty)
+                    || self
+                        .pending_editor_redock
+                        .iter()
+                        .any(|(id, editor, _)| *id == iid && editor.dirty)
+                {
+                    return Err(ctl::Error::new(
+                        ErrorCode::Busy,
+                        format!(
+                            "'{}' has unsaved text, save it in muxel first",
+                            inst.display_name()
+                        ),
+                    )
+                    .with_reason("unsaved_text"));
+                }
+                return Ok(());
+            }
+            InstanceKind::Diff => return Err("only the user can close a diff".into()),
+            InstanceKind::Terminal => {}
         }
         let fallback = self
             .terminal_view(iid)
@@ -237,7 +277,17 @@ impl MuxelApp {
         check: &muxel_terminal::ShellCloseCheck,
         cx: &App,
     ) -> CtlResult<AcceptedClose> {
+        let kind = self.workspace.instance(iid).ok_or_else(just_closed)?.kind;
+        if kind == InstanceKind::Editor {
+            return Ok(AcceptedClose::Now);
+        }
         let facts = self.close_facts_in(iid, cx, check);
+        if kind == InstanceKind::Browser {
+            return Ok(AcceptedClose::Hold {
+                forced: false,
+                facts,
+            });
+        }
         let refusal = close_refusal(facts).or_else(|| self.close_input_refusal(iid, cx));
         if let Some((code, reason)) = refusal {
             if !force {
