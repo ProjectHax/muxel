@@ -2078,7 +2078,8 @@ feature is added or changed, update the matching entry here in the same change**
   and have their tasks reported `unconfirmed`. Nothing is typed either way.
   A send watches for its receipt for ten seconds, a second longer for each
   thousand characters past the first, up to a minute. Agent IDs also accept the
-  `pane<ID>` spelling when no agent has that name.
+  `pane<ID>` spelling when no agent has that name. Short IDs need at least
+  four hexadecimal digits. Hyphens don't count.
 - **Control request timeouts** — After enqueueing a request, the host waits
   90 seconds for the app to reply. If the timeout wins before the app starts,
   `host_unavailable` with `reason: expired_before_start` guarantees that the
