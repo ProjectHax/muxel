@@ -7825,6 +7825,8 @@ pub struct MuxelApp {
     /// Live browser panes, keyed by instance id (parallel to `editors`). On
     /// Linux these are placeholder views — the real browser is a separate window.
     browsers: HashMap<Uuid, Entity<crate::browser::BrowserView>>,
+    /// One visibility update after a change, even when it moves several tabs.
+    browser_visibility_pending: bool,
     /// The pane the toolbar actions target.
     active_instance: Option<Uuid>,
     /// The agent preset library and the one currently selected for new panes.
@@ -8622,9 +8624,15 @@ enum SearchItem {
     OpenIssue { issue: String, url: String },
 }
 
-/// Active terminal-scrollback search: the searching pane's match lines (buffer
+/// Active terminal-scrollback search: the window its bar is in, the bar, the
+/// searched pane and the terminal it had then, that terminal's match lines (buffer
 /// line indices, oldest→newest) and the current index.
 struct TermSearch {
+    window: AnyWindowHandle,
+    /// Has the box and the buttons in it.
+    bar: FocusHandle,
+    pane: Uuid,
+    terminal: EntityId,
     matches: Vec<i32>,
     idx: usize,
 }
@@ -11121,6 +11129,11 @@ impl MuxelApp {
 
         // After whatever made another pane the active one is done, and not while drawing.
         cx.observe_self(|this, cx| {
+            // A restart or workspace change can remove the searched terminal
+            // without anyone closing its bar. Uncover the pages in that case too.
+            if this.term_search.is_some() && this.searched_terminal().is_none() {
+                this.end_term_search(cx);
+            }
             let Some(main) = this.main_window.filter(|_| this.palette_is_over(cx)) else {
                 return;
             };
@@ -11306,23 +11319,7 @@ impl MuxelApp {
             _ => {}
         });
 
-        let term_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search terminal…")));
-        cx.subscribe_in(
-            &term_search_input,
-            window,
-            |this, input, ev: &InputEvent, _window, cx| match ev {
-                InputEvent::Change => {
-                    let q = input.read(cx).value().to_string();
-                    this.refresh_term_search(&q, cx);
-                }
-                // Enter steps to the previous (older) match — terminal search
-                // usually walks backward through recent scrollback.
-                InputEvent::PressEnter { .. } => this.term_search_step(-1, cx),
-                _ => {}
-            },
-        )
-        .detach();
+        let term_search_input = Self::term_search_box(window, cx);
 
         let talk_keys = TalkKeys::default();
         cx.set_global(talk_keys.clone());
@@ -11520,6 +11517,7 @@ impl MuxelApp {
             rich_clipboard: None,
             rich_copy_convert: muxel_core::rich_copy::markdown_to_html,
             browsers: HashMap::new(),
+            browser_visibility_pending: false,
             active_instance: None,
             presets,
             current_preset,
@@ -16186,6 +16184,7 @@ impl MuxelApp {
                     let view =
                         cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
                     self.browsers.insert(iid, view);
+                    self.project_panes_changed(cx);
                 }
             }
         }
@@ -17172,6 +17171,7 @@ impl MuxelApp {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
+        self.project_panes_changed(cx);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
             p.last_focused_instance = Some(iid);
         }
@@ -19180,6 +19180,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.project_panes_changed(cx);
         if self.active_instance.is_some_and(|a| closed.contains(&a)) {
             self.active_instance = self
                 .workspace
@@ -21975,6 +21976,7 @@ impl MuxelApp {
                 self.spawn_terminal_deferred(iid, reason, window, cx)
             }
         }
+        self.project_panes_changed(cx);
         if focus {
             self.focus_instance_with_attendance(iid, true, window, cx);
         }
@@ -22878,6 +22880,7 @@ impl MuxelApp {
         }
         let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
         self.browsers.insert(iid, view);
+        self.project_panes_changed(cx);
         self.focus_resource(iid, focus, window, cx);
         self.persist();
         cx.notify();
@@ -23340,7 +23343,7 @@ impl MuxelApp {
             || self.broadcasting
             || self.stt_state != SttState::Idle
             || !self.open_tab_menus.is_empty()
-            || self.term_search.is_some()
+            || self.searched_terminal().is_some()
             || cx.has_active_drag()
     }
 
@@ -23421,25 +23424,46 @@ impl MuxelApp {
     /// Browser instances whose pane content is actually on screen: those among
     /// [`Self::shown_layout_tabs`], in the main window and in secondary windows
     /// alike. None while a hotbar view replaces the main window's panes.
-    fn visible_browser_ids(&self) -> Vec<Uuid> {
+    fn visible_browser_ids(&self) -> HashSet<Uuid> {
         if self.browsers.is_empty() || self.main_view_replaced() {
-            return Vec::new();
+            return HashSet::new();
         }
-        let mut shown = self.shown_layout_tabs();
-        shown.retain(|iid| self.browsers.contains_key(iid));
-        shown
+        self.shown_layout_tabs()
+            .into_iter()
+            .filter(|iid| self.browsers.contains_key(iid))
+            .collect()
     }
 
-    /// Show/hide the native browser webviews to match what's actually visible
-    /// this frame (deferred so it runs right after the render pass).
-    fn sync_browser_visibility(&self, cx: &mut Context<Self>) {
-        if self.browsers.is_empty() {
+    /// Project windows keep working when the main window is minimized. Their
+    /// pane changes must reach native pages without waiting for either to draw.
+    fn project_panes_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.secondary_windows.is_empty() {
+            self.sync_browser_visibility(cx);
+        }
+    }
+
+    /// Read the final layout after the event. Moving the search bar between
+    /// windows, for example, mustn't briefly show the pages under it.
+    fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
+        if cfg!(target_os = "linux") || self.browsers.is_empty() || self.browser_visibility_pending
+        {
             return;
         }
+        self.browser_visibility_pending = true;
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| {
+                app.browser_visibility_pending = false;
+                app.apply_browser_visibility(cx);
+            });
+        });
+    }
+
+    fn apply_browser_visibility(&self, cx: &mut Context<Self>) {
         let overlay = self.any_overlay_open(cx);
         let profile_visibility = cfg!(target_os = "windows") && ui_profile::is_enabled();
         let pane_active = if overlay && !profile_visibility {
-            Vec::new()
+            HashSet::new()
         } else {
             self.visible_browser_ids()
         };
@@ -23448,31 +23472,22 @@ impl MuxelApp {
             active.extend(self.secondary_windows.iter().map(|window| window.pid));
             active
         });
-        let updates: Vec<_> = self
-            .browsers
-            .iter()
-            .map(|(iid, view)| {
-                let project_active = active_projects.as_ref().is_some_and(|active| {
-                    self.workspace
-                        .instance(*iid)
-                        .is_some_and(|instance| active.contains(&instance.project_id))
-                });
-                let pane_active = pane_active.contains(iid);
-                (
-                    view.clone(),
-                    !overlay && pane_active,
-                    project_active,
-                    pane_active,
-                )
-            })
-            .collect();
-        cx.defer(move |cx| {
-            for (view, show, project_active, pane_active) in updates {
-                view.update(cx, |v, cx| {
-                    v.set_native_visible(show, project_active, pane_active, overlay, cx)
-                });
+        for (iid, view) in &self.browsers {
+            let project_active = active_projects.as_ref().is_some_and(|active| {
+                self.workspace
+                    .instance(*iid)
+                    .is_some_and(|instance| active.contains(&instance.project_id))
+            });
+            let pane_active = pane_active.contains(iid);
+            let show = !overlay && pane_active;
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if !profile_visibility && view.read(cx).native_visible() == show {
+                continue;
             }
-        });
+            view.update(cx, |v, cx| {
+                v.set_native_visible(show, project_active, pane_active, overlay, cx)
+            });
+        }
     }
 
     /// Open `path` (None = a new Untitled buffer) as an editor pane in `pid`,
@@ -23986,6 +24001,7 @@ impl MuxelApp {
             // The link's open then gives every window its focus back and keeps
             // the tab holding it in front.
             self.workspace.show_tab(iid);
+            self.project_panes_changed(cx);
             cx.notify();
             return;
         }
@@ -24046,6 +24062,9 @@ impl MuxelApp {
                     .flatten()
             };
             holders.extend(holder);
+        }
+        if !holders.is_empty() {
+            self.project_panes_changed(cx);
         }
         for iid in holders {
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
@@ -26527,6 +26546,7 @@ impl MuxelApp {
         if self.active_instance == Some(iid) {
             self.active_instance = self.active_after_close(pid, survivor);
         }
+        self.project_panes_changed(cx);
         self.persist();
         cx.notify();
     }
@@ -28321,6 +28341,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.project_panes_changed(cx);
         self.active_instance = self
             .workspace
             .project(pid)
@@ -29612,6 +29633,7 @@ impl MuxelApp {
     fn toggle_maximize(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
+        self.project_panes_changed(cx);
         cx.notify();
     }
 
@@ -29778,7 +29800,11 @@ impl MuxelApp {
             self.cut_off_typing(window, cx);
         }
         if !self.active_pane_in_use(window) {
-            self.active_instance = self.window_pane(window, cx);
+            let pane = self.window_pane(window, cx);
+            if self.active_instance != pane {
+                self.active_instance = pane;
+                self.project_panes_changed(cx);
+            }
         }
     }
 
@@ -29879,6 +29905,28 @@ impl MuxelApp {
                 cut_off: true,
             });
             last.cut_off = true;
+        }
+    }
+
+    /// The person closes something in `window` that has its keyboard. They go on in what's
+    /// still open over the panes, the topmost first, if that took the keyboard when it opened.
+    /// Else [`Self::pass_keyboard_on`] decides. That one is also for what goes by itself: the
+    /// rest of a sentence must not end up in the palette, where Enter runs a command.
+    fn give_keyboard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn =
+            self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
+        let topmost = [
+            (self.password_prompt.is_some(), &self.password_prompt_input),
+            (self.git_modal.is_some(), &self.git_action_input),
+            (self.show_find_panel, &self.find_input),
+            (self.show_search_palette, &self.search_input),
+        ]
+        .into_iter()
+        .find(|(open, _)| drawn && *open)
+        .map(|(_, input)| input.read(cx).focus_handle(cx));
+        match topmost {
+            Some(field) => window.focus(&field, cx),
+            None => self.pass_keyboard_on(window, cx),
         }
     }
 
@@ -30479,6 +30527,7 @@ impl MuxelApp {
                                 .update(cx, |_, window, _| window.is_window_active())
                                 .unwrap_or(false),
                         });
+                        this.project_panes_changed(cx);
                     }
                     let prev_geom = this
                         .workspace
@@ -30546,6 +30595,7 @@ impl MuxelApp {
             return;
         };
         let sec = self.secondary_windows.remove(ix);
+        self.sync_browser_visibility(cx);
         self.keyboard_panes.remove(&window_id);
         self.keyboard_waits.remove(&window_id);
         self.picked.remove(&window_id);
@@ -30553,6 +30603,13 @@ impl MuxelApp {
         self.safe_focus.remove(&window_id);
         self.hidden_fields.remove(&window_id);
         self.end_hold_if_away(cx);
+        if self
+            .term_search
+            .as_ref()
+            .is_some_and(|s| s.window.window_id() == window_id)
+        {
+            self.end_term_search(cx);
+        }
         for iid in self
             .workspace
             .project(sec.pid)
@@ -30665,6 +30722,7 @@ impl MuxelApp {
                     geom: None,
                 });
         self.workspace.project_windows.insert(pid, carried);
+        self.project_panes_changed(cx);
         // The sidebar state belongs to the window, not the project it happens to
         // show — and the click that got us here came *from* that sidebar, so it was
         // open. Carry it across rather than snapping shut under the cursor.
@@ -31011,6 +31069,10 @@ impl MuxelApp {
                         ),
                 )
         }))
+        .children(
+            self.term_search_in(window)
+                .then(|| self.render_term_search_bar(cx)),
+        )
         // "Close terminal?" and friends act on a pane in *this* window, so the
         // dialog has to appear here, not over on the main window's monitor.
         .children(
@@ -31067,6 +31129,7 @@ impl MuxelApp {
             return;
         };
         self.maximized = maximize_anchor_after_leave(self.maximized, &max_group, &[iid]);
+        self.project_panes_changed(cx);
 
         let title = self
             .workspace
@@ -31440,6 +31503,7 @@ impl MuxelApp {
         redock: RedockAnchor,
         cx: &mut Context<Self>,
     ) {
+        self.project_panes_changed(cx);
         let alive = |this: &Self, id: Uuid| {
             this.workspace
                 .project(pid)
@@ -31677,7 +31741,7 @@ impl MuxelApp {
                 (remote_fields, &self.nr_name),
                 (commit_field, &self.dispose_commit_input),
                 (run_field, &self.runner_input),
-                (self.term_search.is_some(), &self.term_search_input),
+                (self.searched_terminal().is_some(), &self.term_search_input),
                 (self.broadcasting, &self.broadcast_input),
             ]
             .into_iter()
@@ -32827,62 +32891,99 @@ impl MuxelApp {
         }
     }
 
-    /// The active terminal's session, if the active pane is a terminal.
-    fn active_session(&self, cx: &App) -> Option<Arc<TerminalSession>> {
-        self.active_instance
-            .and_then(|iid| self.terminals.get(&iid))
-            .map(|v| v.read(cx).session().clone())
+    /// A box for the terminal search bar in `window`. Made in another window, it
+    /// would show no caret here.
+    fn term_search_box(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search terminal…")));
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.refresh_term_search(&q, cx);
+                }
+                // Enter steps to the previous (older) match — terminal search
+                // usually walks backward through recent scrollback.
+                InputEvent::PressEnter { .. } => this.term_search_step(-1, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        input
     }
 
-    /// Repaint the active terminal (so it re-reads the search needle to highlight).
-    fn notify_active_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self
-            .active_instance
-            .and_then(|iid| self.terminals.get(&iid))
-            .cloned()
-        {
-            v.update(cx, |_, cx| cx.notify());
-        }
-    }
-
-    /// Open the search bar for the active terminal.
+    /// Open the search bar in `window`, for the terminal that has its keyboard. The
+    /// active pane can be in another window, as while you dictate.
     fn open_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_term = self
-            .active_instance
-            .and_then(|iid| self.workspace.instance(iid))
-            .map(|i| i.kind)
-            == Some(InstanceKind::Terminal);
-        if !is_term {
+        let pane = self
+            .pane_with_keyboard(window, cx)
+            .or_else(|| self.project_pane(self.window_pid(window)));
+        let Some((pane, view)) = pane.and_then(|iid| Some((iid, self.terminal_view(iid)?))) else {
             return;
+        };
+        let terminal = view.entity_id();
+        let here = window.window_handle();
+        // There is one search, so a bar in another window goes. That window goes on as
+        // after Escape.
+        if let Some(other) = self.term_search.as_ref().filter(|s| s.window != here) {
+            let (there, bar) = (other.window, other.bar.clone());
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, there, cx, |this, window, cx| {
+                    if bar.contains_focused(window, cx) {
+                        this.give_keyboard_back(window, cx);
+                    }
+                });
+            });
         }
+        self.end_term_search(cx);
         self.term_search = Some(TermSearch {
+            window: here,
+            bar: cx.focus_handle(),
+            pane,
+            terminal,
             matches: Vec::new(),
             idx: 0,
         });
-        self.term_search_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        if let Some(session) = self.active_session(cx) {
-            session.set_search("");
-        }
+        self.term_search_input = Self::term_search_box(window, cx);
+        self.sync_browser_visibility(cx);
         let handle = self.term_search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
-        self.notify_active_terminal(cx);
         cx.notify();
+    }
+
+    fn term_search_in(&self, window: &Window) -> bool {
+        let here = window.window_handle();
+        self.searched_terminal().is_some()
+            && self.term_search.as_ref().is_some_and(|s| s.window == here)
+    }
+
+    /// The terminal being searched. The search is over once that one has left its
+    /// pane: closed, restarted, put to sleep or gone with its workspace.
+    fn searched_terminal(&self) -> Option<&Entity<TerminalView>> {
+        let search = self.term_search.as_ref()?;
+        self.terminal_view(search.pane)
+            .filter(|view| view.entity_id() == search.terminal)
     }
 
     /// Recompute matches for `query`, highlight, and jump to the newest match.
     fn refresh_term_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.active_session(cx) else {
+        let Some(view) = self.searched_terminal().cloned() else {
             return;
         };
+        let session = view.read(cx).session().clone();
         session.set_search(query);
         let matches = session.search_match_lines(query);
         let idx = matches.len().saturating_sub(1); // newest match
         if let Some(&line) = matches.get(idx) {
             session.scroll_to_line(line);
         }
-        self.term_search = Some(TermSearch { matches, idx });
-        self.notify_active_terminal(cx);
+        if let Some(search) = self.term_search.as_mut() {
+            search.matches = matches;
+            search.idx = idx;
+        }
+        view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -32900,26 +33001,40 @@ impl MuxelApp {
             ts.idx = (ts.idx as i32 + delta).rem_euclid(n) as usize;
             ts.matches[ts.idx]
         };
-        if let Some(session) = self.active_session(cx) {
-            session.scroll_to_line(line);
+        if let Some(view) = self.searched_terminal().cloned() {
+            view.read(cx).session().scroll_to_line(line);
+            view.update(cx, |_, cx| cx.notify());
         }
-        self.notify_active_terminal(cx);
         cx.notify();
     }
 
-    /// Close the search bar and clear the highlight. The pane gets the keyboard back: see
-    /// [`Self::pass_keyboard_on`]. Not if you're typing in another text box by now.
-    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_session(cx) {
-            session.set_search("");
+    /// End the search and clear its highlight.
+    fn end_term_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.term_search.take() else {
+            return;
+        };
+        if let Some(view) = self
+            .terminal_view(search.pane)
+            .filter(|v| v.entity_id() == search.terminal)
+            .cloned()
+        {
+            view.read(cx).session().set_search("");
+            view.update(cx, |_, cx| cx.notify());
         }
-        self.term_search = None;
-        let field = self.term_search_input.read(cx).focus_handle(cx);
-        if field.is_focused(window) || !in_a_text_box(window, cx) {
-            self.pass_keyboard_on(window, cx);
-        }
-        self.notify_active_terminal(cx);
+        self.sync_browser_visibility(cx);
         cx.notify();
+    }
+
+    /// Close the search bar in `window`. The pane gets the keyboard back, or the palette if
+    /// that's still open: see [`Self::give_keyboard_back`]. Not if you're typing in another
+    /// text box by now: the bar can be clicked away meanwhile.
+    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.term_search.as_ref().map(|search| search.bar.clone());
+        let in_the_bar = bar.is_some_and(|bar| bar.contains_focused(window, cx));
+        self.end_term_search(cx);
+        if in_the_bar || !in_a_text_box(window, cx) {
+            self.give_keyboard_back(window, cx);
+        }
     }
 
     /// Toggle the broadcast bar; focus its input when opening.
@@ -35411,6 +35526,7 @@ impl MuxelApp {
             .project_mut(pid)
             .is_some_and(|p| swap_instances(&mut p.layout, a, b));
         if ok {
+            self.project_panes_changed(cx);
             self.persist();
             cx.notify();
         }
@@ -35452,6 +35568,7 @@ impl MuxelApp {
             }
         });
         if ok {
+            self.project_panes_changed(cx);
             self.persist();
             cx.notify();
         }
@@ -44139,7 +44256,7 @@ impl MuxelApp {
         question_rows("unsaved-editors", warning, self.unsaved_rows(of, cx))
     }
 
-    /// The floating terminal-search bar (shown while `term_search` is Some).
+    /// The floating terminal-search bar, in the window it was opened in.
     fn render_term_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = match &self.term_search {
             Some(ts) if !ts.matches.is_empty() => format!("{}/{}", ts.idx + 1, ts.matches.len()),
@@ -44160,11 +44277,13 @@ impl MuxelApp {
             .border_1()
             .border_color(cx.theme().border)
             .shadow_md()
-            // It lies over the toolbar's lower edge and the pane below. What is open over
-            // those keeps clicks off them itself, and has to see this one to close.
-            .when(!self.overlay_holds_keyboard(), |bar| {
-                bar.block_mouse_except_scroll()
+            // It lies over the toolbar's lower edge and the pane below.
+            .occlude()
+            .when_some(self.term_search.as_ref(), |bar, search| {
+                bar.track_focus(&search.bar)
             })
+            // A click between its parts leaves the keyboard where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close_term_search(window, cx);
@@ -45487,8 +45606,7 @@ impl Render for MuxelApp {
                 ov(|| self.in_front(FrontDialog::ShortcutList, self.render_keys_overlay(cx), cx))
             }))
             .children(
-                self.term_search
-                    .is_some()
+                self.term_search_in(window)
                     .then(|| ov(|| self.render_term_search_bar(cx))),
             )
             .children(
