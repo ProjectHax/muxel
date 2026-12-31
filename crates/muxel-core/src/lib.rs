@@ -2716,6 +2716,20 @@ pub struct KeyBindingCfg {
     pub keystroke: String,
 }
 
+/// Where a runner opens its agent relative to the focused pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum RunnerPlacement {
+    /// A new tab in the focused pane.
+    Tab,
+    /// A new pane to the left of the focused pane.
+    LeftPane,
+    /// A new pane to the right of the focused pane.
+    #[default]
+    RightPane,
+}
+
 /// A reusable task launcher: spawn an agent, flip it into auto-accept mode
 /// (send Shift+Tab `auto_mode_presses` times), then type `prompt` (with the
 /// user's run-time details substituted for `{{input}}`, else appended) + Enter.
@@ -2734,6 +2748,12 @@ pub struct Runner {
     /// Base task prompt. `{{input}}` is replaced with the user's run-time text.
     #[serde(default)]
     pub prompt: String,
+    /// Where the new agent opens relative to the focused pane.
+    #[serde(default)]
+    pub placement: RunnerPlacement,
+    /// When true, the run dialog requires non-empty input before launching.
+    #[serde(default)]
+    pub require_input: bool,
 }
 
 impl Runner {
@@ -2744,6 +2764,8 @@ impl Runner {
             preset_id: None,
             auto_mode_presses: 3,
             prompt: prompt.to_string(),
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         }
     }
 
@@ -6841,6 +6863,8 @@ mod build_instance_tests {
             preset_id: None,
             auto_mode_presses: 3,
             prompt: prompt.to_string(),
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         }
     }
 
@@ -6981,5 +7005,30 @@ mod build_instance_tests {
 
         p.set_text_color(Some("invalid"));
         assert!(p.text_color.is_none());
+    }
+
+    #[test]
+    fn runner_placement_and_require_input_defaults_and_roundtrip() {
+        // Older settings without placement / require_input load with defaults.
+        let legacy: Runner = serde_json::from_str(
+            r#"{"name":"Review","preset_id":null,"auto_mode_presses":3,"prompt":"Check {{input}}"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.placement, crate::RunnerPlacement::RightPane);
+        assert!(!legacy.require_input);
+
+        for placement in [
+            crate::RunnerPlacement::Tab,
+            crate::RunnerPlacement::LeftPane,
+            crate::RunnerPlacement::RightPane,
+        ] {
+            let mut r = runner("Check {{input}}");
+            r.placement = placement;
+            r.require_input = true;
+            let json = serde_json::to_string(&r).unwrap();
+            let decoded: Runner = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.placement, placement);
+            assert!(decoded.require_input);
+        }
     }
 }

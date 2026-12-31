@@ -1,4 +1,6 @@
-use muxel_core::control::{CliCommand, NewOptions, NewPlacement, parse_cli, place_new_pane};
+use muxel_core::control::{
+    CliCommand, NewOptions, NewPlacement, parse_cli, place_new_pane, place_new_pane_beside,
+};
 use muxel_core::tmux::Socket;
 use muxel_core::{
     AgentPreset, Instance, Project, SplitDirection, resolve_launch_for_session, session_resume_args,
@@ -941,4 +943,53 @@ fn background_tab_preserves_the_selected_tab_and_splits_keep_existing_selection(
     let mut empty = None;
     assert!(place_new_pane(&mut empty, None, new, None, true));
     assert_eq!(empty, Some(PaneNode::leaf(new)));
+}
+
+#[test]
+fn place_new_pane_beside_splits_left_or_right_of_target() {
+    let target = Uuid::new_v4();
+    let left = Uuid::new_v4();
+    let right = Uuid::new_v4();
+
+    let mut left_layout = Some(PaneNode::leaf(target));
+    assert!(place_new_pane_beside(
+        &mut left_layout,
+        Some(target),
+        left,
+        Some(SplitDirection::Horizontal),
+        true,
+        false,
+    ));
+    let PaneNode::Split {
+        direction,
+        children,
+        ..
+    } = left_layout.unwrap()
+    else {
+        panic!("expected horizontal split");
+    };
+    assert_eq!(direction, SplitDirection::Horizontal);
+    assert_eq!(children[0].collect_instances(), vec![left]);
+    assert_eq!(children[1].collect_instances(), vec![target]);
+
+    let mut right_layout = Some(PaneNode::leaf(target));
+    assert!(place_new_pane_beside(
+        &mut right_layout,
+        Some(target),
+        right,
+        Some(SplitDirection::Horizontal),
+        false,
+        false,
+    ));
+    let PaneNode::Split {
+        direction,
+        children,
+        ..
+    } = right_layout.unwrap()
+    else {
+        panic!("expected horizontal split");
+    };
+    assert_eq!(direction, SplitDirection::Horizontal);
+    assert_eq!(children[0].collect_instances(), vec![target]);
+    assert_eq!(children[1].collect_instances(), vec![right]);
 }

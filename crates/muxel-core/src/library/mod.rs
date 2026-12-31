@@ -69,6 +69,10 @@ pub struct RunnerContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     pub auto_mode_presses: u8,
+    #[serde(default)]
+    pub placement: crate::RunnerPlacement,
+    #[serde(default)]
+    pub require_input: bool,
 }
 
 /// The watched fields of a shared loop: a change to any of them switches the
@@ -640,6 +644,7 @@ pub enum IssueKind {
     },
     UnknownScheduleKind(String),
     UnknownPostRun(String),
+    UnknownPlacement(String),
     DuplicateName,
 }
 

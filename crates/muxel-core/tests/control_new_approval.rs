@@ -335,6 +335,8 @@ fn consuming_a_ctl_task_does_not_change_reusable_runner_restore_behavior() {
         preset_id: Some(preset.id),
         auto_mode_presses: 0,
         prompt: "{{input}}".into(),
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
     .build_instance(uuid::Uuid::new_v4(), &preset, "keep this task");
     assert!(instance.consume_runner_prompt());

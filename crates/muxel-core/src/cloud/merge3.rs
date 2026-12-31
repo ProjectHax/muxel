@@ -839,6 +839,8 @@ mod tests {
                 preset_id: Some(Uuid::from_u128(12)),
                 auto_mode_presses: 2,
                 prompt: "Review it.".into(),
+                placement: crate::RunnerPlacement::default(),
+                require_input: false,
             }],
             snippets: vec![Snippet {
                 id: Uuid::from_u128(13),

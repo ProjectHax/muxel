@@ -533,6 +533,27 @@ impl MuxelApp {
                 cx.listener(move |this, _e, _w, cx| this.set_runner_preset(Some(id), cx)),
             ));
         }
+        let placements = vec![
+            Seg::new(
+                t("New tab"),
+                ui.r_placement == RunnerPlacement::Tab,
+                cx.listener(|this, _e, _w, cx| this.set_runner_placement(RunnerPlacement::Tab, cx)),
+            ),
+            Seg::new(
+                t("Left pane"),
+                ui.r_placement == RunnerPlacement::LeftPane,
+                cx.listener(|this, _e, _w, cx| {
+                    this.set_runner_placement(RunnerPlacement::LeftPane, cx)
+                }),
+            ),
+            Seg::new(
+                t("Right pane"),
+                ui.r_placement == RunnerPlacement::RightPane,
+                cx.listener(|this, _e, _w, cx| {
+                    this.set_runner_placement(RunnerPlacement::RightPane, cx)
+                }),
+            ),
+        ];
         let name = unnamed_or(&runner.name);
         let delete = self.delete_action("del-runner", SavedKind::Runner, runner.id, cx);
         v_flex()
@@ -549,6 +570,8 @@ impl MuxelApp {
                     vec![
                         Row::new(t("Name"), form.input(&ui.r_name)),
                         form.choice_row(t("Agent"), "runner-agent", agents),
+                        form.choice_row(t("Open in"), "runner-placement", placements)
+                            .desc(t("Where the task's agent opens relative to the focused pane.")),
                         self.presses_row(
                             form,
                             "runner-presses",
@@ -556,6 +579,18 @@ impl MuxelApp {
                             cx.listener(|this, _e, _w, cx| this.adjust_runner_presses(-1, cx)),
                             cx.listener(|this, _e, _w, cx| this.adjust_runner_presses(1, cx)),
                         ),
+                        Row::narrow(
+                            t("Require input"),
+                            form.switch(
+                                "runner-require-input",
+                                ui.r_require_input,
+                                true,
+                                cx.listener(|this, _on: &bool, _w, cx| {
+                                    this.toggle_runner_require_input(cx)
+                                }),
+                            ),
+                        )
+                        .desc(t("Ask for run-time details and require text before launching.")),
                         Row::stacked(t("Prompt"), form.text_area(&ui.r_prompt, 6.0)).desc(t(
                             "{{input}} is replaced with the details you add at run time.",
                         )),

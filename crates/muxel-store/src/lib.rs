@@ -1888,6 +1888,8 @@ minute = 30
                 prompt: CONFIRMED_RUNNER_PROMPT.to_string(),
                 preset: None,
                 auto_mode_presses: 1,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             },
         });
 

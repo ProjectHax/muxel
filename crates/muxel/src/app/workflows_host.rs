@@ -474,6 +474,8 @@ fn step_instance(spawn: &StepSpawn) -> Instance {
         preset_id: Some(preset.id),
         auto_mode_presses: spawn.auto_mode_presses,
         prompt: "{{input}}".into(),
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
     .build_instance(spawn.project, preset, &spawn.prompt);
     instance.control_prompt = true;

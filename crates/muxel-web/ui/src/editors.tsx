@@ -243,7 +243,24 @@ export function RunnerForm({ item }: { item: ItemOf<"runner"> }) {
           set={(preset) => set({ preset_id: preset })}
         />
       </Row>
+      <Row label={t("Open in")} desc={t("Where the task's agent opens relative to the focused pane.")}>
+        <Segments
+          value={item.placement}
+          options={[
+            ["tab", t("New tab")],
+            ["left_pane", t("Left pane")],
+            ["right_pane", t("Right pane")],
+          ]}
+          set={(placement) => set({ placement })}
+        />
+      </Row>
       <AutoMode presses={item.auto_mode_presses} set={(presses) => set({ auto_mode_presses: presses })} />
+      <Row
+        label={t("Require input")}
+        desc={t("Ask for run-time details and require text before launching.")}
+      >
+        <Switch on={item.require_input} set={(require_input) => set({ require_input })} />
+      </Row>
       <Row
         label={t("Prompt")}
         desc={t("{input} is replaced with what you type when you run it.", { input: "{{input}}" })}

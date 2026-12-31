@@ -19,6 +19,8 @@ fn with_runners(run: impl FnOnce(&mut MuxelApp, Uuid, &mut Window, &mut Context<
             preset_id: None,
             auto_mode_presses: 0,
             prompt: format!("{name} prompt"),
+            placement: muxel_core::RunnerPlacement::default(),
+            require_input: false,
         };
         app.runners = ["First", "Second", "Third"].map(runner).into();
         let second = app.runners[1].id;
@@ -281,5 +283,168 @@ fn the_picked_agent_stays_picked_when_an_earlier_one_goes_and_comes_back() {
         assert_eq!(app.current_preset_id(), picked);
         app.revert_settings(window, cx);
         assert_eq!(app.current_preset_id(), picked);
+    });
+}
+
+#[test]
+fn runners_open_in_configured_tab_left_pane_or_right_pane() {
+    use muxel_core::{AgentPreset, Instance, PaneNode, RunnerPlacement, SplitDirection};
+
+    with_app(&Settings::default(), |app, window, cx| {
+        app.use_tmux = false;
+        app.use_worktree = false;
+        let pid = app.workspace.add_project(Project::new("repo", "/tmp"));
+        app.workspace.active_project = Some(pid);
+        let anchor_inst = Instance::from_preset(pid, &AgentPreset::shell());
+        let anchor = anchor_inst.id;
+        app.workspace.add_instance(anchor_inst);
+        app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(anchor));
+        app.active_instance = Some(anchor);
+
+        let preset_id = app.presets[0].id;
+        let make_runner = move |placement: RunnerPlacement| Runner {
+            id: Uuid::new_v4(),
+            name: "Task".into(),
+            preset_id: Some(preset_id),
+            auto_mode_presses: 0,
+            prompt: "Do {{input}}".into(),
+            placement,
+            require_input: false,
+        };
+
+        // Tab: joins anchor's leaf as a second tab.
+        app.runners = vec![make_runner(RunnerPlacement::Tab)];
+        app.open_run_dialog(0, window, cx);
+        app.execute_runner(window, cx);
+        let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+        let PaneNode::Leaf(leaf) = layout else {
+            panic!("expected single leaf with tabs, got {layout:?}");
+        };
+        assert_eq!(leaf.tabs.len(), 2);
+        assert_eq!(leaf.tabs[0], anchor);
+        let tab_id = leaf.tabs[1];
+
+        // LeftPane: splits horizontally ahead of anchor.
+        app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(anchor));
+        app.workspace.instances.retain(|i| i.id != tab_id);
+        app.active_instance = Some(anchor);
+        app.runners = vec![make_runner(RunnerPlacement::LeftPane)];
+        app.open_run_dialog(0, window, cx);
+        app.execute_runner(window, cx);
+        let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+        let PaneNode::Split {
+            direction,
+            children,
+            ..
+        } = layout
+        else {
+            panic!("expected horizontal split, got {layout:?}");
+        };
+        assert_eq!(*direction, SplitDirection::Horizontal);
+        assert_eq!(children[1].collect_instances(), vec![anchor]);
+        assert_eq!(children[0].collect_instances().len(), 1);
+        let left_id = children[0].collect_instances()[0];
+
+        // RightPane: splits horizontally after anchor.
+        app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(anchor));
+        app.workspace.instances.retain(|i| i.id != left_id);
+        app.active_instance = Some(anchor);
+        app.runners = vec![make_runner(RunnerPlacement::RightPane)];
+        app.open_run_dialog(0, window, cx);
+        app.execute_runner(window, cx);
+        let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+        let PaneNode::Split {
+            direction,
+            children,
+            ..
+        } = layout
+        else {
+            panic!("expected horizontal split, got {layout:?}");
+        };
+        assert_eq!(*direction, SplitDirection::Horizontal);
+        assert_eq!(children[0].collect_instances(), vec![anchor]);
+        assert_eq!(children[1].collect_instances().len(), 1);
+    });
+}
+
+#[test]
+fn runner_with_required_input_auto_focuses_and_blocks_empty_launch() {
+    use muxel_core::{AgentPreset, Instance, PaneNode, RunnerPlacement};
+
+    with_app(&Settings::default(), |app, window, cx| {
+        app.use_tmux = false;
+        app.use_worktree = false;
+        let pid = app.workspace.add_project(Project::new("repo", "/tmp"));
+        app.workspace.active_project = Some(pid);
+        let anchor_inst = Instance::from_preset(pid, &AgentPreset::shell());
+        let anchor = anchor_inst.id;
+        app.workspace.add_instance(anchor_inst);
+        app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(anchor));
+        app.active_instance = Some(anchor);
+
+        let runner_id = Uuid::new_v4();
+        app.runners = vec![Runner {
+            id: runner_id,
+            name: "Ask first".into(),
+            preset_id: Some(app.presets[0].id),
+            auto_mode_presses: 0,
+            prompt: "Run with {{input}}".into(),
+            placement: RunnerPlacement::Tab,
+            require_input: true,
+        }];
+
+        // Launching from the command palette opens the run dialog with focus in the input box.
+        app.palette_project = Some(pid);
+        app.run_palette_runner(runner_id, window, cx);
+        assert!(app.show_run_dialog);
+        let field = gpui::Focusable::focus_handle(app.runner_input.read(cx), cx);
+        assert!(
+            field.is_focused(window),
+            "run dialog input should be focused"
+        );
+
+        // Empty or whitespace-only input refuses to launch and keeps the dialog open & focused.
+        let before = app.workspace.instances.len();
+        app.execute_runner(window, cx);
+        assert!(app.show_run_dialog, "dialog stays open when input is empty");
+        assert_eq!(app.workspace.instances.len(), before);
+        assert!(field.is_focused(window));
+
+        app.runner_input
+            .update(cx, |f, cx| f.set_value("   ", window, cx));
+        app.execute_runner(window, cx);
+        assert!(app.show_run_dialog, "whitespace-only input is rejected");
+        assert_eq!(app.workspace.instances.len(), before);
+        assert!(field.is_focused(window));
+
+        // Non-empty input launches the task.
+        app.runner_input
+            .update(cx, |f, cx| f.set_value("fix bug", window, cx));
+        app.execute_runner(window, cx);
+        assert!(!app.show_run_dialog);
+        assert_eq!(app.workspace.instances.len(), before + 1);
+        let spawned = app
+            .workspace
+            .instances
+            .iter()
+            .find(|i| i.id != anchor)
+            .expect("spawned runner");
+        assert_eq!(spawned.system_prompt.as_deref(), Some("Run with fix bug"));
+    });
+}
+
+#[test]
+fn runner_settings_editor_saves_placement_and_require_input() {
+    use muxel_core::RunnerPlacement;
+
+    with_runners(|app, second, window, cx| {
+        app.open_runner_editor(second, window, cx);
+        app.set_runner_placement(RunnerPlacement::LeftPane, cx);
+        app.toggle_runner_require_input(cx);
+        app.save_runner(cx);
+
+        let saved = app.runners.iter().find(|r| r.id == second).unwrap();
+        assert_eq!(saved.placement, RunnerPlacement::LeftPane);
+        assert!(saved.require_input);
     });
 }

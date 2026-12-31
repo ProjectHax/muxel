@@ -9,7 +9,7 @@ use gpui::*;
 use gpui_component::color_picker::ColorPickerState;
 use gpui_component::input::InputState;
 use muxel_core::workflow::Workflow;
-use muxel_core::{EnvVar, InjectionMode, PresetKind, SshAuth};
+use muxel_core::{EnvVar, InjectionMode, PresetKind, RunnerPlacement, SshAuth};
 use uuid::Uuid;
 
 /// Inline result of a "Test connection" in the SSH host editor.
@@ -197,6 +197,8 @@ pub struct SettingsUi {
     pub selected_runner: Option<Uuid>,
     pub r_preset_id: Option<Uuid>,
     pub r_presses: u8,
+    pub r_placement: RunnerPlacement,
+    pub r_require_input: bool,
     pub r_name: Entity<InputState>,
     pub r_prompt: Entity<InputState>,
 
@@ -563,6 +565,8 @@ impl SettingsUi {
             selected_runner: None,
             r_preset_id: None,
             r_presses: 3,
+            r_placement: RunnerPlacement::default(),
+            r_require_input: false,
             r_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
             r_prompt: cx.new(|cx| {
                 InputState::new(window, cx)

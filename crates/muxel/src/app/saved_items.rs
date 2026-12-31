@@ -286,6 +286,8 @@ impl MuxelApp {
             preset_id: ui.r_preset_id,
             auto_mode_presses: ui.r_presses,
             prompt: typed(&ui.r_prompt, cx),
+            placement: ui.r_placement,
+            require_input: ui.r_require_input,
         })
     }
 

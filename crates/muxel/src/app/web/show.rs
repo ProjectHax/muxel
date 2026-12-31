@@ -214,6 +214,7 @@ impl MuxelApp {
                     name: preset.name.clone(),
                     icon: icon(preset_icon_path(preset)),
                     url: (preset.kind == PresetKind::Browser).then(|| preset.url.clone()),
+                    require_input: false,
                 })
                 .collect(),
             preset: self
@@ -230,7 +231,13 @@ impl MuxelApp {
             runners: self
                 .runners
                 .iter()
-                .map(|runner| named(runner.id, &runner.name))
+                .map(|runner| web::Launchable {
+                    id: runner.id,
+                    name: runner.name.clone(),
+                    icon: None,
+                    url: None,
+                    require_input: runner.require_input,
+                })
                 .collect(),
             snippets: self
                 .snippets
@@ -345,6 +352,7 @@ fn named(id: Uuid, name: &str) -> web::Launchable {
         name: name.to_string(),
         icon: None,
         url: None,
+        require_input: false,
     }
 }
 

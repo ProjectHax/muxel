@@ -639,6 +639,8 @@ pub(super) fn library_runner_run(
             preset_id,
             auto_mode_presses: content.auto_mode_presses,
             prompt: content.prompt,
+            placement: content.placement,
+            require_input: content.require_input,
         }),
     }
 }
@@ -2917,6 +2919,8 @@ mod tests {
                     prompt: "review".to_string(),
                     preset: None,
                     auto_mode_presses: 0,
+                    placement: muxel_core::RunnerPlacement::default(),
+                    require_input: false,
                 },
             });
         LibraryHub::take_from(&mut s)
@@ -3137,6 +3141,8 @@ mod menu_tests {
                 prompt: "p".to_string(),
                 preset: preset.map(str::to_string),
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             },
         }
     }
@@ -4417,6 +4423,8 @@ mod shared_runner_tests {
             prompt: prompt.to_string(),
             preset: preset.map(str::to_string),
             auto_mode_presses: 2,
+            placement: muxel_core::RunnerPlacement::default(),
+            require_input: false,
         }
     }
 

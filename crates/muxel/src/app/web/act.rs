@@ -581,12 +581,17 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Did {
+        if runner.require_input && details.trim().is_empty() {
+            return Err(t("This task requires input.").to_string());
+        }
         let worktree = self.web_worktree(&at)?;
         let pid = at.project;
         let target = self.web_target(pid, at.beside)?;
         let asked = AskedFor {
             project: pid,
             agent: self.current_preset_id(),
+            target: None,
+            worktree: None,
         };
         runner.preset_id = runner.preset_id.or(asked.agent);
         self.opening(Some(pid), cx, |app, cx| {

@@ -369,7 +369,15 @@ function fresh(kind: Listed): SavedItem | null {
     case "runner":
       return {
         kind,
-        item: { id, name: t("New runner"), preset_id: null, auto_mode_presses: 3, prompt: "{{input}}" },
+        item: {
+          id,
+          name: t("New runner"),
+          preset_id: null,
+          auto_mode_presses: 3,
+          prompt: "{{input}}",
+          placement: "right_pane",
+          require_input: false,
+        },
       };
     case "snippet":
       return { kind, item: { id, name: t("New snippet"), text: "", submit: false } };

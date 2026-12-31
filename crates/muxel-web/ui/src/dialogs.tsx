@@ -124,6 +124,7 @@ interface Wanted {
   value: string;
   hint?: string;
   several?: boolean;
+  required?: boolean;
   go: string;
   /** Whom it is for: those chosen of them. */
   among?: { id: string; title: string }[];
@@ -138,14 +139,22 @@ export const askFor = (what: Wanted): void => void (wanted.value = what);
 function Line({ line }: { line: Wanted }) {
   const [text, setText] = useState(line.value);
   const field = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
-  useEffect(() => field.current?.select(), []);
+  useEffect(() => {
+    field.current?.focus();
+    field.current?.select();
+  }, []);
   const close = (): void => {
     wanted.value = null;
   };
   const among = line.among ?? [];
   const [left, setLeft] = useState<string[]>([]);
   const chosen = among.map(({ id }) => id).filter((id) => !left.includes(id));
+  const missing = Boolean(line.required && !text.trim());
   const send = (): void => {
+    if (missing) {
+      field.current?.focus();
+      return;
+    }
     if (line.among && !chosen.length) return;
     close();
     line.done(text, chosen);
@@ -202,7 +211,7 @@ function Line({ line }: { line: Wanted }) {
         )}
         <div class="mt-3 flex justify-end gap-2">
           <DialogButton onClick={close}>{cancelLabel()}</DialogButton>
-          <DialogButton kind="primary" submit>
+          <DialogButton kind="primary" submit disabled={missing}>
             {line.go}
           </DialogButton>
         </div>
@@ -254,29 +263,39 @@ export function rename(what: Named, value: string): void {
 }
 
 export function runTask(
-  runner: { id: string; name: string },
+  runner: { id: string; name: string; requireInput?: boolean },
   project: string,
   beside: string | null,
   worktree: string | null = null,
 ): void {
-  askDetails(runner.name, (details) =>
-    run({ name: "runRunner", runner: runner.id, project, beside, details, worktree }),
+  askDetails(
+    runner.name,
+    (details) => run({ name: "runRunner", runner: runner.id, project, beside, details, worktree }),
+    Boolean(runner.requireInput),
   );
 }
 
 /** One from a shared library. Before its first run muxel shows what it does. */
-export function runSharedTask(shared: Shared, project: string, beside: string | null): void {
-  askDetails(shared.item, (details) =>
-    run({ name: "runSharedRunner", shared, project, beside, details }),
+export function runSharedTask(
+  shared: Shared,
+  project: string,
+  beside: string | null,
+  required = false,
+): void {
+  askDetails(
+    shared.item,
+    (details) => run({ name: "runSharedRunner", shared, project, beside, details }),
+    required,
   );
 }
 
-function askDetails(title: string, go: (details: string) => void): void {
+function askDetails(title: string, go: (details: string) => void, required: boolean): void {
   wanted.value = {
     title,
     value: "",
-    hint: t("Anything to add for this run (optional)"),
+    hint: required ? t("Details (required)") : t("Anything to add for this run (optional)"),
     several: true,
+    required,
     go: t("Run"),
     done: (details) => go(details.trim()),
   };

@@ -44,13 +44,13 @@ use muxel_core::{
     ACCOMPLISHMENTS_FILE, AgentActivity, AgentActivityState, AgentPreset, FocusDir, Identity,
     InjectionMode, Instance, InstanceKind, Loop, LoopSchedule, MEMORY_DIR, MEMORY_FILE, PaneNode,
     PostRunAction, Project, REMINDERS_FILE, RemoteHost, RemoteLayout, RemoteOs, RemoteRef,
-    ResolvedLaunch, Runner, SavedAgent, SavedItem, SavedKind, Snippet, SplitDirection, SshAuth,
-    StartupAgent, Workspace, WorkspaceMeta, WorkspacesIndex, Worktree, accomplishments_instruction,
-    add_tab, add_tab_at, agent_activity_label, append_agent_instruction,
-    codex_developer_instructions_override, file_link_instruction, focus_in_direction,
-    memory_instruction, memory_reference, migrate_worktrees, move_into_split, move_into_tabs,
-    move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction, remove,
-    repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
+    ResolvedLaunch, Runner, RunnerPlacement, SavedAgent, SavedItem, SavedKind, Snippet,
+    SplitDirection, SshAuth, StartupAgent, Workspace, WorkspaceMeta, WorkspacesIndex, Worktree,
+    accomplishments_instruction, add_tab, add_tab_at, agent_activity_label,
+    append_agent_instruction, codex_developer_instructions_override, file_link_instruction,
+    focus_in_direction, memory_instruction, memory_reference, migrate_worktrees, move_into_split,
+    move_into_tabs, move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction,
+    remove, repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
     set_split_sizes, set_tab_order, split, split_beside, ssh, swap_instances, swap_panes,
     sync_agent_injection_modes, sync_codex_approval_args,
 };
@@ -3447,6 +3447,8 @@ mod launch_instruction_transport_tests {
                 preset_id: None,
                 auto_mode_presses: 3,
                 prompt: "Review the change".into(),
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             }
             .build_instance(project.id, preset, "")
         };
@@ -6961,6 +6963,10 @@ struct AskedFor {
     project: Uuid,
     /// The preset for a task whose agent is "Current".
     agent: Option<Uuid>,
+    /// Explicit anchor pane (e.g. from the command palette or a worktree row).
+    target: Option<Uuid>,
+    /// Worktree to resume into when launched from a worktree row.
+    worktree: Option<Uuid>,
 }
 
 /// What was typed into "Run task" for an agent that hasn't started.
@@ -6988,8 +6994,10 @@ struct HostFolder {
 /// How a freshly-spawned agent joins the active project's layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementMode {
-    /// Split the target pane, creating a new pane beside it.
+    /// Split the target pane, creating a new pane after it (right/below).
     Split(SplitDirection),
+    /// Split the target pane, creating a new pane ahead of it (left/above).
+    SplitBefore(SplitDirection),
     /// Add the agent as a new tab in the target pane.
     Tab,
 }
@@ -11195,6 +11203,9 @@ impl MuxelApp {
             let mut kept = this.run_details.iter_mut();
             if let Some(typed) = kept.find(|typed| Some(typed.pane) == shown) {
                 typed.text = field.read(cx).value().trim().to_owned();
+            }
+            if this.show_run_dialog {
+                cx.notify();
             }
         })
         .detach();
@@ -21728,16 +21739,18 @@ impl MuxelApp {
             }
         }
 
-        let direction = match placement {
-            PlacementMode::Split(direction) => Some(direction),
-            PlacementMode::Tab => None,
+        let (direction, before) = match placement {
+            PlacementMode::Split(direction) => (Some(direction), false),
+            PlacementMode::SplitBefore(direction) => (Some(direction), true),
+            PlacementMode::Tab => (None, false),
         };
         if !self.workspace.project_mut(pid).is_some_and(|project| {
-            muxel_core::control::place_new_pane(
+            muxel_core::control::place_new_pane_beside(
                 &mut project.layout,
                 placed_target,
                 iid,
                 direction,
+                before,
                 !focus,
             )
         }) {
@@ -23895,6 +23908,9 @@ impl MuxelApp {
                 }
                 Some(PlacementMode::Split(direction)) => anchor()
                     .is_some_and(|anchor| split(&mut project.layout, anchor, direction, iid)),
+                Some(PlacementMode::SplitBefore(direction)) => anchor().is_some_and(|anchor| {
+                    split_beside(&mut project.layout, anchor, direction, iid, true)
+                }),
                 None => muxel_core::placement::place_resource(
                     &mut project.layout,
                     iid,
@@ -24457,6 +24473,16 @@ impl MuxelApp {
         let (pid, panes) = (project.id, project.instances());
         let near = self.palette_pane(cx).filter(|iid| panes.contains(iid));
         let target = near.or_else(|| self.window_active_instance(project));
+        if runner.require_input {
+            let asked = AskedFor {
+                project: pid,
+                agent: self.current_preset_id(),
+                target,
+                worktree: None,
+            };
+            self.show_details_dialog_for(ActiveRunner::Local(runner.id), Some(asked), window, cx);
+            return;
+        }
         self.run_runner_inner(runner, String::new(), pid, target, None, window, cx);
     }
 
@@ -25093,9 +25119,21 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asked = self.asked_here();
+        self.show_details_dialog_for(runner, asked, window, cx);
+    }
+
+    /// Show the "Run task" details dialog for `runner` with an explicit launch target.
+    fn show_details_dialog_for(
+        &mut self,
+        runner: ActiveRunner,
+        asked: Option<AskedFor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runners_menu = None;
         self.active_runner = Some(runner);
-        self.run_dialog_for = self.asked_here();
+        self.run_dialog_for = asked;
         self.show_run_dialog = true;
         // Details left here by Cancel are only for the runner they were typed for. Those of
         // an agent that didn't start are for its project, too.
@@ -25123,8 +25161,15 @@ impl MuxelApp {
         let shown = self.run_details_shown;
         self.run_details
             .retain(|typed| !typed.text.is_empty() || Some(typed.pane) == shown);
-        let field = self.runner_input.read(cx).focus_handle(cx);
-        window.focus(&field, cx);
+        let placeholder = if self.run_dialog_requires_input() {
+            t("Details (required)")
+        } else {
+            t("Additional details (optional)")
+        };
+        self.runner_input.update(cx, |field, cx| {
+            field.set_placeholder(placeholder, window, cx);
+            field.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -25161,10 +25206,19 @@ impl MuxelApp {
 
     /// Run-dialog "Run": read the typed details and launch the active runner.
     fn execute_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_runner.is_none() {
+            return;
+        }
+        let details = self.runner_input.read(cx).value().trim().to_string();
+        if self.run_dialog_requires_input() && details.is_empty() {
+            self.runner_input
+                .update(cx, |field, cx| field.focus(window, cx));
+            cx.notify();
+            return;
+        }
         let Some(active) = self.active_runner.take() else {
             return;
         };
-        let details = self.runner_input.read(cx).value().trim().to_string();
         // Sent: from here it's for the new pane, and what is typed next is for neither.
         if let Some(sent) = self.run_details_shown.take() {
             self.run_details.retain(|typed| typed.pane != sent);
@@ -25217,11 +25271,16 @@ impl MuxelApp {
     fn asked_here(&self) -> Option<AskedFor> {
         let project = self.workspace.active_project?;
         let agent = self.current_preset_id();
-        Some(AskedFor { project, agent })
+        Some(AskedFor {
+            project,
+            agent,
+            target: None,
+            worktree: None,
+        })
     }
 
     /// Launch `runner` (private, or a transient one built from a library
-    /// runner's content) as it was `asked` for, beside that project's active pane.
+    /// runner's content) as it was `asked` for, placed according to `runner.placement`.
     fn launch_runner(
         &mut self,
         mut runner: Runner,
@@ -25236,14 +25295,18 @@ impl MuxelApp {
             self.say_not_started(&runner.name, why, cx);
             return None;
         };
+        let panes = project.instances();
         // Not the project's any more if the main window has gone to another one since.
-        let target = if self.workspace.active_project == Some(pid) {
-            self.active_instance
-        } else {
-            project.preferred_instance()
-        };
+        let target = asked.target.filter(|iid| panes.contains(iid)).or_else(|| {
+            if self.workspace.active_project == Some(pid) {
+                self.active_instance
+            } else {
+                project.preferred_instance()
+            }
+        });
+        let worktree = asked.worktree.map(WorktreeChoice::Resume);
         runner.preset_id = runner.preset_id.or(asked.agent);
-        self.run_runner_inner(runner, details, pid, target, None, window, cx)
+        self.run_runner_inner(runner, details, pid, target, worktree, window, cx)
     }
 
     /// Run a runner (e.g. Review) INSIDE worktree `wid`, so the agent's cwd is the
@@ -25268,6 +25331,16 @@ impl MuxelApp {
             .into_iter()
             .next()
             .or(self.active_instance);
+        if runner.require_input {
+            let asked = AskedFor {
+                project: pid,
+                agent: self.current_preset_id(),
+                target,
+                worktree: Some(wid),
+            };
+            self.show_details_dialog_for(ActiveRunner::Local(runner.id), Some(asked), window, cx);
+            return;
+        }
         self.run_runner_inner(
             runner,
             String::new(),
@@ -25309,17 +25382,14 @@ impl MuxelApp {
                 return None;
             }
         };
+        let placement = match runner.placement {
+            RunnerPlacement::Tab => PlacementMode::Tab,
+            RunnerPlacement::LeftPane => PlacementMode::SplitBefore(SplitDirection::Horizontal),
+            RunnerPlacement::RightPane => PlacementMode::Split(SplitDirection::Horizontal),
+        };
         let instance = runner.build_instance(pid, &preset, &details);
         let iid = instance.id;
-        self.place_and_spawn(
-            pid,
-            instance,
-            PlacementMode::Split(SplitDirection::Horizontal),
-            target,
-            worktree,
-            window,
-            cx,
-        );
+        self.place_and_spawn(pid, instance, placement, target, worktree, window, cx);
         Some(iid)
     }
 
@@ -41340,6 +41410,8 @@ impl MuxelApp {
         self.settings_ui.selected_runner = Some(id);
         self.settings_ui.r_preset_id = r.preset_id;
         self.settings_ui.r_presses = r.auto_mode_presses;
+        self.settings_ui.r_placement = r.placement;
+        self.settings_ui.r_require_input = r.require_input;
         self.settings_ui
             .r_name
             .update(cx, |s, cx| s.set_value(r.name.clone(), window, cx));
@@ -41361,6 +41433,8 @@ impl MuxelApp {
             preset_id: None,
             auto_mode_presses: 3,
             prompt: "{{input}}".to_string(),
+            placement: RunnerPlacement::default(),
+            require_input: false,
         });
         self.persist_settings();
         self.open_runner_editor(id, window, cx);
@@ -41866,6 +41940,18 @@ impl MuxelApp {
     fn adjust_runner_presses(&mut self, delta: i8, cx: &mut Context<Self>) {
         let v = self.settings_ui.r_presses as i8 + delta;
         self.settings_ui.r_presses = v.clamp(0, 9) as u8;
+        cx.notify();
+    }
+
+    /// Set where the runner being edited opens its agent.
+    fn set_runner_placement(&mut self, placement: RunnerPlacement, cx: &mut Context<Self>) {
+        self.settings_ui.r_placement = placement;
+        cx.notify();
+    }
+
+    /// Toggle whether the runner being edited requires non-empty input before launching.
+    fn toggle_runner_require_input(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.r_require_input = !self.settings_ui.r_require_input;
         cx.notify();
     }
 
@@ -42496,7 +42582,7 @@ impl MuxelApp {
         };
         let heading = match placement {
             PlacementMode::Tab => t("New tab agent"),
-            PlacementMode::Split(_) => t("New pane agent"),
+            PlacementMode::Split(_) | PlacementMode::SplitBefore(_) => t("New pane agent"),
         };
         let pid = self
             .workspace
@@ -43015,11 +43101,25 @@ impl MuxelApp {
         }
     }
 
+    fn run_dialog_requires_input(&self) -> bool {
+        match self.active_runner.as_ref() {
+            Some(ActiveRunner::Local(id)) => self
+                .runners
+                .iter()
+                .find(|runner| runner.id == *id)
+                .is_some_and(|runner| runner.require_input),
+            Some(ActiveRunner::Library { shown, .. }) => shown.require_input,
+            None => false,
+        }
+    }
+
     /// Run-dialog: show the runner's prompt + collect extra details, then run.
     fn render_run_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some((name, prompt)) = self.run_dialog_content() else {
             return div().into_any_element();
         };
+        let missing_input = self.run_dialog_requires_input()
+            && self.runner_input.read(cx).value().trim().is_empty();
         let title = tf("Run: {name}", &[("name", name)]);
         let preview = prompt.replace("{{input}}", "…").trim().to_string();
         modal_backdrop()
@@ -43070,9 +43170,16 @@ impl MuxelApp {
                                         this.close_run_dialog(window, cx)
                                     })),
                             )
-                            .child(Button::new("run-go").primary().label(t("Run")).on_click(
-                                cx.listener(|this, _e, window, cx| this.execute_runner(window, cx)),
-                            )),
+                            .child(
+                                Button::new("run-go")
+                                    .debug_selector(|| "run-go".into())
+                                    .primary()
+                                    .disabled(missing_input)
+                                    .label(t("Run"))
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.execute_runner(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()

@@ -353,6 +353,8 @@ fn review() -> Runner {
         prompt: "Look at {{input}}".into(),
         preset_id: None,
         auto_mode_presses: 0,
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
 }
 

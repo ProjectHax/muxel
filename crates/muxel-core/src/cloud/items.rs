@@ -114,6 +114,10 @@ pub struct RunnerItem {
     pub auto_mode_presses: u8,
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub placement: crate::RunnerPlacement,
+    #[serde(default)]
+    pub require_input: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +446,8 @@ pub fn extract(settings: &Settings, r: &Resolver, collections: &[Collection]) ->
                     preset_name: r.preset_name(x.id, x.preset_id),
                     auto_mode_presses: x.auto_mode_presses,
                     prompt: x.prompt.clone(),
+                    placement: x.placement,
+                    require_input: x.require_input,
                 }),
             })),
             Collection::Snippets => out.extend(settings.snippets.iter().map(|x| LocalItem {
@@ -639,7 +645,9 @@ pub fn apply(
                     x.id,
                     x.name == item.name
                         && x.prompt == item.prompt
-                        && x.auto_mode_presses == item.auto_mode_presses,
+                        && x.auto_mode_presses == item.auto_mode_presses
+                        && x.placement == item.placement
+                        && x.require_input == item.require_input,
                 )
             });
             if let Some(old) = applied.adopted_from
@@ -653,6 +661,8 @@ pub fn apply(
                 preset_id,
                 auto_mode_presses: item.auto_mode_presses,
                 prompt: item.prompt,
+                placement: item.placement,
+                require_input: item.require_input,
             };
             applied.changed = upsert(&mut settings.runners, |x| x.id, id, runner);
         }
@@ -1051,6 +1061,8 @@ pub fn team_library(items: &BTreeMap<String, Vec<(Uuid, Value)>>) -> crate::libr
                     prompt: sanitize(&r.prompt),
                     preset: preset(&r.preset_name),
                     auto_mode_presses: r.auto_mode_presses,
+                    placement: r.placement,
+                    require_input: r.require_input,
                 },
             })
             .collect(),
@@ -1148,6 +1160,8 @@ mod tests {
             preset_name: Some("Gone".into()),
             auto_mode_presses: 0,
             prompt: String::new(),
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         })
         .unwrap();
         let id = Uuid::from_u128(5);
