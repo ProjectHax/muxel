@@ -1590,7 +1590,9 @@ feature is added or changed, update the matching entry here in the same change**
   ready if you are still in that pane.
   The toolbar can open the current page in the system browser. Native page context
   menus remain usable, and WebView2 stores its profile under muxel's app-data
-  directory rather than beside the executable.
+  directory rather than beside the executable. On Windows, other panes can
+  respond while WebView2 sets up copy shortcuts. If you submit another address
+  during startup, only the latest one loads.
 - **Linux: a separate browser window** — gpui can't embed WebKitGTK, so links open
   in a muxel-managed browser window (a crash-isolated `muxel --browser` process);
   if WebKit isn't installed it falls back to the system browser with a note.
