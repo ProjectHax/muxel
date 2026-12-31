@@ -1808,8 +1808,11 @@ feature is added or changed, update the matching entry here in the same change**
   still recheck the current grant. Human toolbar creation is unaffected.
 - **Reads what the agent actually said** — `show` returns the last prompt and the
   model's last reply the way read-aloud finds them (a local Claude pane's session
-  transcript, otherwise the pane's scrollback), and for a blocked
-  agent the question with its numbered options read off the screen (each option's
+  transcript, otherwise the pane's scrollback). `show --full` and whole-turn
+  read-aloud include Claude's earlier messages even when a tool call separates
+  them from a short final message. That short reply must match the current
+  answer in the pane. For a blocked agent, `show` also gives the
+  question with its numbered options read off the screen (each option's
   label, and the description Codex and Grok print beside it). In tmux, where only its
   title says that a Codex asks, or a card that tmux doesn't place in the agent's own pane,
   `show` gives no question and `answer` refuses, because the

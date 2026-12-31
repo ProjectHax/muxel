@@ -7519,17 +7519,7 @@ impl ReplySource {
         opts: &muxel_core::readaloud::SpeakOptions,
     ) -> Option<String> {
         use muxel_core::readaloud;
-        let screen = self.screen;
-        // The transcript is exact — the model's own markdown, with every tool call
-        // a separate entry — but only while it is the conversation on screen: a
-        // stale session binding must never read out some other conversation.
-        let reply = self
-            .transcript
-            .as_deref()
-            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(&jsonl, scope))
-            .filter(|reply| readaloud::reply_on_screen(reply, &screen))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))?;
+        let reply = self.last_reply(scope)?;
         let spoken = readaloud::speakable(&reply, opts);
         if spoken.is_empty() {
             return None;
@@ -7542,25 +7532,21 @@ impl ReplySource {
         })
     }
 
+    /// Keep the verified transcript with the reply so `ctl show` can take
+    /// its prompt from the same conversation.
+    fn transcript_reply(&self, scope: muxel_core::ReadAloudScope) -> Option<(String, String)> {
+        let jsonl = read_file_tail(self.transcript.as_deref()?, READ_ALOUD_TRANSCRIPT_BYTES)?;
+        let reply = muxel_core::readaloud::visible_claude_reply(&jsonl, &self.screen, scope)?;
+        Some((jsonl, reply))
+    }
+
     /// The pane's last reply as written, not as it would be spoken: the way
     /// `ctl show` finds it. The transcript's, while it is the conversation on
     /// screen; otherwise the screen's. Blocking — call it off the UI thread.
-    fn last_reply(self, scope: muxel_core::ReadAloudScope) -> Option<String> {
-        use muxel_core::readaloud;
-        let screen = self.screen;
-        let transcript = self
-            .transcript
-            .as_deref()
-            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .filter(|jsonl| {
-                // A stale session binding must never answer for another conversation.
-                readaloud::reply_from_claude_transcript(jsonl, scope)
-                    .is_some_and(|reply| readaloud::reply_on_screen(&reply, &screen))
-            });
-        transcript
-            .as_deref()
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(jsonl, scope))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))
+    fn last_reply(&self, scope: muxel_core::ReadAloudScope) -> Option<String> {
+        self.transcript_reply(scope)
+            .map(|(_, reply)| reply)
+            .or_else(|| muxel_core::readaloud::reply_from_screen(&self.screen, scope))
     }
 }
 

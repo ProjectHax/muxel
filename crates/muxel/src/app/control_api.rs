@@ -3666,28 +3666,19 @@ fn show_value(
     sent: Option<String>,
     scope: ReadAloudScope,
 ) -> Value {
-    let screen = source.screen;
-    let transcript = source
-        .transcript
-        .as_deref()
-        .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-        .filter(|jsonl| {
-            // A stale session binding must never answer for another conversation.
-            readaloud::reply_from_claude_transcript(jsonl, scope)
-                .is_some_and(|reply| readaloud::reply_on_screen(&reply, &screen))
-        });
-    let (reply, reply_from) = match transcript
-        .as_deref()
-        .and_then(|jsonl| readaloud::reply_from_claude_transcript(jsonl, scope))
-    {
-        Some(reply) => (Some(reply), "transcript"),
-        None => (readaloud::reply_from_screen(&screen, scope), "screen"),
+    let (transcript, reply, reply_from) = match source.transcript_reply(scope) {
+        Some((jsonl, reply)) => (Some(jsonl), Some(reply), "transcript"),
+        None => (
+            None,
+            readaloud::reply_from_screen(&source.screen, scope),
+            "screen",
+        ),
     };
     let prompt = transcript
         .as_deref()
         .and_then(ctl::prompt_from_claude_transcript)
         .map(|text| (text, "transcript"))
-        .or_else(|| readaloud::prompt_from_screen(&screen).map(|text| (text, "screen")))
+        .or_else(|| readaloud::prompt_from_screen(&source.screen).map(|text| (text, "screen")))
         .or_else(|| sent.map(|text| (text, "muxel")));
     json!({
         "agent": info,
