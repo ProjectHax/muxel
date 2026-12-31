@@ -187,8 +187,9 @@ struct Instance: Codable, Equatable, Identifiable {
     var systemPrompt: String?
     var injection: InjectionMode = .none
     var instructionInjection: InjectionMode?
-    /// The caller's `ctl new --system-prompt` on a task pane. The phone doesn't
-    /// apply it, but preserves it so a layout write-back doesn't strip it.
+    /// The caller's `ctl new --system-prompt`, with or without a task. The phone
+    /// never types or passes it, but preserves it so a layout write-back doesn't
+    /// strip it.
     var controlInstructions: String?
     var preset: String = ""
     var presetId: String?

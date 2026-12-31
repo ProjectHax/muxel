@@ -1789,7 +1789,8 @@ Both mouse-down and release must belong to that same armed card.
 It replaces the preset's configured system prompt with the task; preset arguments are kept.
 `--system-prompt` (`-` reads stdin) or `--system-prompt-file` gives the pane your own instructions in place of the preset's, with or without --prompt.
 They need a preset that passes instructions apart from the conversation, as Claude, Codex, Grok and Muse do; line breaks may become spaces.
-muxel puts them on the agent's command line, which other programs can read, even when they came from stdin or a file. Keep anything private in a file and have the system prompt name it.
+A launch that couldn't carry them (too long, characters a Windows batch file can't take, Muse settings that can't take muxel's hook) is refused with parameter_unsupported.
+muxel saves them with the pane and puts them on the agent's command line, which other programs can read, even when they came from stdin or --system-prompt-file. Keep anything private in a file and have the system prompt name it.
 The typed task stays exact; automatic instructions use a separate flag/config channel when available.
 In Git Bash, set MSYS_NO_PATHCONV=1 for leading-slash prompts, or use --prompt - with stdin.
 Its task text is discarded after the first launch and is not re-typed on a later launch.
@@ -1830,7 +1831,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; it goes on the agent's command line, so keep anything private in a file and have it name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
@@ -2420,9 +2421,11 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   limited to 10,000 characters. The pane keeps it across restarts. It needs a
   preset that passes instructions apart from the conversation, as Claude, Codex,
   Grok and Muse do, and whose Extra args don't already set them; anything else
-  receives `parameter_unsupported`. Line breaks may become spaces. muxel puts the
-  text on the agent's command line, where other programs can read it, even when
-  it came from stdin or a file: keep anything private in a file and have the
+  receives `parameter_unsupported`. So does a launch that couldn't carry the
+  text: too long, characters a Windows batch file can't take, or Muse settings
+  that can't take muxel's hook. Line breaks may become spaces. muxel saves the
+  text with the pane and puts it on the agent's command line, where other
+  programs can read it, even when it came from stdin or a file: keep anything private in a file and have the
   system prompt tell the agent to read that file. Creation preserves the selected tab, focus, project and
   window by default, without raising the window. `--focus` selects the new pane
   and activates its window. `--background` is accepted as a compatibility no-op,

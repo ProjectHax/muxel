@@ -11,7 +11,16 @@ All notable changes to muxel are documented here. This project adheres to
   `--prompt`. It replaces the preset's system prompt for that pane, stays with
   it across restarts and is shown in full on the approval card. It works with
   agents that take instructions apart from the conversation, such as Claude,
-  Codex, Grok and Muse.
+  Codex, Grok and Muse. If the agent couldn't be given the text, muxel refuses
+  the request with the reason instead of opening a pane without it.
+
+### Fixed
+- **Codex gets a preset's system prompt exactly as written** — text such as
+  `42`, or a quoted phrase followed by `#`, could reach Codex changed or cut
+  short.
+- **A failed launch no longer shows the agent's whole command line** — on
+  Windows, the log and the pane repeated all of it, instructions included. They
+  now name the program and give the reason.
 
 ## [0.4.8] — 2026-12-29
 

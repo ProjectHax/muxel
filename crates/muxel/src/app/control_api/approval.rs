@@ -83,6 +83,7 @@ impl MuxelApp {
         let prepared = (|| -> CtlResult<_> {
             let pid = self.control_new_destination(&query)?;
             let preview = self.prepare_control_new(pid, &options)?;
+            self.check_control_new_launch(&preview)?;
             let preset = preview
                 .preset_id
                 .and_then(|id| self.presets.iter().find(|p| p.id == id))
@@ -324,18 +325,26 @@ impl MuxelApp {
             // `ssh me@devbox`): show the program and its arguments as well.
             details.push((t("Command"), ctl::card_lines(&preset_argv(preview))));
         }
-        if let Some(text) = &request.options.system_prompt {
-            // It steers the whole conversation, so it is shown in full as well.
+        // Both are what is being approved, the system prompt for the whole
+        // conversation: all of each, in the scrolling details.
+        for (label, text) in [
+            (t("System prompt"), request.options.system_prompt_text()),
+            (t("Prompt"), request.options.prompt.as_deref()),
+        ] {
+            let Some(text) = text else { continue };
             let shown = ctl::card_prompt(text, ctl::MAX_PROMPT_CHARS);
-            debug_assert_eq!(shown.omitted_chars, 0);
-            details.push((t("System prompt"), shown.text));
-        }
-        if let Some(prompt) = &request.options.prompt {
-            // The task is what is being approved: all of it, in the scrolling
-            // details. Validation refuses a task longer than the card shows.
-            let shown = ctl::card_prompt(prompt, ctl::MAX_PROMPT_CHARS);
-            debug_assert_eq!(shown.omitted_chars, 0);
-            details.push((t("Prompt"), shown.text));
+            details.push((label, shown.text));
+            // Validation refuses a longer text, so this is never needed. If it
+            // ever is, the person deciding has to know.
+            if shown.omitted_chars > 0 {
+                details.push((
+                    t("Not shown"),
+                    tf(
+                        "{count} more characters",
+                        &[("count", &shown.omitted_chars.to_string())],
+                    ),
+                ));
+            }
         }
         let waiting = self.control_approvals.len().saturating_sub(1);
         let card = div()

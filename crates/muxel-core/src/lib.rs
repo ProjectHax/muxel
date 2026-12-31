@@ -581,9 +581,9 @@ pub struct Instance {
     /// Older task records omit this and receive no extra typed instructions.
     #[serde(default)]
     pub instruction_injection: Option<InjectionMode>,
-    /// The caller's `ctl new --system-prompt` on a `--prompt` pane, whose
-    /// `system_prompt` holds the task instead. Goes out through
-    /// `instruction_injection`, and stays after the task is erased.
+    /// The caller's `ctl new --system-prompt`, used in place of `system_prompt`
+    /// on every launch. Kept apart from it because a `--prompt` pane holds its
+    /// task there, and because the phone types that field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_instructions: Option<String>,
     /// Name of the preset this instance was created from (for display).

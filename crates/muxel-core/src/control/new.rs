@@ -62,6 +62,11 @@ pub const MAX_LABEL_CHARS: usize = 100;
 pub const MAX_PROMPT_CHARS: usize = 10_000;
 
 impl NewOptions {
+    /// The caller's system prompt as it is checked, shown, saved and sent.
+    pub fn system_prompt_text(&self) -> Option<&str> {
+        self.system_prompt.as_deref().map(str::trim)
+    }
+
     /// Also checked by the server: callers may send JSON without using the CLI.
     pub fn validate(&self) -> Result<(), String> {
         for (param, value) in [
@@ -103,11 +108,11 @@ impl NewOptions {
                 "--prompt is limited to {MAX_PROMPT_CHARS} characters, so its approval card can show all of it"
             ));
         }
-        if let Some(text) = &self.system_prompt {
-            if text.trim().is_empty() || text.contains('\0') {
+        if let Some(text) = self.system_prompt_text() {
+            if text.is_empty() || text.contains('\0') {
                 return Err("--system-prompt needs non-empty text without NUL".into());
             }
-            if text.trim().chars().count() > MAX_PROMPT_CHARS {
+            if text.chars().count() > MAX_PROMPT_CHARS {
                 return Err(format!(
                     "--system-prompt is limited to {MAX_PROMPT_CHARS} characters, so its approval card can show all of it"
                 ));
@@ -218,11 +223,11 @@ impl NewOptions {
                     "`ctl new` opens terminal panes; browser presets are not supported yet".into(),
                 );
             }
-            let system_prompt = self.system_prompt.as_ref().map(|text| text.trim());
+            let system_prompt = self.system_prompt_text();
             if system_prompt.is_some() {
                 check_instruction_channel(&preset)?;
             }
-            if let Some(prompt) = &self.prompt {
+            let mut instance = if let Some(prompt) = &self.prompt {
                 if !crate::readaloud::is_agent_program(preset.program.as_deref()) {
                     return Err(creation_refusal(ErrorCode::PromptUnsupported));
                 }
@@ -241,15 +246,17 @@ impl NewOptions {
                 // newline would be an extra Enter without bracketed paste.
                 instance.system_prompt = Some(prompt.trim_end().to_string());
                 instance.instruction_injection = Some(preset.injection.clone());
-                instance.control_instructions = system_prompt.map(str::to_owned);
                 instance
             } else {
                 let mut instance = Instance::from_preset(project.id, &preset);
-                if let Some(text) = system_prompt {
-                    instance.system_prompt = Some(text.to_owned());
+                if system_prompt.is_some() {
+                    // Kept out of the field a phone would type from.
+                    instance.system_prompt = None;
                 }
                 instance
-            }
+            };
+            instance.control_instructions = system_prompt.map(str::to_owned);
+            instance
         };
         instance.control_created = true;
         instance.custom_name = self.name.clone();
@@ -289,6 +296,9 @@ fn check_instruction_channel(preset: &AgentPreset) -> Result<(), Error> {
         _ if codex => "--config=developer_instructions={}",
         InjectionMode::CliFlag { flag } if !flag.trim().is_empty() => flag,
         InjectionMode::SessionHook if crate::muse::is_program(preset.program.as_deref()) => {
+            if crate::muse::has_hook_override(&preset.args) {
+                return refuse("its Extra args replace the hooks that would carry it");
+            }
             return Ok(());
         }
         _ => {

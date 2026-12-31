@@ -1395,29 +1395,22 @@ impl CommandSpec {
         }
     }
 
-    /// A batch file has its arguments parsed again by cmd.exe, and
-    /// CreateProcessW takes 32,767 UTF-16 units in all. The length is an
-    /// estimate on the high side: quoting can double a quote or a backslash,
-    /// and the rest of the limit is left for what muxel adds as it spawns.
+    /// A batch file has its arguments parsed again by cmd.exe.
     #[cfg(windows)]
     fn command_line_carries(&self, task: &str) -> bool {
-        const MAX_UNITS: usize = 31_000;
         let Ok(program) = self.program_for_spawn() else {
             return false;
         };
-        let units = std::iter::once(program.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .chain([task])
-            .map(|arg| {
-                let doubled = arg.bytes().filter(|byte| b"\"\\".contains(byte)).count();
-                arg.encode_utf16().count() + doubled + 3
-            })
-            .sum::<usize>();
+        let units = command_line_units(
+            std::iter::once(program.as_str())
+                .chain(self.args.iter().map(String::as_str))
+                .chain([task]),
+        );
         // A program not found here is looked up again as it spawns, and may turn
         // out to be a batch file.
         let path = std::path::Path::new(&program);
         let found = path.components().count() > 1 && path.is_file();
-        found && !is_windows_batch_program(&program) && units <= MAX_UNITS
+        found && !is_windows_batch_program(&program) && units <= MAX_COMMAND_UNITS
     }
 
     /// Linux refuses a single argument of 128 KiB, counting its NUL.
@@ -1426,17 +1419,25 @@ impl CommandSpec {
         task.len() < 128 * 1024
     }
 
-    fn spawn_command_error(error: anyhow::Error, task_in_argv: bool) -> anyhow::Error {
+    /// The PTY error can contain the entire command line, which can hold a task
+    /// or a system prompt. On Windows the system's own reason follows it.
+    fn spawn_command_error(
+        error: anyhow::Error,
+        program: &str,
+        task_in_argv: bool,
+    ) -> anyhow::Error {
+        let shown = error.to_string();
+        let quotes_command_line = shown.starts_with("CreateProcessW `");
+        let reason = quotes_command_line
+            .then(|| shown.rsplit_once("` failed: "))
+            .flatten()
+            .map_or(String::new(), |(_, reason)| format!(": {reason}"));
         if task_in_argv {
-            // The PTY error can contain the entire command line. On Windows the
-            // system's own reason follows it.
-            let error = error.to_string();
-            let reason = error
-                .starts_with("CreateProcessW `")
-                .then(|| error.rsplit_once("` failed: "))
-                .flatten()
-                .map_or(String::new(), |(_, reason)| format!(": {reason}"));
             anyhow::anyhow!("could not spawn the agent with its initial task{reason}")
+        } else if quotes_command_line {
+            anyhow::anyhow!("could not spawn `{program}`{reason}")
+        } else if shown.starts_with("invalid encoding for command line argument") {
+            anyhow::anyhow!("could not spawn `{program}`: an argument contains NUL")
         } else {
             error.context("spawn command")
         }
@@ -2745,7 +2746,7 @@ impl TerminalSession {
             .flatten();
         // The retry is for a program that never started, so only one gets the task.
         let spawned = {
-            let _quiet = task_in_argv.then(TaskSpawn::begin);
+            let _quiet = ProgramSpawn::begin();
             spawn_on_pty(pair, builder, open_pty)
         };
         if task_in_argv && let Some(owner) = &spec.startup_turn {
@@ -2756,8 +2757,11 @@ impl TerminalSession {
                     .as_millis() as i64
             }));
         }
-        let (pair, child) =
-            spawned.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
+        let (pair, child) = spawned.map_err(|error| {
+            let error = CommandSpec::spawn_command_error(error, &program_name, task_in_argv);
+            log::error!("starting `{program_name}` failed: {error:#}");
+            error
+        })?;
         // portable-pty retries without a job Windows refused; only a child
         // really inside it is limited.
         #[cfg(windows)]
@@ -5745,21 +5749,71 @@ pub fn resolve_program_for_spawn(program: &str) -> String {
     }
 }
 
-/// Whether launching `program` can hand it `text` as instructions. A Windows
-/// batch file takes no hook configuration, which is how Muse gets its own, and
-/// its runner refuses characters cmd.exe would read as syntax (`BATCH_RUNNER`).
-/// Line breaks aren't among them here: they become spaces on the way.
-pub fn launch_carries_instructions(program: &str, text: &str) -> bool {
+/// What a Windows batch file's runner refuses in an argument (`BATCH_RUNNER`).
+pub const BATCH_SYNTAX: [char; 9] = ['"', '%', '&', '|', '<', '>', '^', '\r', '\n'];
+
+/// CreateProcessW takes 32,767 UTF-16 units in all; the rest is left for what
+/// muxel adds as it spawns.
+#[cfg(windows)]
+const MAX_COMMAND_UNITS: usize = 31_000;
+
+/// The length of a Windows command line, estimated on the high side: quoting
+/// can double a quote or a backslash.
+#[cfg(windows)]
+fn command_line_units<'a>(args: impl Iterator<Item = &'a str>) -> usize {
+    args.map(|arg| {
+        let doubled = arg.bytes().filter(|byte| b"\"\\".contains(byte)).count();
+        arg.encode_utf16().count() + doubled + 3
+    })
+    .sum()
+}
+
+/// Why Windows can't start a program with the arguments it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMisfit {
+    /// It is a batch file, and an argument holds [`BATCH_SYNTAX`].
+    BatchSyntax,
+    /// It is a batch file, whose whole command line cmd.exe limits to 8,191.
+    BatchLength,
+    Length,
+}
+
+/// How complete the arguments given to [`launch_misfit`] are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchArgs {
+    /// Before the pane exists: muxel adds a few more as it starts.
+    Planned,
+    Final,
+}
+
+/// Whether starting `program` with `args` is sure to fail. Never, elsewhere
+/// than on Windows: the limits there are far above what a pane is given.
+pub fn launch_misfit(program: &str, args: &[String], stage: LaunchArgs) -> Option<LaunchMisfit> {
     #[cfg(windows)]
     {
-        !is_windows_batch_program(&resolve_program_for_spawn(program))
-            || !(muxel_core::muse::is_program(Some(program))
-                || text.contains(['"', '%', '&', '|', '<', '>', '^']))
+        let program = resolve_program_for_spawn(program);
+        let units = command_line_units(
+            std::iter::once(program.as_str()).chain(args.iter().map(String::as_str)),
+        );
+        if !is_windows_batch_program(&program) {
+            return (units > MAX_COMMAND_UNITS).then_some(LaunchMisfit::Length);
+        }
+        // npm's shim builds a second command line, with the longer path of the
+        // script it runs, so a planned launch leaves room for that as well.
+        let limit = match stage {
+            LaunchArgs::Planned => 7_000,
+            LaunchArgs::Final => 8_100,
+        };
+        if args.iter().any(|arg| arg.contains(BATCH_SYNTAX)) {
+            Some(LaunchMisfit::BatchSyntax)
+        } else {
+            (units > limit).then_some(LaunchMisfit::BatchLength)
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = (program, text);
-        true
+        let _ = (program, args, stage);
+        None
     }
 }
 
@@ -5777,27 +5831,28 @@ pub fn muse_config_supported(program: &str) -> bool {
 }
 
 thread_local! {
-    static SPAWNING_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPAWNING_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is starting a program with a task in its command line.
-/// The PTY library logs that whole line when the spawn fails.
-pub fn spawning_task() -> bool {
-    SPAWNING_TASK.get()
+/// Whether `target` is logging while this thread starts a program. On Windows
+/// the PTY library logs the whole command line when that fails, with any task or
+/// system prompt in it; muxel logs the reason itself.
+pub fn log_quotes_command_line(target: &str) -> bool {
+    target == "portable_pty::win::psuedocon" && SPAWNING_PROGRAM.get()
 }
 
-struct TaskSpawn;
+struct ProgramSpawn;
 
-impl TaskSpawn {
+impl ProgramSpawn {
     fn begin() -> Self {
-        SPAWNING_TASK.set(true);
+        SPAWNING_PROGRAM.set(true);
         Self
     }
 }
 
-impl Drop for TaskSpawn {
+impl Drop for ProgramSpawn {
     fn drop(&mut self) {
-        SPAWNING_TASK.set(false);
+        SPAWNING_PROGRAM.set(false);
     }
 }
 
@@ -10551,25 +10606,87 @@ mod startup_tests {
     #[test]
     fn a_spawn_failure_hides_the_task_and_keeps_the_reason() {
         let marker = "fake task marker for launch failure";
-        for task in [
-            format!("--prompt-interactive={marker}"),
-            format!("-- \"{marker}` failed: {marker}\""),
-        ] {
-            let error = CommandSpec::spawn_command_error(
-                anyhow::anyhow!(
-                    "CreateProcessW `{task}` in cwd `None` failed: Access is denied. (os error 5)"
-                ),
-                true,
-            );
-            let shown = format!("{error:#}");
-            assert!(shown.contains("spawn") && shown.contains("(os error 5)"));
-            assert!(!shown.contains(marker), "the task is in {shown:?}");
+        for task_in_argv in [true, false] {
+            for task in [
+                format!("--prompt-interactive={marker}"),
+                format!("-- \"{marker}` failed: {marker}\""),
+            ] {
+                let error = CommandSpec::spawn_command_error(
+                    anyhow::anyhow!(
+                        "CreateProcessW `{task}` in cwd `None` failed: Access is denied. (os error 5)"
+                    ),
+                    "agent.exe",
+                    task_in_argv,
+                );
+                let shown = format!("{error:#}");
+                assert!(shown.contains("spawn") && shown.contains("(os error 5)"));
+                assert!(!shown.contains(marker), "the task is in {shown:?}");
+            }
         }
         // Another failure can quote the task as well, and the task can look like
         // the words before the reason.
         let refused = format!("invalid encoding for \"x` failed: {marker}\"");
-        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), true);
+        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), "a", true);
         assert!(!format!("{refused:#}").contains(marker));
+        let refused = format!("invalid encoding for command line argument \"{marker}\\0\"");
+        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), "a", false);
+        assert!(!format!("{refused:#}").contains(marker));
+        // One that names only the program stays whole.
+        let missing = anyhow::anyhow!("Unable to spawn a because it does not exist");
+        let missing = CommandSpec::spawn_command_error(missing, "a", false);
+        assert!(format!("{missing:#}").contains("does not exist"));
+    }
+
+    /// The error of a real failed launch, whose argument only the PTY library saw.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_windows_launch_keeps_its_arguments_out_of_the_error() {
+        let marker = "fake system prompt marker";
+        let file =
+            std::env::temp_dir().join(format!("muxel-not-a-program-{}.exe", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "not a program").unwrap();
+        let spec = CommandSpec::program(file.to_str().unwrap(), vec![marker.into()]);
+        let error = TerminalSession::spawn(spec, 80, 24)
+            .err()
+            .expect("no such format");
+        std::fs::remove_file(&file).unwrap();
+        let shown = format!("{error:#}");
+        assert!(shown.contains("os error"), "{shown}");
+        assert!(!shown.contains(marker), "{shown}");
+        assert!(!super::log_quotes_command_line(
+            "portable_pty::win::psuedocon"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_windows_cannot_start_is_told_beforehand() {
+        use super::{LaunchArgs, LaunchMisfit, launch_misfit};
+        let shim = std::env::temp_dir().join(format!("muxel-shim-{}.cmd", uuid::Uuid::new_v4()));
+        std::fs::write(&shim, "@exit /b 0").unwrap();
+        let native = std::env::current_exe().unwrap();
+        let misfit = |program: &std::path::Path, arg: &str, stage| {
+            launch_misfit(program.to_str().unwrap(), &[arg.to_string()], stage)
+        };
+        for stage in [LaunchArgs::Planned, LaunchArgs::Final] {
+            assert_eq!(misfit(&shim, "be terse, it's 'fine'", stage), None);
+            for syntax in ["\"", "%", "&", "|", "<", ">", "^", "\n"] {
+                assert_eq!(
+                    misfit(&shim, syntax, stage),
+                    Some(LaunchMisfit::BatchSyntax)
+                );
+                assert_eq!(misfit(&native, syntax, stage), None);
+            }
+            let long = "x".repeat(10_000);
+            assert_eq!(misfit(&shim, &long, stage), Some(LaunchMisfit::BatchLength));
+            assert_eq!(misfit(&native, &long, stage), None);
+            let longer = "x".repeat(32_767);
+            assert_eq!(misfit(&native, &longer, stage), Some(LaunchMisfit::Length));
+        }
+        let between = "x".repeat(7_500);
+        assert!(misfit(&shim, &between, LaunchArgs::Planned).is_some());
+        assert!(misfit(&shim, &between, LaunchArgs::Final).is_none());
+        std::fs::remove_file(shim).unwrap();
     }
 
     #[test]

@@ -1718,12 +1718,18 @@ feature is added or changed, update the matching entry here in the same change**
   passed again on restart as a preset's are. The preset must run an agent and
   pass instructions apart from the conversation (Claude, Codex, Grok, Muse and
   Oh My Pi do), and its Extra args must not set them already; otherwise the reply is
-  `parameter_unsupported`. So is a Windows batch-file agent given characters
-  `cmd.exe` reads as syntax. Line breaks become spaces, except for Muse.
+  `parameter_unsupported`. So is a launch that couldn't carry the text, before
+  anyone is asked to approve it: a Windows batch-file agent given characters
+  `cmd.exe` reads as syntax (muxel's accomplishments and reminders instructions
+  hold some too), a command line too long for Windows or tmux, or a Muse whose
+  settings can't take muxel's hook. If that changes later, the pane says why
+  instead of starting without the text. Line breaks become spaces, except for Muse.
   The text is on the agent's command line while it runs, which other programs on
   the computer can read, even when it came from stdin or a file. To keep it
-  private, put it in a file and have the system prompt name that file. The phone
-  keeps a `--prompt` pane's system prompt but doesn't apply it. `--cwd`
+  private, put it in a file and have the system prompt name that file. With tmux
+  on, it is also saved in the project's `.muxel/workspace.json`, as a preset's is.
+  The phone keeps it there but never types or applies it, so an agent the phone
+  starts again runs without it. `--cwd`
   accepts an existing absolute directory, including a linked worktree outside
   the project root; it defaults to the root. Automatic memory and accomplishments
   instructions still address the project's files when the launch directory differs.

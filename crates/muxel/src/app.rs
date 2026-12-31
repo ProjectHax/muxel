@@ -3113,14 +3113,15 @@ fn resolve_agent_launch(
             .instruction_injection
             .clone()
             .unwrap_or(InjectionMode::None);
-        let task = instance.system_prompt.take();
-        // The caller's own system prompt goes where a preset's would, ahead of
-        // muxel's instructions.
-        instance.system_prompt = instance.control_instructions.take();
-        task
+        instance.system_prompt.take()
     } else {
         None
     };
+    // The caller's own system prompt goes where a preset's would, ahead of
+    // muxel's instructions.
+    if let Some(text) = instance.control_instructions.take() {
+        instance.system_prompt = Some(text);
+    }
     let mut codex_instructions = Vec::new();
     let is_codex = instance
         .program
@@ -3341,7 +3342,7 @@ mod launch_instruction_transport_tests {
                     (flags == 1).then(|| launch.args.last().unwrap().clone())
                 }
                 "Codex" => launch.args.iter().find_map(|arg| {
-                    arg.strip_prefix("developer_instructions=")
+                    arg.strip_prefix("developer_instructions='''")
                         .map(str::to_owned)
                 }),
                 _ => launch.session_context.clone(),
@@ -12871,30 +12872,58 @@ impl MuxelApp {
             agent_program.as_deref(),
             session_resume.as_ref().map(|(args, _)| args.as_slice()),
         );
-        // Muse reports its root session through a managed hook file added for
-        // this launch. A tmux reattach keeps the surviving process's launch.
-        if muxel_core::muse::is_program(agent_program.as_deref())
+        // A `ctl new --system-prompt` pane never starts without the caller's text.
+        // One whose agent already runs in tmux has it.
+        let must_carry = inst.is_some_and(|i| i.control_instructions.is_some());
+        let reattaching = || {
+            inst.and_then(|i| {
+                let name = i.tmux_session.clone()?;
+                Some(SessionTarget::new(name, i.tmux_socket.clone()))
+            })
+            .is_some_and(|session| session_discovery::tmux_session_running(&session) == Some(true))
+        };
+        // Muse reports its root session, and gets its instructions, through a
+        // managed hook file added for this launch. A tmux reattach keeps the
+        // surviving process's launch.
+        if let Some(program) = agent_program.as_deref()
+            && muxel_core::muse::is_program(Some(program))
             && project.is_some_and(|project| project.remote.is_none())
-            && agent_program
-                .as_deref()
-                .is_some_and(muxel_terminal::muse_config_supported)
-            && let Some(data_dir) = muxel_store::data_dir()
-            && let Some(config) = crate::session_binding::prepare_muse_hooks(
-                &data_dir,
-                instance_id,
-                &resolved.env,
-                &resolved.args,
-                resolved.session_context.as_deref(),
-                inst.and_then(|i| {
-                    let name = i.tmux_session.clone()?;
-                    Some(SessionTarget::new(name, i.tmux_socket.clone()))
-                })
-                .is_some_and(|session| {
-                    session_discovery::tmux_session_running(&session) == Some(true)
-                }),
-            )
         {
-            muxel_core::muse::insert_hook_config(&mut resolved.args, config);
+            let reattaching = reattaching();
+            let hooks = if !muxel_terminal::muse_config_supported(program) {
+                Err(anyhow::anyhow!("a Windows batch file can't take its hooks"))
+            } else if let Some(data_dir) = muxel_store::data_dir() {
+                crate::session_binding::prepare_muse_hooks(
+                    &data_dir,
+                    instance_id,
+                    &resolved.env,
+                    &resolved.args,
+                    resolved.session_context.as_deref(),
+                    reattaching,
+                )
+            } else {
+                Err(anyhow::anyhow!("muxel has no data folder"))
+            };
+            let missing = match hooks {
+                Ok(Some(config)) => {
+                    muxel_core::muse::insert_hook_config(&mut resolved.args, config);
+                    None
+                }
+                Ok(None) => must_carry.then(|| "the preset's Extra args replace its hooks".into()),
+                Err(error) => {
+                    log::warn!("Muse pane session hooks unavailable: {error:#}");
+                    Some(format!("{error:#}"))
+                }
+            };
+            if must_carry
+                && !reattaching
+                && let Some(reason) = missing
+            {
+                anyhow::bail!(tf(
+                    "Muse wasn't started: its system prompt can't be passed to it ({reason}).",
+                    &[("reason", &reason)],
+                ));
+            }
         }
 
         // Claude emits an exact SessionStart event for an in-process `/resume`.
@@ -13181,6 +13210,26 @@ impl MuxelApp {
             };
             (spec, cwd, extra_env)
         };
+        if must_carry && local {
+            let in_tmux = inst.is_some_and(|i| i.tmux_session.is_some());
+            let too_long = if in_tmux {
+                muxel_core::tmux::command_bytes(spec.args.iter().map(String::as_str))
+                    > muxel_core::tmux::COMMAND_BYTES
+            } else {
+                // The runner of a batch file says itself which characters it refuses.
+                muxel_terminal::launch_misfit(
+                    &spec.program,
+                    &spec.args,
+                    muxel_terminal::LaunchArgs::Final,
+                )
+                .is_some_and(|misfit| misfit != muxel_terminal::LaunchMisfit::BatchSyntax)
+            };
+            if too_long && !reattaching() {
+                anyhow::bail!(t(
+                    "The agent wasn't started: its system prompt and muxel's instructions make too long a command line."
+                ));
+            }
+        }
         if !armed_resume {
             self.codex_unconfirmed_resumes.remove(&instance_id);
         }

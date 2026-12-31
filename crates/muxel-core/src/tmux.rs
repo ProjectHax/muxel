@@ -27,6 +27,15 @@ pub fn bind_peer_sessions(
 
 pub mod task_launch;
 
+/// The longest command, in bytes, that a tmux client can send its server: one
+/// 16 KiB message, less its header (measured with tmux 3.5a and 3.8b).
+pub const COMMAND_BYTES: usize = 16_384 - 20;
+
+/// What `args` take up in that message: each is sent with a NUL.
+pub fn command_bytes<'a>(args: impl IntoIterator<Item = &'a str>) -> usize {
+    args.into_iter().map(|arg| arg.len() + 1).sum()
+}
+
 /// A stable tmux session name for an instance, e.g. `muxel_myproj_1a2b3c4d`.
 pub fn session_name(project: &str, instance: Uuid) -> String {
     let slug: String = project

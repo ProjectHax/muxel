@@ -419,8 +419,12 @@ fn a_system_prompt_replaces_the_presets_and_outlives_the_task() {
     let plain = options
         .instance(&project, std::slice::from_ref(&preset), 0)
         .unwrap();
-    assert_eq!(plain.system_prompt.as_deref(), Some("caller rules"));
-    assert_eq!(plain.control_instructions, None);
+    // Out of the field a phone types from.
+    assert_eq!(plain.system_prompt, None);
+    assert_eq!(plain.control_instructions.as_deref(), Some("caller rules"));
+    let mut copy = plain.clone();
+    copy.reset_conversation_for_duplicate();
+    assert_eq!(copy.control_instructions, plain.control_instructions);
 
     let mut task = NewOptions {
         prompt: Some("the task".into()),
@@ -448,6 +452,27 @@ fn a_system_prompt_replaces_the_presets_and_outlives_the_task() {
             .control_instructions
             .is_none()
     );
+}
+
+/// Blank space around the text counts neither toward its limit nor toward what
+/// the card can show, so none of it is cut from the card.
+#[test]
+fn the_card_shows_the_whole_system_prompt_that_is_saved() {
+    use muxel_core::control::{MAX_PROMPT_CHARS, card_prompt};
+    let project = Project::new("repo", std::env::current_dir().unwrap());
+    let longest = "é".repeat(MAX_PROMPT_CHARS);
+    let options = NewOptions {
+        system_prompt: Some(format!("{}{longest}\n \n", "\n".repeat(500))),
+        ..Default::default()
+    };
+    let saved = options
+        .instance(&project, &[AgentPreset::claude()], 0)
+        .unwrap()
+        .control_instructions;
+    let shown = card_prompt(options.system_prompt_text().unwrap(), MAX_PROMPT_CHARS);
+    assert_eq!(saved.as_deref(), Some(longest.as_str()));
+    assert_eq!(shown.text, longest);
+    assert_eq!(shown.omitted_chars, 0);
 }
 
 #[test]
@@ -497,6 +522,10 @@ fn a_system_prompt_is_refused_where_it_could_only_be_typed_or_would_clash() {
             ),
             (
                 with_args(AgentPreset::codex(), &["-c", "developer_instructions=x"]),
+                "Extra args",
+            ),
+            (
+                with_args(AgentPreset::muse(), &["-c", "hooks={}"]),
                 "Extra args",
             ),
         ] {

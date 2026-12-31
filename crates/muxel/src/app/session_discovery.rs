@@ -3295,7 +3295,11 @@ mod tests {
         ]
         .map(|(key, path)| (key.to_string(), path.display().to_string()));
         let pane = Uuid::new_v4();
-        assert!(session_binding::prepare_muse_hooks(&data, pane, &env, &[], None, false).is_some());
+        assert!(
+            session_binding::prepare_muse_hooks(&data, pane, &env, &[], None, false)
+                .unwrap()
+                .is_some()
+        );
         let launch = data.join(format!("provider-session-bindings/muse/{pane}/launch.json"));
         let launch: serde_json::Value =
             serde_json::from_slice(&std::fs::read(launch).unwrap()).unwrap();
