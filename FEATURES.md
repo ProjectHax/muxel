@@ -780,8 +780,8 @@ feature is added or changed, update the matching entry here in the same change**
   login, finds its skills the way the `skills` CLI does (`skills/`, agents'
   skills folders, Claude plugin marketplaces), and previews each with its
   license, a warning when it ships scripts, and whether it replaces one you have.
-  When you switch machines or projects, the preview checks only missing
-  skills you haven't explicitly unchecked.
+  A search keeps running when you switch machines or projects. The preview
+  checks only missing skills you haven't explicitly unchecked.
 - **For all agents or only some** — an install targets every detected agent or
   the ones you pick. One real copy is kept (in `~/.agents/skills` when every
   agent that reads that folder is included, as the `skills` CLI does) and the
