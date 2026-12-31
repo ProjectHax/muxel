@@ -2301,7 +2301,9 @@ feature is added or changed, update the matching entry here in the same change**
   content (tmux mouse mode is turned on automatically for tmux-backed panes).
 - **Scrollback search** — `Ctrl+Shift+F` (while a terminal is focused) opens a
   search bar that highlights matches and jumps through them (Enter / ↑ / ↓),
-  scanning the full history.
+  scanning the full history. A project's own window opens the bar there. It goes on
+  searching the terminal it was opened on when you click another pane, until that
+  terminal closes or restarts. A popped-out pane has no search bar.
 - **Clickable links** — `Ctrl`/`Cmd`+click opens what's under the cursor: an
   `http(s)` URL, an OSC 8 hyperlink (e.g. `ls --hyperlink` or agent markdown
   links), a literal Markdown inline link, a `file://` URI, or a **file path**

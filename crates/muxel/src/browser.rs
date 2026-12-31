@@ -1058,7 +1058,12 @@ mod imp {
             should_publish_url(changed, navigation_committed).then_some(current)
         }
 
-        /// Show/hide the NATIVE child window. The app drives this every frame:
+        /// Whether the app has asked the native page to be visible.
+        pub(crate) fn native_visible(&self) -> bool {
+            self.native_visible
+        }
+
+        /// Show/hide the NATIVE child window. The page is
         /// hidden whenever an overlay covers the pane area or this tab isn't
         /// the active one (the native view otherwise floats above everything).
         pub fn set_native_visible(

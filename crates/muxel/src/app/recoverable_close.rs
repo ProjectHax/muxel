@@ -685,6 +685,10 @@ impl MuxelApp {
             self.clear_notifications_for(iid);
             self.readings.queue.retain(|&queued| queued != iid);
             self.stop_reading(iid, cx);
+            // Undo brings the pane back, but not the search in it.
+            if self.term_search.as_ref().is_some_and(|s| s.pane == iid) {
+                self.end_term_search(cx);
+            }
             if let Some(view) = self.terminal_view(iid) {
                 view.read(cx).session().hold_input();
             }
@@ -718,6 +722,7 @@ impl MuxelApp {
                     .and_then(|project| project.layout.clone());
             }
         }
+        self.project_panes_changed(cx);
         self.persist();
         cx.notify();
         Some(gid)
@@ -1067,6 +1072,7 @@ impl MuxelApp {
         if self.close_groups.is_empty() {
             self.show_close_list = false;
         }
+        self.project_panes_changed(cx);
         (focus, restored)
     }
 
