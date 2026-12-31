@@ -1425,7 +1425,7 @@ impl MuxelApp {
                             } else {
                                 t("Export my data…")
                             })
-                            .disabled(self.cloud.exporting)
+                            .off(self.cloud.exporting, cx)
                             .on_click(cx.listener(|this, _, _w, cx| this.cloud_export(cx))),
                     )
                     .desc(match &self.cloud.export_result {
@@ -2104,7 +2104,7 @@ impl MuxelApp {
                                 .small()
                                 .label(t("Sign in with browser"))
                                 .loading(busy)
-                                .disabled(busy)
+                                .off(busy, cx)
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.cloud_sign_in_browser(cx)
                                 })),
@@ -2119,7 +2119,7 @@ impl MuxelApp {
                                 Button::new("cloud-use-key")
                                     .small()
                                     .label(t("Use key"))
-                                    .disabled(busy)
+                                    .off(busy, cx)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cloud_sign_in_with_key(window, cx)
                                     })),
@@ -2186,7 +2186,7 @@ impl MuxelApp {
                                     .small()
                                     .label(t("Unlock"))
                                     .loading(busy)
-                                    .disabled(busy)
+                                    .off(busy, cx)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cloud_unlock(window, cx)
                                     })),
@@ -2283,7 +2283,7 @@ impl MuxelApp {
                                 Button::new("cloud-sync-now")
                                     .small()
                                     .label(t("Sync now"))
-                                    .disabled(!self.settings.cloud.enabled)
+                                    .off(!self.settings.cloud.enabled, cx)
                                     .on_click(
                                         cx.listener(|this, _, _w, cx| this.cloud_sync_now(cx)),
                                     ),
@@ -2330,7 +2330,7 @@ impl MuxelApp {
                                         .primary()
                                         .label(t("Make a new Recovery Key"))
                                         .loading(busy)
-                                        .disabled(busy)
+                                        .off(busy, cx)
                                         .on_click(cx.listener(|this, _, _w, cx| {
                                             this.cloud_replace_recovery(cx)
                                         })),
@@ -2350,7 +2350,7 @@ impl MuxelApp {
                                     .xsmall()
                                     .ghost()
                                     .label(t("Replace Recovery Key"))
-                                    .disabled(busy)
+                                    .off(busy, cx)
                                     .on_click(cx.listener(|this, _, _w, cx| {
                                         this.cloud_replace_recovery(cx)
                                     })),

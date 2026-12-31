@@ -411,6 +411,10 @@ pub(crate) fn access(gate: &Gate, peer: Peer, headers: &HeaderMap, key: Key) -> 
 /// What a browser that may use the panel sends along. Nothing is read for one that may
 /// not, and nobody is waited for: whoever never sends the rest would keep their place for
 /// good.
+#[allow(
+    clippy::result_large_err,
+    reason = "Callers return the HTTP response directly"
+)]
 async fn told<T: serde::de::DeserializeOwned>(
     gate: &Gate,
     peer: Peer,
@@ -423,6 +427,10 @@ async fn told<T: serde::de::DeserializeOwned>(
     said(request).await
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Callers return the HTTP response directly"
+)]
 async fn said<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Response> {
     match tokio::time::timeout(PATIENCE, Json::<T>::from_request(request, &())).await {
         Ok(Ok(Json(said))) => Ok(said),

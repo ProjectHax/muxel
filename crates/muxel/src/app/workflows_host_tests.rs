@@ -929,8 +929,8 @@ mod editor_tests {
     }
 
     /// Type `text` into a step input.
-    pub(super) fn type_into(
-        input: &gpui::Entity<gpui_component::input::InputState>,
+    pub(super) fn type_into<M: gpui_component::input::InputModeKind>(
+        input: &gpui::Entity<gpui_base::input::InputBaseState<M>>,
         text: &str,
         window: &mut Window,
         cx: &mut Context<MuxelApp>,
@@ -940,8 +940,8 @@ mod editor_tests {
         });
     }
 
-    pub(super) fn shown(
-        input: &gpui::Entity<gpui_component::input::InputState>,
+    pub(super) fn shown<M: gpui_component::input::InputModeKind>(
+        input: &gpui::Entity<gpui_base::input::InputBaseState<M>>,
         cx: &Context<MuxelApp>,
     ) -> String {
         input.read(cx).value().to_string()

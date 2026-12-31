@@ -324,7 +324,7 @@ impl MuxelApp {
                     .ghost()
                     .xsmall()
                     .label(button)
-                    .disabled(latest.undoing)
+                    .off(latest.undoing, cx)
                     .tooltip(t("Restore the closed terminals (Ctrl+Alt+Z)"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if several {
@@ -556,8 +556,8 @@ impl PopoutView {
         let notice = pending.action.is_notice();
         let stop_asking = self
             .app_state
+            .confirm
             .as_ref()
-            .and_then(|state| state.confirm.as_ref())
             .and_then(|confirm| confirm.stop_asking);
         Some(
             question_backdrop()

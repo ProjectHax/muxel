@@ -7,7 +7,7 @@ use super::{ConfirmAction, MuxelApp};
 use crate::i18n::{t, tf};
 use crate::{secrets, settings_view};
 use gpui::{App, Context, Entity, Window};
-use gpui_component::input::InputState;
+use gpui_base::input::{InputBaseState, InputModeKind};
 use muxel_core::workflow::Workflow;
 use muxel_core::{
     AgentPreset, Identity, InjectionMode, Loop, LoopSchedule, PostRunAction, RemoteHost, Runner,
@@ -373,6 +373,6 @@ impl MuxelApp {
     }
 }
 
-fn typed(input: &Entity<InputState>, cx: &App) -> String {
+fn typed<M: InputModeKind>(input: &Entity<InputBaseState<M>>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }

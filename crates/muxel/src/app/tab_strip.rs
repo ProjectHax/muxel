@@ -153,14 +153,6 @@ impl TabPill {
 /// paint or register a hitbox, including on the first frame after scrolling.
 pub(super) struct VisibleClose(pub AnyElement);
 
-impl IntoElement for VisibleClose {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for VisibleClose {
     type RequestLayoutState = ();
     type PrepaintState = bool;
@@ -444,7 +436,7 @@ impl RenderOnce for TabStrip {
                 cx,
             )
         });
-        let menu_owner = menu.as_ref().map(|menu| menu.owner.clone());
+        let (menu_owner, menu) = menu.unzip();
         // With the last tab out of view, the end of the row is past the count
         // that stands for it. Mark it there, so the row can stay still.
         let end_hidden = state.read(cx).visibility.last() == Some(&false);
@@ -535,7 +527,7 @@ impl RenderOnce for TabStrip {
             .id(SharedString::from(format!("tab-header-{pane}")))
             // GPUI redirects the row's vertical wheel horizontally. Elsewhere
             // on the header do the same, and contain it at either end.
-            .on_scroll_wheel(move |event, window, cx| {
+            .on_scroll(move |event, window, cx| {
                 let max = scroll.max_offset().x;
                 if max <= px(0.0) {
                     return;
@@ -738,23 +730,6 @@ impl MenuState {
     }
 }
 
-/// Bind the component's actual keyed state before its trigger can open it.
-#[derive(IntoElement)]
-struct MenuPopover {
-    id: SharedString,
-    owner: Entity<MenuState>,
-    popover: Popover,
-}
-
-impl RenderOnce for MenuPopover {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let popover = window.use_keyed_state(self.id, cx, |_, cx| PopoverState::new(false, cx));
-        self.owner
-            .update(cx, |owner, _| owner.popover = Some(popover.downgrade()));
-        self.popover.render(window, cx)
-    }
-}
-
 fn overflow_menu(
     pane: Uuid,
     (width, compact): (f32, bool),
@@ -763,7 +738,7 @@ fn overflow_menu(
     app: WeakEntity<MuxelApp>,
     window: &mut Window,
     cx: &mut App,
-) -> MenuPopover {
+) -> (Entity<MenuState>, Popover) {
     let released = app.clone();
     let owner = window.use_keyed_state(
         SharedString::from(format!("tab-overflow-owner-{pane}")),
@@ -778,14 +753,14 @@ fn overflow_menu(
                 let opening = std::mem::take(owner);
                 cx.defer(move |cx| {
                     let _ = released.update(cx, |app, cx| app.tab_menu_open(id, false, cx));
-                    let Some(popover) = opening.popover.as_ref().and_then(WeakEntity::upgrade)
-                    else {
-                        return;
-                    };
+                    // The trigger can already be gone. Still restore the editor's focus.
+                    let popover = opening.popover.as_ref().and_then(WeakEntity::upgrade);
                     // Dismiss the component too. Its global deferred entry
                     // otherwise blocks context menus on text inputs.
                     let dismiss = |_: gpui::AnyView, window: &mut Window, cx: &mut App| {
-                        popover.update(cx, |state, cx| state.dismiss(window, cx));
+                        if let Some(popover) = &popover {
+                            popover.update(cx, |state, cx| state.dismiss(window, cx));
+                        }
                     };
                     if handle
                         .update(cx, |view, window, cx| {
@@ -813,7 +788,6 @@ fn overflow_menu(
     let weak_owner = owner.downgrade();
     let pointer = owner.downgrade();
     let pressed = app.clone();
-    let keyboard = owner.downgrade();
     let menu_state = owner.clone();
     let visible = strip.read(cx).visibility.clone();
     let hidden = strip.read(cx).hidden_count;
@@ -824,7 +798,7 @@ fn overflow_menu(
     } else {
         button.icon(IconName::ChevronDown)
     };
-    let popover = Popover::new(id.clone())
+    let popover = Popover::new(id)
         .appearance(false)
         .overlay_closable(false)
         .anchor(Anchor::TopRight)
@@ -849,19 +823,6 @@ fn overflow_menu(
                         .filter(|(_, input)| input.is_focused(window))
                         .map(|(iid, input)| (iid, input.downgrade()));
                     let _ = pointer.update(cx, |owner, _| owner.prior_input = prior);
-                })
-                .on_click(move |event, window, cx| {
-                    // Popover handles pointer presses on its trigger. A tab-stop
-                    // activation sends a click without a preceding mouse down.
-                    if matches!(event, gpui::ClickEvent::Keyboard(_))
-                        && let Some(owner) = keyboard.upgrade()
-                        && let Some(popover) = owner.update(cx, |owner, _| {
-                            owner.prior_input = None;
-                            owner.popover.as_ref().and_then(WeakEntity::upgrade)
-                        })
-                    {
-                        popover.update(cx, |state, cx| state.show(window, cx));
-                    }
                 }),
         )
         .on_open_change(move |open, _, cx| {
@@ -900,9 +861,12 @@ fn overflow_menu(
                 }
                 menu
             });
-            menu_state.update(cx, |state, _| state.menu = Some(menu.clone()));
-            menu.focus_handle(cx).focus(window, cx);
             let popover = cx.weak_entity();
+            menu_state.update(cx, |state, _| {
+                state.popover = Some(popover.clone());
+                state.menu = Some(menu.clone());
+            });
+            menu.focus_handle(cx).focus(window, cx);
             window
                 .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
                     let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
@@ -910,7 +874,7 @@ fn overflow_menu(
                 .detach();
             menu
         });
-    MenuPopover { id, owner, popover }
+    (owner, popover)
 }
 
 /// Drop markers overlay their neighbor so dragging does not change tab widths.
@@ -990,6 +954,24 @@ mod tests {
                 assert_eq!(pending, 0, "strip did not settle at {width:?}");
             }
         }
+    }
+
+    #[test]
+    fn enter_opens_the_tab_list_from_its_button() {
+        super::super::popout_lifecycle_tests::with_visual_app(|app, main| {
+            let (_, cx) = main.cx.add_window_view(|_, _| NarrowStrip {
+                app: app.downgrade(),
+                rename: false,
+                count: 3,
+            });
+            resize_and_settle(cx, px(400.));
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            let row = format!("tab-overflow-row-{}", Uuid::from_u128(1));
+            assert!(cx.debug_bounds(row.leak()).is_some());
+        });
     }
 
     #[test]

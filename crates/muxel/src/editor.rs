@@ -1,4 +1,4 @@
-//! A code-editor pane backed by gpui-component's `InputState` code editor
+//! A code-editor pane backed by gpui-component's code editor
 //! (syntax highlighting, line numbers, indent guides, folding, Ctrl+F find,
 //! tab indent, undo — all provided by the widget). This module adds file
 //! load/save plumbing, language detection, and a dirty flag on top.
@@ -7,7 +7,9 @@ use crate::app::markdown_links::markdown;
 use crate::i18n::{t, tf};
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
+use gpui_component::input::{
+    Editor, EditorState, InputEvent, Position, Rope, RopeExt as _, TabSize,
+};
 use gpui_component::{ActiveTheme, Sizable};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{ErrorKind, Read as _};
@@ -106,7 +108,7 @@ impl Default for EditorConfig {
 /// One editor pane: an open file (or an unsaved "Untitled" buffer), or — when
 /// `diff_dir` is set — a read-only git-diff view of that directory.
 pub struct EditorView {
-    input: Entity<InputState>,
+    input: Entity<EditorState>,
     path: Option<PathBuf>,
     dirty: bool,
     /// Last clean buffer, for detecting edits accepted without InputEvent::Change.
@@ -125,7 +127,7 @@ pub struct EditorView {
     is_markdown: bool,
     /// Show the rendered view (image / markdown) vs the raw text editor.
     show_rendered: bool,
-    /// The rendered view's focus. The text input isn't drawn while the
+    /// The editor frame's focus. The text input isn't drawn while the
     /// rendered view shows, and GPUI sends the keys of a focused handle that
     /// isn't drawn to the window root, past every binding in the pane.
     view_focus: FocusHandle,
@@ -402,8 +404,10 @@ impl EditorView {
     ) -> Self {
         let cfg = config.clone();
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor(language)
+            EditorState::new(window, cx)
+                .language(language)
+                .auto_close(false)
+                .smart_indent(false)
                 .line_number(cfg.line_numbers)
                 .indent_guides(cfg.indent_guides)
                 .soft_wrap(cfg.soft_wrap)
@@ -481,8 +485,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("diff")
+            EditorState::new(window, cx)
+                .language("diff")
                 .line_number(false)
                 .indent_guides(false)
                 .soft_wrap(config.soft_wrap)
@@ -592,7 +596,7 @@ impl EditorView {
     /// editor. Focus held in the view going away moves to the one shown.
     pub fn toggle_rendered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_renderable() {
-            let focused = self.focus_handle(cx).contains_focused(window, cx);
+            let focused = self.has_keyboard(window, cx);
             self.show_rendered = !self.show_rendered;
             // Refresh a remote SVG preview from the current buffer when
             // toggling back to Rendered.
@@ -851,7 +855,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focused = self.focus_handle(cx).contains_focused(window, cx);
+        let focused = self.has_keyboard(window, cx);
         self.unreadable = unreadable;
         if focused {
             window.focus(&self.focus_handle(cx), cx);
@@ -906,7 +910,7 @@ impl EditorView {
             .then(|| self.input.read(cx).text().clone())
     }
     #[cfg(test)]
-    pub(crate) fn input_for_test(&self) -> Entity<InputState> {
+    pub(crate) fn input_for_test(&self) -> Entity<EditorState> {
         self.input.clone()
     }
     #[cfg(all(test, windows))]
@@ -1211,7 +1215,7 @@ impl EditorView {
                     t("Keep mine")
                 })
                 .on_click(cx.listener(|this, _event, window, cx| {
-                    let focused = this.focus_handle(cx).contains_focused(window, cx);
+                    let focused = this.has_keyboard(window, cx);
                     this.keep_mine(cx);
                     // The text field may have given way to a message.
                     if focused {
@@ -1240,10 +1244,26 @@ impl EditorView {
 }
 
 impl EditorView {
+    /// The typing target counts even before the first draw. In raw mode
+    /// Find is its sibling, and the frame itself takes no typing.
+    pub fn holds(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        let target = self.focus_handle(cx);
+        target.contains(focus, window)
+            || (target != self.view_focus
+                && *focus != self.view_focus
+                && self.input.read(cx).search_session().open
+                && self.view_focus.contains(focus, window))
+    }
+
+    pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_some_and(|f| self.holds(&f, window, cx))
+    }
+
     /// Whether the keyboard is in the bar that finds and replaces in the text.
     pub fn find_bar_focused(&self, window: &Window, cx: &App) -> bool {
-        let text = self.input.read(cx).focus_handle(cx);
-        text.contains_focused(window, cx) && !text.is_focused(window)
+        !self.focus_handle(cx).contains_focused(window, cx) && self.has_keyboard(window, cx)
     }
 }
 
@@ -1327,7 +1347,6 @@ impl Render for EditorView {
             };
             div()
                 .id("img-view")
-                .track_focus(&self.view_focus)
                 .size_full()
                 .overflow_scroll()
                 .flex()
@@ -1342,7 +1361,6 @@ impl Render for EditorView {
             div()
                 .id("unreadable-view")
                 .debug_selector(|| "unreadable-view".into())
-                .track_focus(&self.view_focus)
                 .size_full()
                 .flex()
                 .items_center()
@@ -1354,14 +1372,13 @@ impl Render for EditorView {
                 .child(self.unreadable_message(reason))
                 .into_any_element()
         // Rendered markdown view: a fixed-size scrollable container holding the
-        // formatted markdown (the InputState text stays the source of truth, so
+        // formatted markdown (the editor text stays the source of truth, so
         // edits made in raw mode show here when toggled back).
         } else if self.is_markdown && self.show_rendered {
             let src = self.input.read(cx).value().to_string();
             div()
                 .id("md-view")
                 .debug_selector(|| "md-view".into())
-                .track_focus(&self.view_focus)
                 .size_full()
                 .bg(cx.theme().background)
                 .child(markdown(src, Some(cx.entity_id())).scrollable(true).p_4())
@@ -1372,10 +1389,9 @@ impl Render for EditorView {
             } else {
                 self.config.font_family.clone().into()
             };
-            Input::new(&self.input)
-                .h_full()
+            Editor::new(&self.input)
+                .h(relative(1.))
                 .bordered(false)
-                .focus_bordered(false)
                 .font_family(family)
                 .text_size(px(self.config.font_size))
                 .into_any_element()
@@ -1385,7 +1401,24 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .children(notice)
-            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .track_focus(&self.view_focus)
+                    .debug_selector(|| "editor-frame".into())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if !window.default_prevented() {
+                                window.focus(&this.focus_handle(cx), cx);
+                                window.prevent_default();
+                            }
+                        }),
+                    )
+                    .key_context("Multiline")
+                    .flex_1()
+                    .min_h_0()
+                    .child(content),
+            )
             .into_any_element()
     }
 }

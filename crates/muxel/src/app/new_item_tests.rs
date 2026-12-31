@@ -309,9 +309,7 @@ fn a_right_click_on_blank_space_makes_an_item_in_the_projects_folder() {
             assert!(app.rename.is_none(), "{place}: two menus");
         });
     }
-    // gpui-component never lets go of a menu it opened, so gpui's leak check
-    // would fail this test when the app is dropped.
-    std::mem::forget(cx);
+    drop(cx);
     let _ = std::fs::remove_dir_all(root);
     drop(storage);
 }

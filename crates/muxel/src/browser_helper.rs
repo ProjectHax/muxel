@@ -48,11 +48,9 @@ pub fn run(url: &str) -> ! {
 
     // The webview is created as a child of the GTK window and fills it.
     use wry::WebViewBuilderExtUnix as _;
-    let webview = wry::WebViewBuilder::new_with_attributes(
-        crate::browser_storage::unix_attributes(crate::user_data_dir::is_isolated()),
-    )
-    .with_url(url)
-    .build_gtk(&window);
+    let webview = crate::browser_storage::unix_builder()
+        .with_url(url)
+        .build_gtk(&window);
     let _webview = match webview {
         Ok(wv) => wv,
         Err(e) => {

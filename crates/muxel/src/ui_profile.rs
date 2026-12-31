@@ -669,14 +669,6 @@ fn publish_render_snapshot(snapshot: Option<RenderSnapshot>) {
     RENDER_PUBLICATION.publish(snapshot);
 }
 
-impl IntoElement for ProfiledElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ProfiledElement {
     type RequestLayoutState = ();
     type PrepaintState = ();

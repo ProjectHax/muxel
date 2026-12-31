@@ -208,13 +208,6 @@ impl Split {
     }
 }
 
-impl IntoElement for Split {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Split {
     type RequestLayoutState = Entity<SplitState>;
     type PrepaintState = Vec<AnyElement>;

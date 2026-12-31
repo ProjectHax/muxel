@@ -104,11 +104,11 @@ impl AssetSource for AppAssets {
         if let Some(file) = MuxelIcons::get(path) {
             return Ok(Some(file.data));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut out = gpui_component_assets::Assets.list(path)?;
+        let mut out = gpui_kit_assets::Assets.list(path)?;
         out.extend(MuxelIcons::iter().filter_map(|p| p.starts_with(path).then(|| p.into())));
         Ok(out)
     }
@@ -535,7 +535,7 @@ fn open_main_window(cx: &mut App, busy_workspace: Option<uuid::Uuid>) {
         app_id: Some("muxel".to_string()),
         ..window_options()
     };
-    cx.open_window(options, move |window, cx| {
+    let opened = cx.open_window(options, move |window, cx| {
         // Give the window an explicit title; without it the compositor
         // shows "Unknown" in the title bar / window switcher.
         window.set_window_title("muxel");
@@ -547,8 +547,14 @@ fn open_main_window(cx: &mut App, busy_workspace: Option<uuid::Uuid>) {
             app
         });
         cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(e) = opened.await {
+            log::error!("failed to open muxel window: {e:#}");
+            cx.update(|cx| cx.quit());
+        }
     })
-    .expect("failed to open muxel window");
+    .detach();
 }
 
 #[cfg(test)]

@@ -4,8 +4,7 @@ use super::popout_lifecycle_tests::with_visual_app;
 use super::{ConfirmAction, EditorSnapshot, MuxelApp, WorkspaceMeta, add_tab};
 use gpui::{
     AnyWindowHandle, Bounds, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollWheelEvent, VisualTestContext, point, px,
-    size,
+    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size,
 };
 use muxel_core::{Instance, PaneNode, Project};
 use uuid::Uuid;
@@ -362,7 +361,7 @@ fn both_answers_about_another_workspace_can_be_clicked_in_a_small_window() {
                 row.is_contained_within(&list.dilate(px(1.0)))
             };
             assert!(!in_view(cx), "the list has nothing to scroll");
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: list.center(),
                 delta: ScrollDelta::Pixels(point(px(0.0), px(-2000.0))),
                 ..Default::default()

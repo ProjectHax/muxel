@@ -86,10 +86,7 @@ impl MuxelApp {
         let recognizer = self.recognizer();
         let wake_targets = self.wake_targets(cx);
         let workspace = self.current_workspace;
-        let samples: Vec<f32> = sound
-            .chunks_exact(2)
-            .map(|two| f32::from(i16::from_le_bytes([two[0], two[1]])) / 32_768.0)
-            .collect();
+        let samples = muxel_core::tts::decode_pcm_s16le(&sound);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let words = cx
                 .background_executor()

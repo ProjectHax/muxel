@@ -1021,6 +1021,21 @@ fn pop_out(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid) {
     cx.run_until_parked();
 }
 
+#[test]
+fn a_popout_shows_reconnecting_on_its_first_draw() {
+    with_app_drawing(true, |cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, 37, true);
+        pop_out(cx, window, iid);
+        let popout = window
+            .read_with(cx, |app, _| app.popouts[&iid].window)
+            .unwrap();
+        assert!(draws(cx, popout, "waiting-for-host"));
+        super::POPOUT_TEST_RENDERS.with(|counts| {
+            assert_eq!(counts.borrow()[&iid], 1, "the first draw needed correcting")
+        });
+    });
+}
+
 /// The launch pane `iid` is waiting for ends with `program`, in the main window
 /// as an owner probe's does.
 fn land(
@@ -1399,7 +1414,7 @@ fn a_pane_that_comes_back_has_the_keyboard_only_if_it_had_it() {
                 .read_with(cx, |app, _| app.popouts[&iid].window)
                 .unwrap();
             if !had_it {
-                own.update(cx, |_, window, _| window.blur()).unwrap();
+                own.update(cx, |_, window, cx| window.blur(cx)).unwrap();
             }
             tick(cx, window);
             land(cx, window, iid, Ok("more"));

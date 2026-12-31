@@ -45,7 +45,7 @@ impl TalkKeys {
 /// With the link key up, nobody holds it to talk any more. The hold itself may not know that
 /// yet: a page in a browser pane that was clicked meanwhile gets its key-up.
 fn see_link_key(modifiers: Modifiers, cx: &App) {
-    if !modifiers.secondary()
+    if !modifiers.secondary(cx)
         && let Some(keys) = cx.try_global::<TalkKeys>()
     {
         keys.set_held(false);
@@ -55,7 +55,7 @@ fn see_link_key(modifiers: Modifiers, cx: &App) {
 /// Whether `modifiers` has the key that opens a link with a click, held for that.
 fn link_key(modifiers: Modifiers, cx: &App) -> bool {
     let talking = cx.try_global::<TalkKeys>().is_some_and(TalkKeys::are_held);
-    modifiers.secondary() && !talking
+    modifiers.secondary(cx) && !talking
 }
 
 /// gpui element rendering one [`TerminalSession`].
@@ -102,13 +102,6 @@ impl TerminalElement {
             font_size,
             mouse_mode,
         }
-    }
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 
@@ -2523,7 +2516,9 @@ impl TerminalElement {
             let cw = f32::from(cell_width);
             let lh = f32::from(line_height);
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || e.modifiers.secondary() || cx.has_active_drag()
+                if phase != DispatchPhase::Bubble
+                    || e.modifiers.secondary(cx)
+                    || cx.has_active_drag()
                 {
                     return;
                 }
@@ -2716,7 +2711,7 @@ impl TerminalElement {
             let session = self.session.clone();
             let hitbox = hitbox.clone();
             let instance_id = self.instance_id;
-            window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                 // Also under a bar that keeps clicks off the terminal.
                 if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
@@ -3204,7 +3199,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3245,7 +3240,7 @@ mod tests {
         cx.update_window(handle2, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -3254,7 +3249,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3516,7 +3511,7 @@ mod tests {
         // Warm the background GitHub lookup via Ctrl+hover.
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_move(pos, None, Modifiers::secondary_key());
+            visual.simulate_mouse_move(pos, None, cx.read(Modifiers::secondary_key));
         }
         cx.run_until_parked();
         assert_eq!(
@@ -3527,8 +3522,8 @@ mod tests {
         // 1. Ctrl/Cmd+left-click opens the issue link.
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_down(pos, MouseButton::Left, Modifiers::secondary_key());
-            visual.simulate_mouse_up(pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_down(pos, MouseButton::Left, cx.read(Modifiers::secondary_key));
+            visual.simulate_mouse_up(pos, MouseButton::Left, cx.read(Modifiers::secondary_key));
         }
         assert_eq!(
             opened.lock().as_slice(),
@@ -3716,7 +3711,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: md_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3757,7 +3752,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: path_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3789,7 +3784,7 @@ mod tests {
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position: pos,
                         pressed_button: None,
-                        modifiers: Modifiers::secondary_key(),
+                        modifiers: Modifiers::secondary_key(cx),
                     }),
                     cx,
                 );
@@ -3807,8 +3802,16 @@ mod tests {
         let fast_pos = at_cell(8, 3);
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_down(fast_pos, MouseButton::Left, Modifiers::secondary_key());
-            visual.simulate_mouse_up(fast_pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_down(
+                fast_pos,
+                MouseButton::Left,
+                cx.read(Modifiers::secondary_key),
+            );
+            visual.simulate_mouse_up(
+                fast_pos,
+                MouseButton::Left,
+                cx.read(Modifiers::secondary_key),
+            );
         }
         cx.run_until_parked();
         assert_eq!(opened.lock().as_slice(), ["file:///srv/app/fast.rs#L9"]);
@@ -3820,7 +3823,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: osc_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3838,7 +3841,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: bad_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3898,7 +3901,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -3907,7 +3910,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3939,7 +3942,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -4297,7 +4300,7 @@ mod tests {
         let selected = session.selection_to_string().expect("selected");
 
         // You went on somewhere else meanwhile.
-        visual.update(|window, _| window.blur());
+        visual.update(|window, cx| window.blur(cx));
         visual.simulate_mouse_down(from, MouseButton::Right, none);
         visual.simulate_mouse_up(from, MouseButton::Right, none);
         let copied = visual.read_from_clipboard().and_then(|c| c.text());

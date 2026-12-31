@@ -9,7 +9,7 @@ use muxel_core::{KeyBindingCfg, Settings};
 
 /// The action that runs when gpui reports `typed` in `context`.
 fn runs(typed: &str, context: &str, cx: &App) -> Option<String> {
-    let typed = [Keystroke::parse(typed).unwrap()];
+    let typed = [Keystroke::parse_with_os(typed, cx.platform_info().os).unwrap()];
     let context = [KeyContext::parse(context).unwrap()];
     let keymap = cx.key_bindings();
     let (bindings, _) = keymap.borrow().bindings_for_input(&typed, &context);

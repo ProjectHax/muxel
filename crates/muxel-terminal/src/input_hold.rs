@@ -29,7 +29,7 @@ impl InputGate {
 
     pub fn hold(&self) {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 Some(state.wrapping_add(1 << EPOCH_SHIFT) | CLOSE)
             })
             .expect("input gate update always succeeds");

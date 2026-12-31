@@ -139,7 +139,7 @@ impl MuxelApp {
             self.stop_key_recording(cx);
             return true;
         }
-        let typed = keystroke.unparse();
+        let typed = keystroke.unparse(cx.platform_info().os);
         let before = self.settings.clone();
         let is_range = KEY_ROWS.iter().any(|row| row.range && row.id == id);
         if is_range {
@@ -423,7 +423,7 @@ impl MuxelApp {
                         .outline()
                         .label(t("Reset all"))
                         .tooltip(t("Put every shortcut back on its default keys"))
-                        .disabled(!any_changed)
+                        .off(!any_changed, cx)
                         .on_click(cx.listener(|this, _e, _w, cx| this.reset_all_keybindings(cx))),
                 ),
             );

@@ -57,8 +57,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Window,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, Window,
 };
 
 use super::RenderView;
@@ -417,7 +417,7 @@ struct DrawTiming {
 /// GPUI dependency of this module is this function and [`take_draw_timings`].
 fn start_gpui_trace() {
     if !TRACE_ENABLED.swap(true, Ordering::Relaxed) {
-        gpui::profiler::set_frame_trace_enabled(true);
+        gpui::profiler::set_trace_enabled(true);
     }
     TRACE.with(|trace| {
         trace
@@ -436,12 +436,15 @@ fn take_draw_timings() -> Vec<DrawTiming> {
                 collector
                     .collect_unseen()
                     .into_iter()
-                    .map(|timing| DrawTiming {
-                        window: timing.window_id.as_u64(),
-                        draw_start: timing.draw_start,
-                        draw_end: timing.draw_end,
-                        dirty_at: timing.dirty_at,
-                        invalidations: timing.invalidations,
+                    .filter_map(|event| match event {
+                        gpui::profiler::FrameEvent::Draw(timing) => Some(DrawTiming {
+                            window: timing.window_id.as_u64(),
+                            draw_start: timing.draw_start,
+                            draw_end: timing.draw_end,
+                            dirty_at: timing.dirty_at,
+                            invalidations: timing.invalidations,
+                        }),
+                        gpui::profiler::FrameEvent::Present(_) => None,
                     })
                     .collect()
             })
@@ -726,14 +729,6 @@ impl Drop for FrameClose {
 pub(super) struct ProfiledRegion {
     pub inner: AnyElement,
     pub region: Region,
-}
-
-impl IntoElement for ProfiledRegion {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for ProfiledRegion {

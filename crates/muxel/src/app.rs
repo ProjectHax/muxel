@@ -131,6 +131,7 @@ mod new_item_tests;
 mod new_pane_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
+mod opening;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
@@ -241,6 +242,7 @@ mod worktree_users;
 
 use failed_launches::FailedLaunches;
 use front_dialog::{ByYou, FrontDialog};
+use opening::Opening;
 use pending_quit::Dropped;
 use popout_lifecycle::loop_heartbeat;
 use question_text::question_backdrop;
@@ -3082,11 +3084,11 @@ pub(crate) fn program_on_path(program: &str) -> bool {
     // A bare program name like "claude" is installed as claude.exe / claude.cmd on
     // Windows, so the extension-less join would otherwise never match.
     fn exec_with_ext(p: &std::path::Path) -> bool {
-        if is_exec(p) {
-            return true;
-        }
         #[cfg(windows)]
         {
+            if is_exec(p) {
+                return true;
+            }
             let exts =
                 std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
             exts.split(';').filter(|e| !e.is_empty()).any(|ext| {
@@ -3096,7 +3098,7 @@ pub(crate) fn program_on_path(program: &str) -> bool {
             })
         }
         #[cfg(not(windows))]
-        false
+        is_exec(p)
     }
     if program.contains('/') || program.contains('\\') {
         return exec_with_ext(std::path::Path::new(program));
@@ -3901,14 +3903,33 @@ fn preset_icon_obj(preset: &AgentPreset) -> Icon {
     Icon::empty().path(preset_icon_path(preset))
 }
 
+/// A disabled button mustn't keep an Enter meant for a previous item.
+pub(crate) trait ButtonExt {
+    fn off(self, disabled: bool, cx: &App) -> Self;
+}
+
+impl ButtonExt for Button {
+    fn off(self, disabled: bool, cx: &App) -> Self {
+        // Leave the button's keyed focus handle unused so GPUI releases it.
+        self.disabled(disabled)
+            .when(disabled, |button| button.track_focus(&cx.focus_handle()))
+    }
+}
+
+/// Keep badges at the row's text height so they don't stretch the sidebar.
+pub(crate) fn compact_tag(tag: Tag) -> Tag {
+    tag.small().text_xs().line_height(relative(1.))
+}
+
 /// A small status pill for an agent.
 fn status_tag(status: AgentStatus, label: String) -> Tag {
-    match status {
-        AgentStatus::Working => Tag::primary().small().child(label),
-        AgentStatus::Idle => Tag::new().small().child(label),
-        AgentStatus::Blocked => Tag::warning().small().child(label),
-        AgentStatus::Done => Tag::success().small().child(label),
-    }
+    compact_tag(match status {
+        AgentStatus::Working => Tag::primary(),
+        AgentStatus::Idle => Tag::new(),
+        AgentStatus::Blocked => Tag::warning(),
+        AgentStatus::Done => Tag::success(),
+    })
+    .child(label)
 }
 
 /// Fixed worktree color palette (Tailwind 400s). Deliberately avoids blue/green/
@@ -4284,6 +4305,24 @@ fn ago_label(secs: i64) -> String {
         d if d < 86_400 => tf("{n}h ago", &[("n", &(d / 3600).to_string())]),
         d => tf("{n}d ago", &[("n", &(d / 86_400).to_string())]),
     }
+}
+
+/// Tab into the hex field without visiting every swatch first.
+fn project_color_button(picker: &Entity<ColorPickerState>) -> Div {
+    let state = picker.clone();
+    div()
+        .key_context("ProjectColor")
+        .on_action(move |_: &FocusColorHex, window, cx| {
+            let picker = state.read(cx);
+            // Opening the popover focuses its surface. The trigger, swatches
+            // and hex field are tab stops and keep their normal order.
+            if picker.is_open() && window.focused(cx).is_some_and(|focus| !focus.tab_stop) {
+                window.focus(&picker.hex_input().focus_handle(cx), cx);
+            } else {
+                cx.propagate();
+            }
+        })
+        .child(ColorPicker::new(picker).small())
 }
 
 /// The key context of whatever is drawn on [`modal_backdrop`] or [`palette_backdrop`].
@@ -4729,6 +4768,9 @@ fn ended_terminal(
                 .text_xs()
                 .bg(bg)
                 .text_color(fg)
+                .when(reconnecting, |bar| {
+                    bar.debug_selector(|| "waiting-for-host".into())
+                })
                 .child(label)
                 .child(
                     div()
@@ -5094,6 +5136,7 @@ actions!(
         // Tab / Shift+Tab in a dialog: go round inside the one in front.
         DialogNext,
         DialogPrev,
+        FocusColorHex,
         // Copy selected rendered text or delegate to the focused input.
         CopySelection,
     ]
@@ -5115,76 +5158,75 @@ struct JumpToProject(usize);
 #[action(namespace = muxel, no_json)]
 struct NewAgent(usize);
 
-fn keybinding_for(action: &str, keystroke: &str, context: Option<&str>) -> Option<KeyBinding> {
-    Some(match action {
-        "NewPane" => KeyBinding::new(keystroke, NewPane, context),
-        "NewTab" => KeyBinding::new(keystroke, NewTab, context),
-        "TabNext" => KeyBinding::new(keystroke, TabNext, context),
-        "TabPrev" => KeyBinding::new(keystroke, TabPrev, context),
-        "SplitRight" => KeyBinding::new(keystroke, SplitRight, context),
-        "SplitDown" => KeyBinding::new(keystroke, SplitDown, context),
-        "ClosePane" => KeyBinding::new(keystroke, ClosePane, context),
-        "UndoClose" => KeyBinding::new(keystroke, UndoClose, context),
-        "FocusNext" => KeyBinding::new(keystroke, FocusNext, context),
-        "FocusPrev" => KeyBinding::new(keystroke, FocusPrev, context),
-        "ZoomIn" => KeyBinding::new(keystroke, ZoomIn, context),
-        "ZoomOut" => KeyBinding::new(keystroke, ZoomOut, context),
-        "ToggleSidebar" => KeyBinding::new(keystroke, ToggleSidebar, context),
-        "ToggleDashboard" => KeyBinding::new(keystroke, ToggleDashboard, context),
-        "ToggleSettings" => KeyBinding::new(keystroke, ToggleSettings, context),
-        "GlobalSearch" => KeyBinding::new(keystroke, GlobalSearch, context),
-        "FindInProject" => KeyBinding::new(keystroke, FindInProject, context),
-        "SearchTerminal" => KeyBinding::new(keystroke, SearchTerminal, context),
-        "SaveFile" => KeyBinding::new(keystroke, SaveFile, context),
-        "SaveFileAs" => KeyBinding::new(keystroke, SaveFileAs, context),
-        "ClearTerminal" => KeyBinding::new(keystroke, ClearTerminal, context),
-        "FocusAttention" => KeyBinding::new(keystroke, FocusAttention, context),
-        "FocusLeft" => KeyBinding::new(keystroke, FocusLeft, context),
-        "FocusRight" => KeyBinding::new(keystroke, FocusRight, context),
-        "FocusUp" => KeyBinding::new(keystroke, FocusUp, context),
-        "FocusDown" => KeyBinding::new(keystroke, FocusDown, context),
-        "ShowKeys" => KeyBinding::new(keystroke, ShowKeys, context),
-        "ToggleBroadcast" => KeyBinding::new(keystroke, ToggleBroadcast, context),
-        "ToggleSpeechToText" => KeyBinding::new(keystroke, ToggleSpeechToText, context),
-        "HoldSpeechToText" => KeyBinding::new(keystroke, HoldSpeechToText, context),
-        "ReadAloud" => KeyBinding::new(keystroke, ReadAloud, context),
-        "ReadAloudRestart" => KeyBinding::new(keystroke, ReadAloudRestart, context),
-        "ReadAloudStop" => KeyBinding::new(keystroke, ReadAloudStop, context),
-        "ToggleWorktree" => KeyBinding::new(keystroke, ToggleWorktree, context),
-        "ToggleFullScreen" => KeyBinding::new(keystroke, ToggleFullScreen, context),
-        "ToggleDevConsole" => KeyBinding::new(keystroke, ToggleDevConsole, context),
-        "NewWindow" => KeyBinding::new(keystroke, NewWindow, context),
-        // NewAgent1..9 — the trailing digit is the 1-based preset index.
-        a if a.starts_with("NewAgent") => {
-            match a
-                .strip_prefix("NewAgent")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, NewAgent(n), context),
-                None => return None,
+/// Load user shortcuts and resolve the platform-specific `secondary` modifier.
+fn load_binding(
+    keystroke: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    if keystroke.trim().is_empty() {
+        return None;
+    }
+    let context = context
+        .map(KeyBindingContextPredicate::parse)
+        .transpose()
+        .ok()?
+        .map(Into::into);
+    KeyBinding::load(keystroke, action, context, false, None, cx).ok()
+}
+
+fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "NewPane" => Box::new(NewPane),
+        "NewTab" => Box::new(NewTab),
+        "TabNext" => Box::new(TabNext),
+        "TabPrev" => Box::new(TabPrev),
+        "SplitRight" => Box::new(SplitRight),
+        "SplitDown" => Box::new(SplitDown),
+        "ClosePane" => Box::new(ClosePane),
+        "UndoClose" => Box::new(UndoClose),
+        "FocusNext" => Box::new(FocusNext),
+        "FocusPrev" => Box::new(FocusPrev),
+        "ZoomIn" => Box::new(ZoomIn),
+        "ZoomOut" => Box::new(ZoomOut),
+        "ToggleSidebar" => Box::new(ToggleSidebar),
+        "ToggleDashboard" => Box::new(ToggleDashboard),
+        "ToggleSettings" => Box::new(ToggleSettings),
+        "GlobalSearch" => Box::new(GlobalSearch),
+        "FindInProject" => Box::new(FindInProject),
+        "SearchTerminal" => Box::new(SearchTerminal),
+        "SaveFile" => Box::new(SaveFile),
+        "SaveFileAs" => Box::new(SaveFileAs),
+        "ClearTerminal" => Box::new(ClearTerminal),
+        "FocusAttention" => Box::new(FocusAttention),
+        "FocusLeft" => Box::new(FocusLeft),
+        "FocusRight" => Box::new(FocusRight),
+        "FocusUp" => Box::new(FocusUp),
+        "FocusDown" => Box::new(FocusDown),
+        "ShowKeys" => Box::new(ShowKeys),
+        "ToggleBroadcast" => Box::new(ToggleBroadcast),
+        "ToggleSpeechToText" => Box::new(ToggleSpeechToText),
+        "HoldSpeechToText" => Box::new(HoldSpeechToText),
+        "ReadAloud" => Box::new(ReadAloud),
+        "ReadAloudRestart" => Box::new(ReadAloudRestart),
+        "ReadAloudStop" => Box::new(ReadAloudStop),
+        "ToggleWorktree" => Box::new(ToggleWorktree),
+        "ToggleFullScreen" => Box::new(ToggleFullScreen),
+        "ToggleDevConsole" => Box::new(ToggleDevConsole),
+        "NewWindow" => Box::new(NewWindow),
+        // The trailing digit is the preset, tab or project index.
+        _ => {
+            if let Some(n) = name.strip_prefix("NewAgent") {
+                Box::new(NewAgent(n.parse().ok()?))
+            } else if let Some(n) = name.strip_prefix("JumpToTab") {
+                Box::new(JumpToTab(n.parse().ok()?))
+            } else {
+                Box::new(JumpToProject(
+                    name.strip_prefix("JumpToProject")?.parse().ok()?,
+                ))
             }
         }
-        // JumpToTab1..9 — the trailing digit is the tab index.
-        a if a.starts_with("JumpToTab") => {
-            match a
-                .strip_prefix("JumpToTab")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToTab(n), context),
-                None => return None,
-            }
-        }
-        // JumpToProject1..9 — the trailing digit is the project index.
-        a if a.starts_with("JumpToProject") => {
-            match a
-                .strip_prefix("JumpToProject")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToProject(n), context),
-                None => return None,
-            }
-        }
-        _ => return None,
     })
 }
 
@@ -5210,14 +5252,23 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
     table.sort_by_key(|(name, default, _)| {
         overrides.contains_key(name) || !default.ends_with(['}', '{', '<', '?'])
     });
-    let mut bindings: Vec<KeyBinding> = table
-        .iter()
-        .filter_map(|(name, default, context)| {
-            let ks = overrides.get(name).copied().unwrap_or(default);
-            let ctx = resolve_binding_context(name, ks, *context, &passthrough);
-            keybinding_for(name, ks, ctx)
-        })
-        .collect();
+    // Keep Cmd/Ctrl+Enter as a newline in multiline fields, unless the user
+    // assigned it to an action below. Chat handles submission separately.
+    let mut bindings = Vec::new();
+    bindings.extend(load_binding(
+        "secondary-enter",
+        Box::new(gpui_component::input::Enter {
+            secondary: false,
+            shift: false,
+        }),
+        Some("Multiline > Input"),
+        cx,
+    ));
+    bindings.extend(table.iter().filter_map(|(name, default, context)| {
+        let ks = overrides.get(name).copied().unwrap_or(default);
+        let ctx = resolve_binding_context(name, ks, *context, &passthrough);
+        load_binding(ks, shortcut_action(name)?, ctx, cx)
+    }));
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
     // deeper than gpui-component Root's, so these shadow Root's focus-nav). These
     // are fixed PTY routing, not rebindable commands. A pane whose terminal isn't
@@ -5228,6 +5279,7 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
     }
     // In a dialog Root's would go on to the buttons it covers.
     bindings.push(KeyBinding::new("tab", DialogNext, Some(DIALOG_CONTEXT)));
+    bindings.push(KeyBinding::new("tab", FocusColorHex, Some("ProjectColor")));
     bindings.push(KeyBinding::new(
         "shift-tab",
         DialogPrev,
@@ -5247,7 +5299,7 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
     }
     // Cmd+Q (macOS) / Ctrl+Q (elsewhere) quits from any focus, including a
     // focused terminal — `secondary` resolves to the platform's quit modifier.
-    bindings.push(KeyBinding::new("secondary-q", Quit, None));
+    bindings.extend(load_binding("secondary-q", Box::new(Quit), None, cx));
     // macOS's standard app-menu chords, shown beside their items in the menu.
     #[cfg(target_os = "macos")]
     {
@@ -5298,11 +5350,14 @@ pub fn rebind_keys(prev: &muxel_core::Settings, next: &muxel_core::Settings, cx:
     let stale = crate::settings_model::stale_bindings(&bound_actions(prev), &bound_actions(next));
     let unbind: Vec<KeyBinding> = stale
         .iter()
-        .filter(|binding| {
-            let mut chords = binding.keystroke.split_whitespace().peekable();
-            chords.peek().is_some() && chords.all(|chord| Keystroke::parse(chord).is_ok())
+        .filter_map(|binding| {
+            load_binding(
+                &binding.keystroke,
+                Box::new(NoAction),
+                binding.context.as_deref(),
+                cx,
+            )
         })
-        .map(|binding| KeyBinding::new(&binding.keystroke, NoAction, binding.context.as_deref()))
         .collect();
     cx.bind_keys(unbind);
     install_keybindings(next, cx);
@@ -7106,8 +7161,7 @@ fn selected_copy_text(text: String) -> Option<String> {
 /// Ctrl+C / Ctrl+Insert outside a terminal: the window's text selection, or
 /// else whatever the focused input has selected.
 fn copy_selection(window: &mut Window, cx: &mut App) {
-    use gpui_component::WindowExt as _;
-    if let Some(text) = selected_copy_text(window.selected_text(cx)) {
+    if let Some(text) = selected_copy_text(gpui_base::TextSelection::selected_text(window, cx)) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     } else {
         window.dispatch_action(Box::new(gpui_component::input::Copy), cx);
@@ -8361,9 +8415,8 @@ pub struct MuxelApp {
     popouts: HashMap<Uuid, PopOut>,
     /// Secondary (per-monitor) workspace windows, one per pinned project.
     secondary_windows: Vec<SecondaryWindow>,
-    /// Projects whose window is queued to open and not yet in
-    /// `secondary_windows`. The main window doesn't fall back to them.
-    opening_project_windows: HashSet<Uuid>,
+    /// Each entry belongs to one request until its native window arrives.
+    opening: HashMap<Opening, Uuid>,
     /// The main window (raise target for main-only chrome + window routing).
     main_window: Option<AnyWindowHandle>,
     /// Editors to rebuild bound to the main window after their project moved
@@ -8800,21 +8853,6 @@ impl EditorSnapshot {
     }
 }
 
-/// What was detached when a pane was popped out (so it can be rebuilt in the new
-/// window, and restored if the window fails to open).
-enum PopoutContent {
-    Terminal(Entity<TerminalView>),
-    Editor(Box<EditorSnapshot>),
-    /// Just the URL: the native webview child belongs to the window that built
-    /// it, so the pane is re-created in its new window rather than moved. With
-    /// it go the queues the page's new-window links arrive on, shared by the
-    /// new window's build and the failure path, and taken by whichever builds.
-    Browser(
-        String,
-        std::rc::Rc<std::cell::RefCell<crate::browser::NewWindowQueues>>,
-    ),
-}
-
 /// Browser page `iid` built in `window` at `url`, to replace the one a move
 /// left behind, taking over the queues that one's new-window links arrive on.
 fn rebuilt_page(
@@ -8914,7 +8952,7 @@ struct PopoutView {
     /// The same empty focus target as in the main and project windows.
     given_up_focus: FocusHandle,
     close_confirm: Option<PendingConfirm>,
-    app_state: Option<PopoutAppState>,
+    app_state: PopoutAppState,
     /// Profiler-only correlation state. Keeping it on the root that owns the
     /// pane prevents a popped-out terminal from affecting main-app lifecycle
     /// bookkeeping or suppressing the first transition after re-dock.
@@ -8947,19 +8985,21 @@ struct PopoutConfirmState {
 }
 
 impl PopoutAppState {
-    fn read(app: &MuxelApp, iid: Uuid, cx: &App) -> Self {
-        let confirm = app
-            .confirm
+    fn pending(app: &MuxelApp, iid: Uuid) -> Option<&PendingConfirm> {
+        app.confirm
             .as_ref()
             .filter(|pending| pending.action.pane_instance() == Some(iid))
-            .map(|pending| PopoutConfirmState {
-                title: pending.title.clone(),
-                message: pending.message.clone(),
-                confirm_label: pending.confirm_label.clone(),
-                alternative_label: recoverable_close_ui::close_alternative_label(&pending.action),
-                stop_asking: recoverable_close_ui::offers_stop_asking(&pending.action)
-                    .then_some(app.confirm_stop_asking),
-            });
+    }
+
+    fn read(app: &MuxelApp, iid: Uuid, cx: &App) -> Self {
+        let confirm = Self::pending(app, iid).map(|pending| PopoutConfirmState {
+            title: pending.title.clone(),
+            message: pending.message.clone(),
+            confirm_label: pending.confirm_label.clone(),
+            alternative_label: recoverable_close_ui::close_alternative_label(&pending.action),
+            stop_asking: recoverable_close_ui::offers_stop_asking(&pending.action)
+                .then_some(app.confirm_stop_asking),
+        });
         Self {
             present: app.popouts.contains_key(&iid),
             held: app.closing.contains_key(&iid),
@@ -8989,7 +9029,7 @@ impl PopoutView {
     fn new(
         view: PaneView,
         iid: Uuid,
-        given_up_focus: FocusHandle,
+        owner: &MuxelApp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -9000,13 +9040,9 @@ impl PopoutView {
             cx.observe(&app, |this, app, cx| {
                 let app = app.read(cx);
                 let state = PopoutAppState::read(app, this.iid, cx);
-                if this.app_state.as_ref() != Some(&state) {
-                    this.close_confirm = app
-                        .confirm
-                        .as_ref()
-                        .filter(|pending| pending.action.pane_instance() == Some(this.iid))
-                        .cloned();
-                    this.app_state = Some(state);
+                if this.app_state != state {
+                    this.close_confirm = PopoutAppState::pending(app, this.iid).cloned();
+                    this.app_state = state;
                     cx.notify();
                 }
             })
@@ -9057,9 +9093,10 @@ impl PopoutView {
         Self {
             view,
             iid,
-            given_up_focus,
-            close_confirm: None,
-            app_state: None,
+            given_up_focus: owner.given_up_focus.clone(),
+            // GPUI draws once before it delivers observer notifications.
+            close_confirm: PopoutAppState::pending(owner, iid).cloned(),
+            app_state: PopoutAppState::read(owner, iid, cx),
             profile_status,
             profile_window_active,
             shown: DisplayEpoch::default(),
@@ -9162,14 +9199,21 @@ impl PopoutView {
                 if !view.exited() {
                     return terminal;
                 }
-                let state = self.app_state.as_ref();
-                let left = state.and_then(|state| state.session_left);
-                let reconnecting = state.is_some_and(|state| state.reconnecting);
+                let state = &self.app_state;
                 // Restart is in the app's window, so nothing here points to it, unless the
                 // conversation goes on somewhere else.
-                let advice = state.and_then(|state| state.claude_advice.clone());
-                let advice = advice.map(|advice| advice.into_any_element());
-                ended_terminal(terminal, view, left, reconnecting, advice, cx)
+                let advice = state
+                    .claude_advice
+                    .clone()
+                    .map(|advice| advice.into_any_element());
+                ended_terminal(
+                    terminal,
+                    view,
+                    state.session_left,
+                    state.reconnecting,
+                    advice,
+                    cx,
+                )
             }
             PaneView::Editor(v) => v.clone().into_any_element(),
             PaneView::Browser(v) => v.clone().into_any_element(),
@@ -10077,10 +10121,28 @@ struct SidebarDrawn {
     scroll: ScrollHandle,
     /// `None` when every row had to be built.
     rows: Option<std::rc::Rc<SidebarRows>>,
-    /// The pane whose menu was opened last. The menu is part of the pane's row
-    /// and would close if that weren't built.
-    menu: Option<Uuid>,
 }
+
+// The component only paints a menu while its trigger covers the original
+// press. A notification can move even a visible row. Let the stationary
+// sidebar own the menu and the pressed row supply its contents.
+type RowMenu = std::rc::Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+type SidebarPress = std::rc::Rc<std::cell::RefCell<Option<RowMenu>>>;
+
+trait SidebarRow: InteractiveElement {
+    fn row_menu(
+        self,
+        press: &SidebarPress,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        let press = press.clone();
+        let build: RowMenu = std::rc::Rc::new(build);
+        self.on_mouse_down(MouseButton::Right, move |_, _, _| {
+            press.replace(Some(build.clone()));
+        })
+    }
+}
+impl<E: InteractiveElement> SidebarRow for E {}
 
 /// Look, once the sidebar is laid out, whether a row left empty came into view.
 /// Then something moved the rows that [`SidebarRows`] doesn't hold, and the next
@@ -10175,7 +10237,7 @@ impl Render for PopoutView {
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
         let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
-        let auto = self.app_state.as_ref().and_then(|state| state.auto.clone());
+        let auto = self.app_state.auto.clone();
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -10357,10 +10419,8 @@ impl Render for PopoutView {
 /// failed launches), newest first, as selectable monospace text. It observes the
 /// app so it refreshes as the log grows. Toggled with F12 (see `toggle_dev_console`).
 struct DevConsoleView {
-    /// Snapshot of the log text (newest first), rebuilt from `MuxelApp.dev_log` by
-    /// the observe callback. Kept local so `render` never reads `MuxelApp` — the
-    /// first render runs *inside* the app update that opens this window, where
-    /// reading the app would panic ("already being updated").
+    /// GPUI draws the window before the first notification can reach it.
+    /// Start with the existing entries and observe subsequent changes.
     log: String,
     /// Last seen viewport size, to drop a stray selection from a resize drag.
     last_size: Option<gpui::Size<Pixels>>,
@@ -10368,7 +10428,7 @@ struct DevConsoleView {
 }
 
 impl DevConsoleView {
-    fn new(app: WeakEntity<MuxelApp>, cx: &mut Context<Self>) -> Self {
+    fn new(app: WeakEntity<MuxelApp>, log: String, cx: &mut Context<Self>) -> Self {
         // Refresh the snapshot whenever the app changes (each tick + when it logs).
         // Reading the app here is safe — observe callbacks run after the update,
         // not during it.
@@ -10380,7 +10440,7 @@ impl DevConsoleView {
             .detach();
         }
         Self {
-            log: String::new(),
+            log,
             last_size: None,
             focus_handle: cx.focus_handle(),
         }
@@ -10400,9 +10460,7 @@ impl Render for DevConsoleView {
         let vp = window.viewport_size();
         if self.last_size.is_some_and(|s| s != vp) {
             cx.defer_in(window, |_this, window, cx| {
-                gpui_component::Root::update(window, cx, |root, _w, cx| {
-                    root.clear_text_selection(cx);
-                });
+                gpui_base::TextSelection::clear(window, cx);
             });
         }
         self.last_size = Some(vp);
@@ -10659,9 +10717,7 @@ impl Render for FileDiffView {
         let size = window.viewport_size();
         if self.last_size.is_some_and(|s| s != size) {
             cx.defer_in(window, |_this, window, cx| {
-                gpui_component::Root::update(window, cx, |root, _w, cx| {
-                    root.clear_text_selection(cx);
-                });
+                gpui_base::TextSelection::clear(window, cx);
             });
         }
         self.last_size = Some(size);
@@ -11694,7 +11750,7 @@ impl MuxelApp {
             maximized: None,
             popouts: HashMap::new(),
             secondary_windows: Vec::new(),
-            opening_project_windows: HashSet::new(),
+            opening: HashMap::new(),
             main_window: Some(window.window_handle()),
             pending_editor_rebuild: Vec::new(),
             pending_editor_redock: Vec::new(),
@@ -15863,7 +15919,7 @@ impl MuxelApp {
 
     /// Whether project `pid` has a window of its own, or one queued to open.
     fn in_own_window(&self, pid: Uuid) -> bool {
-        self.opening_project_windows.contains(&pid)
+        self.opening.contains_key(&Opening::Project(pid))
             || self.secondary_windows.iter().any(|s| s.pid == pid)
     }
 
@@ -16461,6 +16517,8 @@ impl MuxelApp {
         self.workspace = Workspace::default();
         self.active_instance = None;
 
+        self.opening
+            .retain(|key, _| matches!(key, Opening::Settings | Opening::Console));
         self.current_workspace = Some(id);
         {
             let _phase = ui_profile::phase("workspace", "save-index", None);
@@ -17059,8 +17117,10 @@ impl MuxelApp {
         // Multi-window routing: a project shown in another window is RAISED, not
         // stolen (one project renders in exactly one window at a time).
         let this_window = window.window_handle().window_id();
-        if let Some(sec) = self.secondary_windows.iter().find(|s| s.pid == pid) {
-            if sec.window_id != this_window {
+        if self.in_own_window(pid) {
+            if let Some(sec) = self.secondary_windows.iter().find(|s| s.pid == pid)
+                && sec.window_id != this_window
+            {
                 let _ = sec
                     .handle
                     .update(cx, |_, window, _| window.activate_window());
@@ -17160,7 +17220,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !press.modifiers.secondary() || self.talk_keys.are_held() {
+        if !press.modifiers.secondary(cx) || self.talk_keys.are_held() {
             self.speak_to(iid, cx);
         }
         self.focus_instance_with_reason(
@@ -17302,14 +17362,18 @@ impl MuxelApp {
             // A press in the pane may have focused something inside the editor
             // already, as a double-click in rendered Markdown focuses its text.
             // Copy goes where that focus is, so leave it there.
-            let handle = ed.read(cx).focus_handle(cx);
-            if !handle.contains_focused(window, cx) {
-                window.focus(&handle, cx);
+            let editor = ed.read(cx);
+            if !editor.has_keyboard(window, cx) {
+                window.focus(&editor.focus_handle(cx), cx);
             }
         } else if let Some(bv) = self.browsers.get(&iid) {
-            let handle = bv.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-            // Deliberately NOT `focus_native` here. The native webview is a real
+            let browser = bv.read(cx);
+            // A native click can already have focused the page inside the
+            // pane. Moving up to the pane would release the Mac keyboard.
+            if !browser.page_focus_handle(cx).is_focused(window) {
+                window.focus(&browser.focus_handle(cx), cx);
+            }
+            // Deliberately leave the native page alone. The webview is a real
             // child window: once it holds the OS keyboard focus it swallows muxel's
             // own chords too. Selecting a browser pane with a keyboard shortcut must
             // leave those working — only a click *into the page* should hand the
@@ -17882,12 +17946,15 @@ impl MuxelApp {
             }
             None => integrations::git_diff_for(&loc, &path),
         };
-        let opened = cx.open_window(
+        self.request_window(
+            Opening::Diff(key.clone()),
             gpui::WindowOptions {
                 window_min_size: Some(size(px(400.0), px(300.0))),
                 ..crate::window_options()
             },
-            move |window, cx| {
+            cx,
+            move |this, handle, window, cx| {
+                this.git_source_loc(src)?;
                 ui_profile::register_profile_window(
                     ui_profile::ProfileWindowKind::Auxiliary,
                     window,
@@ -17896,16 +17963,17 @@ impl MuxelApp {
                 let view = cx.new(|cx| FileDiffView::new(title, read, split, cx));
                 let fh = view.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
-                cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))
+                this.diff_file_windows.insert(key, handle);
+                Some(view.into())
             },
         );
-        if let Ok(handle) = opened {
-            self.diff_file_windows.insert(key, handle);
-        }
     }
 
     /// F12: open the dev console if closed, close it if open.
     fn toggle_dev_console(&mut self, cx: &mut Context<Self>) {
+        if self.opening.remove(&Opening::Console).is_some() {
+            return;
+        }
         if let Some(handle) = self.dev_console_window.take() {
             // If the window is still live, this closes it (and returns). A stale
             // handle (closed via its X) falls through and reopens.
@@ -17921,29 +17989,26 @@ impl MuxelApp {
 
     fn open_dev_console(&mut self, cx: &mut Context<Self>) {
         let app = cx.weak_entity();
-        let opened = cx.open_window(
+        self.request_window(
+            Opening::Console,
             gpui::WindowOptions {
                 window_min_size: Some(size(px(420.0), px(280.0))),
                 ..crate::window_options()
             },
-            move |window, cx| {
+            cx,
+            move |this, handle, window, cx| {
                 ui_profile::register_profile_window(
                     ui_profile::ProfileWindowKind::Auxiliary,
                     window,
                 );
                 window.set_window_title("muxel — dev console");
-                let view = cx.new(|cx| DevConsoleView::new(app.clone(), cx));
+                let view = cx.new(|cx| DevConsoleView::new(app, this.dev_log_text(), cx));
                 let fh = view.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
-                cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))
+                this.dev_console_window = Some(handle);
+                Some(view.into())
             },
         );
-        if let Ok(handle) = opened {
-            self.dev_console_window = Some(handle);
-            // Nudge the app so the console's observe fires once and fills in the
-            // current log (the first render is intentionally empty).
-            cx.notify();
-        }
     }
 
     fn clear_dev_log(&mut self, cx: &mut Context<Self>) {
@@ -19541,23 +19606,19 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let address_focused = view.read(cx).address_focused(window, cx);
         // Not if it's only the active one because the pane you were in went by itself.
         let picked = self.active_instance == Some(iid)
             && !self.typing_is_cut_off(window.window_handle().window_id());
-        if picked && !address_focused {
+        if picked && !view.read(cx).address_focused(window, cx) {
             return;
         }
         if !picked {
             self.focus_instance(iid, window, cx);
-        } else {
-            let handle = view.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
+            if !view.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                return;
+            }
         }
-        // GPUI focus bookkeeping may move OS focus to the parent. Return it
-        // once; the resulting GotFocus event is ignored next tick because pane
-        // and address state are settled.
-        view.read(cx).focus_native(cx);
+        view.update(cx, |view, cx| view.focus_page(window, cx));
     }
 
     /// Status-refresh tick: re-render and fire desktop notifications for
@@ -19688,8 +19749,8 @@ impl MuxelApp {
                     inst.browser_url = Some(url);
                     changed = true;
                 }
-                // Native WebView focus never reaches GPUI. Mirror it into Muxel's
-                // active-pane state, in the page's window.
+                // Mirror native focus into Muxel's active-pane state, in the
+                // page's window. On macOS GPUI may already have the click.
                 if view.update(cx, |v, _| v.take_native_focus()) == Some(true) {
                     match elsewhere {
                         None => self.take_page_focus(iid, &view, window, cx),
@@ -19763,9 +19824,7 @@ impl MuxelApp {
                 if view.update(cx, |v, _| v.take_native_focus()) == Some(true)
                     && view.read(cx).address_focused(window, cx)
                 {
-                    let handle = view.read(cx).focus_handle(cx);
-                    window.focus(&handle, cx);
-                    view.read(cx).focus_native(cx);
+                    view.update(cx, |view, cx| view.focus_page(window, cx));
                 }
                 url
             });
@@ -24136,7 +24195,7 @@ impl MuxelApp {
                 if window.focused(cx) != *focus {
                     match focus {
                         Some(focus) => window.focus(focus, cx),
-                        None => window.blur(),
+                        None => window.blur(cx),
                     }
                 }
                 focus
@@ -24173,18 +24232,18 @@ impl MuxelApp {
             .terminals
             .iter()
             .map(|(iid, v)| (*iid, v.read(cx).focus_handle(cx)));
-        let editors = self
-            .editors
-            .iter()
-            .map(|(iid, v)| (*iid, v.read(cx).focus_handle(cx)));
         let browsers = self
             .browsers
             .iter()
             .map(|(iid, v)| (*iid, v.read(cx).focus_handle(cx)));
         terminals
-            .chain(editors)
             .chain(browsers)
             .find_map(|(iid, handle)| handle.contains(focus, window).then_some(iid))
+            .or_else(|| {
+                self.editors
+                    .iter()
+                    .find_map(|(iid, ed)| ed.read(cx).holds(focus, window, cx).then_some(*iid))
+            })
     }
 
     /// Place a non-agent resource. Explicit New Tab/New Pane commands keep their
@@ -24475,10 +24534,23 @@ impl MuxelApp {
             return;
         }
         let active = self.active_instance;
+        let here = window.window_handle().window_id();
         let before = self
             .gave_up
-            .remove(&window.window_handle().window_id())
-            .and_then(|focus| focus.upgrade())
+            .remove(&here)
+            .and_then(|saved| {
+                // The message frame is still drawn after a file becomes
+                // readable, but only the newly visible text takes typing.
+                let focus = saved.upgrade()?;
+                let editor = self
+                    .keyboard_panes
+                    .get(&here)
+                    .filter(|last| last.focus.as_ref() == Some(&saved))
+                    .and_then(|last| self.editors.get(&last.iid?));
+                editor
+                    .is_none_or(|ed| ed.read(cx).holds(&focus, window, cx))
+                    .then_some(focus)
+            })
             .filter(|focus| {
                 !self.is_window_root(focus, window)
                     && self.window_root(window).contains(focus, window)
@@ -24487,7 +24559,6 @@ impl MuxelApp {
             Some(focus) => window.focus(&focus, cx),
             None => {
                 // The pane itself: you were in none of its boxes.
-                let here = window.window_handle().window_id();
                 if let Some(last) = self.keyboard_panes.get_mut(&here) {
                     last.focus = None;
                 }
@@ -26596,7 +26667,7 @@ impl MuxelApp {
         }
         // Editors just drop (their buffer is in memory); nothing to kill.
         self.editors.remove(&iid);
-        // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
+        // Dropping a BrowserView hides its native webview (gpui-webview Drop impl).
         self.browsers.remove(&iid);
 
         // Tear down tmux (local or remote) + worktree (capture info before drop).
@@ -29654,7 +29725,7 @@ impl MuxelApp {
                                     .primary()
                                     .icon(IconName::Play)
                                     .label(if running { t("Running…") } else { t("Run") })
-                                    .disabled(running)
+                                    .off(running, cx)
                                     .on_click(cx.listener(|this, _e, window, cx| {
                                         this.confirm_git_modal(window, cx)
                                     })),
@@ -30214,8 +30285,12 @@ impl MuxelApp {
         let within = last.and_then(|last| last.focus.as_ref()?.upgrade());
         self.focus_instance_with_attendance(iid, false, window, cx);
         // A box in it gets it back while that is there.
-        let pane = window.focused(cx);
-        if let Some(within) = within.filter(|w| pane.is_some_and(|pane| pane.contains(w, window))) {
+        if let Some(within) = within.filter(|w| match self.editors.get(&iid) {
+            Some(ed) => ed.read(cx).holds(w, window, cx),
+            None => window
+                .focused(cx)
+                .is_some_and(|pane| pane.contains(w, window)),
+        }) {
             window.focus(&within, cx);
         }
         // Behind another window, it's the active one when that comes forward.
@@ -30468,7 +30543,7 @@ impl MuxelApp {
             let focus = if let Some(view) = self.terminals.get(iid) {
                 view.read(cx).focus_handle(cx)
             } else if let Some(editor) = self.editors.get(iid) {
-                editor.read(cx).focus_handle(cx)
+                return editor.read(cx).has_keyboard(window, cx);
             } else if let Some(page) = self.browsers.get(iid) {
                 page.read(cx).focus_handle(cx)
             } else {
@@ -30520,27 +30595,9 @@ impl MuxelApp {
                 .update(cx, |_, window, _| window.activate_window());
             return;
         }
-        // A window already on its way for this project is the one it gets.
-        if self.opening_project_windows.contains(&pid) {
+        if self.opening.contains_key(&Opening::Project(pid)) {
             return;
         }
-        // Snapshot this project's editors; they're rebuilt inside the new window.
-        let editor_snaps: Vec<(Uuid, EditorSnapshot)> = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|iid| {
-                self.editors
-                    .remove(&iid)
-                    .map(|ed| (iid, EditorSnapshot::capture(&ed, cx)))
-            })
-            .collect();
-        // Until its window opens, a fallback for the main window passes it over.
-        self.opening_project_windows.insert(pid);
-        self.main_falls_back(pid, cx);
-        let workspace = self.current_workspace;
 
         let window_bounds = self
             .workspace
@@ -30561,115 +30618,70 @@ impl MuxelApp {
                     }
                 })
             });
-        let app = cx.weak_entity();
-        let config = self.editor_config();
-        // DEFERRED: `cx.open_window` draws the new window synchronously, and its
-        // render delegates back into this entity — opening it while this update
-        // holds the MuxelApp lease would double-lease and panic. Run after the
-        // current update completes instead.
-        cx.defer(move |cx| {
-            let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<WorkspaceWindow>>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(None));
-            let opened = cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds,
-                    display_id: Some(display_id),
-                    app_id: Some("muxel".to_string()),
-                    window_min_size: Some(size(px(480.0), px(320.0))),
-                    ..crate::window_options()
-                },
-                {
-                    let slot = slot.clone();
-                    let app = app.clone();
-                    move |window, cx| {
-                        window.set_window_title("muxel");
-                        // Editors rebuilt bound to THIS window.
-                        for (iid, snap) in editor_snaps {
-                            let ed = snap.build(config.clone(), window, cx);
-                            if let Some(a) = app.upgrade() {
-                                a.update(cx, |a, _| {
-                                    a.editors.insert(iid, ed);
-                                });
-                            }
+        self.request_window(
+            Opening::Project(pid),
+            gpui::WindowOptions {
+                window_bounds,
+                display_id: Some(display_id),
+                app_id: Some("muxel".to_string()),
+                window_min_size: Some(size(px(480.0), px(320.0))),
+                ..crate::window_options()
+            },
+            cx,
+            move |this, handle, window, cx| {
+                let instances = this.workspace.project(pid)?.instances();
+                let config = this.editor_config();
+                window.set_window_title("muxel");
+                // Wait for the new window before removing editors. A failed
+                // open leaves their unsaved text intact in the main window.
+                for iid in instances {
+                    if let Some(ed) = this.editors.remove(&iid) {
+                        let snap = EditorSnapshot::capture(&ed, cx);
+                        this.editors
+                            .insert(iid, snap.build(config.clone(), window, cx));
+                    }
+                }
+                let app = cx.weak_entity();
+                let view =
+                    cx.new(|cx| WorkspaceWindow::new(app.clone(), pid, display_uuid, window, cx));
+                let any: AnyWindowHandle = handle.into();
+                this.secondary_windows.push(SecondaryWindow {
+                    pid,
+                    display_uuid,
+                    window_id: any.window_id(),
+                    handle: any,
+                    focus_handle: view.read(cx).focus_handle.clone(),
+                    view: view.clone(),
+                    active: window.is_window_active(),
+                });
+                this.project_panes_changed(cx);
+                let geom = this
+                    .workspace
+                    .project_windows
+                    .get(&pid)
+                    .filter(|w| w.display == display_uuid)
+                    .and_then(|w| w.geom);
+                this.workspace.project_windows.insert(
+                    pid,
+                    muxel_core::ProjectWindow {
+                        display: display_uuid,
+                        geom,
+                    },
+                );
+                this.persist();
+                window.defer(cx, move |window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        if window.focused(cx).is_none() {
+                            this.pass_keyboard_on(window, cx);
                         }
-                        let view = cx.new(|cx| {
-                            WorkspaceWindow::new(app.clone(), pid, display_uuid, window, cx)
-                        });
-                        *slot.borrow_mut() = Some(view.clone());
-                        cx.new(|cx| {
-                            gpui_component::Root::new(view, window, cx).bg(cx.theme().background)
-                        })
-                    }
-                },
-            );
-            let Some(app) = app.upgrade() else { return };
-            app.update(cx, |this, _| {
-                this.opening_project_windows.remove(&pid);
-            });
-            app.update(cx, |this, cx| match opened {
-                // The project was removed, or another workspace opened, while
-                // its window was on its way: there's nothing for it to show.
-                Ok(handle)
-                    if this.workspace.project(pid).is_none()
-                        || this.current_workspace != workspace =>
-                {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                }
-                Ok(handle) => {
-                    let any: AnyWindowHandle = handle.into();
-                    if let Some(view) = slot.borrow_mut().take() {
-                        this.secondary_windows.push(SecondaryWindow {
-                            pid,
-                            display_uuid,
-                            window_id: any.window_id(),
-                            handle: any,
-                            focus_handle: view.read(cx).focus_handle.clone(),
-                            view,
-                            // A desktop can open it without giving it the keyboard.
-                            active: any
-                                .update(cx, |_, window, _| window.is_window_active())
-                                .unwrap_or(false),
-                        });
-                        this.project_panes_changed(cx);
-                    }
-                    let prev_geom = this
-                        .workspace
-                        .project_windows
-                        .get(&pid)
-                        .filter(|w| w.display == display_uuid)
-                        .and_then(|w| w.geom);
-                    this.workspace.project_windows.insert(
-                        pid,
-                        muxel_core::ProjectWindow {
-                            display: display_uuid,
-                            geom: prev_geom,
-                        },
-                    );
-                    this.persist();
-                    let app = cx.weak_entity();
-                    let ensure_handle = any;
-                    cx.defer(move |cx| {
-                        let _ = ensure_handle.update(cx, |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                if window.focused(cx).is_none() {
-                                    this.pass_keyboard_on(window, cx);
-                                }
-                                this.ensure_project_terminals_deferred(pid, window, cx);
-                            });
-                        });
+                        this.ensure_project_terminals_deferred(pid, window, cx);
                     });
-                    cx.notify();
-                }
-                Err(e) => {
-                    log::warn!("open project window failed: {e}");
-                    this.add_event(
-                        NotifKind::Error,
-                        t("Multi-monitor"),
-                        tf("Couldn't open a window: {err}", &[("err", &format!("{e}"))]),
-                    );
-                }
-            });
-        });
+                });
+                cx.notify();
+                Some(view.into())
+            },
+        );
+        self.main_falls_back(pid, cx);
     }
 
     /// Close a project's secondary window and show it in the main window again.
@@ -31196,162 +31208,101 @@ impl MuxelApp {
         let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
             return;
         };
-        // Remember the original spot before removing, so Dock lands it back here.
-        let redock = compute_redock_anchor(
-            &self.workspace.project(pid).and_then(|p| p.layout.clone()),
-            iid,
-        );
-        let had_keyboard = self.pane_with_keyboard(window, cx) == Some(iid);
-        // Remove from the pane tree but KEEP the instance metadata + the view.
-        // The maximize's tab group is read first: a groupmate may inherit it.
-        let max_group = self.maximized_group();
-        if let Some(project) = self.workspace.project_mut(pid) {
-            remove(&mut project.layout, iid);
-        }
-        // tmux sets modes as it attaches. An ssh that is still trying, or asks for a
-        // passphrase, sets none, and can count as reconnected all the same.
-        let was_connected = !self.reconnecting.contains_key(&iid)
-            && self.terminals.get(&iid).is_some_and(|view| {
-                let view = view.read(cx);
-                let session = view.session();
-                !view.exited() && session.delivers_through_tmux() && session.has_set_modes()
-            });
-        // Detach the live view, capturing what's needed to rebuild it elsewhere.
-        let content = if let Some(view) = self.terminals.remove(&iid) {
-            PopoutContent::Terminal(view)
-        } else if let Some(ed) = self.editors.remove(&iid) {
-            PopoutContent::Editor(Box::new(EditorSnapshot::capture(&ed, cx)))
-        } else if let Some(bv) = self.browsers.remove(&iid) {
-            let requested = bv.update(cx, |v, _| v.hand_over_new_window_requests());
-            PopoutContent::Browser(
-                bv.read(cx).url().to_string(),
-                std::rc::Rc::new(std::cell::RefCell::new(requested)),
-            )
-        } else {
-            self.redock_into_layout(iid, pid, redock, cx);
-            return;
-        };
-        self.maximized = maximize_anchor_after_leave(self.maximized, &max_group, &[iid]);
-        self.project_panes_changed(cx);
-
-        let title = self
-            .workspace
-            .instance(iid)
-            .map(|i| i.display_name().to_string())
-            .unwrap_or_else(|| "muxel".to_string());
-
-        // The PaneView is built inside the window closure (so its input focus
-        // binds to the pop-out window); a slot hands it back out for storage.
-        let config = self.editor_config();
-        let slot: std::rc::Rc<std::cell::RefCell<Option<PaneView>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
-        let opened = cx.open_window(
+        let source = window.window_handle();
+        self.request_window(
+            Opening::Pane(iid),
             gpui::WindowOptions {
                 window_min_size: Some(size(px(360.0), px(240.0))),
                 ..crate::window_options()
             },
-            {
-                let slot = slot.clone();
-                let config = config.clone();
-                let given_up_focus = self.given_up_focus.clone();
-                // Clone the content into the closure; the original is kept for the
-                // failure path below.
-                let content = match &content {
-                    PopoutContent::Terminal(v) => PopoutContent::Terminal(v.clone()),
-                    PopoutContent::Editor(s) => PopoutContent::Editor(s.clone()),
-                    PopoutContent::Browser(u, r) => PopoutContent::Browser(u.clone(), r.clone()),
-                };
-                move |window, cx| {
-                    ui_profile::register_profile_window(
-                        ui_profile::ProfileWindowKind::Popout,
-                        window,
-                    );
-                    window.set_window_title(&title);
-                    let pane =
-                        match content {
-                            PopoutContent::Terminal(view) => PaneView::Terminal(view),
-                            PopoutContent::Editor(snap) => {
-                                PaneView::Editor(snap.build(config, window, cx))
-                            }
-                            PopoutContent::Browser(url, requested) => PaneView::Browser(
-                                rebuilt_page(iid, pid, url, requested.take(), window, cx),
-                            ),
-                        };
-                    let fh = pane.focus_handle(cx);
-                    ui_profile::focus_action(
-                        ui_profile::FocusActionReason::FocusInstance,
-                        Some(iid),
-                        window,
-                    );
-                    window.focus(&fh, cx);
-                    *slot.borrow_mut() = Some(pane.clone());
-                    let popout =
-                        cx.new(|cx| PopoutView::new(pane, iid, given_up_focus, window, cx));
-                    cx.new(|cx| {
-                        gpui_component::Root::new(popout, window, cx).bg(cx.theme().background)
-                    })
+            cx,
+            move |this, handle, window, cx| {
+                // The source window, project or pane may have gone away.
+                let instance = this.workspace.instance(iid)?;
+                if instance.project_id != pid
+                    || this.popouts.contains_key(&iid)
+                    || this.closing.contains_key(&iid)
+                {
+                    return None;
                 }
+                let title = instance.display_name().to_string();
+                let layout = &this.workspace.project(pid)?.layout;
+                let redock = compute_redock_anchor(layout, iid);
+                let had_keyboard = source
+                    .update(cx, |_, source, cx| {
+                        this.pane_with_keyboard(source, cx) == Some(iid)
+                    })
+                    .ok()?;
+                let max_group = this.maximized_group();
+                // An ssh still connecting or asking for a passphrase hasn't
+                // set tmux modes, even if it counts as reconnected.
+                let was_connected = !this.reconnecting.contains_key(&iid)
+                    && this.terminals.get(&iid).is_some_and(|view| {
+                        let view = view.read(cx);
+                        let session = view.session();
+                        !view.exited() && session.delivers_through_tmux() && session.has_set_modes()
+                    });
+                let pane = if let Some(view) = this.terminals.remove(&iid) {
+                    PaneView::Terminal(view)
+                } else if let Some(ed) = this.editors.remove(&iid) {
+                    let snap = EditorSnapshot::capture(&ed, cx);
+                    PaneView::Editor(snap.build(this.editor_config(), window, cx))
+                } else {
+                    let bv = this.browsers.remove(&iid)?;
+                    let requested = bv.update(cx, |v, _| v.hand_over_new_window_requests());
+                    let url = bv.read(cx).url().to_string();
+                    PaneView::Browser(rebuilt_page(iid, pid, url, requested, window, cx))
+                };
+                let project = this.workspace.project_mut(pid)?;
+                remove(&mut project.layout, iid);
+                this.maximized = maximize_anchor_after_leave(this.maximized, &max_group, &[iid]);
+                let next = project
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.shown_tabs(None, this.maximized).first().copied());
+                this.project_panes_changed(cx);
+                window.set_window_title(&title);
+                ui_profile::focus_action(
+                    ui_profile::FocusActionReason::FocusInstance,
+                    Some(iid),
+                    window,
+                );
+                window.focus(&pane.focus_handle(cx), cx);
+                this.popouts.insert(
+                    iid,
+                    PopOut {
+                        view: pane.clone(),
+                        window: handle,
+                        redock,
+                        was_connected,
+                    },
+                );
+                // A dictation goes to the active pane when it stops.
+                if this.active_instance == Some(iid) && this.stt_state != SttState::Recording {
+                    this.active_instance = next;
+                }
+                if had_keyboard {
+                    let app = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        Self::update_in_window(&app, source, cx, |this, window, cx| {
+                            let active = this.active_instance;
+                            if let Some(next) = next {
+                                this.focus_instance_with_attendance(next, false, window, cx);
+                            } else {
+                                this.focus_root(this.window_root(window).clone(), window, cx);
+                            }
+                            this.active_instance = active;
+                        });
+                    });
+                }
+                this.persist();
+                let view = cx.new(|cx| PopoutView::new(pane, iid, this, window, cx));
+                // GPUI defers observer registration. Queue the initial state
+                // change after the pop-out has subscribed to it.
+                cx.notify();
+                Some(view.into())
             },
         );
-        match opened {
-            Ok(handle) => {
-                if let Some(view) = slot.borrow_mut().take() {
-                    self.popouts.insert(
-                        iid,
-                        PopOut {
-                            view,
-                            window: handle,
-                            redock,
-                            was_connected,
-                        },
-                    );
-                }
-                let was_active = self.active_instance == Some(iid);
-                if was_active || had_keyboard {
-                    let layout = self.workspace.project(pid).and_then(|p| p.layout.as_ref());
-                    let next = layout.and_then(|l| {
-                        let shown = l.shown_tabs(None, self.maximized);
-                        shown.first().copied()
-                    });
-                    // What is being dictated goes to the active pane when it stops.
-                    let dictating = self.stt_state == SttState::Recording;
-                    let active = if was_active && !dictating {
-                        next
-                    } else {
-                        self.active_instance
-                    };
-                    // Left on the pane that went, this window's keys go nowhere.
-                    if had_keyboard {
-                        if let Some(next) = next {
-                            self.focus_instance_with_attendance(next, false, window, cx);
-                        } else {
-                            self.focus_root(self.window_root(window).clone(), window, cx);
-                        }
-                    }
-                    self.active_instance = active;
-                }
-                self.persist();
-                cx.notify();
-            }
-            Err(e) => {
-                // Could not open a window — rebuild the pane so it isn't lost.
-                log::warn!("pop-out failed: {e}");
-                match content {
-                    PopoutContent::Terminal(view) => {
-                        self.terminals.insert(iid, view);
-                    }
-                    PopoutContent::Editor(snap) => {
-                        let ed = snap.build(config, window, cx);
-                        self.editors.insert(iid, ed);
-                    }
-                    PopoutContent::Browser(url, requested) => {
-                        let bv = rebuilt_page(iid, pid, url, requested.take(), window, cx);
-                        self.browsers.insert(iid, bv);
-                    }
-                }
-                self.redock_into_layout(iid, pid, redock, cx);
-            }
-        }
     }
 
     /// Move a popped-out terminal back into the main pane area. Called from the
@@ -33534,7 +33485,7 @@ impl MuxelApp {
             .borrow()
             .bindings_for_action(&HoldSpeechToText)
             .filter_map(|binding| binding.keystrokes().last())
-            .any(|keys| keys.modifiers().secondary());
+            .any(|keys| keys.modifiers().secondary(cx));
         if self.stt_hold && link_key {
             self.talk_keys.set_held(true);
             for view in self.terminals.values() {
@@ -34915,11 +34866,10 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .workspace
-            .instance(iid)
-            .map(|i| i.display_name().to_string())
-            .unwrap_or_default();
+        let Some(instance) = self.workspace.instance(iid) else {
+            return;
+        };
+        let current = instance.display_name().to_string();
         self.start_rename(RenameTarget::Instance(iid), origin, current, window, cx);
     }
 
@@ -36272,12 +36222,12 @@ impl MuxelApp {
                         .items_center()
                         .gap_1()
                         .rounded(radius)
-                        .text_sm()
-                        // The blank space behind has a menu too: open only the row's.
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                        .text_sm();
                     // Inline rename for this row, or a new item's name.
                     if row.is_draft() || renaming.as_deref() == Some(abs.as_path()) {
                         return base
+                            // Rows with a context menu stop the press themselves.
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .w_full()
                             .on_key_down(window.listener_for(
                                 &entity,
@@ -36741,8 +36691,9 @@ impl MuxelApp {
             .child(
                 Button::new(format!("run-again-{iid}"))
                     .label(t("Run again"))
-                    .disabled(
+                    .off(
                         !self.launch_permitted(iid, muxel_core::TerminalLaunchReason::RunAgain),
+                        cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.run_literal_again(iid, window, cx)
@@ -36879,10 +36830,13 @@ impl MuxelApp {
                         {
                             Button::new(format!("run-again-{iid}"))
                                 .label(t("Run again"))
-                                .disabled(!self.launch_permitted(
-                                    iid,
-                                    muxel_core::TerminalLaunchReason::RunAgain,
-                                ))
+                                .off(
+                                    !self.launch_permitted(
+                                        iid,
+                                        muxel_core::TerminalLaunchReason::RunAgain,
+                                    ),
+                                    cx,
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.run_literal_again(iid, window, cx)
                                 }))
@@ -37155,6 +37109,7 @@ impl MuxelApp {
                             .map(|e| {
                                 let rendered = e.read(cx).show_rendered();
                                 Button::new(SharedString::from(format!("md-{sid}")))
+                                    .debug_selector(|| "toggle-rendered".into())
                                     .ghost()
                                     .xsmall()
                                     .label(if rendered { t("Raw") } else { t("Rendered") })
@@ -38542,7 +38497,7 @@ impl MuxelApp {
                         &[("changes", &changes.to_string())],
                     ))
             }))
-            .children(detached.then(|| Tag::new().small().child(t("kept"))))
+            .children(detached.then(|| compact_tag(Tag::new()).child(t("kept"))))
             .context_menu(move |menu, window, _cx| {
                 let mut menu = menu
                     .item(
@@ -39009,7 +38964,7 @@ impl MuxelApp {
                         .w_full()
                         .label(t("Commit all"))
                         // It takes in every file, listed or not.
-                        .disabled(pid.is_none() || !self.changes_current())
+                        .off(pid.is_none() || !self.changes_current(), cx)
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.git_diff_panel_commit_all(window, cx)
                         })),
@@ -39415,10 +39370,11 @@ impl MuxelApp {
         // A screen reader is told every row, and a name being edited has to stay
         // in the window, or what is typed goes nowhere.
         let usual = !window.is_a11y_active() && self.rename.is_none();
-        let (unmoved, menu_row) = drawn.update(cx, |drawn, _| {
+        let press = SidebarPress::default();
+        let unmoved = drawn.update(cx, |drawn, _| {
             let unmoved = usual && drawn.rows.as_ref() == Some(&rows);
             drawn.rows = usual.then(|| rows.clone());
-            (unmoved, drawn.menu)
+            unmoved
         });
         // Scrolling past an end is only taken back while drawing.
         let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0));
@@ -39680,7 +39636,7 @@ impl MuxelApp {
                         this.reorder_projects(p.from, ix, cx)
                     }))
                     .drag_over::<DragProject>(move |s, _, _, _| s.bg(drop_hl))
-                    .context_menu({
+                    .row_menu(&press, {
                         let entity = entity.clone();
                         move |menu, window, cx| {
                             let mut menu = menu
@@ -40114,7 +40070,6 @@ impl MuxelApp {
                         list.push(self.sidebar_worktree_subheader(wid, &entity, window, cx));
                     }
                     if unmoved
-                        && menu_row != Some(iid)
                         && let Some(place) = scroll.bounds_for_item(list.len())
                         && (place.bottom() < built_from || place.top() > built_to)
                     {
@@ -40299,11 +40254,9 @@ impl MuxelApp {
                                 },
                             ))
                             .drag_over::<DragInstance>(move |s, _, _, _| s.bg(drop_hl))
-                            .context_menu({
+                            .row_menu(&press, {
                                 let entity = entity.clone();
-                                let drawn = drawn.clone();
-                                move |menu, window, cx| {
-                                    drawn.update(cx, |drawn, _| drawn.menu = Some(iid));
+                                move |menu, window, _cx| {
                                     menu.item(
                                         PopupMenuItem::new(t("Rename"))
                                             .icon(Icon::empty().path("icons/pencil.svg"))
@@ -40356,6 +40309,8 @@ impl MuxelApp {
 
         let gaps = (!empty.is_empty())
             .then(|| fill_sidebar_gaps(empty, drawn.clone(), entity.entity_id(), cx));
+        let clear = press.clone();
+        let target = press.clone();
         let sidebar = div()
             .id("sidebar-scroll")
             .debug_selector(|| "sidebar".into())
@@ -40366,7 +40321,19 @@ impl MuxelApp {
             .flex_col()
             .bg(cx.theme().sidebar)
             .children(list)
-            .children(gaps);
+            .children(gaps)
+            .capture_any_mouse_down(move |_, _, _| {
+                clear.take();
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                if target.borrow().is_none() {
+                    cx.stop_propagation();
+                }
+            })
+            .context_menu(move |menu, window, cx| match press.take() {
+                Some(build) => build(menu, window, cx),
+                None => menu,
+            });
         sidebar.child(div().flex_1()).child(
             div()
                 .p_2()
@@ -40426,7 +40393,6 @@ impl MuxelApp {
         let windows_host = pid
             .and_then(|pid| self.remote_host_for_project(pid))
             .is_some_and(|host| host.os.is_windows());
-        let current_name = current.name.clone();
         let current_icon = preset_icon_obj(&current);
         let current_id = current.id;
         let default_id = self.active_default_preset_id();
@@ -40447,10 +40413,15 @@ impl MuxelApp {
             DropdownButton::new("preset-run")
                 .button(
                     Button::new("preset-run-btn")
-                        .ghost()
-                        .small()
                         .icon(current_icon)
-                        .label(current_name.clone())
+                        .accessibility_label(current.name.clone())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_base()
+                                .text_ellipsis()
+                                .child(current.name.clone()),
+                        )
                         .tooltip(if self.settings.new_agents_open_as_panes() {
                             t("New pane with the current preset")
                         } else {
@@ -40552,7 +40523,7 @@ impl MuxelApp {
                 Button::new("restart")
                     .ghost()
                     .icon(IconName::Play)
-                    .disabled(!self.active_is_terminal())
+                    .off(!self.active_is_terminal(), cx)
                     .tooltip(t("Restart agent"))
                     .on_click(cx.listener(|this, _ev, window, cx| this.restart_active(window, cx))),
             )
@@ -40582,7 +40553,7 @@ impl MuxelApp {
                             .ghost()
                             .icon(Icon::empty().path("icons/mic.svg"))
                             .selected(self.stt_state == SttState::Recording)
-                            .disabled(matches!(self.stt_state, SttState::Busy(_)))
+                            .off(matches!(self.stt_state, SttState::Busy(_)), cx)
                             .tooltip(t("Dictate to the focused agent"))
                             .on_click(cx.listener(|this, click, window, cx| {
                                 this.click_dictation(click, window, cx)
@@ -42072,12 +42043,9 @@ impl MuxelApp {
             cx,
             window,
         );
-        set(
-            &self.settings_ui.s_extra,
-            h.extra_options.join("\n"),
-            cx,
-            window,
-        );
+        self.settings_ui.s_extra.update(cx, |s, cx| {
+            s.set_value(h.extra_options.join("\n"), window, cx)
+        });
         cx.notify();
     }
 
@@ -42949,7 +42917,7 @@ impl MuxelApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(ColorPicker::new(&self.project_color_state).small())
+                                    .child(project_color_button(&self.project_color_state))
                                     .child(
                                         div()
                                             .flex_1()
@@ -43675,7 +43643,8 @@ impl MuxelApp {
                                             )
                                             .child(div().text_xs().text_color(tint).child(what))
                                             .children((!c.in_tree).then(|| {
-                                                Tag::new().small().child(t("outside this project"))
+                                                compact_tag(Tag::new())
+                                                    .child(t("outside this project"))
                                             })),
                                     )
                                     .children(c.summary.clone().map(|summary| {
@@ -43714,7 +43683,7 @@ impl MuxelApp {
                                     Button::new(SharedString::from(format!("import-{ix}")))
                                         .primary()
                                         .small()
-                                        .disabled(!can)
+                                        .off(!can, cx)
                                         .label(t("Import"))
                                         .on_click(cx.listener(move |this, _e, window, cx| {
                                             this.import_candidate(ix, window, cx)
@@ -44179,7 +44148,7 @@ impl MuxelApp {
                                     .child(
                                         Button::new("quit-confirm")
                                             .danger()
-                                            .disabled(dispatching)
+                                            .off(dispatching, cx)
                                             .label(if restart { t("Restart") } else { t("Quit") })
                                             .on_click(cx.listener(|this, _e, _w, cx| {
                                                 this.confirm_quit_dialog(cx);

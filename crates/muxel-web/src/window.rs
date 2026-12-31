@@ -507,7 +507,7 @@ impl Room {
     fn drew(&self, bytes: usize) {
         let before = self
             .in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |sent| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |sent| {
                 Some(sent.saturating_sub(bytes))
             })
             .unwrap_or_default();

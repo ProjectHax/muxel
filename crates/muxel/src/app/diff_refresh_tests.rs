@@ -2331,9 +2331,18 @@ fn click_changed_file(
     path: &str,
 ) -> WindowHandle<Root> {
     main.update(cx, |app, _, cx| {
-        app.open_file_diff_window(src, path.into(), cx);
-        app.diff_file_windows[&(src, path.to_string())]
-    })
+        app.open_file_diff_window(src, path.into(), cx)
+    });
+    // Stop as soon as the window exists. Draining the scheduler here would
+    // also let the background git read finish before we can close the window.
+    let key = (src, path.to_string());
+    loop {
+        if let Some(window) = main.update(cx, |app, _, _| app.diff_file_windows.get(&key).copied())
+        {
+            return window;
+        }
+        assert!(cx.executor().tick(), "the diff window never opened");
+    }
 }
 
 /// What a diff window holds once git has answered.

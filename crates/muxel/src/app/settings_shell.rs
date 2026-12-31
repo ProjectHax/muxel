@@ -415,7 +415,7 @@ impl MuxelApp {
                 }
             }
             TextSetting::ChatSystemPrompt => {
-                let prompt = typed(&ui.chat_system_prompt);
+                let prompt = ui.chat_system_prompt.read(cx).value().trim().to_string();
                 if prompt != self.settings.chat_system_prompt {
                     self.settings.chat_system_prompt = prompt;
                     self.persist_settings();
@@ -712,80 +712,53 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Open Settings' own window. Deferred: `open_window` draws the new window
-    /// at once and its render delegates back into this entity, which the
-    /// current update still holds.
+    /// Bind the fields to the floating window before its first draw.
     pub(super) fn float_settings(&mut self, cx: &mut Context<Self>) {
-        let app = cx.weak_entity();
         let scale = (self.settings.ui_font_size * self.settings.zoom / 16.0).clamp(1.0, 2.5);
         let window_size = size(px(980.0 * scale), px(720.0 * scale));
-        cx.defer(move |cx| {
-            let opened = cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        window_size,
-                        cx,
-                    ))),
-                    app_id: Some("muxel".to_string()),
-                    window_min_size: Some(size(px(640.0), px(420.0))),
-                    ..crate::window_options()
-                },
-                {
-                    let app = app.clone();
-                    move |window, cx| {
-                        ui_profile::register_profile_window(
-                            ui_profile::ProfileWindowKind::Auxiliary,
-                            window,
-                        );
-                        window.set_window_title("muxel — Settings");
-                        // The fields have to belong to this window before it
-                        // draws them.
-                        if let Some(app) = app.upgrade() {
-                            app.update(cx, |this, cx| this.rebind_settings_ui(window, cx));
-                        }
-                        // Closed by the OS rather than a button of ours: keep
-                        // what is still typed in a field, as Done would.
-                        let closing = app.clone();
-                        window.on_window_should_close(cx, move |window, cx| {
-                            if let Some(app) = closing.upgrade() {
-                                app.update(cx, |this, cx| this.flush_settings_text(window, cx));
-                            }
-                            true
-                        });
-                        let view = cx.new(|cx| SettingsWindow::new(app.clone(), window, cx));
-                        cx.new(|cx| {
-                            gpui_component::Root::new(view, window, cx).bg(cx.theme().background)
-                        })
-                    }
-                },
-            );
-            let Some(app) = app.upgrade() else { return };
-            app.update(cx, |this, cx| {
-                match opened {
-                    // Settings may have been closed or docked again meanwhile.
-                    Ok(handle) if this.show_settings && this.settings.settings_floating => {
-                        this.settings_window = Some(handle);
-                        this.settings_window_active = true;
-                    }
-                    Ok(handle) => {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                    Err(e) => {
-                        log::warn!("failed to open the Settings window: {e:#}");
-                        // Fall back to the dialog rather than showing nothing.
-                        this.settings.settings_floating = false;
-                        this.persist_settings();
-                    }
+        self.request_window(
+            Opening::Settings,
+            gpui::WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    window_size,
+                    cx,
+                ))),
+                app_id: Some("muxel".to_string()),
+                window_min_size: Some(size(px(640.0), px(420.0))),
+                ..crate::window_options()
+            },
+            cx,
+            |this, handle, window, cx| {
+                if !this.show_settings || !this.settings.settings_floating {
+                    return None;
                 }
+                ui_profile::register_profile_window(
+                    ui_profile::ProfileWindowKind::Auxiliary,
+                    window,
+                );
+                window.set_window_title("muxel — Settings");
+                this.rebind_settings_ui(window, cx);
+                // Keep uncommitted field text on an OS close, as Done would.
+                let closing = cx.weak_entity();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = closing.update(cx, |this, cx| this.flush_settings_text(window, cx));
+                    true
+                });
+                let app = cx.weak_entity();
+                let view = cx.new(|cx| SettingsWindow::new(app, window, cx));
+                this.settings_window = Some(handle);
+                this.settings_window_active = true;
                 cx.notify();
-            });
-        });
+                Some(view.into())
+            },
+        );
     }
 
     /// Close Settings' own window, if it has one. Deferred, since the request
     /// may come from a click inside that window.
     pub(super) fn close_settings_window(&mut self, cx: &mut Context<Self>) {
+        self.opening.remove(&Opening::Settings);
         if let Some(handle) = self.settings_window.take() {
             // The fields belong to the window that is going away; stop
             // listening to them before it does. They are remade, and listened
@@ -1152,7 +1125,7 @@ impl MuxelApp {
                 .tooltip(t(
                     "Put settings back to how they were when you opened this window",
                 ))
-                .disabled(!self.settings_dirty)
+                .off(!self.settings_dirty, cx)
                 .on_click(cx.listener(|this, _e, window, cx| this.revert_settings(window, cx))),
         )
         .child(
@@ -1523,7 +1496,6 @@ pub(super) fn settings_input_subscriptions(
         (&ui.stt_language, TextSetting::SttProvider),
         (&ui.stt_wake_phrase, TextSetting::SttWakePhrase),
         (&ui.tts_system_voice, TextSetting::TtsSystemVoice),
-        (&ui.chat_system_prompt, TextSetting::ChatSystemPrompt),
         (&ui.tts_provider_voice, TextSetting::TtsProvider),
         (&ui.tts_provider_model, TextSetting::TtsProvider),
         (&ui.passthrough_keys, TextSetting::Passthrough),
@@ -1547,6 +1519,15 @@ pub(super) fn settings_input_subscriptions(
             },
         ));
     }
+    subs.push(cx.subscribe_in(
+        &ui.chat_system_prompt,
+        window,
+        |this, _input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.apply_text_setting(TextSetting::ChatSystemPrompt, window, cx);
+            }
+        },
+    ));
     subs.push(cx.subscribe_in(
         &ui.proj_color,
         window,

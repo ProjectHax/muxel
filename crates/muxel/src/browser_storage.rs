@@ -1,28 +1,19 @@
 //! Storage construction shared by the embedded browser and Linux helper.
 
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
-pub(crate) fn unix_attributes(isolated: bool) -> wry::WebViewAttributes<'static> {
-    // lb-wry 0.53.3 cannot redirect both WebKitGTK's data and cache through
-    // WebContext. Darwin's identifier stores require macOS 14+ and otherwise
-    // silently use the default store. Explicit incognito selects WebKit's
-    // nonpersistent store on both backends, without any default-store fallback.
-    // Each view has its own store; isolated Unix logins end with that view.
-    wry::WebViewAttributes {
-        incognito: isolated,
-        ..Default::default()
-    }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn unix_builder() -> wry::WebViewBuilder<'static> {
+    // Each isolated view gets WebKit's nonpersistent store. A named data
+    // store can silently fall back to the default on older macOS versions.
+    wry::WebViewBuilder::new().with_incognito(crate::user_data_dir::is_isolated())
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn windows_attributes(context: &mut wry::WebContext) -> wry::WebViewAttributes<'_> {
-    wry::WebViewAttributes {
-        context: Some(context),
-        // WebView2 would focus the page on creation. Hiding it afterwards
-        // would move focus again, this time to the parent window.
-        focused: false,
-        visible: false,
-        ..Default::default()
-    }
+pub(crate) fn windows_builder(context: &mut wry::WebContext) -> wry::WebViewBuilder<'_> {
+    // WebView2 would focus the page on creation. Hiding it afterwards
+    // would move focus again, this time to the parent window.
+    wry::WebViewBuilder::new_with_web_context(context)
+        .with_focused(false)
+        .with_visible(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -36,26 +27,8 @@ pub(crate) fn windows_context_dir(
     Ok(dir)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
-    #[test]
-    fn isolated_unix_browser_never_constructs_default_persistent_storage() {
-        let attrs = super::unix_attributes(true);
-        assert!(attrs.incognito);
-        assert!(attrs.context.is_none());
-        assert!(!super::unix_attributes(false).incognito);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn a_page_starting_behind_another_tab_never_requests_the_keyboard() {
-        let mut context = wry::WebContext::new(None);
-        let page = super::windows_attributes(&mut context);
-        assert!(!page.focused, "WebView2 moves focus during construction");
-        assert!(!page.visible, "hiding a visible page focuses its parent");
-    }
-
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_browser_directory_errors_refuse_default_storage() {
         assert!(super::windows_context_dir(None).is_err());

@@ -198,7 +198,7 @@ impl MuxelApp {
                     .ghost()
                     .small()
                     .label(t("Default"))
-                    .disabled(settings.sound_volume == DEFAULT_VOLUME)
+                    .off(settings.sound_volume == DEFAULT_VOLUME, cx)
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.set_alert_volume(i32::from(DEFAULT_VOLUME), cx)
                     })),

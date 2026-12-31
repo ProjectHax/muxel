@@ -845,7 +845,7 @@ impl MuxelApp {
             .small()
             .icon(IconName::Plus)
             .label(t("Add skills"))
-            .disabled(page.snapshot.is_none())
+            .off(page.snapshot.is_none(), cx)
             .on_click(cx.listener(|this, _e, _w, cx| {
                 this.skills_page.selected = None;
                 cx.notify();
@@ -883,7 +883,7 @@ impl MuxelApp {
                         t("Check for updates")
                     },
                 )
-                .disabled(busy || page.snapshot.is_none())
+                .off(busy || page.snapshot.is_none(), cx)
                 .on_click(cx.listener(|this, _e, _w, cx| this.skills_check_updates(cx))),
             )
             .child(
@@ -895,7 +895,7 @@ impl MuxelApp {
                         t("Refresh")
                     },
                 )
-                .disabled(busy)
+                .off(busy, cx)
                 .on_click(cx.listener(|this, _e, _w, cx| this.skills_rescan(cx))),
             )
             .into_any_element()
@@ -1061,7 +1061,7 @@ impl MuxelApp {
             } else {
                 t("Find skills")
             })
-            .disabled(page.fetching)
+            .off(page.fetching, cx)
             .on_click(cx.listener(|this, _e, _w, cx| this.skills_find(cx)));
         let input_w = form.control_w() - form.rem * 6.0;
         col = col.child(
@@ -1178,6 +1178,7 @@ impl MuxelApp {
         }
         let busy = f.skills.iter().any(|c| page.busy.contains(&c.name));
         let n = page.picks.len();
+        let install = !busy && n > 0 && !targets.is_empty();
         v_flex()
             .w(form.w)
             .gap_2()
@@ -1212,7 +1213,7 @@ impl MuxelApp {
                                 &[("n", &n.to_string())],
                             )
                         })
-                        .disabled(busy || n == 0 || targets.is_empty())
+                        .off(!install, cx)
                         .on_click(cx.listener(|this, _e, _w, cx| this.skills_install_picks(cx))),
                 ),
             )
@@ -1239,7 +1240,7 @@ impl MuxelApp {
                 .ghost()
                 .small()
                 .label(t("Installed"))
-                .disabled(true)
+                .off(true, cx)
         } else {
             Button::new(SharedString::from(format!("curated-{id}")))
                 .outline()
@@ -1249,7 +1250,7 @@ impl MuxelApp {
                 } else {
                     t("Install")
                 })
-                .disabled(busy || no_targets)
+                .off(busy || no_targets, cx)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.skills_install_curated(id, cx)))
         };
         let url = c.web_url();
@@ -1294,7 +1295,7 @@ impl MuxelApp {
                     .primary()
                     .small()
                     .label(t("Update"))
-                    .disabled(busy)
+                    .off(busy, cx)
                     .on_click(
                         cx.listener(move |this, _e, _w, cx| this.skills_update(k.clone(), cx)),
                     )
@@ -1306,7 +1307,7 @@ impl MuxelApp {
             let name = row.name.clone();
             actions.push(
                 delete_button("skill-remove", t("Remove…"))
-                    .disabled(busy)
+                    .off(busy, cx)
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.request_confirm(
                             tf("Remove “{name}”?", &[("name", &name)]),

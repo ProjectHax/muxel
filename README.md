@@ -9,7 +9,7 @@
 
 A native, GPU-accelerated **multi-agent terminal multiplexer** for running many
 AI coding agents (Claude, opencode, Amp, …) and shells side by side — built in
-Rust on [GPUI](https://github.com/zed-industries/zed) (Zed's UI framework).
+Rust on [GPUI](https://github.com/zed-industries/gpui) (Zed's UI framework).
 
 muxel is shaped like an **agent manager**, not "another terminal app": a tiled,
 tabbed workspace where each pane is a real terminal running a coding agent or
@@ -91,14 +91,13 @@ doesn't do.
 
 ## Build from source
 
-Requires a recent stable Rust toolchain (pinned in `rust-toolchain.toml`).
+Building from source requires Rust 1.100 or newer. `rust-toolchain.toml` pins 1.100.0.
 
 ```sh
 cargo run -p muxel
 ```
 
-The first build compiles GPUI from source (a git dependency on Zed), so expect it
-to take a while.
+The first build compiles GPUI from crates.io, so expect it to take a while.
 
 On Windows, put the verified console host beside a local debug build with
 `pwsh -File scripts/fetch-conpty.ps1 -Architecture x64 -OutputDirectory target/debug`

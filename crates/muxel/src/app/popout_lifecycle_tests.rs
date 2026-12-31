@@ -258,7 +258,7 @@ fn popout_fixture_with_args(
     status_program: Option<&str>,
     args: &[&str],
 ) -> (Uuid, Entity<TerminalView>, StopChild) {
-    window.update_app(cx, |app, window, cx| {
+    let (pane, view, child) = window.update_app(cx, |app, window, cx| {
         let project_root = muxel_store::data_dir().unwrap().join("project");
         std::fs::create_dir_all(&project_root).unwrap();
         let project = app
@@ -284,10 +284,14 @@ fn popout_fixture_with_args(
         let child = StopChild::new(view.read(cx).session().clone());
         app.terminals.insert(pane, view.clone());
         app.pop_out_instance(pane, window, cx);
+        (pane, view, child)
+    });
+    cx.run_until_parked();
+    window.update_app(cx, |app, _, _| {
         assert!(!app.terminals.contains_key(&pane));
         assert!(app.popouts.contains_key(&pane));
-        (pane, view, child)
-    })
+    });
+    (pane, view, child)
 }
 
 fn wait_for_exit(cx: &mut TestAppContext, child: &StopChild) {
@@ -552,6 +556,10 @@ fn secondary_fixture(
         let project = app.workspace.add_project(Project::new("secondary", root));
         let display = cx.displays().into_iter().next().expect("test display");
         app.open_project_on_monitor(project, display.id(), display.uuid().unwrap(), window, cx);
+        // Selecting it again before the new window arrives mustn't also
+        // bring it back into the main window.
+        app.select_project(project, window, cx);
+        assert_ne!(app.workspace.active_project, Some(project));
         project
     });
     cx.run_until_parked();
@@ -626,9 +634,12 @@ fn actual_popout_lifecycle_workspace_switch_closes_windows_and_preserves_target_
 #[test]
 fn actual_popout_lifecycle_dev_console_close_does_not_reenter_the_borrowed_app() {
     with_app(|cx, window| {
+        window
+            .update(cx, |app, _, cx| app.open_dev_console(cx))
+            .unwrap();
+        cx.run_until_parked();
         let console = window
-            .update(cx, |app, _, cx| {
-                app.open_dev_console(cx);
+            .read_with(cx, |app, _| {
                 app.dev_console_window.expect("dev console opened")
             })
             .unwrap();
@@ -666,22 +677,41 @@ fn actual_popout_lifecycle_bring_project_to_main_cleans_up_secondary_window() {
 #[test]
 fn actual_popout_lifecycle_old_console_close_keeps_replacement_window() {
     with_app(|cx, window| {
-        let (closed, replacement) = window
+        window
+            .update(cx, |app, _, cx| app.open_dev_console(cx))
+            .unwrap();
+        cx.run_until_parked();
+        let closed = window
             .update(cx, |app, _, cx| {
-                app.open_dev_console(cx);
                 let closed = app.dev_console_window.unwrap();
                 app.toggle_dev_console(cx);
                 app.open_dev_console(cx);
-                (closed, app.dev_console_window.unwrap())
+                closed
             })
             .unwrap();
         cx.run_until_parked();
+        let replacement = window
+            .read_with(cx, |app, _| app.dev_console_window.unwrap())
+            .unwrap();
         assert!(closed.read_with(cx, |_, _| ()).is_err());
         assert!(replacement.read_with(cx, |_, _| ()).is_ok());
+    });
+}
+
+#[test]
+fn pressing_f12_twice_before_the_console_opens_leaves_no_extra_window() {
+    with_app(|cx, window| {
+        let before = cx.update(|cx| cx.windows().len());
         window
-            .read_with(cx, |app, _| {
-                assert_eq!(app.dev_console_window, Some(replacement));
+            .update(cx, |app, _, cx| {
+                app.toggle_dev_console(cx);
+                app.toggle_dev_console(cx);
             })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), before);
+        window
+            .read_with(cx, |app, _| assert!(app.dev_console_window.is_none()))
             .unwrap();
     });
 }
@@ -1237,7 +1267,7 @@ fn bound_keys(cx: &mut TestAppContext) -> BoundKeys {
             let typed = binding
                 .keystrokes()
                 .iter()
-                .map(|keystroke| keystroke.inner().unparse())
+                .map(|keystroke| keystroke.inner().unparse(cx.platform_info().os))
                 .collect::<Vec<_>>()
                 .join(" ");
             let (actions, left) = keys.entry(typed).or_default();
@@ -1383,7 +1413,9 @@ fn walk_the_keymap(
                 let held = cx
                     .update_window(window, |_, window, cx| {
                         let event = gpui::KeystrokeEvent {
-                            keystroke: gpui::Keystroke::parse(&keys).unwrap(),
+                            keystroke: gpui::Keystroke::parse_with_os(&keys, cx.platform_info().os)
+                                .unwrap(),
+                            input_preference: gpui::InputPreference::KeyBindings,
                             action: None,
                             context_stack: window.context_stack(),
                         };
@@ -1598,7 +1630,7 @@ fn no_key_binding_acts_under_a_dialog() {
                         let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
                         window.focus(&focus, cx);
                     } else {
-                        window.blur();
+                        window.blur(cx);
                     }
                 })
                 .unwrap();
