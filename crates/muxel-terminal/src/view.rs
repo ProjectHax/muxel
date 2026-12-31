@@ -1665,7 +1665,18 @@ fn grok_panel_background(screen: &str) -> BackgroundWork {
         .filter(|row| !row.is_empty())
         .collect();
     let mut work = BackgroundWork::default();
-    let Some(composer) = rows.iter().rposition(|row| row.starts_with('╭')) else {
+    // Grok's custom status line below the box can start with a corner too.
+    // Look for one or more input rows and the matching bottom edge.
+    let Some(composer) = (0..rows.len()).rfind(|&i| {
+        let bottom = match rows[i].chars().next() {
+            Some('╭') => '╰',
+            Some('┌') => '└',
+            _ => return false,
+        };
+        let below = &rows[i + 1..];
+        let sides = below.iter().take_while(|row| row.starts_with('│')).count();
+        sides > 0 && below.get(sides).is_some_and(|row| row.starts_with(bottom))
+    }) else {
         return work;
     };
     let mut items: Vec<&str> = Vec::new();

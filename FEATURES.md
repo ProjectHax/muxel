@@ -871,7 +871,9 @@ feature is added or changed, update the matching entry here in the same change**
   to three hours, with no done alert or Recent move until the listing clears; a
   released turn isn't held again until new foreground work runs. Shell and monitor
   listings show beside the status (`done · 3m · 1 shell`) without delaying
-  completion. Older Claude's `command still running` row reads **working** unless
+  completion. Grok's task, watcher and subagent counts work with both square
+  and rounded input boxes, including with a custom status line.
+  Older Claude's `command still running` row reads **working** unless
   a current empty footer is drawn below it. Closing a pane asks while anything is
   listed, `ctl status` and `ctl wait` report it as `background`, plain `ctl wait`
   waits out subagent holds (`--turn` doesn't), and `ctl send` still delivers to a
