@@ -590,7 +590,7 @@ fn a_pane_whose_claude_moved_its_conversation_to_the_background_stays_open() {
                     app.tick(window, cx);
                     let open = app.workspace.instance(iid).is_some();
                     assert_eq!(open, stays, "moved {moved_before:?} ago, opens: {opens}");
-                    let says_why = super::PopoutAppState::read(app, iid).claude_advice;
+                    let says_why = super::PopoutAppState::read(app, iid, cx).claude_advice;
                     assert_eq!(says_why.is_some(), stays, "popped out: {popped_out}");
                     if stays {
                         // Only the program is new.
