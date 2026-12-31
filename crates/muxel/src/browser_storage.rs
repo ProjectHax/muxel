@@ -14,6 +14,18 @@ pub(crate) fn unix_attributes(isolated: bool) -> wry::WebViewAttributes<'static>
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn windows_attributes(context: &mut wry::WebContext) -> wry::WebViewAttributes<'_> {
+    wry::WebViewAttributes {
+        context: Some(context),
+        // WebView2 would focus the page on creation. Hiding it afterwards
+        // would move focus again, this time to the parent window.
+        focused: false,
+        visible: false,
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn windows_context_dir(
     data_dir: Option<std::path::PathBuf>,
 ) -> std::io::Result<std::path::PathBuf> {
@@ -32,6 +44,15 @@ mod tests {
         assert!(attrs.incognito);
         assert!(attrs.context.is_none());
         assert!(!super::unix_attributes(false).incognito);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_page_starting_behind_another_tab_never_requests_the_keyboard() {
+        let mut context = wry::WebContext::new(None);
+        let page = super::windows_attributes(&mut context);
+        assert!(!page.focused, "WebView2 moves focus during construction");
+        assert!(!page.visible, "hiding a visible page focuses its parent");
     }
 
     #[cfg(target_os = "windows")]

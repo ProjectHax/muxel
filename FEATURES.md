@@ -1587,7 +1587,9 @@ feature is added or changed, update the matching entry here in the same change**
   you are), not the pane's original URL. The URL persists and restores with the
   workspace. Clicking into the page makes it the active pane — so paste and the
   toolbar act on the browser, not on whichever pane you were in before — and hands
-  it the keyboard; muxel's own shortcuts keep working until you click into a page.
+  it the keyboard. A page loading or coming back with the workspace leaves the
+  keyboard where it is. Enter in the address bar goes to the page once it is
+  ready if you are still in that pane.
   The toolbar can open the current page in the system browser. Native page context
   menus remain usable, and WebView2 stores its profile under muxel's app-data
   directory rather than beside the executable.
