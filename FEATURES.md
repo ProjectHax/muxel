@@ -363,7 +363,11 @@ feature is added or changed, update the matching entry here in the same change**
   Local retained sessions bind to their pane through Muse's root lifecycle
   hooks and resume the exact conversation after restart, including panes in
   the same folder. The status dot follows Muse's spinner and completion title,
-  with permission notifications marking a blocked turn. Where the title can't
+  with permission notifications marking a blocked turn. Running terminals listed
+  below the prompt appear as a shell count beside the status. A finished reply
+  can show **done** while they run. If Muse reports the reply finished but leaves
+  a spinner in the title, five seconds without output or a title update clears
+  the stale spinner from the status. Where the title can't
   be read (under tmux, or on a remote host) the dot follows output activity,
   and local hooks still mark blocked and finished turns. Hook records are read
   in the background. SessionStart context
