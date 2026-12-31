@@ -7959,10 +7959,7 @@ mod startup_readiness_tests {
             tmux_busy_until: Some(2_300),
             ..Default::default()
         };
-        assert_eq!(
-            startup_asked(&ui, Some(TASK)),
-            ["\x1b[Z", "\r", TASK, "\r"]
-        );
+        assert_eq!(startup_asked(&ui, Some(TASK)), ["\x1b[Z", "\r", TASK, "\r"]);
         assert!(ui.submitted.get());
         assert!(ui.given_up.borrow().is_empty());
     }
@@ -8000,7 +7997,10 @@ mod startup_readiness_tests {
         let grok_trust = "Do you trust the contents of this directory?\r\n/work/demo\r\n\r\nGrok Build may run or modify contents in this directory,\r\nposing security risks.\r\n\r\ny Yes, proceed\r\nn No, quit\r\n\r\nEnter or y to trust · n or Esc to quit";
         session.process_probe_output(format!("\x1b[2J\x1b[H{grok_trust}").as_bytes());
         session.try_write_input(b"y").unwrap();
-        assert!(!session.startup_input_state().1, "y should answer Grok trust");
+        assert!(
+            !session.startup_input_state().1,
+            "y should answer Grok trust"
+        );
         session.try_write_input(b"f").unwrap();
         assert!(
             session.startup_input_state().1,
@@ -8017,7 +8017,10 @@ mod startup_readiness_tests {
             .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
         session.process_probe_output(format!("\x1b[2J\x1b[H{claude_trust}").as_bytes());
         session.try_write_input(b"\x1b[B").unwrap();
-        assert!(!session.startup_input_state().1, "Down navigates trust card");
+        assert!(
+            !session.startup_input_state().1,
+            "Down navigates trust card"
+        );
         session.try_write_input(b"\r").unwrap();
         assert!(!session.startup_input_state().1, "Enter answers trust card");
         session.process_probe_output(format!("\x1b[2J\x1b[H{claude_moved}").as_bytes());

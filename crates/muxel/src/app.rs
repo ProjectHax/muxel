@@ -3000,9 +3000,15 @@ mod ssh_client_launch_error_tests {
 
         let sshpass = ssh_client_launch_error(true, "sshpass", false, &err);
         assert!(sshpass.contains("spawn failed"), "{sshpass}");
-        assert!(sshpass.contains("Password auth needs `sshpass`."), "{sshpass}");
+        assert!(
+            sshpass.contains("Password auth needs `sshpass`."),
+            "{sshpass}"
+        );
 
-        assert_eq!(ssh_client_launch_error(true, "ssh", true, &err), "spawn failed");
+        assert_eq!(
+            ssh_client_launch_error(true, "ssh", true, &err),
+            "spawn failed"
+        );
         assert_eq!(
             ssh_client_launch_error(false, "ssh", false, &err),
             "spawn failed"
@@ -13004,7 +13010,10 @@ impl MuxelApp {
             Some((host, r))
         });
         if project.is_some_and(Project::is_remote) && remote.is_none() {
-            anyhow::bail!("{}", t("The remote host for this project is not configured."));
+            anyhow::bail!(
+                "{}",
+                t("The remote host for this project is not configured.")
+            );
         }
         let local = remote.is_none();
 

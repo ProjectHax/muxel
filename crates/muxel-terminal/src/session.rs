@@ -2062,25 +2062,9 @@ impl StartupKey {
             b"\r" => Self::Answer,
             [digit] if digit.is_ascii_digit() => Self::Digit(*digit),
             b"y" | b"Y" => Self::Yes,
-            b"\t"
-            | b" "
-            | b"\x1b[A"
-            | b"\x1b[B"
-            | b"\x1b[C"
-            | b"\x1b[D"
-            | b"\x1bOA"
-            | b"\x1bOB"
-            | b"\x1bOC"
-            | b"\x1bOD"
-            | b"\x1b[Z"
-            | b"\x1b[H"
-            | b"\x1b[F"
-            | b"\x1bOH"
-            | b"\x1bOF"
-            | b"\x1b[1~"
-            | b"\x1b[4~"
-            | b"\x1b[5~"
-            | b"\x1b[6~" => Self::Navigate,
+            b"\t" | b" " | b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1bOA"
+            | b"\x1bOB" | b"\x1bOC" | b"\x1bOD" | b"\x1b[Z" | b"\x1b[H" | b"\x1b[F" | b"\x1bOH"
+            | b"\x1bOF" | b"\x1b[1~" | b"\x1b[4~" | b"\x1b[5~" | b"\x1b[6~" => Self::Navigate,
             _ => Self::Text,
         }
     }
