@@ -1751,9 +1751,10 @@ feature is added or changed, update the matching entry here in the same change**
   accepts an existing absolute directory, including a linked worktree outside
   the project root; it defaults to the root. Automatic memory and accomplishments
   instructions still address the project's files when the launch directory differs.
-  `--name` names the tab (1–100 visible characters; `--from` likewise), and
-  `--split right|down` creates a pane. Both refuse control, bidi, zero-width and
-  line-separator characters.
+  `--name` sets a fixed display name and `--label` sets a stable address.
+  Both accept 1–100 visible characters, as does `--from`. All three reject
+  control, bidi, zero-width and line-separator characters.
+  `--split right|down` creates a pane.
   Creation preserves the selected tab, focus,
   project and window by default, without raising the window. `--focus` selects
   the new pane, its project and window only when the request was approved with
@@ -2080,11 +2081,24 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Pane labels** — `muxel ctl new PROJECT --label TEXT` gives a pane a label
+  that stays usable as an address when the agent changes its title. You can
+  also set a fixed display name with `--name TEXT`. `muxel ctl label AGENT TEXT`
+  changes a saved label, and omitting TEXT clears it. Both `status` and
+  `panes` report labels. Shared SSH layouts keep them across desktop and iOS
+  edits. Older versions of muxel drop labels when they save. Duplicates start
+  without a label. Use `project/label` or a pane ID to distinguish matches.
+  Labels cannot start with `-`, contain `/` or look like an ID or `pane<ID>`
+  address. That includes UUIDs in braces or with a `urn:uuid:` prefix.
+  `active`, `focused` and `.` are reserved.
+  ID lookups ignore labels. A project prefix still selects by name, so
+  `repo/1234` looks for a pane named `1234` in `repo`. If a name and label
+  match different panes, muxel asks for an ID.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+  version. These include `new`, `new.model`, `new.effort`, `new.label` (v14),
+  `new_status`, `send.launch_id`, `send.session_id` and `label` (v14).
+  Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from

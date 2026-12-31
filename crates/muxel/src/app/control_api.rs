@@ -1383,6 +1383,7 @@ impl MuxelApp {
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
+            Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
@@ -1509,6 +1510,40 @@ impl MuxelApp {
         out
     }
 
+    fn control_label(
+        &mut self,
+        agent: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> CtlResult<Value> {
+        if self.pending_inputs.departing() || self.restart_in_progress() {
+            return Err(departing());
+        }
+        let text = ctl::pane_label(text)?;
+        let label = (!text.is_empty()).then_some(text);
+        let iid = self.control_resolve(agent)?;
+        if let Some(error) = self.closing_control_error(iid) {
+            return Err(error);
+        }
+        let inst = self.workspace.instance_mut(iid).expect("resolved pane");
+        if inst.label.as_deref() != label {
+            let previous = std::mem::replace(&mut inst.label, label.map(str::to_owned));
+            if !self.try_persist() {
+                self.workspace
+                    .instance_mut(iid)
+                    .expect("resolved pane")
+                    .label = previous;
+                cx.notify();
+                return Err("could not save the pane label to the workspace".into());
+            }
+            cx.notify();
+        }
+        let inst = self.workspace.instance(iid).expect("resolved pane");
+        Ok(json!({
+            "id": ctl::short_id(iid), "uuid": iid, "name": inst.display_name(), "label": inst.label
+        }))
+    }
+
     pub(super) fn control_resolve(&self, query: &str) -> CtlResult<Uuid> {
         let mut instances = self.control_instances();
         instances.extend(
@@ -1521,7 +1556,8 @@ impl MuxelApp {
             .iter()
             .map(|inst| AgentEntry {
                 id: inst.id,
-                name: inst.display_name(),
+                name: inst.name_without_label(),
+                label: inst.label.as_deref(),
                 project: self
                     .workspace
                     .project(inst.project_id)
@@ -1666,6 +1702,7 @@ impl MuxelApp {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
             name: inst.display_name().to_string(),
+            label: inst.label.clone(),
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),

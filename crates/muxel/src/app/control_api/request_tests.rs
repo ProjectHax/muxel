@@ -122,12 +122,119 @@ fn a_send_whose_caller_has_given_up_types_nothing() {
 }
 
 #[test]
+fn a_label_shown_on_the_tab_keeps_the_original_title_addressable() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, _session) = add_shell(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                let inst = app.workspace.instance_mut(pane).unwrap();
+                inst.custom_name = None;
+                inst.auto_name = None;
+                inst.title = "Original title".into();
+            })
+            .unwrap();
+        let set = ask(
+            cx,
+            window,
+            14,
+            json!({"cmd":"label", "agent":pane, "text":"Review"}),
+        );
+        assert_eq!(set["result"]["name"], "Review", "{set}");
+        for address in [
+            "Original title",
+            "control/Original title",
+            "Review",
+            "control/Review",
+        ] {
+            let status = ask(cx, window, 1, json!({"cmd":"status", "agent":address}));
+            assert_eq!(
+                status["result"]["uuid"],
+                pane.to_string(),
+                "{address} {status}"
+            );
+        }
+    });
+}
+
+#[test]
+fn saved_label_routes_after_a_title_change_and_a_failed_edit() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, _session) = add_shell(cx, window);
+        let label = |text: &str| json!({"cmd":"label", "agent":pane, "text":text});
+        let set = ask(cx, window, 14, label("build review"));
+        assert_eq!(set["result"]["label"], "build review", "{set}");
+        assert_eq!(set["result"]["name"], "Input fixture");
+        for address in [
+            "1a2b",
+            "pane1A2b",
+            "repo/1a2b",
+            "repo/pane1a-2b",
+            " active ",
+            "focused",
+            ".",
+            "repo/review",
+            "{1a2b3c4d-0000-0000-0000-000000000001}",
+            "urn:uuid:1a2b3c4d-0000-0000-0000-000000000001",
+            "--force",
+            "-h",
+            " -review ",
+        ] {
+            let refused = ask(cx, window, 14, label(address));
+            assert_eq!(refused["ok"], false, "{address} {refused}");
+        }
+        let doc = window
+            .update(cx, |app, _, _| {
+                let inst = app.workspace.instance_mut(pane).unwrap();
+                inst.custom_name = Some("Renamed".into());
+                muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap()
+            })
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&doc).unwrap()).unwrap();
+        assert_eq!(saved["instances"][0]["label"], "build review");
+        // A directory at the document path makes the next atomic save fail.
+        let backup = doc.with_extension("saved");
+        std::fs::rename(&doc, &backup).unwrap();
+        std::fs::create_dir(&doc).unwrap();
+        let refused = ask(cx, window, 14, label("other"));
+        std::fs::remove_dir(&doc).unwrap();
+        std::fs::rename(backup, doc).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        let status = ask(
+            cx,
+            window,
+            1,
+            json!({"cmd":"status","agent":"build review"}),
+        );
+        assert_eq!(status["result"]["uuid"], pane.to_string(), "{status}");
+        assert_eq!(status["result"]["name"], "Renamed");
+        assert_eq!(status["result"]["label"], "build review");
+        let panes = ask(cx, window, 1, json!({"cmd":"panes"}));
+        assert_eq!(
+            panes["result"]["projects"][0]["agents"][0]["label"],
+            "build review"
+        );
+        let cleared = ask(cx, window, 14, label(""));
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert!(cleared["result"]["label"].is_null());
+        let missing = ask(
+            cx,
+            window,
+            1,
+            json!({"cmd":"status","agent":"build review"}),
+        );
+        assert_eq!(missing["ok"], false, "{missing}");
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
+        {"name":"new.label","version":14},
         {"name":"new_status","version":2},
+        {"name":"label","version":14},
         {"name":"send.launch_id","version":2},
         {"name":"send.session_id","version":5},
     ]}});
