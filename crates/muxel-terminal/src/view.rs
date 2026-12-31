@@ -472,7 +472,7 @@ impl RuntimeStatusState {
             self.blocked_marker = false;
             self.provider_screen = None;
             self.provider_background = None;
-            self.codex_child_binding = None;
+            self.codex_child_binding = self.codex_child_binding.filter(|&rev| rev == binding_rev);
             self.background_hold = BackgroundHold::default();
             self.program_explicit_completions = 0;
             self.program_idle_completions = 0;

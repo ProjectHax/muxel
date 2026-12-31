@@ -816,7 +816,11 @@ fn claude_shell_settle_auto_does_not_type_while_the_live_footer_is_busy() {
                 }
             })
             .unwrap();
-        assert_eq!(session.input_rev(), before, "Auto typed into working Claude");
+        assert_eq!(
+            session.input_rev(),
+            before,
+            "Auto typed into working Claude"
+        );
 
         agent.draw(
             &format!("3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on"),
