@@ -3,12 +3,14 @@ use super::{MuxelApp, NotifKind, home_dir, is_claude_program};
 use crate::i18n::{t, tf};
 use gpui::{App, Context};
 use muxel_core::{ClaudeSessionRequest, InstanceKind};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Resume {
     pane: Uuid,
+    claude_pane: bool,
     claude: Option<String>,
     path: Option<PathBuf>,
     dir: PathBuf,
@@ -16,27 +18,40 @@ struct Resume {
 
 /// Resolve symlinks and the spelling on disk, including Windows short names.
 /// An inaccessible folder is not proof that it is safe to remove.
-fn inside(dir: &Path, folder: &Path) -> std::io::Result<bool> {
-    if dir.starts_with(folder) {
+fn inside(dir: &Path, folder: &Path, canon_folder: Option<&Path>) -> std::io::Result<bool> {
+    if !dir.components().any(|c| c == Component::ParentDir) && dir.starts_with(folder) {
         return Ok(true);
     }
-    if !folder.try_exists()? || !dir.try_exists()? {
+    let Some(canon_folder) = canon_folder else {
+        return Ok(false);
+    };
+    if !dir.try_exists()? {
         return Ok(false);
     }
-    Ok(dir.canonicalize()?.starts_with(folder.canonicalize()?))
+    Ok(dir.canonicalize()?.starts_with(canon_folder))
 }
 
 fn resumes_inside(
     home: Option<&Path>,
+    data_dir: Option<&Path>,
     panes: &[Resume],
     folder: &Path,
 ) -> std::io::Result<Option<Uuid>> {
-    let mut checked = std::collections::HashSet::new();
+    let canon_folder = if folder.try_exists()? {
+        Some(folder.canonicalize()?)
+    } else {
+        None
+    };
+    let mut checked = HashSet::new();
+    let mut claude_panes = HashSet::new();
     let mut owners = Vec::new();
     let mut requests = Vec::new();
     for pane in panes {
-        if checked.insert(&pane.dir) && inside(&pane.dir, folder)? {
+        if checked.insert(&pane.dir) && inside(&pane.dir, folder, canon_folder.as_deref())? {
             return Ok(Some(pane.pane));
+        }
+        if pane.claude_pane {
+            claude_panes.insert(pane.pane);
         }
         let Some(id) = &pane.claude else { continue };
         owners.push(pane.pane);
@@ -45,6 +60,28 @@ fn resumes_inside(
             path: pane.path.clone(),
             cwd: Some(pane.dir.clone()),
         });
+    }
+    // Check unconsumed Claude SessionStart hook receipts too: a sleeping pane
+    // can have switched conversations or folders before session discovery ran.
+    if !claude_panes.is_empty()
+        && let (Some(data_dir), Some(home)) = (data_dir, home)
+    {
+        let snapshots =
+            crate::session_binding::claude_bindings_for_batch(data_dir, &claude_panes, home)?;
+        for (pane_id, snapshot) in snapshots {
+            let binding = snapshot.binding.map_err(std::io::Error::other)?;
+            if let Some(binding) = binding {
+                if inside(&binding.cwd, folder, canon_folder.as_deref())? {
+                    return Ok(Some(pane_id));
+                }
+                owners.push(pane_id);
+                requests.push(ClaudeSessionRequest {
+                    id: binding.id,
+                    path: Some(binding.path),
+                    cwd: Some(binding.cwd),
+                });
+            }
+        }
     }
     if requests.is_empty() {
         return Ok(None);
@@ -64,7 +101,7 @@ fn resumes_inside(
                     None => muxel_core::claude_session_cwd(&session.path)?,
                 };
                 let used = dir
-                    .map(|dir| inside(&dir, folder))
+                    .map(|dir| inside(&dir, folder, canon_folder.as_deref()))
                     .transpose()?
                     .unwrap_or(false);
                 Ok(used.then_some(owners[index]))
@@ -93,17 +130,19 @@ impl MuxelApp {
                 .and_then(|v| v.read(cx).session().cwd())
                 .or_else(|| pane.working_directory())
                 .unwrap_or(&project.root_path);
-            if dir.starts_with(folder) {
+            if !dir.components().any(|c| c == Component::ParentDir) && dir.starts_with(folder) {
                 return Err(pane.id);
             }
+            let claude_pane = !pane.literal_argv && is_claude_program(pane.program.as_deref());
             // A live session's cwd is its launch folder. Only the transcript
             // knows where /cd took the conversation after that.
             users.push(Resume {
                 pane: pane.id,
+                claude_pane,
                 claude: pane
                     .session_id
                     .clone()
-                    .filter(|_| is_claude_program(pane.program.as_deref())),
+                    .filter(|_| claude_pane && pane.session_started),
                 path: pane.session_path.clone(),
                 dir: dir.to_path_buf(),
             });
@@ -144,16 +183,31 @@ impl MuxelApp {
             Ok(panes) if panes.is_empty() => return remove(self, cx),
             Ok(panes) => panes,
         };
+        self.when_unused_step(wid, folder, panes, HashSet::new(), 2, cx, remove);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn when_unused_step(
+        &mut self,
+        wid: Option<Uuid>,
+        folder: PathBuf,
+        to_check: Vec<Resume>,
+        mut checked: HashSet<Resume>,
+        retries_left: u8,
+        cx: &mut Context<Self>,
+        remove: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
         let home = home_dir();
+        let data_dir = muxel_store::data_dir();
         self.worktrees_going.extend(wid);
         let workspace = self.current_workspace;
         let done = self.when_done();
         let check = cx.background_executor().spawn(async move {
-            let result = resumes_inside(home.as_deref(), &panes, &folder);
-            (folder, panes, result)
+            let result = resumes_inside(home.as_deref(), data_dir.as_deref(), &to_check, &folder);
+            (folder, to_check, result)
         });
         cx.spawn(async move |this, cx| {
-            let (folder, panes, result) = check.await;
+            let (folder, scanned, result) = check.await;
             done.say(&this, cx, |app, cx| {
                 if let Some(wid) = wid {
                     app.worktrees_going.remove(&wid);
@@ -167,16 +221,35 @@ impl MuxelApp {
                     return;
                 }
                 match result {
-                    Ok(None) if app.worktree_users(&folder, cx) == Ok(panes) => {
-                        remove(app, cx);
-                        if let Some(wid) = wid
-                            && app.workspace.worktree(wid).is_none()
-                            && let Some(engine) = &mut app.workflow_engine
-                        {
-                            engine.worktree_removed(wid);
+                    Ok(None) => {
+                        checked.extend(scanned);
+                        match app.worktree_users(&folder, cx) {
+                            Err(pane) => app.keep_for_user(wid, Some(pane), cx),
+                            Ok(current) => {
+                                let unseen: Vec<Resume> = current
+                                    .into_iter()
+                                    .filter(|pane| !checked.contains(pane))
+                                    .collect();
+                                if unseen.is_empty() {
+                                    remove(app, cx);
+                                } else if retries_left > 0 {
+                                    app.when_unused_step(
+                                        wid,
+                                        folder,
+                                        unseen,
+                                        checked,
+                                        retries_left - 1,
+                                        cx,
+                                        remove,
+                                    );
+                                } else {
+                                    app.keep_for_user(wid, None, cx);
+                                }
+                            }
                         }
                     }
-                    result => app.keep_for_user(wid, result.ok().flatten(), cx),
+                    Ok(Some(pane)) => app.keep_for_user(wid, Some(pane), cx),
+                    Err(_) => app.keep_for_user(wid, None, cx),
                 }
             });
         })

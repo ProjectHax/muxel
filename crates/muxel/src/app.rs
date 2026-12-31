@@ -25809,9 +25809,19 @@ impl MuxelApp {
                             path.display()
                         ));
                     } else {
-                        self.when_unused(None, path.clone(), cx, move |app, _| {
+                        self.when_unused(None, path.clone(), cx, move |app, cx| {
+                            let pending = app
+                                .workspace
+                                .project(project_id)
+                                .is_some_and(|p| p.close_pending_in(&path));
+                            let landed = integrations::unlanded_work(&root, &path, None, None)
+                                .is_ok_and(|work| work.is_none() && !work.submodules);
+                            if pending || !landed {
+                                return;
+                            }
                             let left = integrations::remove_clean_worktree(&root, &path);
                             app.report_worktree_removal(&path, left, None, None);
+                            cx.notify();
                         });
                     }
                 }
@@ -26696,10 +26706,38 @@ impl MuxelApp {
         let root = project.root_path.clone();
         let w = w.clone();
         self.when_unused(Some(w.id), w.path.clone(), cx, move |app, cx| {
-            let left = integrations::remove_clean_worktree(&root, &w.path);
-            let branch_gone = !integrations::removal_refused(&left)
-                && integrations::delete_branch(&root, &w.branch);
-            app.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+            let work = integrations::work_only_there(
+                &root,
+                &w.path,
+                Some(w.branch.as_str()),
+                w.base.as_deref(),
+            );
+            match work {
+                Ok(work) if work.is_none() && !work.submodules => {
+                    let left = integrations::remove_clean_worktree(&root, &w.path);
+                    let branch_gone = !integrations::removal_refused(&left)
+                        && integrations::delete_branch(&root, &w.branch);
+                    app.finish_worktree_removal(
+                        w.id,
+                        &w.path,
+                        left,
+                        Some((&w.branch, branch_gone)),
+                        cx,
+                    );
+                }
+                Ok(work) if work.submodules => {
+                    app.add_event(
+                        NotifKind::Error,
+                        t("Worktree kept"),
+                        worktree_submodules_note(&w.name),
+                    );
+                    app.keep_worktree(w.id, cx);
+                }
+                other => {
+                    app.note_worktree_kept(&w.name, &root, other);
+                    app.keep_worktree(w.id, cx);
+                }
+            }
         });
     }
 
@@ -27104,9 +27142,17 @@ impl MuxelApp {
         if refused {
             return self.keep_worktree(wid, cx);
         }
+        let project_id = self.workspace.worktree(wid).map(|w| w.project_id);
         self.workspace.remove_worktree_meta(wid);
+        if let Some(pid) = project_id {
+            self.take_deferred_worktree_dispose(pid, wid);
+        }
         self.worktree_changes.remove(&wid);
         self.forget_commit_draft(wid);
+        let workflow_ids: Vec<Uuid> = self.workflows.iter().map(|w| w.id).collect();
+        if let Some(engine) = &mut self.workflow_engine {
+            engine.worktree_removed(wid, &workflow_ids);
+        }
         self.persist();
         self.request_changes(cx);
         cx.notify();

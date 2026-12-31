@@ -55,8 +55,13 @@ impl WhenDone {
         cx: &mut impl AppContext,
         then: impl FnOnce(&mut MuxelApp, &mut Context<MuxelApp>),
     ) {
-        let _ = app.update(cx, |app, cx| app.on_behalf_of(self.asker, cx, then));
-        if let Some(answer) = self.answer {
+        let mut answer = self.answer;
+        let _ = app.update(cx, |app, cx| {
+            let prev = std::mem::replace(&mut app.web.answer, answer.take());
+            app.on_behalf_of(self.asker, cx, then);
+            answer = std::mem::replace(&mut app.web.answer, prev);
+        });
+        if let Some(answer) = answer {
             answer.done(None);
         }
     }

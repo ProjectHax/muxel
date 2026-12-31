@@ -214,6 +214,68 @@ fn a_clean_run_leaves_another_panes_conversation_and_worktree_alone() {
     });
 }
 
+/// Deleting a project or closing several tabs at once removes other local panes
+/// while the off-thread check is in flight. Surviving panes were already
+/// verified, so the clean worktree still goes.
+#[test]
+fn closing_a_worktree_alongside_another_pane_still_removes_it() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let other = main.update(cx, |app, _, _| {
+            let pane = Instance::shell(fx.pid);
+            let id = pane.id;
+            app.workspace.add_instance(pane);
+            id
+        });
+        // Start the async worktree check, then synchronously remove the other
+        // pane before the background check lands — matching `delete_project`
+        // and multi-pane close expiry.
+        main.update(cx, |app, _, cx| {
+            app.dispose_worktree_if_orphaned(wt.wid, cx);
+            app.workspace.remove_instance_meta(other);
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
+}
+
+/// A sleeping Claude pane can have an unconsumed SessionStart hook receipt
+/// pointing into a worktree before session discovery adopts it.
+#[test]
+fn an_unconsumed_claude_hook_receipt_keeps_the_worktree_it_points_to() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let data_dir = muxel_store::data_dir().unwrap();
+        let home = data_dir.join("home");
+        let _home = super::claude_test_home(Some(home.clone()));
+        let id = Uuid::new_v4().to_string();
+        let transcript = muxel_core::claude_session_path(&home, &wt.path, &id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let entry = serde_json::json!({ "cwd": wt.path });
+        std::fs::write(&transcript, format!("{entry}\n")).unwrap();
+        let pane = Instance::from_preset(fx.pid, &muxel_core::AgentPreset::claude());
+        let iid = pane.id;
+        let receipt = crate::session_binding::claude_binding_path(&data_dir, iid);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        let event = serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "source": "resume",
+            "session_id": id,
+            "transcript_path": transcript,
+            "cwd": wt.path,
+        });
+        std::fs::write(&receipt, serde_json::to_vec(&event).unwrap()).unwrap();
+        main.update(cx, |app, _, _| app.workspace.add_instance(pane));
+
+        last_pane_closed(cx, main, &wt);
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(last_notice(cx, main).contains("Claude"));
+    });
+}
+
 /// The branch's own commit isn't among those of what the agent switched to, and
 /// deleting the branch would leave it on none.
 #[test]

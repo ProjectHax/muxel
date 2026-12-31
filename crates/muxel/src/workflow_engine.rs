@@ -1794,19 +1794,30 @@ impl Engine {
     }
 
     /// A check of other panes can finish after the run has written its
-    /// record. Mark it gone only once git actually removed the worktree.
-    pub fn worktree_removed(&mut self, wid: Uuid) {
-        for file in self.files.values_mut() {
-            let mut changed = false;
-            for record in &mut file.history {
-                if !record.worktree_gone && record.worktree.as_ref().is_some_and(|w| w.id == wid) {
-                    record.worktree_gone = true;
-                    changed = true;
+    /// record, or after `tick` evicted the workflow file from `self.files`.
+    /// Mark the worktree gone only once git actually removed it.
+    pub fn worktree_removed(&mut self, wid: Uuid, workflow_ids: &[Uuid]) {
+        let mut ids: Vec<Uuid> = self.files.keys().copied().collect();
+        for &id in workflow_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            self.with_file(id, |store, file| {
+                let mut changed = false;
+                for record in &mut file.history {
+                    if !record.worktree_gone
+                        && record.worktree.as_ref().is_some_and(|w| w.id == wid)
+                    {
+                        record.worktree_gone = true;
+                        changed = true;
+                    }
                 }
-            }
-            if changed {
-                save(&self.store, file);
-            }
+                if changed {
+                    save(store, file);
+                }
+            });
         }
     }
 
