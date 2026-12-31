@@ -884,7 +884,14 @@ fn process_alive(pid: u32) -> bool {
 /// One request to the running app. For mutations, only failures before sending
 /// are known to have done nothing. Read-only creation status can safely retry a
 /// transport failure after sending as well.
-fn request(command: Command) -> Result<Value, control::Error> {
+fn request(mut command: Command) -> Result<Value, control::Error> {
+    if let Command::Theme {
+        request: control::ThemeRequest::Follow(control::ThemeChoice::File { path, .. }),
+    } = &mut command
+    {
+        // Relative to the hook. Keep a symlink that the desktop may retarget.
+        *path = std::path::absolute(&*path).map_err(|e| format!("resolving theme path: {e}"))?;
+    }
     let path = endpoint_path()?
         .ok_or_else(|| control::Error::new(ErrorCode::HostUnavailable, "no data directory"))?;
     // Chosen once per `ctl` run, so `wait`'s repeated checks stay on one window.

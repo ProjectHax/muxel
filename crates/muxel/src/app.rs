@@ -115,6 +115,7 @@ mod last_pane_worktree_tests;
 mod libraries_ui;
 #[cfg(test)]
 mod local_save_tests;
+mod local_theme;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
 pub(crate) mod markdown_links;
@@ -7947,9 +7948,11 @@ pub struct MuxelApp {
     codex_unconfirmed_resumes: HashSet<Uuid>,
     /// Full persisted settings (source of truth for config not mirrored above).
     settings: muxel_core::Settings,
-    /// Active theme name + mode override (persisted).
+    /// Only the Settings pick belongs in the saved appearance.
     theme: String,
     theme_mode: String,
+    local_theme: theme::local::LocalTheme,
+    poll_local_theme: bool,
     /// Toolbar toggles applied to newly-created agents.
     use_tmux: bool,
     use_worktree: bool,
@@ -11016,6 +11019,9 @@ impl MuxelApp {
                     .update_in(cx, |this, window, cx| {
                         this.tick_loops(window, cx);
                         this.tick_workflows(window, cx);
+                        if this.poll_local_theme {
+                            this.sync_local_theme(cx);
+                        }
                     })
                     .is_err()
                     && view.upgrade().is_none()
@@ -11094,6 +11100,7 @@ impl MuxelApp {
         // theme), so deriving the saved theme here clobbered the user's choice.
         // The saved theme is set only on an explicit pick (see `set_theme`).
         cx.observe_global::<gpui_component::Theme>(|this, cx| {
+            this.local_theme.keep_active(cx);
             this.refresh_terminal_palettes(cx);
             cx.notify();
         })
@@ -11572,6 +11579,8 @@ impl MuxelApp {
             codex_unconfirmed_resumes: HashSet::new(),
             theme: settings.theme.clone(),
             theme_mode: settings.theme_mode.clone(),
+            local_theme: Default::default(),
+            poll_local_theme: false,
             use_tmux: settings.default_use_tmux,
             use_worktree: settings.default_use_worktree,
             // Started behind other windows, it doesn't have the keyboard.
@@ -14577,14 +14586,19 @@ impl MuxelApp {
     /// saved theme is written, so background Theme-global mutations (zoom, OS
     /// appearance) can never overwrite it. The observer re-skins terminals.
     fn set_theme(&mut self, name: SharedString, cx: &mut Context<Self>) {
-        theme::apply_theme(&name, cx);
+        self.local_theme.stop(cx);
         self.theme = name.to_string();
+        self.local_theme.apply(&self.theme, cx);
         self.theme_mode = if cx.theme().mode.is_dark() {
             "dark".to_string()
         } else {
             "light".to_string()
         };
         self.persist_settings();
+        // Publish the Settings pick before other windows see the removal.
+        if let Err(e) = muxel_store::local_theme::clear() {
+            self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
+        }
         cx.notify();
     }
 

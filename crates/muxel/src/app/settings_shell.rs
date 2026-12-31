@@ -314,7 +314,7 @@ impl MuxelApp {
         // Re-apply the live visual state that editing may have changed.
         let zoom = self.settings.zoom;
         let ui_font = self.settings.ui_font_size;
-        theme::apply_initial_theme(&self.theme.clone(), cx);
+        self.local_theme.apply(&self.theme, cx);
         theme::set_ui_font_size(ui_font, cx);
         theme::set_ui_scale(zoom, cx);
         self.refresh_terminal_config(cx);

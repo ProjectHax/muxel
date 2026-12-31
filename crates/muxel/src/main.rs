@@ -541,6 +541,7 @@ fn open_main_window(cx: &mut App, busy_workspace: Option<uuid::Uuid>) {
         window.set_window_title("muxel");
         let view = cx.new(|cx| {
             let mut app = MuxelApp::new(window, cx);
+            app.watch_local_theme(cx);
             if let Some(id) = busy_workspace {
                 app.report_restart_wait_timeout(id);
             }

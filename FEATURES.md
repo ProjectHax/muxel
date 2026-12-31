@@ -2050,11 +2050,23 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Follow a desktop theme on this computer** — With muxel running and Outside
+  control enabled, have your desktop hook call `muxel ctl theme tokyo-night`
+  for a bundled theme or `muxel ctl theme --file PATH [NAME]` for a JSON theme
+  set like the bundled files (up to 16 themes and 1 MiB). Give a name if the
+  file contains several themes. Names ignore case, spaces and hyphens. Run
+  the hook again after changing the file. Muxel reads it again at startup
+  and keeps the Settings colours if it fails.
+  The main window and its pop-outs change together. Other muxel windows
+  sharing the data directory follow the saved choice and read the file
+  independently. The choice stays out of synced settings and shared layouts.
+  `muxel ctl theme` shows the active name and source. To clear the saved
+  choice, pick a theme in Settings or run `muxel ctl theme --clear`.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+  version. Examples include `theme` (v16), `new`, `new.model`, `new.effort`,
+  `new_status`, `send.launch_id` and `send.session_id`. Check for a versioned
+  option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from
@@ -3301,8 +3313,8 @@ feature is added or changed, update the matching entry here in the same change**
   usable behind it. The same button docks it back as a dialog. The choice is
   remembered, so Settings opens the same way next time. Docked, the dialog
   still drags by its header and resizes from its corner.
-- **Themes** — 39 themes (37 bundled sets such as Catppuccin, Gruvbox, Tokyo
-  Night, Solarized, Ayu and Everforest, plus the two defaults), picked from
+- **Themes** — 39 themes (37 in 22 bundled sets such as Catppuccin, Gruvbox,
+  Tokyo Night, Solarized, Ayu and Everforest, plus the two defaults), picked from
   swatches that show each theme's own colours, above a preview pane drawn in the
   current theme, terminal font and pane border. Settings derives its own colours
   from the active theme and corrects any that would be hard to read (secondary

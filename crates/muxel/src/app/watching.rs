@@ -15,6 +15,8 @@ use uuid::Uuid;
 /// What a registration wakes.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WatchTarget {
+    /// Changes to the choice made by another window, never the palette file.
+    LocalTheme,
     /// A provider's session discovery.
     Provider(SessionProvider),
     /// A diff pane's refresh schedule.
@@ -109,6 +111,12 @@ impl MuxelApp {
                 continue;
             };
             match target {
+                WatchTarget::LocalTheme => {
+                    self.sync_local_theme(cx);
+                    if change.lost {
+                        lost.push(id);
+                    }
+                }
                 WatchTarget::Provider(provider) => {
                     providers = true;
                     for pane in change.hits {
@@ -172,6 +180,7 @@ impl MuxelApp {
 
     fn unwatch_target(&mut self, target: WatchTarget) {
         match target {
+            WatchTarget::LocalTheme => self.poll_local_theme = true,
             WatchTarget::Provider(provider) => {
                 self.provider_watches.insert(provider, None);
                 self.session_discoveries.set_watched(provider, false);

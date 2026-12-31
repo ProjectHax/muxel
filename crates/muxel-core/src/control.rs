@@ -36,6 +36,8 @@ impl BackgroundWork {
 
 mod request;
 pub use request::{capabilities, read_request, request_version};
+pub mod theme;
+pub use theme::{ThemeChoice, ThemeRequest};
 mod new;
 pub use new::{MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane};
 mod startup;
@@ -166,6 +168,8 @@ pub struct Request {
 pub enum Command {
     /// Which commands and options this muxel supports, whatever is open in it.
     Capabilities,
+    /// Read or change this data directory's desktop theme.
+    Theme { request: ThemeRequest },
     /// Every project, with a count of its agents by status.
     Projects,
     /// The pane layout and every agent, of one project or all of them.
@@ -1732,6 +1736,8 @@ pub const USAGE: &str = "\
 usage: muxel ctl <command> [args]
 
   capabilities                   which newer commands and options this muxel supports
+  theme [NAME | --file PATH [NAME] | --clear]
+                                 show, follow or clear a local desktop theme
   projects                       list projects
   panes [PROJECT]                pane layout and agents (all projects, or one)
   new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down]
@@ -1820,6 +1826,7 @@ script can act on it (see `muxel ctl skill`). Exit status: 0 success,
 
 pub fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
+        "theme" => theme::HELP,
         "capabilities" => {
             "usage: muxel ctl capabilities\nList the commands and options that need a request version above 1, as {\"name\": \"command\" or \"command.option\", \"version\": N}. Commands and options at version 1 are not listed. A request you write yourself carries the highest version among the options it uses. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
         }
@@ -1873,6 +1880,7 @@ fn unknown_command_error(command: &str) -> String {
         Some("panes")
     } else {
         const VERBS: &[&str] = &[
+            "theme",
             "capabilities",
             "projects",
             "panes",
@@ -1943,6 +1951,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
         } else {
             Err(unknown_command_error(cmd))
         };
+    }
+    if cmd == "theme" {
+        return theme::parse(rest);
     }
     if cmd == "new" {
         return new::parse(rest);
@@ -2369,6 +2380,10 @@ it says muxel isn't running or outside control is off, ask the user to open
 muxel and turn on Settings > Outside control > "Allow outside tools to control muxel".
 
 ## Commands
+
+- `muxel ctl theme` - show the active theme and its source. A desktop hook can
+  run `muxel ctl theme NAME` or `muxel ctl theme --file PATH [NAME]` after each
+  change. `muxel ctl theme --clear` restores the choice in Settings.
 
 - `muxel ctl capabilities` - which of the newer commands and options the running
   muxel supports: `operations`, each a `name` (`new`, or `send.launch_id` for an
@@ -3126,6 +3141,26 @@ mod tests {
             Command::Status { agent: None },
         ] {
             assert!(!other.is_workflow(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn ctl_theme_is_discoverable_and_uses_the_advertised_protocol() {
+        assert!(super::USAGE.contains("theme"));
+        let help = super::command_help("theme").unwrap();
+        assert!(help.contains("--file") && help.contains("--clear"));
+        let CliCommand::Request(show) = parse_cli(&words(&["theme"])).unwrap() else {
+            panic!("expected a request")
+        };
+        assert_eq!(super::request_version(&show), 16);
+        assert!(
+            super::capabilities()["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({"name":"theme","version":16}))
+        );
+        for args in [&["theme", "--file"][..], &["theme", "--clear", "other"]] {
+            assert!(parse_cli(&words(args)).is_err());
         }
     }
 

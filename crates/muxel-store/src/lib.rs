@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub mod chats;
+pub mod local_theme;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod web;
