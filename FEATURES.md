@@ -881,9 +881,16 @@ feature is added or changed, update the matching entry here in the same change**
   a current empty footer is drawn below it. Closing a pane asks while anything is
   listed, `ctl status` and `ctl wait` report it as `background`, plain `ctl wait`
   waits out subagent holds (`--turn` doesn't), and `ctl send` still delivers to a
-  held pane once its status belongs to the current conversation. Claude's
-  visible foreground progress row also preserves **working** when a narrow tmux
-  pane truncates the usual interrupt marker. Brief
+  held pane once its status belongs to the current conversation.
+  When Claude leaves a shell running and still reports **working**, muxel shows
+  **done** after three seconds with a finished reply above the live prompt
+  and no interrupt hint in its footer. A report, Enter or a covered prompt
+  restarts those three seconds. Returning to the bottom of scrollback checks
+  again even if Claude has gone quiet. The same finish can return without a
+  second alert. Two identical replies count separately when work was visible
+  between them.
+  Claude's visible foreground progress row also preserves **working** when a
+  narrow tmux pane truncates the usual interrupt marker. Brief
   Grok redraw gaps do not forge completion. Panes judged by output activity
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
@@ -1942,6 +1949,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **A send looks first** — before an unforced `ctl send` types into Claude or
   Codex, muxel lets the pane catch up with its output and looks at what is where
   the prompt would go. It types nothing while something is in the way:
+  - Claude shows `esc to interrupt` below the input box (`working`). A send checks
+    the live footer before pasting and again before Enter, even if the pane still
+    shows **done**. If work resumes after the paste, muxel withholds Enter and
+    reports `pasted: true`. Check the box before sending anything else. Auto
+    also holds back its delayed Enter while the interrupt hint is present.
   - Its input box isn't on the screen (`blocked`, with the reason `prompt_hidden`).
     The agent is starting, say, or a menu, a permission request or another question is
     there instead, and Enter would pick an answer. muxel waits half a second for the

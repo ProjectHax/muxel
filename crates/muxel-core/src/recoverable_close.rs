@@ -802,6 +802,17 @@ mod recoverable_close_policy_tests {
                 CloseClass::Asks,
                 CloseReason::Background,
             ),
+            (
+                Report {
+                    level: AgentActivityState::Done,
+                    source: CloseEvidence::Screen,
+                    attributable: true,
+                    background: true,
+                    ..settling
+                },
+                CloseClass::Asks,
+                CloseReason::Background,
+            ),
         ] {
             let (status, evidence, attributable) = close_reading(&PaneFacts::Agent(report));
             let facts = CloseFacts {

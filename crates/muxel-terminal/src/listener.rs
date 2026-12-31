@@ -123,6 +123,8 @@ pub(crate) struct EvidenceRead {
     /// it, or after the latest instant a switch reported out of band can have
     /// happened.
     pub submitted: bool,
+    /// The latest submission in this launch. Typing a draft doesn't advance it.
+    pub submission_seq: u64,
     /// The binding began at a switch reported out of band and has no fresh
     /// evidence yet, so the level state may still be the old conversation's.
     pub settling: bool,
@@ -413,6 +415,7 @@ impl LifecycleEvidence {
             titles,
             cursor,
             overflowed,
+            submission_seq: self.submitted.map_or(0, |mark| mark.seq),
             submitted: self.submitted.is_some_and(|mark| match window {
                 // Input written after the switch went to the new conversation,
                 // even before muxel learned of the switch.

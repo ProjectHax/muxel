@@ -23,9 +23,11 @@ const MENU_ROWS: usize = 24;
 /// Most rows a highlighted choice can be below the question it answers.
 const QUESTION_ROWS: usize = 12;
 
-/// Why an unforced `muxel ctl send` types nothing into Claude or Codex.
+/// Why an unforced `muxel ctl send` withholds the paste or its Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendRefusal {
+    /// Claude's live footer still offers to interrupt the current turn.
+    Working,
     /// The input box can't be read: the agent isn't ready, or is asking something, and
     /// Enter would pick an answer.
     PromptHidden,
@@ -115,6 +117,9 @@ impl SendScreen {
         through_tmux: bool,
         since: SinceEnter,
     ) -> Option<SendRefusal> {
+        if agent == Agent::Claude && self.screen.claude_interrupt_hint() {
+            return Some(SendRefusal::Working);
+        }
         let found = match self.input_box(agent, since) {
             Some(InputBox::Text(_)) => Some(SendRefusal::TypedText),
             Some(InputBox::Settling) => since.unsettled().then_some(SendRefusal::RecentInput),
@@ -133,12 +138,20 @@ impl SendScreen {
         })
     }
 
-    /// Whether the agent is at its prompt still, for the look before the Enter of a
-    /// send that has just pasted `prompt`.
-    pub(crate) fn takes_enter(&self, agent: Agent, through_tmux: bool, prompt: &str) -> bool {
-        self.box_rows(agent).is_some_and(|found| !found.open)
+    /// Why the Enter for a just-pasted prompt must be withheld.
+    pub(crate) fn enter_refusal(
+        &self,
+        agent: Agent,
+        through_tmux: bool,
+        prompt: &str,
+    ) -> Option<SendRefusal> {
+        if agent == Agent::Claude && self.screen.claude_interrupt_hint() {
+            return Some(SendRefusal::Working);
+        }
+        let ready = self.box_rows(agent).is_some_and(|found| !found.open)
             || (agent == Agent::Codex && codex_holds(&self.screen, prompt))
-            || self.goes_on_unread(agent, through_tmux, true)
+            || self.goes_on_unread(agent, through_tmux, true);
+        (!ready).then_some(SendRefusal::PromptHidden)
     }
 
     /// Whether a send goes on though the agent's input box can't be read. Only in tmux:
@@ -463,6 +476,12 @@ mod tests {
     const RULE: &str =
         "────────────────────────────────────────────────────────────────────────────────";
 
+    impl SendScreen {
+        fn takes_enter(&self, agent: Agent, through_tmux: bool, prompt: &str) -> bool {
+            self.enter_refusal(agent, through_tmux, prompt).is_none()
+        }
+    }
+
     /// A screen written out: `«»` around what is drawn dim, and `▌` just before
     /// the cell the cursor is on. Without `▌` the cursor is hidden.
     fn drawn(sample: &str) -> SendScreen {
@@ -503,7 +522,7 @@ mod tests {
     /// Claude Code 2.1.322 after a `/model` it kept.
     fn claude(input: &str) -> String {
         format!(
-            "❯ /model\n  ⎿  Kept model as Sonnet 5.5\n\n{RULE}\n❯ {input}\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+            "❯ /model\n  ⎿  Kept model as Sonnet 5.5\n\n{RULE}\n❯ {input}\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle)"
         )
     }
 
@@ -1070,10 +1089,14 @@ mod tests {
     /// A prompt is often a numbered list, and the row under the input box can name Esc.
     #[test]
     fn a_numbered_prompt_is_no_menu_over_itself() {
+        let working = Some(SendRefusal::Working);
         let claude_rows = [
-            "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents",
-            "⏸ manual mode on · esc to interrupt · ← 2 agents",
-            "⏸ manual mode on · ? for shortcuts · ← for agents",
+            (
+                "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents",
+                working,
+            ),
+            ("⏸ manual mode on · esc to interrupt · ← 2 agents", working),
+            ("⏸ manual mode on · ? for shortcuts · ← for agents", None),
         ];
         let codex_rows = [
             "Waiting for startup  · esc cancel",
@@ -1087,26 +1110,36 @@ mod tests {
             let steps = (1..=steps).map(|step| format!("{step}. Do this"));
             let prompt = steps.collect::<Vec<_>>().join("\n");
             let input = format!("{}▌", prompt.replace('\n', "\n  "));
-            let mut boxes: Vec<(Agent, String)> = Vec::new();
-            for row in claude_rows {
+            let mut boxes = Vec::new();
+            for (row, refusal) in claude_rows {
                 boxes.push((
                     Claude,
                     format!("● ok\n\n{RULE}\n❯ {input}\n{RULE}\n  {row}"),
+                    refusal,
                 ));
             }
             for row in codex_rows {
-                boxes.push((Codex, format!("• ok\n\n› {input}\n\n  {row}")));
-                boxes.push((Codex, format!("• ok\n\n{RULE}\n› {input}\n{RULE}\n  {row}")));
+                boxes.push((Codex, format!("• ok\n\n› {input}\n\n  {row}"), None));
+                boxes.push((
+                    Codex,
+                    format!("• ok\n\n{RULE}\n› {input}\n{RULE}\n  {row}"),
+                    None,
+                ));
             }
-            for (agent, sample) in boxes {
-                assert!(
-                    drawn(&sample).takes_enter(agent, false, &prompt),
+            for (agent, sample, expected) in boxes {
+                assert_eq!(
+                    drawn(&sample).enter_refusal(agent, false, &prompt),
+                    expected,
                     "{sample}"
                 );
                 // An agent can hide its cursor while it draws.
                 for sample in [sample.replace('▌', ""), sample] {
                     let screen = drawn(&sample);
-                    assert!(screen.takes_enter(agent, true, &prompt), "{sample}");
+                    assert_eq!(
+                        screen.enter_refusal(agent, true, &prompt),
+                        expected,
+                        "{sample}"
+                    );
                     let refusal = screen.refusal(agent, true, typed(SETTLE));
                     assert_ne!(refusal, Some(SendRefusal::PromptHidden), "{sample}");
                 }
