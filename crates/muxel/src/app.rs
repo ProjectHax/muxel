@@ -26826,7 +26826,7 @@ impl MuxelApp {
         let root = project.root_path.clone();
         let w = w.clone();
         self.when_unused(Some(w.id), w.path.clone(), cx, move |app, cx| {
-            let work = integrations::work_only_there(
+            let work = integrations::unlanded_work(
                 &root,
                 &w.path,
                 Some(w.branch.as_str()),
