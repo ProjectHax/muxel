@@ -64,6 +64,8 @@ const GROK_SCREEN_WORKING_HOLD: Duration = Duration::from_secs(2);
 /// must not allocate a full grid string for every PTY read under stream load.
 const STATUS_SCREEN_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 const SILENT_SWITCH_SETTLE: Duration = Duration::from_secs(5);
+/// Muse can finish a turn without clearing its last spinner title.
+const MUSE_DONE_TITLE_SETTLE: Duration = Duration::from_secs(5);
 
 /// Pure paint-priority policy (see `docs/terminal-paint-architecture.md`).
 /// Extracted so we can unit-test without a full GPUI window.
@@ -336,6 +338,8 @@ struct RuntimeStatusState {
     muse_cwd_label: Option<String>,
     /// Latest state reported by Muse's root-session hooks.
     muse_hook_state: Option<muxel_core::muse::MuseState>,
+    /// A screen repaint can leave this same spinner in the title cache.
+    muse_retired_title: Option<u64>,
     deadline: Option<Instant>,
     /// Independent of the evidence window, which can settle before an old
     /// Working title has had enough quiet time to retire.
@@ -388,6 +392,7 @@ impl RuntimeStatusState {
             antigravity_ui: false,
             muse_cwd_label: None,
             muse_hook_state: None,
+            muse_retired_title: None,
             deadline: None,
             silent_switch_until: None,
             timer_generation: 0,
@@ -449,6 +454,7 @@ impl RuntimeStatusState {
             // visible facts from the retired binding. The current generation is
             // recaptured below; the current semantic title is handled separately.
             self.semantic_title_status = None;
+            self.muse_retired_title = None;
             self.prev_raw = None;
             self.done_latch = false;
             self.completion_armed = false;
@@ -497,7 +503,7 @@ impl RuntimeStatusState {
             .settles_at
             .map(|at| now + at.duration_since(wall).unwrap_or_default() + Duration::from_millis(1));
         let (title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
-        let (_, title_text) = session.title_snapshot();
+        let (title_generation, title_text) = session.title_snapshot();
         // Codex says Starting while it boots, also into a resumed conversation that nobody
         // has asked anything. In tmux the title is all muxel gets of that. It shows as work,
         // but Ready after it finishes no turn, also none that was still open. What had
@@ -511,7 +517,14 @@ impl RuntimeStatusState {
         let is_starting = starting(title_text.as_deref());
         let muse_cwd_label = self.muse_cwd_label.as_deref();
         let observed_title = if title_provider == TitleProvider::Muse {
-            muse_title_status(title_text.as_deref(), muse_cwd_label)
+            if self.muse_hook_state != Some(muxel_core::muse::MuseState::Done) {
+                self.muse_retired_title = None;
+            }
+            if self.muse_retired_title == Some(title_generation) {
+                Some(AgentStatus::Idle)
+            } else {
+                muse_title_status(title_text.as_deref(), muse_cwd_label)
+            }
         } else {
             title_status(title_provider, title_text.as_deref(), session.title_age())
         };
@@ -653,7 +666,10 @@ impl RuntimeStatusState {
         // Codex's own title covers its turns. Its questions are read from the
         // screen too, and none can be up under a title that says Working.
         let needs_provider_screen_scan = antigravity_cards
-            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok)
+            || matches!(
+                title_provider,
+                TitleProvider::Claude | TitleProvider::Grok | TitleProvider::Muse
+            )
             || (title_provider == TitleProvider::Codex && title != Some(AgentStatus::Working));
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
@@ -745,6 +761,27 @@ impl RuntimeStatusState {
         }
         let bell = session.has_bell();
         let idle = session.idle_for();
+        if title_provider == TitleProvider::Muse
+            && !exited
+            && !gone
+            && program_root.is_none()
+            && !settling
+            && self.silent_switch_until.is_none()
+            && self.muse_hook_state == Some(muxel_core::muse::MuseState::Done)
+            && title == Some(AgentStatus::Working)
+        {
+            let quiet = idle.min(session.title_age().unwrap_or_default());
+            let remaining = MUSE_DONE_TITLE_SETTLE.saturating_sub(quiet);
+            if remaining.is_zero() {
+                title = Some(AgentStatus::Idle);
+                self.semantic_title_status = title;
+                self.muse_retired_title = Some(title_generation);
+                self.provider_settled = true;
+            } else {
+                let deadline = now + remaining;
+                next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
+            }
+        }
         // Until Muse's own title is read (never, on a remote or tmux pane), it
         // is judged by output activity like an unknown terminal. Its hooks
         // still report blocked and finished turns.
@@ -1578,8 +1615,41 @@ fn provider_screen_read(
             (status, work.background)
         }
         TitleProvider::Grok => grok_screen_read(screen),
+        TitleProvider::Muse => (None, muse_background(screen)),
         _ => (None, None),
     }
+}
+
+/// Muse leaves its Backgrounded message in the transcript. Only the tree
+/// below the composer lists live terminals. Its spinner can change every frame.
+fn muse_background(screen: &str) -> Option<BackgroundWork> {
+    let rows: Vec<_> = screen.lines().map(str::trim).collect();
+    let rule = rows
+        .iter()
+        .rposition(|row| !row.is_empty() && row.chars().all(|ch| ch == '─'))?;
+    let mut footer = rows[rule + 1..].iter().filter(|row| !row.is_empty());
+    if !footer.next()?.ends_with(" · ↓ to select") {
+        return None;
+    }
+    let shells = footer
+        .take_while(|row| row.starts_with(['├', '└', '│']))
+        .filter(|row| {
+            let row = row.trim_start_matches(['├', '└', '│', '─', ' ']);
+            let mut columns = row
+                .rsplit("  ")
+                .map(str::trim)
+                .filter(|column| !column.is_empty());
+            match columns.next() {
+                Some("running") => true,
+                Some(_) => columns.next() == Some("running"),
+                None => false,
+            }
+        })
+        .count() as u32;
+    (shells > 0).then_some(BackgroundWork {
+        shells,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -13793,6 +13863,64 @@ mod provider_switch_tests {
             Instant::now(),
         );
         assert_eq!(runtime.reason, TerminalStatusReason::ProcessExit);
+        session.kill();
+    }
+
+    #[test]
+    fn muse_background_terminals_stay_listed_beside_a_finished_reply() {
+        use muxel_core::control::BackgroundWork;
+        use muxel_core::muse::MuseState;
+        let (session, _receiver) = fixture();
+        let mut viewer = Viewer::new(TitleProvider::Muse);
+        viewer.runtime.muse_hook_state = Some(MuseState::Done);
+        let prompt = "◆ Backgrounded\r\n──────────────\r\n❯\r\n──────────────\r\n";
+        let tasks = "main · ↓ to select\r\n\
+                     ├ ◈ Preview  running  13s\r\n\
+                     ├ ◇ Tests  completed  2s\r\n\
+                     └ ◆ Watch  running  8s";
+        session.process_output(format!("{prompt}{tasks}").as_bytes());
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(
+            viewer.runtime.background,
+            Some(BackgroundWork {
+                shells: 2,
+                ..Default::default()
+            })
+        );
+
+        // Only the live tree counts. Its old rows and the Backgrounded message
+        // can still be in view after the last terminal exits.
+        session.process_output(format!("\r\n{prompt}  project").as_bytes());
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(viewer.runtime.background, None);
+        session.kill();
+    }
+
+    #[test]
+    fn muse_background_redraw_does_not_restart_a_quiet_spinner() {
+        use muxel_core::muse::MuseState;
+        let (session, _receiver) = fixture();
+        let mut viewer = Viewer::new(TitleProvider::Muse);
+        viewer.runtime.muse_cwd_label = Some("repo".into());
+        viewer.runtime.muse_hook_state = Some(MuseState::Done);
+        let spinner = "\x1b]0;⠋ repo\x07".as_bytes();
+        session.process_output(spinner);
+        let quiet = Duration::from_secs(5);
+        session.set_idle_for_test(quiet);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
+        session.set_title_age_for_test(quiet);
+        session.process_output(b"reply");
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
+
+        session.set_idle_for_test(quiet);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        let finished = viewer.runtime.snapshot_seq;
+        session.process_output(b"\r\nrepaint");
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(viewer.runtime.snapshot_seq, finished);
+        // The same spinner sent again is a fresh title event.
+        session.process_output(spinner);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
         session.kill();
     }
 
