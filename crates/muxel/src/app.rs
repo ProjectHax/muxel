@@ -2971,13 +2971,85 @@ fn ssh_client_launch_error(
         return original;
     }
     let hint = match program {
-        "sshpass" => Some("Password auth needs `sshpass`. Use a key file or ssh-agent instead."),
-        "ssh" => Some("Install the OpenSSH client (`ssh`)."),
+        "sshpass" => Some(t(
+            "Password auth needs `sshpass`. Use a key file or ssh-agent instead.",
+        )),
+        "ssh" => Some(t("Install the OpenSSH client (`ssh`).")),
         _ => None,
     };
     match hint {
         Some(hint) => format!("{original}\n{hint}"),
         None => original,
+    }
+}
+
+#[cfg(test)]
+mod ssh_client_launch_error_tests {
+    use super::remote_editor_tests::with_app;
+    use super::ssh_client_launch_error;
+    use muxel_core::{Instance, PaneNode, Project, RemoteRef};
+    use uuid::Uuid;
+
+    #[test]
+    fn hints_apply_only_when_remote_ssh_client_is_missing_from_path() {
+        let err = anyhow::anyhow!("spawn failed");
+        let ssh = ssh_client_launch_error(true, "ssh", false, &err);
+        assert!(ssh.contains("spawn failed"), "{ssh}");
+        assert!(ssh.contains("Install the OpenSSH client (`ssh`)."), "{ssh}");
+
+        let sshpass = ssh_client_launch_error(true, "sshpass", false, &err);
+        assert!(sshpass.contains("spawn failed"), "{sshpass}");
+        assert!(sshpass.contains("Password auth needs `sshpass`."), "{sshpass}");
+
+        assert_eq!(ssh_client_launch_error(true, "ssh", true, &err), "spawn failed");
+        assert_eq!(
+            ssh_client_launch_error(false, "ssh", false, &err),
+            "spawn failed"
+        );
+        assert_eq!(
+            ssh_client_launch_error(true, "claude", false, &err),
+            "spawn failed"
+        );
+    }
+
+    #[test]
+    fn remote_project_with_missing_host_refuses_to_open_local_shell() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut project = Project::new("Gone host", "/srv/app");
+                    project.remote = Some(RemoteRef {
+                        host_id: Uuid::new_v4(),
+                        remote_root: "/srv/app".into(),
+                    });
+                    let pid = app.workspace.add_project(project);
+                    let mut inst = Instance::shell(pid);
+                    inst.tmux_session = Some("elsewhere".into());
+                    inst.is_runner = true;
+                    inst.system_prompt = Some("run task".into());
+                    inst.auto_submit = true;
+                    let iid = inst.id;
+                    app.workspace.add_instance(inst);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+
+                    assert!(app.command_for(iid, None).is_err());
+                    app.spawn_terminal(iid, window, cx);
+                    assert!(!app.terminals.contains_key(&iid));
+                    let shown = app.failed_launches.get(&iid).expect("launch error shown");
+                    assert!(shown.contains("not configured"), "{shown}");
+                    assert!(
+                        shown.contains(
+                            "Closing this pane won't stop any agent already running on the host."
+                        ),
+                        "{shown}"
+                    );
+                    assert!(!app.close_ends_session(iid, cx));
+                    let pane = app.workspace.instance(iid).unwrap();
+                    assert!(!pane.auto_submit);
+                    assert_eq!(pane.system_prompt.as_deref(), Some("run task"));
+                })
+                .unwrap();
+        });
     }
 }
 
@@ -12931,6 +13003,9 @@ impl MuxelApp {
                 .effective(&self.identities);
             Some((host, r))
         });
+        if project.is_some_and(Project::is_remote) && remote.is_none() {
+            anyhow::bail!("{}", t("The remote host for this project is not configured."));
+        }
         let local = remote.is_none();
 
         let remote_paste_shell = remote.as_ref().map(|(host, _)| {
@@ -13265,14 +13340,63 @@ impl MuxelApp {
     }
 
     /// Preparation refusals never reach TerminalLaunch's fallback-shell path.
-    fn refuse_terminal_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
+    fn refuse_terminal_launch(&mut self, iid: Uuid, mut error: String, cx: &mut Context<Self>) {
         // Immediate launches may fail preparation before claiming their task.
         // Settling the signal also covers that unowned Pending interval.
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
         self.terminal_launches.remove(&iid);
+        if self.is_remote_instance(iid) && self.mark_unstarted_remote_launch(iid, &mut error) {
+            self.persist();
+        }
         self.show_failed_launch(iid, error, cx);
         cx.notify();
+    }
+
+    fn is_remote_instance(&self, iid: Uuid) -> bool {
+        self.workspace
+            .instance(iid)
+            .and_then(|i| self.workspace.project(i.project_id))
+            .is_some_and(Project::is_remote)
+    }
+
+    /// Record that no SSH client started for remote pane `iid`: leave any
+    /// host tmux session alone on Close, disarm auto-submit so reopening
+    /// doesn't fire old loop tasks, and warn if a host session is on record.
+    /// Returns whether workspace state changed and needs persisting.
+    fn mark_unstarted_remote_launch(&mut self, iid: Uuid, pane_error: &mut String) -> bool {
+        self.unstarted_ssh.insert(iid);
+        let host_is_windows = self
+            .remote_host_for_instance(iid)
+            .is_some_and(|h| h.os.is_windows());
+        let disarmed = self
+            .workspace
+            .instance_mut(iid)
+            .is_some_and(|inst| !inst.control_prompt && inst.consume_runner_prompt());
+        if !host_is_windows
+            && self
+                .workspace
+                .instance(iid)
+                .is_some_and(|i| !i.literal_argv && i.tmux_session.is_some())
+        {
+            pane_error.push('\n');
+            pane_error.push_str(&t(
+                "Closing this pane won't stop any agent already running on the host.",
+            ));
+        }
+        disarmed
+    }
+
+    fn ssh_program_on_path(program: &str) -> bool {
+        #[cfg(all(test, windows))]
+        {
+            remote_reconnect_tests::program_on_path_override()
+                .unwrap_or_else(|| program_on_path(program))
+        }
+        #[cfg(not(all(test, windows)))]
+        {
+            program_on_path(program)
+        }
     }
 
     /// Pane `iid` couldn't be launched: it shows `error`, and Restart tries again.
@@ -13615,10 +13739,19 @@ impl MuxelApp {
     }
 
     fn fail_tmux_launch(&mut self, iid: Uuid, message: String) {
+        self.fail_tmux_launch_with_pane(iid, message.clone(), message);
+    }
+
+    fn fail_tmux_launch_with_pane(
+        &mut self,
+        iid: Uuid,
+        pane_error: String,
+        notice_message: String,
+    ) {
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
-        self.failed_launches.insert(iid, message.clone());
-        self.add_event(NotifKind::Error, t("Launch failed"), message);
+        self.failed_launches.insert(iid, pane_error);
+        self.add_event(NotifKind::Error, t("Launch failed"), notice_message);
     }
 
     /// Resolve legacy local ownership and move an extinct Default session only
@@ -13768,7 +13901,20 @@ impl MuxelApp {
                 let prepared = match prepared {
                     Ok(target) => target,
                     Err(error) => {
-                        this.fail_tmux_launch(iid, format!("{error:#}"));
+                        let program = if host.auth == SshAuth::Password
+                            && this.remote_password(&host).is_some()
+                        {
+                            "sshpass"
+                        } else {
+                            "ssh"
+                        };
+                        let on_path = Self::ssh_program_on_path(program);
+                        let message = ssh_client_launch_error(true, program, on_path, &error);
+                        let mut pane_error = message.clone();
+                        if this.mark_unstarted_remote_launch(iid, &mut pane_error) {
+                            this.persist();
+                        }
+                        this.fail_tmux_launch_with_pane(iid, pane_error, message);
                         cx.notify();
                         return true;
                     }
@@ -14088,50 +14234,21 @@ impl MuxelApp {
             Ok(launch) => launch,
             Err(error) => {
                 self.terminal_launches.remove(&instance_id);
-                let is_remote = self.remote_host_for_instance(instance_id).is_some();
-                let on_path = {
-                    #[cfg(all(test, windows))]
-                    {
-                        remote_reconnect_tests::program_on_path_override()
-                            .unwrap_or_else(|| program_on_path(&program))
-                    }
-                    #[cfg(not(all(test, windows)))]
-                    {
-                        program_on_path(&program)
-                    }
-                };
+                let is_remote = self.is_remote_instance(instance_id);
+                let on_path = Self::ssh_program_on_path(&program);
                 let message = ssh_client_launch_error(is_remote, &program, on_path, &error);
                 let task_launch_changed = self.workspace.set_task_launch_hash(instance_id, None);
-                let mut state_changed = task_launch_changed;
+                let mut pane_error = message.clone();
                 // Reopening a failed host pane after SSH returns must not send
                 // old tasks from a loop that's now off. Keep the task text
                 // so Restart still types it for the user to send.
-                if is_remote
-                    && let Some(inst) = self.workspace.instance_mut(instance_id)
-                    && !inst.control_prompt
-                    && inst.consume_runner_prompt()
-                {
-                    state_changed = true;
-                }
-                if state_changed {
+                let remote_changed =
+                    is_remote && self.mark_unstarted_remote_launch(instance_id, &mut pane_error);
+                if task_launch_changed || remote_changed {
                     self.persist();
                 }
                 if task_launch_changed {
                     self.sync_control(cx);
-                }
-                let mut pane_error = message.clone();
-                if is_remote {
-                    self.unstarted_ssh.insert(instance_id);
-                    if self
-                        .workspace
-                        .instance(instance_id)
-                        .is_some_and(|i| !i.literal_argv && i.tmux_session.is_some())
-                    {
-                        pane_error.push('\n');
-                        pane_error.push_str(&t(
-                            "Closing this pane won't stop any agent already running on the host.",
-                        ));
-                    }
                 }
                 self.show_failed_launch(instance_id, pane_error, cx);
                 self.add_event(

@@ -2445,17 +2445,14 @@ fn three_failed_ssh_fires_leave_the_same_screen_as_three_failed_lookups() {
             layout_leaves: 3,
             terminals: 0,
             failed_launches: 3,
-            armed_tasks: 3,
+            armed_tasks: 0,
             error_notices: 3,
             started_notices: 3,
             dev_errors: 3,
         }
     );
 
-    let expected_ssh_screen = FailedRoadScreen {
-        armed_tasks: 0,
-        ..lookup_screen
-    };
+    let expected_ssh_screen = lookup_screen;
 
     for tmux in [false, true] {
         let mut ssh_screen = None;
