@@ -172,7 +172,12 @@ impl MuxelApp {
         if !self.settings.control_enabled {
             return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
         }
-        if self.pending_inputs.departing() {
+        if self.pending_inputs.departing()
+            || self.restart_in_progress()
+            || self.confirm_quit
+            || self.show_quit_confirm
+            || self.workspace_busy.is_some()
+        {
             return Err(departing());
         }
         if let Some(error) = self.closing_control_error(iid) {

@@ -31290,6 +31290,16 @@ impl MuxelApp {
                 bv.read(cx).url().to_string(),
                 std::rc::Rc::new(std::cell::RefCell::new(requested)),
             )
+        } else if self.waiting_pages.remove(&iid) {
+            let url = self
+                .workspace
+                .instance(iid)
+                .and_then(|i| i.browser_url.clone())
+                .unwrap_or_else(|| "about:blank".to_string());
+            PopoutContent::Browser(
+                url,
+                std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            )
         } else {
             self.redock_into_layout(iid, pid, redock, cx);
             return;

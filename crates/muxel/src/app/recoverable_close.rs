@@ -1490,6 +1490,7 @@ impl MuxelApp {
         cx: &App,
     ) -> bool {
         held.forced
+            || held.page
             || exit_proves_closed(now)
             || (may_finalize(held.facts, now, false)
                 && (!held.from_control || self.close_input_refusal(iid, cx).is_none()))
