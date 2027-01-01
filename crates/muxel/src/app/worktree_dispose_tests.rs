@@ -138,6 +138,43 @@ fn worktree_commit_returns_to_the_window_before_cleanup() {
 }
 
 #[test]
+fn worktree_commit_prevents_an_earlier_delete_confirmation_from_removing_the_checkout() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        ask_to_delete(cx, main, &wt);
+        main.update(cx, |app, window, cx| {
+            assert!(app.confirm.is_some());
+            // Hold the hook open across the asynchronous Delete and its reply.
+            app.committing_worktrees.insert(wt.wid, true);
+            app.run_confirm(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(last_notice(cx, main).contains("muxel is committing"));
+    });
+}
+
+#[test]
+fn worktree_commit_prevents_an_earlier_discard_confirmation_from_closing_panes() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        main.update(cx, |app, window, cx| {
+            app.ask_discard_worktree(wt.wid, cx);
+            app.committing_worktrees.insert(wt.wid, true);
+            let mut pane = Instance::shell(fx.pid);
+            pane.worktree_id = Some(wt.wid);
+            let id = pane.id;
+            app.workspace.add_instance(pane);
+            app.run_confirm(window, cx);
+            assert!(app.workspace.instance(id).is_some());
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(last_notice(cx, main).contains("muxel is committing"));
+    });
+}
+
+#[test]
 fn a_worktree_commit_cannot_merge_or_remove_after_leaving() {
     for leaving in ["pane", "workspace", "quit"] {
         with_app(|cx, main, fx| {

@@ -281,7 +281,15 @@ fn a_browser_can_inspect_but_not_change_a_worktree_during_its_commit() {
                 let why = heard.answer().expect("refused immediately").unwrap_err();
                 assert!(why.contains("muxel is committing"));
             }
-            for act in [WorktreeAct::DiscardChanges, WorktreeAct::Push] {
+            for act in [
+                WorktreeAct::DiscardChanges,
+                WorktreeAct::Discard,
+                WorktreeAct::Delete,
+                WorktreeAct::MergeInto {
+                    branch: "main".into(),
+                },
+                WorktreeAct::Push,
+            ] {
                 let (answer, mut heard) = Answer::pair();
                 app.answering(browser, answer, cx, |app, cx| {
                     app.web_worktree_act(wid, act, window, cx)

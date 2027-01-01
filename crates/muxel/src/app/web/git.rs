@@ -369,9 +369,6 @@ impl MuxelApp {
 
     /// Ask before worktree `wid` goes back to its base.
     pub(in super::super) fn ask_discard_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
-            return;
-        }
         self.request_confirm(
             t("Discard changes?"),
             "Reset this worktree to its base branch, discarding all the agent's work \
@@ -401,9 +398,6 @@ impl MuxelApp {
         listed_in: Option<integrations::RepoPlace>,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_worktree_write(src, cx) {
-            return;
-        }
         self.request_confirm(
             t("Discard changes?"),
             tf(

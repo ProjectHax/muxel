@@ -1053,8 +1053,9 @@ feature is added or changed, update the matching entry here in the same change**
   still holds other work. Commit & close needs a branch checked out in the worktree, to
   hold the commit. Neither commits a conflict that isn't marked resolved.
   During the commit the worktree says “Committing…” and the window stays
-  responsive. You can inspect the worktree, but staging, unstaging, discarding
-  changes, committing and pushing there have to wait until the commit finishes.
+  responsive. You can inspect the worktree. Until the commit finishes, muxel
+  refuses to stage, unstage, discard, commit, push, merge or delete there.
+  This includes a deletion you confirm after the commit starts.
   Switching workspaces or quitting leaves that worktree for review.
   A merge and removal still run in the window.
   A merge that a hook refuses is undone, here

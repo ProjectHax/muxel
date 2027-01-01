@@ -10956,6 +10956,11 @@ enum GitSource {
     WorktreeCommits(Uuid),
 }
 
+enum WorktreeAccess {
+    Read(Uuid),
+    Write(Uuid),
+}
+
 /// One worktree's lists in the Changes panel's Worktrees tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WorktreeChanges {
@@ -18040,6 +18045,15 @@ impl MuxelApp {
             .then(|| t("muxel is committing this worktree.").to_string())
     }
 
+    /// Resolve the id again when acting on a confirmation. A commit can
+    /// start while the question is on screen, even before we close any panes.
+    fn worktree_for_write(&mut self, wid: Uuid, cx: &mut Context<Self>) -> Option<Worktree> {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return None;
+        }
+        self.workspace.worktree(wid).cloned()
+    }
+
     /// Run a git op on a [`GitSource`]'s repo off the UI thread — like
     /// `run_project_git`, but for either the project or one of its worktrees. For
     /// a row of the Changes panel, so not until its list is current.
@@ -18333,18 +18347,18 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
         if !self.may_act_on_changes() {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid) else {
-            return;
-        };
         let Some(loc) = self.repo_loc(w.project_id) else {
             return;
         };
-        let branch = w.branch.clone();
-        let name = w.name.clone();
-        let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then(|| w.path.clone());
+        let branch = w.branch;
+        let name = w.name;
+        let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then_some(w.path);
         let done = self.when_done();
         let target_for_op = target.clone();
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
@@ -18401,12 +18415,12 @@ impl MuxelApp {
     /// ask. The row lists files, and only of what is checked out there, so the question
     /// says what the project doesn't have.
     fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
         if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
-            return;
-        };
         let done = self.when_done();
         let root = self.local_root(w.project_id);
         let target = self.project_branches.get(&w.project_id).cloned().flatten();
@@ -18511,13 +18525,13 @@ impl MuxelApp {
     /// listed until git has done that.
     fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
-        if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
-            return;
-        }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
             return;
         };
-        if self.pane_keeps_worktree(wid, &w.name, cx) {
+        if !self.may_act_on_changes()
+            || self.worktree_going(wid, cx)
+            || self.pane_keeps_worktree(wid, &w.name, cx)
+        {
             return;
         }
         let Some(loc) = self.repo_loc(w.project_id) else {
@@ -24204,7 +24218,7 @@ impl MuxelApp {
     /// of its panes (or the active/first pane).
     fn open_worktree_diff(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |_: &str| t("Couldn't open the diff").into();
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Read(wid), failed, cx) else {
             return;
         };
         let (pid, dir) = (w.project_id, w.path);
@@ -26192,6 +26206,11 @@ impl MuxelApp {
                         ));
                     } else {
                         self.when_unused(None, path.clone(), cx, move |app, cx| {
+                            if app.workspace.worktrees.iter().any(|w| {
+                                w.path == path && app.committing_worktrees.contains_key(&w.id)
+                            }) {
+                                return;
+                            }
                             let pending = app
                                 .workspace
                                 .project(project_id)
@@ -27013,16 +27032,19 @@ impl MuxelApp {
         Ok(project.root_path.clone())
     }
 
-    /// Worktree `wid` and its [`Self::local_root`], for something a person chose.
+    /// A worktree and its [`Self::local_root`], for something a person chose.
     /// When git can't work on it here, an entry in the feed says why, under the title
     /// `failed` makes from its name.
     fn worktree_here(
         &mut self,
-        wid: Uuid,
+        access: WorktreeAccess,
         failed: impl FnOnce(&str) -> String,
         cx: &mut Context<Self>,
     ) -> Option<(Worktree, PathBuf)> {
-        let w = self.workspace.worktree(wid)?.clone();
+        let w = match access {
+            WorktreeAccess::Read(wid) => self.workspace.worktree(wid)?.clone(),
+            WorktreeAccess::Write(wid) => self.worktree_for_write(wid, cx)?,
+        };
         match self.local_root(w.project_id) {
             Ok(root) => Some((w, root)),
             Err(why) => {
@@ -27140,17 +27162,15 @@ impl MuxelApp {
     /// user can commit / merge / discard it from the sidebar. A fully-landed
     /// worktree (clean + merged) is just removed.
     fn review_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.refuse_worktree_write(GitSource::Worktree(wid), cx)
-            || self.pending_worktree_dispose.iter().any(|d| d.wid == wid)
-        {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
+        if self.pending_worktree_dispose.iter().any(|d| d.wid == wid) {
             return; // already queued
         }
         if self.keep_worktree_for_pending_close(wid, cx) {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
-            return;
-        };
         // A pane there would lose its folder. One that was just closed is still among them
         // while Undo can bring it back. The answer given as it closed waits for that too, and
         // a second question would compete with it.
@@ -27456,7 +27476,7 @@ impl MuxelApp {
     /// Remove worktree `wid` after its merge into `target`. The question can stay
     /// open while an agent works, so look again before closing a pane.
     fn remove_merged_worktree(&mut self, wid: Uuid, target: &str, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
             return;
         };
         let Some(project) = self.workspace.project(w.project_id) else {
@@ -27700,6 +27720,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         if self.refuse_worktree_write(GitSource::Worktree(d.wid), cx)
+            || self.worktree_going(d.wid, cx)
             || !self.workspace.instances_using(d.wid).is_empty()
             || self.keep_worktree_for_pending_close(d.wid, cx)
         {
@@ -27995,11 +28016,8 @@ impl MuxelApp {
 
     /// Push a worktree's branch to `origin`.
     fn worktree_push_branch(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
-            return;
-        }
         let failed = |name: &str| tf("Couldn't push “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let (path, branch, name) = (w.path, w.branch, w.name);
@@ -28014,11 +28032,8 @@ impl MuxelApp {
 
     /// Push a worktree's branch and open the PR-create page in a browser.
     fn worktree_create_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
-            return;
-        }
         let failed = |name: &str| tf("Couldn't create a PR for “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let (path, branch, name) = (w.path, w.branch, w.name);
@@ -28034,7 +28049,7 @@ impl MuxelApp {
     /// Open a worktree branch's existing PR in a browser.
     fn worktree_open_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't open the PR for “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Read(wid), failed, cx) else {
             return;
         };
         let (path, name) = (w.path, w.name);
@@ -30031,11 +30046,8 @@ impl MuxelApp {
     /// Throw away everything an agent did in worktree `wid` (uncommitted + its
     /// commits) by resetting it to the base, keeping the worktree + its panes.
     fn discard_worktree_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
-            return;
-        }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
-        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, root)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let Some(base) = integrations::repo_head(&root) else {
@@ -30076,7 +30088,7 @@ impl MuxelApp {
     /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
-        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, root)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         self.close_worktree_panes(wid, false, cx);
@@ -31983,6 +31995,18 @@ impl MuxelApp {
         action: ConfirmAction,
         cx: &mut Context<Self>,
     ) {
+        let write = match &action {
+            ConfirmAction::DiscardFilePath { src, .. } => Some(*src),
+            ConfirmAction::DiscardWorktreeChanges(id)
+            | ConfirmAction::DiscardWorktree(id)
+            | ConfirmAction::DiscardAskedWorktree(id)
+            | ConfirmAction::DeleteWorktreeFromPanel { wid: id }
+            | ConfirmAction::RemoveMergedWorktree { wid: id, .. } => Some(GitSource::Worktree(*id)),
+            _ => None,
+        };
+        if write.is_some_and(|src| self.refuse_worktree_write(src, cx)) {
+            return;
+        }
         // Nothing can accept a close prompt once another replaces it.
         self.cancel_close_prompt_answers();
         self.confirm_stop_asking = false;
