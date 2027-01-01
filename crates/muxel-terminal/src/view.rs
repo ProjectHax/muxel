@@ -5425,7 +5425,11 @@ impl TerminalView {
     pub fn auto_continue_screen(&self) -> Option<(Option<crate::InputBox>, String)> {
         use crate::send_check::Agent::{Claude, Codex};
         let screen = self.session.send_screen();
-        if screen.screen.claude_continues_automatically() {
+        if matches!(
+            self.title_provider,
+            TitleProvider::Claude | TitleProvider::Other
+        ) && screen.screen.claude_continues_automatically()
+        {
             return None;
         }
         let input_box = self.input_box_on(&screen);

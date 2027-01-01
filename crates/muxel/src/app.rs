@@ -20856,6 +20856,7 @@ impl MuxelApp {
                 continue;
             }
             let Some((input_box, screen)) = v.auto_continue_screen() else {
+                a.waiting_for_agent();
                 continue;
             };
             // In tmux another pane can have the keyboard.
@@ -20879,9 +20880,10 @@ impl MuxelApp {
                 Some(InputBox::Text(text)) => BoxSeen::Text(text),
                 None => BoxSeen::Unread,
             };
-            let typed =
-                (input_box.is_none() && Self::auto_goes_by_keys(v) && !cursor_on_a_choice(&screen))
-                    .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
+            let waiting_on_choice =
+                input_box.is_none() && Self::auto_goes_by_keys(v) && cursor_on_a_choice(&screen);
+            let typed = (input_box.is_none() && Self::auto_goes_by_keys(v) && !waiting_on_choice)
+                .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
             let activity = match v.status() {
                 AgentStatus::Working => a.working(seen, typed),
                 AgentStatus::Blocked => PaneActivity::Blocked,
@@ -20901,13 +20903,18 @@ impl MuxelApp {
                     cx,
                 ),
                 AutoAction::WaitsForBox => {
-                    let why = match box_agent {
-                        Some(agent) => tf(
-                            "muxel can't find {agent}'s input box. {agent} may be asking you something, or a new version draws the box in a way that muxel doesn't know yet. Auto-continue stays on, and goes on once it can read the box.",
-                            &[("agent", agent)],
-                        ),
-                        None => t("muxel can't find an input box of Claude or Codex. The agent may have ended or be asking you something. Auto-continue stays on, and goes on once it can read one.")
-                            .to_string(),
+                    let why = if waiting_on_choice {
+                        t("The agent is showing a highlighted numbered choice on screen. Answer it, and auto-continue goes on.")
+                            .to_string()
+                    } else {
+                        match box_agent {
+                            Some(agent) => tf(
+                                "muxel can't find {agent}'s input box. {agent} may be asking you something, or a new version draws the box in a way that muxel doesn't know yet. Auto-continue stays on, and goes on once it can read the box.",
+                                &[("agent", agent)],
+                            ),
+                            None => t("muxel can't find an input box of Claude or Codex. The agent may have ended or be asking you something. Auto-continue stays on, and goes on once it can read one.")
+                                .to_string(),
+                        }
                     };
                     self.tell_auto_waits(iid, why, cx);
                 }

@@ -525,6 +525,17 @@ fn auto_leaves_claude_to_continue_even_between_typing_and_enter() {
     });
 }
 
+#[test]
+fn auto_ignores_quoted_claude_usage_limit_lines_in_codex() {
+    with_pane(Some("codex"), |cx, main, pane| {
+        let mut rows = vec![RESUMING];
+        rows.extend_from_slice(CODEX_PROMPT);
+        pane.draw(cx, &rows);
+        pane.switch_auto_on(cx, main);
+        assert!(pane.acts(cx, main, 2 * STABLE_TICKS_REQUIRED));
+    });
+}
+
 /// A custom launcher gives Auto no Claude markers and no earlier input box.
 #[test]
 fn auto_skips_numbered_choices_under_a_custom_launcher() {
