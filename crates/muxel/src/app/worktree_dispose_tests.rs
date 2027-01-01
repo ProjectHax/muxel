@@ -669,6 +669,10 @@ fn delayed_discard_sees_changes_in_a_submodule_even_if_config_hides_them() {
         let wt = landed_with_a_submodule(cx, main, fx);
         let listed = || crate::integrations::status_lists_repository(wt.path.clone()).unwrap();
         git_out(&wt.path, &["config", "submodule.lib.ignore", "all"]);
+        git_out(
+            &wt.path.join("lib"),
+            &["config", "status.showUntrackedFiles", "no"],
+        );
         assert!(!listed());
         std::fs::write(wt.path.join("lib/draft.txt"), "unfinished").unwrap();
         assert!(listed());

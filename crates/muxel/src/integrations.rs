@@ -2171,6 +2171,9 @@ pub(crate) fn status_lists_repository(path: PathBuf) -> Result<bool> {
     let out = git_output(
         &RepoLoc::Local(path),
         &[
+            // A submodule's own status inherits config, not the outer flags.
+            "-c",
+            "status.showUntrackedFiles=all",
             "status",
             "--porcelain=v2",
             "--untracked-files=all",
