@@ -189,6 +189,10 @@ struct Instance: Codable, Equatable, Identifiable {
     var systemPrompt: String?
     var injection: InjectionMode = .none
     var instructionInjection: InjectionMode?
+    /// The caller's `ctl new --system-prompt`, with or without a task. The phone
+    /// never types or passes it, but preserves it so a layout write-back doesn't
+    /// strip it.
+    var controlInstructions: String?
     var preset: String = ""
     var presetId: String?
     var env: [EnvVar] = []
@@ -234,6 +238,7 @@ struct Instance: Codable, Equatable, Identifiable {
         case systemPrompt = "system_prompt"
         case injection, preset
         case instructionInjection = "instruction_injection"
+        case controlInstructions = "control_instructions"
         case presetId = "preset_id"
         case env, activity
         case useTmux = "use_tmux"
@@ -285,6 +290,7 @@ struct Instance: Codable, Equatable, Identifiable {
         systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt)
         injection = (try c.decodeIfPresent(InjectionMode.self, forKey: .injection)) ?? .none
         instructionInjection = try c.decodeIfPresent(InjectionMode.self, forKey: .instructionInjection)
+        controlInstructions = try c.decodeIfPresent(String.self, forKey: .controlInstructions)
         preset = (try c.decodeIfPresent(String.self, forKey: .preset)) ?? ""
         presetId = try c.decodeIfPresent(String.self, forKey: .presetId)
         env = (try c.decodeIfPresent([EnvVar].self, forKey: .env)) ?? []
@@ -331,6 +337,7 @@ struct Instance: Codable, Equatable, Identifiable {
         try c.encode(systemPrompt, forKey: .systemPrompt)
         try c.encode(injection, forKey: .injection)
         try c.encode(instructionInjection, forKey: .instructionInjection)
+        try c.encodeIfPresent(controlInstructions, forKey: .controlInstructions)
         try c.encode(preset, forKey: .preset)
         try c.encode(presetId, forKey: .presetId)
         try c.encode(env, forKey: .env)

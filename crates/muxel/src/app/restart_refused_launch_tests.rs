@@ -222,3 +222,56 @@ fn restart_failure_retries_a_refused_restore_wave_launch() {
         );
     });
 }
+
+/// The settings Muse's hook goes in, or the preset, can change after the pane
+/// was approved. A pane with nothing to pass on starts without the hook.
+#[test]
+fn a_pane_never_starts_without_its_callers_system_prompt() {
+    with_app(|cx, main| {
+        main.update(cx, |app, _, _| {
+            app._status_timer = gpui::Task::ready(());
+            app._update_timer = gpui::Task::ready(());
+            let root = muxel_store::data_dir()
+                .unwrap()
+                .join("callers rules fixture");
+            std::fs::create_dir_all(root.join("muse")).unwrap();
+            let settings = root.join("muse/settings.json");
+            std::fs::write(&settings, "not JSON").unwrap();
+            let project = app
+                .workspace
+                .add_project(Project::new("Callers rules fixture", root.clone()));
+            let mut preset = AgentPreset::muse();
+            preset.program = Some(root.join("muse.exe").display().to_string());
+            for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                preset.env.push(muxel_core::EnvVar {
+                    key: name.into(),
+                    value: root.display().to_string(),
+                });
+            }
+            let add = |app: &mut super::MuxelApp, preset: &AgentPreset, text: Option<String>| {
+                let mut instance = Instance::from_preset(project, preset);
+                instance.control_instructions = text;
+                let pane = instance.id;
+                app.workspace.add_instance(instance);
+                pane
+            };
+            let ruled = add(app, &preset, Some("be terse".into()));
+            let plain = add(app, &preset, None);
+            let error = app.command_for(ruled, None).unwrap_err().to_string();
+            assert!(error.contains("Muse wasn't started"), "{error}");
+            assert!(app.command_for(plain, None).is_ok());
+            std::fs::write(&settings, "{}").unwrap();
+            assert!(app.command_for(ruled, None).is_ok());
+
+            let mut claude = AgentPreset::claude();
+            claude.program = Some(std::env::current_exe().unwrap().display().to_string());
+            claude.args = vec!["x".repeat(32_000)];
+            let ruled = add(app, &claude, Some("be terse".into()));
+            let plain = add(app, &claude, None);
+            let refused = app.command_for(ruled, None);
+            assert!(refused.is_err());
+            assert!(app.command_for(plain, None).is_ok());
+        })
+        .unwrap();
+    });
+}

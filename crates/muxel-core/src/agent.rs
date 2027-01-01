@@ -1653,16 +1653,33 @@ pub fn append_agent_instruction(prompt: &mut Option<String>, instruction: String
 
 /// Add instructions through Codex's one-run `--config` override.
 ///
-/// An invalid TOML value is treated as a raw string by Codex. Keeping this
-/// value unquoted matters on Windows: npm's `codex.cmd` reparses argv and turns
-/// TOML's escaped inner quotes into shell syntax. A single line also avoids
-/// command-script newline handling without changing the instruction.
+/// Codex reads the value as TOML, and as raw text only when that fails: an
+/// unquoted `42` or `"a" # b` would arrive as something else. A `'''` string
+/// needs no escapes and none of the characters npm's `codex.cmd` would read as
+/// shell syntax. Only text it can't hold takes a `"` string, which that shim
+/// refuses. A single line also avoids command-script newline handling.
 pub fn codex_developer_instructions_override(instructions: &str) -> String {
     let flattened = instructions
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    format!("developer_instructions={flattened}")
+    format!("developer_instructions={}", toml_line(&flattened))
+}
+
+fn toml_line(text: &str) -> String {
+    if !text.contains("'''") && !text.contains(char::is_control) {
+        return format!("'''{text}'''");
+    }
+    let mut quoted = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => quoted.extend(['\\', ch]),
+            ch if ch.is_control() => quoted.push_str(&format!("\\u{:04X}", ch as u32)),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Canonical Git for Windows install path, used when nothing is discoverable so
@@ -3178,11 +3195,35 @@ mod tests {
     }
 
     #[test]
-    fn codex_developer_instructions_use_a_batch_safe_raw_config_value() {
+    fn codex_developer_instructions_reach_codex_exactly() {
         assert_eq!(
             codex_developer_instructions_override("open \"D:\\dev\\x\"\nnext"),
-            "developer_instructions=open \"D:\\dev\\x\" next"
+            "developer_instructions='''open \"D:\\dev\\x\" next'''"
         );
+        for text in [
+            "42",
+            "true",
+            "[] # x",
+            "\"Move fast\" # Rules",
+            "it's",
+            "ends in '",
+            "ends in ''",
+            "'starts and ends'",
+            "''twice''",
+            "a ''' b \\ \"c\"",
+            "'''",
+            "bell\u{7} and '''",
+            "C:\\new\\table 100%",
+            "é 漢 😀",
+        ] {
+            let argument = codex_developer_instructions_override(text);
+            let table: toml::Table = toml::from_str(&argument).expect(text);
+            assert_eq!(
+                table["developer_instructions"].as_str(),
+                Some(text),
+                "{argument}"
+            );
+        }
     }
 
     #[test]

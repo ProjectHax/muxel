@@ -9,6 +9,7 @@ final class AgentLaunchTests: XCTestCase {
                             injection: .typeIn)
         original.controlPrompt = true
         original.instructionInjection = .cliFlag(flag: "--append-system-prompt")
+        original.controlInstructions = "caller rules"
         original.isRunner = true
         original.autoSubmit = true
         let data = try JSONEncoder().encode(original)
@@ -17,6 +18,7 @@ final class AgentLaunchTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(json["control_prompt"] as? Bool, true)
         XCTAssertNotNil(json["instruction_injection"])
+        XCTAssertEqual(json["control_instructions"] as? String, "caller rules")
         // The phone never owns the task: it neither types nor submits it.
         let launch = AgentLaunch.resolveLaunch(restored)
         XCTAssertEqual(launch.args, original.args)

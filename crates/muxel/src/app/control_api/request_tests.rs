@@ -577,6 +577,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
+        {"name":"new.system_prompt","version":4},
         {"name":"new.label","version":14},
         {"name":"new_status","version":2},
         {"name":"label","version":14},

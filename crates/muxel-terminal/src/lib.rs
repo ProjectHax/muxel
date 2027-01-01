@@ -60,11 +60,11 @@ pub use profile::startup_event;
 pub use program_status::ProgramStatusKind;
 pub use send_check::{InputBox, SendRefusal, is_message, without_zero_width};
 pub use session::{
-    CommandSpec, InputFence, LaunchBinding, PTY_OUTPUT_QUEUE_BYTE_CAPACITY,
-    PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats, PtyReceiver, RemoteCwd,
-    RemoteFileProbe, ShellCloseCheck, ShellCloseReading, TerminalSession, TitleSource,
-    literal_program_for_spawn, muse_config_supported, resolve_program_for_spawn,
-    sanitize_appimage_command_env, spawning_task,
+    BATCH_SYNTAX, CommandSpec, InputFence, LaunchArgs, LaunchBinding, LaunchMisfit,
+    PTY_OUTPUT_QUEUE_BYTE_CAPACITY, PTY_OUTPUT_QUEUE_CHUNK_CAPACITY, PtyChunk, PtyOutputQueueStats,
+    PtyReceiver, RemoteCwd, RemoteFileProbe, ShellCloseCheck, ShellCloseReading, TerminalSession,
+    TitleSource, launch_misfit, literal_program_for_spawn, log_quotes_command_line,
+    muse_config_supported, resolve_program_for_spawn, sanitize_appimage_command_env,
 };
 pub use startup::{StartupQuestion, TaskNotStarted};
 pub use view::{

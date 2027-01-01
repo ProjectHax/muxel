@@ -6,6 +6,7 @@
 use super::{
     CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, OPEN_VERSION,
     PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    SYSTEM_PROMPT_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -75,6 +76,7 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("system_prompt", SYSTEM_PROMPT_VERSION),
             ("label", LABEL_VERSION),
         ],
     },
@@ -296,6 +298,8 @@ mod tests {
                     effort: text(),
                     argv: Some(vec!["x".into()]),
                     prompt: text(),
+                    system_prompt: text(),
+                    system_prompt_file: Some("x".into()),
                     from: text(),
                     requesting_pane: Some(Uuid::nil()),
                     no_wait: true,

@@ -61,6 +61,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const GUARDED_SEND_VERSION: u32 = 2;
 /// Model/effort fields must never be silently ignored by older creation hosts.
 pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
+/// So must a system prompt: without it the agent would run on the preset's.
+pub const SYSTEM_PROMPT_VERSION: u32 = 4;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
@@ -171,6 +173,10 @@ pub struct Request {
 /// What a request asks for. The app answers each from its live state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "each request carries one command; boxing adds an allocation without reducing a collection"
+)]
 pub enum Command {
     /// Which commands and options this muxel supports, whatever is open in it.
     Capabilities,
@@ -1878,6 +1884,7 @@ usage: muxel ctl <command> [args]
   panes [PROJECT]                pane layout and agents (all projects, or one)
   new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
+              [--system-prompt TEXT | --system-prompt-file PATH]
               [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]
                                  open in background; --focus selects and raises;
                                  --background is a compatibility no-op; --prompt - reads stdin
@@ -1935,6 +1942,10 @@ Each card disables Allow and Deny for 750 ms after appearing and ignores double-
 Both mouse-down and release must belong to that same armed card.
 `--prompt` submits a user task through the one-shot runner path, once on first launch; only non-shell terminal presets support it.
 It replaces the preset's configured system prompt with the task; preset arguments are kept.
+`--system-prompt` (`-` reads stdin) or `--system-prompt-file` gives the pane your own instructions in place of the preset's, with or without --prompt.
+They need a preset that passes instructions apart from the conversation, as Claude, Codex, Grok and Muse do; line breaks may become spaces.
+A launch that couldn't carry them (too long, characters a Windows batch file can't take, Muse settings that can't take muxel's hook) is refused with parameter_unsupported.
+muxel saves them with the pane and puts them on the agent's command line, which other programs can read, even when they came from stdin or --system-prompt-file. Keep anything private in a file and have the system prompt name it.
 The typed task stays exact; automatic instructions use a separate flag/config channel when available.
 In Git Bash, set MSYS_NO_PATHCONV=1 for leading-slash prompts, or use --prompt - with stdin.
 Its task text is discarded after the first launch and is not re-typed on a later launch.
@@ -1976,7 +1987,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
@@ -2614,7 +2625,19 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   once and its text is discarded after first launch. Restart, restore and resume neither
   re-type nor resubmit it, including launches without a resumable conversation.
   Prompts for literal, shell and browser launches receive
-  `prompt_unsupported`. Creation preserves the selected tab, focus, project and
+  `prompt_unsupported`. `--system-prompt TEXT` (`-` reads stdin) or
+  `--system-prompt-file PATH` gives the pane your own instructions in place of
+  the preset's system prompt, with or without `--prompt`; muxel's automatic
+  instructions follow them. Only one option can read stdin, and the text is
+  limited to 10,000 characters. The pane keeps it across restarts. It needs a
+  preset that passes instructions apart from the conversation, as Claude, Codex,
+  Grok and Muse do, and whose Extra args don't already set them; anything else
+  receives `parameter_unsupported`. So does a launch that couldn't carry the
+  text: too long, characters a Windows batch file can't take, or Muse settings
+  that can't take muxel's hook. Line breaks may become spaces. muxel saves the
+  text with the pane and puts it on the agent's command line, where other
+  programs can read it, even when it came from stdin or a file: keep anything private in a file and have the
+  system prompt tell the agent to read that file. Creation preserves the selected tab, focus, project and
   window by default, without raising the window. `--focus` selects the new pane
   and activates its window. `--background` is accepted as a compatibility no-op,
   including alongside `--focus`. JSON callers use `focus` (default false);
@@ -2649,7 +2672,8 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   Final replies remain available for ten minutes, bounded to the latest 256;
   up to 64 approvals may wait. Approvals are runtime-only and do not survive a
   host restart. Plain creation and status requests use protocol v2; creation with
-  model or effort uses v3 so older hosts cannot silently discard the choices.
+  model or effort uses v3, and with a system prompt v4, so older hosts cannot
+  silently discard the choices.
   The host requires the exact command version, including for JSON callers, and
   refuses a command it doesn't know, or an unknown field in or beside one
   (`unsupported_request`).
@@ -3049,7 +3073,7 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 - `approval_denied` - the user clicked Deny; nothing was created.
 - `approval_timeout` - no approval arrived within 120 seconds; nothing was created.
 - `prompt_unsupported` - prompts require a configured non-shell terminal preset.
-- `parameter_unsupported` - model/effort require a preset with a Program and a configured flag absent from Extra args. Literal commands cannot use them. From `send --session-id`, muxel can never confirm this agent's conversation; `reason` says why.
+- `parameter_unsupported` - model/effort require a preset with a Program and a configured flag absent from Extra args. A system prompt requires a preset that passes instructions apart from the conversation and doesn't set them in Extra args. Literal commands cannot use them. From `send --session-id`, muxel can never confirm this agent's conversation; `reason` says why.
 
 The host waits 90 seconds for the app to reply. With `host_unavailable` and
 `reason: expired_before_start`, that request did nothing and cannot run later.
