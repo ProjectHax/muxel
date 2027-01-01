@@ -1048,7 +1048,10 @@ feature is added or changed, update the matching entry here in the same change**
   **Merge & close**, **Discard**, or **Keep**. Each worktree has a commit message of its
   own. If you keep one, or cancel closing its panes, what you typed is there when muxel
   asks about its files again, until it's committed, the worktree is removed or muxel
-  quits. All but Keep also remove files git ignores. Merge & close needs the
+  quits. All but Keep also remove files git ignores, including ignored clones.
+  After Undo, Discard keeps the worktree if git lists another repository or
+  a changed submodule, or if the check fails. Choose **Resolve** to review it
+  and discard it immediately. Merge & close needs the
   project on the branch it names and the worktree on its own, and keeps a worktree that
   still holds other work. Commit & close needs a branch checked out in the worktree, to
   hold the commit. Neither commits a conflict that isn't marked resolved.
