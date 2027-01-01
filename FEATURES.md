@@ -200,6 +200,9 @@ feature is added or changed, update the matching entry here in the same change**
   needs-input card. If another computer's layout still has the pane docked, that place
   says it's open in its own window, and the Dock button puts it there. The window goes
   on when that computer takes the pane out of the layout again.
+- **Auto-continue and read-aloud** — a pane keeps its **Auto** setting and a
+  paused reading when it moves to its own window and back. The window's title
+  bar also has an **Auto** switch.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -363,7 +366,11 @@ feature is added or changed, update the matching entry here in the same change**
   Local retained sessions bind to their pane through Muse's root lifecycle
   hooks and resume the exact conversation after restart, including panes in
   the same folder. The status dot follows Muse's spinner and completion title,
-  with permission notifications marking a blocked turn. Where the title can't
+  with permission notifications marking a blocked turn. Running terminals listed
+  below the prompt appear as a shell count beside the status. A finished reply
+  can show **done** while they run. If Muse reports the reply finished but leaves
+  a spinner in the title, five seconds without output or a title update clears
+  the stale spinner from the status. Where the title can't
   be read (under tmux, or on a remote host) the dot follows output activity,
   and local hooks still mark blocked and finished turns. Hook records are read
   in the background. SessionStart context
@@ -780,8 +787,8 @@ feature is added or changed, update the matching entry here in the same change**
   login, finds its skills the way the `skills` CLI does (`skills/`, agents'
   skills folders, Claude plugin marketplaces), and previews each with its
   license, a warning when it ships scripts, and whether it replaces one you have.
-  When you switch machines or projects, the preview checks only missing
-  skills you haven't explicitly unchecked.
+  A search keeps running when you switch machines or projects. The preview
+  checks only missing skills you haven't explicitly unchecked.
 - **For all agents or only some** — an install targets every detected agent or
   the ones you pick. One real copy is kept (in `~/.agents/skills` when every
   agent that reads that folder is included, as the `skills` CLI does) and the
@@ -826,6 +833,15 @@ feature is added or changed, update the matching entry here in the same change**
   because tmux does not forward OSC 7501 reports. Once Claude has reported in a
   launch, its glyph-less title names the pane for the rest of that launch without
   supplying lifecycle status; a title in the current root report takes precedence.
+
+  Local Codex panes stay **working** while a direct child agent is running, for
+  up to three hours after the foreground reply. muxel checks uncompressed session
+  logs and allows five seconds for the parent to wake after a child finishes.
+  Only a confirmed running child delays completion. An incomplete read leaves
+  the last confirmed state alone. A pane without children finishes immediately.
+  After `/resume`, only children of the newly validated conversation count, even
+  when tmux keeps the same terminal session.
+
   An Antigravity Working report after Enter can confirm `ctl send`.
   With no reports, as under tmux, an Antigravity pane reads its footer instead:
   **working** while `esc to cancel` sits under the composer, **done** when the
@@ -871,13 +887,22 @@ feature is added or changed, update the matching entry here in the same change**
   to three hours, with no done alert or Recent move until the listing clears; a
   released turn isn't held again until new foreground work runs. Shell and monitor
   listings show beside the status (`done · 3m · 1 shell`) without delaying
-  completion. Older Claude's `command still running` row reads **working** unless
+  completion. Grok's task, watcher and subagent counts work with both square
+  and rounded input boxes, including with a custom status line.
+  Older Claude's `command still running` row reads **working** unless
   a current empty footer is drawn below it. Closing a pane asks while anything is
   listed, `ctl status` and `ctl wait` report it as `background`, plain `ctl wait`
   waits out subagent holds (`--turn` doesn't), and `ctl send` still delivers to a
-  held pane once its status belongs to the current conversation. Claude's
-  visible foreground progress row also preserves **working** when a narrow tmux
-  pane truncates the usual interrupt marker. Brief
+  held pane once its status belongs to the current conversation.
+  When Claude leaves a shell running and still reports **working**, muxel shows
+  **done** after three seconds with a finished reply above the live prompt
+  and no interrupt hint in its footer. A report, Enter or a covered prompt
+  restarts those three seconds. Returning to the bottom of scrollback checks
+  again even if Claude has gone quiet. The same finish can return without a
+  second alert. Two identical replies count separately when work was visible
+  between them.
+  Claude's visible foreground progress row also preserves **working** when a
+  narrow tmux pane truncates the usual interrupt marker. Brief
   Grok redraw gaps do not forge completion. Panes judged by output activity
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
@@ -956,9 +981,11 @@ feature is added or changed, update the matching entry here in the same change**
   and presses Enter for you. In Claude and Codex, also when you started them from a
   shell or at a host, it types only into an input box that it has read as empty, and
   presses Enter only when its message is all that's in there. So it doesn't answer
-  their questions, send a prompt that you're still writing or type into a shell. The
-  box of other agents muxel can't read. There it waits only for text that you typed
-  and haven't sent. If it has waited for a minute, a notification says for what, and
+  their questions, send a prompt that you're still writing or type into a shell.
+  With some custom launchers muxel can't read the input box. Auto still
+  protects unsent text and checks the whole screen for a highlighted numbered
+  choice before typing and again before Enter. It can miss other questions.
+  If it has waited for a minute, a notification says for what, and
   it goes on by itself. Enter follows the text after a short pause, so an
   agent that reads text and Enter arriving together as a paste (pi under Windows'
   console, for one) still submits it. If you press a key in the pane first, or the
@@ -983,8 +1010,9 @@ feature is added or changed, update the matching entry here in the same change**
   goes elsewhere before its Enter and isn't back within those three seconds, the text
   stays in the agent's input box. When an agent with work left has waited for the
   keyboard for a minute, a notification says so, and Auto goes on once the agent has it
-  back. If
-  `continue` fires a few times and the screen never changes at all — a dead loop,
+  back. While Claude says it will continue automatically after a usage limit,
+  Auto stays on, sends nothing and doesn't count the pause as a stall.
+  If `continue` fires a few times and the screen never changes at all — a dead loop,
   like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
   hammering forever; but an agent that keeps answering with fresh work (even when
   its remaining tasks are blocked on you and no checkbox moves) is left running.
@@ -1013,7 +1041,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Sidebar grouping** — panes are grouped under colored worktree subheaders;
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
-  clean worktree is removed silently; otherwise a modal offers **Commit & close**,
+  clean worktree is removed silently unless another local pane uses its folder.
+  This includes a Claude conversation that will resume there, even after a move.
+  A workflow keeps a clean worktree if someone opened another tab in it.
+  For outstanding work a modal offers **Commit & close**,
   **Merge & close**, **Discard**, or **Keep**. Each worktree has a commit message of its
   own. If you keep one, or cancel closing its panes, what you typed is there when muxel
   asks about its files again, until it's committed, the worktree is removed or muxel
@@ -1127,10 +1158,16 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
-  other question Claude has up stops the task the same way, told by the hints
-  under it (`Enter to confirm · Esc to cancel`). The exception is a question
-  that muxel's own Shift+Tab opened, which its next Enter answers.
+  closes panes after a run. A key or paste at the prompt, even an arrow or a
+  history search, stops the pending task with one notification. Clicking into
+  the pane or navigating a recognized trust or permission card leaves the task
+  pending. After you answer with Enter or a numbered choice, the next key or
+  paste stops startup even if the card is still on screen. If you only answer
+  and the card has cleared when startup is ready, the task goes ahead.
+  If you press a key after muxel pastes the task, it leaves Enter to you.
+  Other recognized questions still on screen also stop startup. The exception
+  is Claude's mode question after muxel's own Shift+Tab, which its next Enter
+  answers.
   For an agent that muxel started in tmux, the task is also given up when a split, another
   window or copy mode has the keyboard, which would get the keys. The notification says
   whether the task was typed by then.
@@ -1589,10 +1626,15 @@ feature is added or changed, update the matching entry here in the same change**
   you are), not the pane's original URL. The URL persists and restores with the
   workspace. Clicking into the page makes it the active pane — so paste and the
   toolbar act on the browser, not on whichever pane you were in before — and hands
-  it the keyboard; muxel's own shortcuts keep working until you click into a page.
+  it the keyboard. A page loading or coming back with the workspace leaves the
+  keyboard where it is. Enter in the address bar goes to the page once it is
+  ready if you are still in that pane. A page can open a sign-in popup in
+  front before you click into it.
   The toolbar can open the current page in the system browser. Native page context
   menus remain usable, and WebView2 stores its profile under muxel's app-data
-  directory rather than beside the executable.
+  directory rather than beside the executable. On Windows, other panes can
+  respond while WebView2 sets up copy shortcuts. If you submit another address
+  during startup, only the latest one loads.
 - **Linux: a separate browser window** — gpui can't embed WebKitGTK, so links open
   in a muxel-managed browser window (a crash-isolated `muxel --browser` process);
   if WebKit isn't installed it falls back to the system browser with a note.
@@ -1683,6 +1725,36 @@ feature is added or changed, update the matching entry here in the same change**
   `answer` refuse until then, because an agent can drop an Enter that arrives
   while it initializes. `send --force` and `keys --force` type as soon as the
   pane has a terminal.
+- **Open a web page from another tool** — `muxel ctl open PROJECT URL` accepts
+  http and https addresses without user names or passwords when outside control
+  and the built-in browser are enabled. On Windows and macOS a new tab joins
+  the caller's group in that project or the project's current group. The tab
+  shows the site's name. Muxel creates the webview and loads the page only
+  when the tab is in front and its window is active. This includes the first
+  tab of an empty project. A matching tab keeps its state and position.
+  The reply includes `agent`, `uuid` and `waiting`, true while the new tab
+  awaits its first view. Reopening a workspace restores its pages as usual.
+  On Linux a separate browser window opens. Both IDs are null and
+  `waiting` is false. If the helper fails to start,
+  `ctl open` returns an error and leaves the system browser alone.
+- **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
+  closes only the named terminals, pages and editors. If one refuses, all
+  stay open. A file closes immediately unless it has unsaved text, which
+  refuses even with `--force`. Undo reopens a page at its last address, as
+  when moving a page between windows. Page history and form entries are lost.
+  Closing a background page leaves the keyboard with the current page.
+  Terminals require the same permissions as typing.
+  Running terminals and pages share one 15-second Undo
+  countdown that names the caller. An exited pane with no session left closes
+  immediately. Busy or uncertain panes require `--force`, which skips the final
+  work check for those panes. Quiet panes still get checked. Without `--force`,
+  an agent needs a visibly empty input box at admission and expiry. `focused`,
+  `active` and `.` require a pane with the keyboard in an active muxel window,
+  including a pop-out. When another app is in front or a web page has the
+  keyboard, name the pane explicitly. Refusals follow caller order
+  and distinguish `unknown_agent` from `ambiguous_agent`. When the last pane
+  closes, muxel can remove a clean, fully merged worktree. It asks what to do
+  with unmerged work or changed files, even with `--force`.
 - **Open panes from another tool** — `muxel ctl new PROJECT` opens a tab using
   that project's toolbar preset. Run from one of that project's panes, the tab
   joins the caller's own group; otherwise it joins the focused group.
@@ -1695,7 +1767,8 @@ feature is added or changed, update the matching entry here in the same change**
   containing `{}` substitute
   the value into one argument. New Claude presets use `--effort`; new Codex
   presets use `--config=model_reasoning_effort={}`. Existing presets are unchanged.
-  Parameterized creation uses control protocol v3 so older hosts refuse it;
+  Parameterized creation uses control protocol v3, and a system prompt v4, so
+  older hosts refuse it;
   plain creation and status polling remain v2. Hosts require the exact command version.
   Choose `--preset NAME` (or its id), or pass
   `-- PROGRAM ARGS...` to launch literal argv, including spaces, quotes and empty
@@ -1713,13 +1786,33 @@ feature is added or changed, update the matching entry here in the same change**
   Restart, restore and resume neither re-type nor resubmit it, including launches without a resumable
   conversation. A duplicate of the pane starts without it, and the phone never
   types or submits it. Literal, shell and browser launches refuse prompts with
-  `prompt_unsupported`. `--cwd`
+  `prompt_unsupported`. `--system-prompt TEXT` (`-` for stdin) or
+  `--system-prompt-file PATH` gives the pane the caller's own instructions in
+  place of the preset's system prompt, with or without `--prompt`. muxel's
+  file-link, memory and similar instructions follow them. They are limited to
+  10,000 characters, shown whole on the approval card, saved with the pane and
+  passed again on restart as a preset's are. The preset must run an agent and
+  pass instructions apart from the conversation (Claude, Codex, Grok, Muse and
+  Oh My Pi do), and its Extra args must not set them already; otherwise the reply is
+  `parameter_unsupported`. So is a launch that couldn't carry the text, before
+  anyone is asked to approve it: a Windows batch-file agent given characters
+  `cmd.exe` reads as syntax (muxel's accomplishments and reminders instructions
+  hold some too), a command line too long for Windows or tmux, or a Muse whose
+  settings can't take muxel's hook. If that changes later, the pane says why
+  instead of starting without the text. Line breaks become spaces, except for Muse.
+  The text is on the agent's command line while it runs, which other programs on
+  the computer can read, even when it came from stdin or a file. To keep it
+  private, put it in a file and have the system prompt name that file. With tmux
+  on, it is also saved in the project's `.muxel/workspace.json`, as a preset's is.
+  The phone keeps it there but never types or applies it, so an agent the phone
+  starts again runs without it. `--cwd`
   accepts an existing absolute directory, including a linked worktree outside
   the project root; it defaults to the root. Automatic memory and accomplishments
   instructions still address the project's files when the launch directory differs.
-  `--name` names the tab (1–100 visible characters; `--from` likewise), and
-  `--split right|down` creates a pane. Both refuse control, bidi, zero-width and
-  line-separator characters.
+  `--name` sets a fixed display name and `--label` sets a stable address.
+  Both accept 1–100 visible characters, as does `--from`. All three reject
+  control, bidi, zero-width and line-separator characters.
+  `--split right|down` creates a pane.
   Creation preserves the selected tab, focus,
   project and window by default, without raising the window. `--focus` selects
   the new pane, its project and window only when the request was approved with
@@ -1776,7 +1869,7 @@ feature is added or changed, update the matching entry here in the same change**
   scripts to poll with `ctl new-status ID`. The floating card shows declared
   caller/pane information (`--from LABEL` and `MUXEL_INSTANCE_ID`), the
   destination project, preset with the program and arguments it runs, cwd,
-  pane name and the whole prompt, or full literal argv. Long details scroll,
+  pane name and the whole system prompt and prompt, or full literal argv. Long details scroll,
   with arguments shown one per line, including empty arguments. Every value
   shows control, bidi and zero-width characters as visible escapes
   (`\u{202e}`); leading or repeated blank lines, long blank runs and stacked
@@ -1801,15 +1894,18 @@ feature is added or changed, update the matching entry here in the same change**
   while the original may still wait.
   Finished replies remain available for ten minutes (latest 256); at most 64
   approvals wait, and approvals do not survive a host restart. Creation requests
-  use protocol v2, or v3 when selecting model/effort, so older hosts refuse
+  use protocol v2, v3 when selecting model/effort, or v4 with a system prompt, so older hosts refuse
   unsupported fields.
   Turning creation off leaves existing panes and typing permissions unchanged
   and does not cancel launches already admitted for spawning. Deferred requests
   still recheck the current grant. Human toolbar creation is unaffected.
 - **Reads what the agent actually said** — `show` returns the last prompt and the
   model's last reply the way read-aloud finds them (a local Claude pane's session
-  transcript, otherwise the pane's scrollback), and for a blocked
-  agent the question with its numbered options read off the screen (each option's
+  transcript, otherwise the pane's scrollback). `show --full` and whole-turn
+  read-aloud include Claude's earlier messages even when a tool call separates
+  them from a short final message. That short reply must match the current
+  answer in the pane. For a blocked agent, `show` also gives the
+  question with its numbered options read off the screen (each option's
   label, and the description Codex and Grok print beside it). In tmux, where only its
   title says that a Codex asks, or a card that tmux doesn't place in the agent's own pane,
   `show` gives no question and `answer` refuses, because the
@@ -1926,6 +2022,11 @@ feature is added or changed, update the matching entry here in the same change**
 - **A send looks first** — before an unforced `ctl send` types into Claude or
   Codex, muxel lets the pane catch up with its output and looks at what is where
   the prompt would go. It types nothing while something is in the way:
+  - Claude shows `esc to interrupt` below the input box (`working`). A send checks
+    the live footer before pasting and again before Enter, even if the pane still
+    shows **done**. If work resumes after the paste, muxel withholds Enter and
+    reports `pasted: true`. Check the box before sending anything else. Auto
+    also holds back its delayed Enter while the interrupt hint is present.
   - Its input box isn't on the screen (`blocked`, with the reason `prompt_hidden`).
     The agent is starting, say, or a menu, a permission request or another question is
     there instead, and Enter would pick an answer. muxel waits half a second for the
@@ -2038,11 +2139,37 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Follow a desktop theme on this computer** — With muxel running and Outside
+  control enabled, have your desktop hook call `muxel ctl theme tokyo-night`
+  for a bundled theme or `muxel ctl theme --file PATH [NAME]` for a JSON theme
+  set like the bundled files (up to 16 themes and 1 MiB). Give a name if the
+  file contains several themes. Names ignore case, spaces and hyphens. Run
+  the hook again after changing the file. Muxel reads it again at startup
+  and keeps the Settings colours if it fails.
+  The main window and its pop-outs change together. Other muxel windows
+  sharing the data directory follow the saved choice and read the file
+  independently. The choice stays out of synced settings and shared layouts.
+  `muxel ctl theme` shows the active name and source. To clear the saved
+  choice, pick a theme in Settings or run `muxel ctl theme --clear`.
+- **Pane labels** — `muxel ctl new PROJECT --label TEXT` gives a pane a label
+  that stays usable as an address when the agent changes its title. You can
+  also set a fixed display name with `--name TEXT`. `muxel ctl label AGENT TEXT`
+  changes a saved label, and omitting TEXT clears it. Both `status` and
+  `panes` report labels. Shared SSH layouts keep them across desktop and iOS
+  edits. Older versions of muxel drop labels when they save. Duplicates start
+  without a label. Use `project/label` or a pane ID to distinguish matches.
+  Labels cannot start with `-`, contain `/` or look like an ID or `pane<ID>`
+  address. That includes UUIDs in braces or with a `urn:uuid:` prefix.
+  `active`, `focused` and `.` are reserved.
+  ID lookups ignore labels. A project prefix still selects by name, so
+  `repo/1234` looks for a pane named `1234` in `repo`. If a name and label
+  match different panes, muxel asks for an ID.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+  version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
+  `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
+  `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
+  Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from
@@ -2075,7 +2202,8 @@ feature is added or changed, update the matching entry here in the same change**
   and have their tasks reported `unconfirmed`. Nothing is typed either way.
   A send watches for its receipt for ten seconds, a second longer for each
   thousand characters past the first, up to a minute. Agent IDs also accept the
-  `pane<ID>` spelling when no agent has that name.
+  `pane<ID>` spelling when no agent has that name. Short IDs need at least
+  four hexadecimal digits. Hyphens don't count.
 - **Control request timeouts** — After enqueueing a request, the host waits
   90 seconds for the app to reply. If the timeout wins before the app starts,
   `host_unavailable` with `reason: expired_before_start` guarantees that the
@@ -2305,7 +2433,9 @@ feature is added or changed, update the matching entry here in the same change**
   content (tmux mouse mode is turned on automatically for tmux-backed panes).
 - **Scrollback search** — `Ctrl+Shift+F` (while a terminal is focused) opens a
   search bar that highlights matches and jumps through them (Enter / ↑ / ↓),
-  scanning the full history.
+  scanning the full history. A project's own window opens the bar there. It goes on
+  searching the terminal it was opened on when you click another pane, until that
+  terminal closes or restarts. A popped-out pane has no search bar.
 - **Clickable links** — `Ctrl`/`Cmd`+click opens what's under the cursor: an
   `http(s)` URL, an OSC 8 hyperlink (e.g. `ls --hyperlink` or agent markdown
   links), a literal Markdown inline link, a `file://` URI, or a **file path**
@@ -2880,7 +3010,12 @@ feature is added or changed, update the matching entry here in the same change**
   palette, Find in project and Broadcast won't open while the password prompt is up.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
-  still-running agent. A host without tmux starts nothing in that pane, which says so:
+  still-running agent. If the SSH client for a remote project cannot start (or
+  its host is not configured), the pane shows the error and never opens a local
+  shell. Closing a pane whose SSH launch or remote tmux lookup failed leaves the
+  host's tmux session alone, and a runner or loop keeps its task text for Restart
+  without sending it on reopen.
+  A host without tmux starts nothing in that pane, which says so:
   install tmux there or turn the host's "Persistent tmux session" off, and restart the
   pane. A host's panes share multiplexed SSH connections across all
   of its projects, at most 8 panes to a connection — under sshd's default limit of
@@ -3281,8 +3416,8 @@ feature is added or changed, update the matching entry here in the same change**
   usable behind it. The same button docks it back as a dialog. The choice is
   remembered, so Settings opens the same way next time. Docked, the dialog
   still drags by its header and resizes from its corner.
-- **Themes** — 39 themes (37 bundled sets such as Catppuccin, Gruvbox, Tokyo
-  Night, Solarized, Ayu and Everforest, plus the two defaults), picked from
+- **Themes** — 39 themes (37 in 22 bundled sets such as Catppuccin, Gruvbox,
+  Tokyo Night, Solarized, Ayu and Everforest, plus the two defaults), picked from
   swatches that show each theme's own colours, above a preview pane drawn in the
   current theme, terminal font and pane border. Settings derives its own colours
   from the active theme and corrects any that would be hard to read (secondary

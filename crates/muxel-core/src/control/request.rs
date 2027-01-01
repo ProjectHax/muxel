@@ -4,8 +4,9 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
-    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, OPEN_VERSION,
+    PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    SYSTEM_PROMPT_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -48,6 +49,12 @@ const REQUEST_FIELDS: &[&str] = &[
 /// version no released muxel uses.
 const COMMANDS: &[CommandSpec] = &[
     plain("capabilities", &[]),
+    CommandSpec {
+        name: "theme",
+        version: super::theme::VERSION,
+        fields: &["request"],
+        versioned: &[],
+    },
     plain("projects", &[]),
     plain("panes", &["project"]),
     CommandSpec {
@@ -69,12 +76,20 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("system_prompt", SYSTEM_PROMPT_VERSION),
+            ("label", LABEL_VERSION),
         ],
     },
     CommandSpec {
         name: "new_status",
         version: GUARDED_SEND_VERSION,
         fields: &["request_id"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "label",
+        version: LABEL_VERSION,
+        fields: &["agent", "text"],
         versioned: &[],
     },
     plain("status", &["agent"]),
@@ -91,6 +106,18 @@ const COMMANDS: &[CommandSpec] = &[
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
+    CommandSpec {
+        name: "close",
+        version: CLOSE_VERSION,
+        fields: &["agents", "force"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "open",
+        version: OPEN_VERSION,
+        fields: &["project", "url"],
+        versioned: &[],
+    },
     plain("task_list", &[]),
     plain("task_show", &["task"]),
     plain("task_take", &["task"]),
@@ -252,6 +279,9 @@ mod tests {
         let text = || Some("x".to_string());
         let every = [
             Command::Capabilities,
+            Command::Theme {
+                request: crate::control::ThemeRequest::Show,
+            },
             Command::Projects,
             Command::Panes { project: text() },
             Command::New {
@@ -259,6 +289,7 @@ mod tests {
                 options: NewOptions {
                     cwd: Some("x".into()),
                     name: text(),
+                    label: text(),
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
@@ -267,6 +298,8 @@ mod tests {
                     effort: text(),
                     argv: Some(vec!["x".into()]),
                     prompt: text(),
+                    system_prompt: text(),
+                    system_prompt_file: Some("x".into()),
                     from: text(),
                     requesting_pane: Some(Uuid::nil()),
                     no_wait: true,
@@ -275,6 +308,10 @@ mod tests {
             },
             Command::NewStatus {
                 request_id: Uuid::nil(),
+            },
+            Command::Label {
+                agent: "x".into(),
+                text: "example".into(),
             },
             Command::Status { agent: text() },
             Command::Show {
@@ -301,6 +338,14 @@ mod tests {
                 agent: "x".into(),
                 keys: vec!["esc".into()],
                 force: true,
+            },
+            Command::Close {
+                agents: vec!["x".into()],
+                force: true,
+            },
+            Command::Open {
+                project: "x".into(),
+                url: "https://example.test/".into(),
             },
             Command::TaskList,
             Command::TaskShow { task: "x".into() },
@@ -397,6 +442,14 @@ mod tests {
             ),
             (serde_json::json!({"cmd":"new_status","request_id":id}), 2),
             (serde_json::json!({"cmd":"new","project":"p"}), 2),
+            (
+                serde_json::json!({"cmd":"new","project":"p","name":"QA","label":null}),
+                2,
+            ),
+            (
+                serde_json::json!({"cmd":"new","project":"p","label":"review","model":"m"}),
+                14,
+            ),
             (
                 serde_json::json!({"cmd":"new","project":"p","model":null}),
                 2,

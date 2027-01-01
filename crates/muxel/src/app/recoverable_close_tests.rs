@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
@@ -2547,6 +2548,245 @@ fn quiet_departure_terminal(
     (iid, child)
 }
 
+fn draw_codex_prompt(child: &OwnedChild, draft: &str) {
+    let screen = format!(
+        "\x1b[?2004h\x1b[2J\x1b[H› {draft}\r\n\r\n  gpt-5.4 high · demo\x1b[1;{}H",
+        3 + draft.len()
+    );
+    child.session.process_probe_output(screen.as_bytes());
+}
+
+#[test]
+fn ctl_close_checks_the_box_even_while_the_title_says_ready() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, child) = quiet_departure_terminal(cx, window, pid);
+        let close = json!({"cmd":"close","agents":[pane]});
+        child
+            .session
+            .process_probe_output(b"\x1b[2J\x1b[HPick a folder");
+        let question = ask(cx, window, 9, close.clone());
+        assert_eq!(question["reason"], "prompt_hidden", "{question}");
+
+        draw_codex_prompt(&child, "half a message");
+        let draft = ask(cx, window, 9, close.clone());
+        assert_eq!(draft["code"], "draft_present", "{draft}");
+        assert!(draft["error"].as_str().unwrap().contains("--force"));
+
+        draw_codex_prompt(&child, "");
+        let accepted = ask(cx, window, 9, close);
+        assert_eq!(accepted["result"]["closed"], true, "{accepted}");
+        // The other client can change the screen without a local keypress.
+        let revision = child.session.input_rev();
+        draw_codex_prompt(&child, "new draft");
+        assert_eq!(child.session.input_rev(), revision);
+        window
+            .update(cx, |app, _, cx| {
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                assert!(app.close_groups[0].needs_decision);
+                assert!(!child.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_focused_uses_the_popout_with_the_keyboard() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (docked, _, first) = terminal(cx, window, pid);
+        let (popped, view, second) = terminal(cx, window, pid);
+        let popup = window
+            .update(cx, |app, window, cx| {
+                app.pop_out_instance(popped, window, cx);
+                app.active_instance = Some(docked);
+                app.popouts[&popped].window
+            })
+            .unwrap();
+        cx.run_until_parked();
+        popup
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let reply = ask(
+            cx,
+            window,
+            9,
+            json!({"cmd":"close","agents":["focused","active","."],"force":true}),
+        );
+        assert_eq!(
+            reply["result"]["panes"][0]["uuid"],
+            popped.to_string(),
+            "{reply}"
+        );
+        window
+            .read_with(cx, |app, _| {
+                assert!(!app.is_closing(docked));
+                assert!(app.is_closing(popped));
+                assert!(!first.exited() && !second.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_holds_the_whole_batch_or_none_and_undo_restores_both() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (quiet, first) = quiet_departure_terminal(cx, window, pid);
+        draw_codex_prompt(&first, "");
+        let (busy, view, second) = title_terminal(cx, window, pid, "busy fixture", "Working");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        let close =
+            |force| json!({"cmd":"close","agents":[quiet, "busy fixture", busy],"force":force});
+        let refused = ask(cx, window, 9, close(false));
+        assert_eq!(refused["code"], "working", "{refused}");
+        assert_eq!(refused["refused"][0]["uuid"], busy.to_string());
+        assert_eq!(refused["refused"][0]["agent"], "busy fixture");
+        assert_eq!(refused["refused"].as_array().unwrap().len(), 1);
+        let mixed = ask(
+            cx,
+            window,
+            9,
+            json!({"cmd":"close","agents":["missing",busy,quiet]}),
+        );
+        assert_eq!(mixed["refused"][0]["code"], "unknown_agent", "{mixed}");
+        assert_eq!(mixed["refused"][1]["code"], "working", "{mixed}");
+        assert_eq!(mixed["refused"].as_array().unwrap().len(), 2);
+        window
+            .read_with(cx, |app, _| assert!(app.closing.is_empty()))
+            .unwrap();
+
+        let reply = ask(cx, window, 9, close(true));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        let again = ask(cx, window, 9, close(true));
+        assert_eq!(again["code"], "closing", "{again}");
+        assert_eq!(again["refused"].as_array().unwrap().len(), 2);
+        window
+            .update(cx, |app, window, cx| {
+                let group = &app.close_groups[0];
+                assert_eq!(group.members, [quiet, busy]);
+                assert_eq!(group.caller.as_deref(), Some("muxel ctl"));
+                assert!(!app.closing[&quiet].forced);
+                assert!(app.closing[&busy].forced);
+                assert_eq!(reply["result"]["undo_until"], group.undo_until);
+                assert_eq!(reply["result"]["panes"][1]["undo_until"], group.undo_until);
+                assert!(app.workspace.project(pid).unwrap().instances().is_empty());
+                app.undo_close(group.id, window, cx);
+                assert_eq!(
+                    app.workspace.project(pid).unwrap().instances(),
+                    [quiet, busy]
+                );
+                assert!(!first.exited() && !second.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_settles_a_shared_worktree_once_after_the_batch_expires() {
+    for dirty in [false, true] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (first, _, _first_child) = terminal(cx, window, pid);
+            let (last, _, _last_child) = terminal(cx, window, pid);
+            let (wid, path) = clean_worktree(cx, window, pid, first);
+            window
+                .update(cx, |app, _, _| join_worktree(app, last, wid, &path))
+                .unwrap();
+            let reply = ask(
+                cx,
+                window,
+                9,
+                serde_json::json!({"cmd":"close","agents":[first,last],"force":true}),
+            );
+            assert_eq!(reply["result"]["closed"], true, "{reply}");
+            assert!(path.is_dir());
+            // Work can still arrive during Undo. Force answers no file questions.
+            let draft = path.join("draft.txt");
+            if dirty {
+                std::fs::write(&draft, "keep this").unwrap();
+            }
+            window
+                .update(cx, |app, _, cx| {
+                    assert!(app.is_closing(first) && app.is_closing(last));
+                    app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                    assert!(app.workspace.instance(first).is_none());
+                    assert!(app.workspace.instance(last).is_none());
+                    if dirty {
+                        assert_eq!(app.pending_worktree_dispose.len(), 1);
+                        assert_eq!(app.pending_worktree_dispose[0].wid, wid);
+                        app.dispose_worktree_keep(cx);
+                        assert!(app.workspace.worktree(wid).unwrap().detached);
+                        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "keep this");
+                    } else {
+                        assert!(app.workspace.worktree(wid).is_none());
+                        assert!(!path.exists());
+                    }
+                    assert!(app.pending_worktree_dispose.is_empty());
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn ctl_close_even_forced_needs_permission_and_every_name_before_removing_an_exited_pane() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (gone, view, child) = terminal(cx, window, pid);
+        window
+            .update(cx, |app, _, _| {
+                // A status tick between requests would otherwise close the clean exit.
+                app.settings.close_on_exit = false;
+                app.settings.control_allow_shells = false;
+            })
+            .unwrap();
+        child.terminate(0);
+        wait_for_exit(cx, &child);
+        wait_for_view(cx, window, &view, |view| view.exited());
+
+        let batch = json!({"cmd":"close","agents":[gone,"absent"],"force":true});
+        let refused = ask(cx, window, 9, batch.clone());
+        assert_eq!(refused["code"], "command_permission_required", "{refused}");
+        assert_eq!(
+            refused["refused"][0]["agent"],
+            gone.to_string(),
+            "{refused}"
+        );
+        assert_eq!(refused["refused"][1]["agent"], "absent", "{refused}");
+
+        window
+            .update(cx, |app, _, _| app.settings.control_allow_shells = true)
+            .unwrap();
+        let refused = ask(cx, window, 9, batch);
+        assert_eq!(refused["refused"].as_array().unwrap().len(), 1, "{refused}");
+        assert_eq!(refused["refused"][0]["agent"], "absent", "{refused}");
+
+        let close = json!({"cmd":"close","agents":[gone],"force":true});
+        let reply = ask(cx, window, 9, close);
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        assert!(reply["result"]["undo_until"].is_null());
+        window
+            .read_with(cx, |app, _| assert!(app.workspace.instance(gone).is_none()))
+            .unwrap();
+    });
+}
+
 fn request_quiet_departure_close(app: &mut MuxelApp, iid: Uuid, cx: &mut gpui::Context<MuxelApp>) {
     use muxel_core::recoverable_close::{CloseClass, close_class};
 
@@ -3398,6 +3638,124 @@ fn review_close_dirty_worktree_keep_preserves_the_busy_agent_and_undo() {
                 assert!(!child.exited());
                 assert!(worktree_path.is_dir());
             })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_undo_reopens_the_current_page_but_a_saved_file_closes_at_once() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let address = "https://example.test/second";
+        let (file, page) = window
+            .update(cx, |app, window, cx| {
+                let path = app
+                    .workspace
+                    .project(pid)
+                    .unwrap()
+                    .root_path
+                    .join("saved.txt");
+                std::fs::write(&path, "saved").unwrap();
+                let file = Instance::editor(pid, Some(path));
+                let page = Instance::browser(pid, "https://example.test/first".into());
+                let ids = (file.id, page.id);
+                app.workspace.add_instance(file);
+                app.workspace.add_instance(page);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(ids.0));
+                assert!(add_tab(layout, ids.0, ids.1));
+                app.spawn_project_terminals_now(pid, window, cx);
+                app.browsers[&ids.1].update(cx, |view, _| view.commit_for_test(address));
+                ids
+            })
+            .unwrap();
+        let reply = ask(cx, window, 9, json!({"cmd":"close","agents":[page,file]}));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        assert!(reply["result"]["panes"][0]["undo_until"].is_number());
+        assert!(reply["result"]["panes"][1]["undo_until"].is_null());
+        window
+            .update(cx, |app, window, cx| {
+                assert!(app.browser_view(page).is_none());
+                assert!(app.workspace.instance(file).is_none());
+                assert!(app.is_closing(page));
+                app.undo_latest_close(window, cx);
+                assert_eq!(app.workspace.project(pid).unwrap().instances(), [page]);
+                assert_eq!(app.browsers[&page].read(cx).url(), address);
+                assert!(!app.terminals.contains_key(&page));
+            })
+            .unwrap();
+        let reply = ask(cx, window, 9, json!({"cmd":"close","agents":[page]}));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        window
+            .update(cx, |app, _, cx| {
+                app.expire_closes(app.close_groups[0].deadline, cx);
+                assert!(app.workspace.instance(page).is_none());
+                assert!(app.close_groups.is_empty());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_cannot_discard_composing_text_even_between_windows() {
+    use gpui::EntityInputHandler;
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (quiet, _child) = quiet_departure_terminal(cx, window, pid);
+        let file = window
+            .update(cx, |app, window, cx| {
+                let file = Instance::editor(pid, None);
+                let id = file.id;
+                app.workspace.add_instance(file);
+                assert!(add_tab(
+                    &mut app.workspace.project_mut(pid).unwrap().layout,
+                    quiet,
+                    id
+                ));
+                app.spawn_project_pane(id, window, cx);
+                let input = app.editors[&id].read(cx).input_for_test();
+                input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "あ", None, window, cx);
+                });
+                id
+            })
+            .unwrap();
+        for moving in [false, true] {
+            if moving {
+                window
+                    .update(cx, |app, _, cx| {
+                        let editor = app.editors.remove(&file).unwrap();
+                        app.pending_editor_rebuild
+                            .push((file, EditorSnapshot::capture(&editor, cx)));
+                    })
+                    .unwrap();
+            }
+            let close = json!({"cmd":"close","agents":[quiet,file],"force":true});
+            let refused = ask(cx, window, 9, close);
+            assert_eq!(refused["refused"][0]["reason"], "unsaved_text", "{refused}");
+            window
+                .read_with(cx, |app, cx| {
+                    assert!(!app.is_closing(quiet));
+                    assert!(app.has_unsaved_text(file, cx));
+                })
+                .unwrap();
+        }
+        window
+            .update(cx, |app, window, cx| {
+                app.drain_editor_redocks(window, cx);
+                app.pop_out_instance(file, window, cx);
+                assert!(app.popouts.contains_key(&file));
+            })
+            .unwrap();
+        let close = json!({"cmd":"close","agents":[file],"force":true});
+        let refused = ask(cx, window, 9, close);
+        assert_eq!(refused["refused"][0]["reason"], "unsaved_text", "{refused}");
+        window
+            .read_with(cx, |app, _| assert!(app.popouts.contains_key(&file)))
             .unwrap();
     });
 }
@@ -5137,6 +5495,12 @@ fn close_only_the_idle_ones_runs_the_answer_when_it_takes_the_whole_worktree() {
                 assert!(app.is_closing(quiet));
                 assert!(!app.is_closing(busy));
                 app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+            })
+            .unwrap();
+        // The busy outsider's folder is checked off the UI thread.
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(!path.exists(), "the answer covered every member");
                 assert!(app.workspace.worktree(wid).is_none());
                 assert!(app.workspace.instance(busy).is_some());

@@ -74,6 +74,24 @@ fn ctl(args: &[&str], reply: &str) -> (Option<i32>, Value, Vec<Value>) {
 }
 
 #[test]
+fn ctl_theme_sends_the_hooks_path_once_even_if_the_host_is_too_old() {
+    let (code, printed, asked) = ctl(
+        &["theme", "--file", "desktop.json", "Desk"],
+        r#"{"ok":false,"code":"unsupported_request","reason":"unknown_command","error":"unknown command"}"#,
+    );
+    assert_eq!(code, Some(1), "{printed}");
+    assert_eq!(printed["code"], "unsupported_request");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let path = std::env::current_dir().unwrap().join("desktop.json");
+    assert_eq!(
+        asked[0],
+        json!({"version":16,"command":{"cmd":"theme","request":{"follow":{
+            "source":"file","path":path,"name":"Desk"
+        }}}})
+    );
+}
+
+#[test]
 fn capabilities_prints_what_the_host_supports_and_which_host_it_is() {
     // A later host may list more, and say more about each.
     let reply = json!({"ok":true,"result":{

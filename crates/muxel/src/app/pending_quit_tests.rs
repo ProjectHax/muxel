@@ -302,7 +302,7 @@ fn armed_auto_pane(
                 view.status(),
                 AgentStatus::Idle | AgentStatus::Done
             ));
-            let (_, screen) = view.input_box_and_rest();
+            let (_, screen) = view.auto_continue_screen().unwrap();
             assert!(screen.contains("3 pending, 1 completed"));
             let mut auto = AutoContinue::default();
             auto.enable();

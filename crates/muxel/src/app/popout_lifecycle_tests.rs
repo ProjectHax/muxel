@@ -1,5 +1,6 @@
 use super::codex_capture_tests::{TempRoot, stop_app_processes};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
+use crate::test_support::show_output;
 use crate::theme;
 use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, WindowHandle};
 use gpui_component::input::InputState;
@@ -302,6 +303,67 @@ fn wait_for_exit(cx: &mut TestAppContext, child: &StopChild) {
 }
 
 #[test]
+fn auto_continue_goes_on_in_a_popped_out_window() {
+    with_app(|cx, window| {
+        // It echoes nothing, so only the test draws.
+        let line = "echo ready& ping -n 600 127.0.0.1 >nul";
+        let args = ["/d", "/q", "/c", line];
+        let (pane, view, child) = popout_fixture_with_args(cx, window, Some("claude"), &args);
+        let session = child.session.clone();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !view.read_with(cx, |view, _| view.visible_text().contains("ready")) {
+            assert!(Instant::now() < deadline, "the program never started");
+            std::thread::sleep(Duration::from_millis(20));
+            show_output(cx, &session);
+        }
+        let edge = "─".repeat(20);
+        let screen = format!("3 pending, 1 completed\r\n{edge}\r\n❯ \r\n{edge}\x1b[3;3H");
+        session.process_probe_output(
+            format!("\x1b]7501;state=idle\x07\x1b[?2004h\x1b[2J\x1b[H{screen}").as_bytes(),
+        );
+        session.clear_bell();
+        show_output(cx, &session);
+        let before = session.input_rev();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.toggle_auto_continue(pane, cx);
+                for _ in 0..10 {
+                    app.tick(window, cx);
+                }
+                assert!(app.auto_continue_on(pane), "popping out switched it off");
+            })
+            .unwrap();
+        assert_ne!(session.input_rev(), before, "it typed nothing");
+        assert!(!session.has_submitted_turn());
+        session.process_probe_output(b"continue");
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        show_output(cx, &session);
+        assert!(session.has_submitted_turn(), "Enter never followed");
+    });
+}
+
+#[test]
+fn a_paused_reading_stays_with_a_popped_out_pane() {
+    with_app(|cx, window| {
+        let (pane, _view, _child) = popout_fixture(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let reading = super::PaneReading {
+                    pieces: vec!["First.".into(), "Second.".into()],
+                    next: 1,
+                };
+                app.readings.panes.insert(pane, reading);
+                app.tick(window, cx);
+                let kept = app.readings.panes.get(&pane).map(|reading| reading.next);
+                assert_eq!(kept, Some(1), "it would start over");
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn unrelated_app_updates_do_not_render_three_quiet_popouts() {
     with_app_drawing(true, |cx, window| {
         let fixtures: Vec<_> = (0..3).map(|_| popout_fixture(cx, window)).collect();
@@ -328,6 +390,85 @@ fn unrelated_app_updates_do_not_render_three_quiet_popouts() {
             .collect();
         eprintln!("popout renders for 60 unrelated updates (1 Hz equivalent): {counts:?}");
         assert_eq!(counts, [0, 0, 0]);
+    });
+}
+
+#[test]
+fn ctl_theme_startup_and_watched_choices_reach_a_popout_without_partial_changes() {
+    use crate::file_watch::{FileWatch, test_backend::TestBackend};
+    use muxel_core::control::ThemeChoice;
+    use muxel_store::local_theme::{self as store, Selection};
+    with_app(|cx, window| {
+        let (_, view, _child) = popout_fixture(cx, window);
+        let background =
+            |cx: &TestAppContext| view.read_with(cx, |view, _| view.palette().background);
+        let dir = muxel_store::data_dir().unwrap();
+        let path = dir.join("desk.json");
+        let backend = TestBackend::default();
+        let (watch, signal) = FileWatch::start_with(|handler| backend.build(handler)).unwrap();
+        let save = || {
+            store::save(&Selection {
+                revision: Uuid::new_v4(),
+                choice: ThemeChoice::File {
+                    path: path.clone(),
+                    name: None,
+                },
+            })
+            .unwrap();
+        };
+        let changed = |cx: &mut TestAppContext| {
+            let event = notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            ))
+            .add_path(dir.join(store::FILE_NAME));
+            backend.send(Ok(event));
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |app, _, cx| {
+                app.set_theme("Tokyo Night".into(), cx);
+                app.follow_file_watch(watch, signal, cx);
+                save(); // The saved file has disappeared by startup.
+                app.watch_local_theme(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(backend.holds(&dir));
+        assert_eq!(background(cx), 0x1a1b26);
+        assert!(store::load().unwrap().is_some());
+        let status = window
+            .read_with(cx, |app, cx| app.local_theme.status(cx))
+            .unwrap();
+        assert_eq!(status["source"], "settings");
+        assert!(status["warning"].is_string(), "{status}");
+
+        let write = |color: &str| {
+            let file = serde_json::json!({"themes":[{"name":"Tokyo Night","mode":"dark","colors":{"background":color}}]});
+            std::fs::write(&path, file.to_string()).unwrap();
+            save();
+        };
+        write("#123456");
+        changed(cx);
+        assert_eq!(background(cx), 0x123456);
+        write("bad");
+        changed(cx);
+        assert_eq!(background(cx), 0x123456);
+        write("#654321");
+        changed(cx);
+        assert_eq!(background(cx), 0x654321);
+        store::clear().unwrap();
+        changed(cx);
+        assert_eq!(background(cx), 0x1a1b26);
+        write("#112233");
+        window
+            .update(cx, |app, _, cx| {
+                app.sync_local_theme(cx);
+                app.set_theme("Tokyo Night".into(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(background(cx), 0x1a1b26);
+        assert!(store::load().unwrap().is_none());
     });
 }
 
@@ -456,6 +597,15 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
         reset();
         window
             .update(cx, |app, _, cx| app.cancel_confirm(cx))
+            .unwrap();
+        draw(cx);
+        assert!(count(pane) > 0);
+        assert_eq!(count(other), 0);
+
+        // Its Auto switch.
+        reset();
+        window
+            .update(cx, |app, _, cx| app.toggle_auto_continue(pane, cx))
             .unwrap();
         draw(cx);
         assert!(count(pane) > 0);

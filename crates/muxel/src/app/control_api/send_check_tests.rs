@@ -95,6 +95,14 @@ impl Agent {
         );
     }
 
+    fn claude_busy(&self, input: &str) {
+        let rule = "─".repeat(40);
+        self.draw(
+            &format!("{rule}\n❯ {input}\n{rule}\n  ⏵⏵ auto mode on · esc to interrupt"),
+            (2, 3 + input.len()),
+        );
+    }
+
     /// The agent's input box with `input` in it.
     fn draw_box(&self, input: &str) {
         let rule = "─".repeat(40);
@@ -354,6 +362,140 @@ fn a_send_waits_a_moment_for_the_input_box() {
     });
 }
 
+fn with_codex_rollout(
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, &Agent, &std::path::Path, &str),
+) {
+    use std::fs;
+    with_agent("codex", true, |cx, window, agent| {
+        let home = muxel_store::data_dir().unwrap().join("home");
+        let _home = super::super::claude_test_home(Some(home.clone()));
+        let now = chrono::Utc::now();
+        let day = home
+            .join(".codex/sessions")
+            .join(now.format("%Y/%m/%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let child =
+            Uuid::from_u128(((now.timestamp_millis() as u128) << 80) | 0x7000_8000_0000_0000_0001);
+        let header =
+            json!({"type":"session_meta","payload":{"id":child,"parent_thread_id":parent}});
+        let started = json!({"timestamp":now.to_rfc3339(),"type":"event_msg","payload":{"type":"task_started","turn_id":"helper"}});
+        let rollout = day.join(format!("rollout-{child}.jsonl"));
+        let path = day.join(format!("rollout-{parent}.jsonl"));
+        fs::write(&path, "{}\n").unwrap();
+        agent.draw_box("");
+        window
+            .update(cx, |app, _, _| {
+                let pane = app.workspace.instance_mut(agent.pane).unwrap();
+                pane.session_id = Some(parent);
+                pane.session_path = Some(path);
+            })
+            .unwrap();
+        test(
+            cx,
+            window,
+            &agent,
+            &rollout,
+            &format!("{header}\n{started}\n"),
+        );
+    });
+}
+
+// The fixture turns off the status timer. Give the reader another tick in
+// case the first poll used its time slice on directory discovery.
+pub(super) fn poll_codex(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    for _ in 0..2 {
+        window
+            .update(cx, |app, _, cx| app.refresh_status(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[test]
+fn codex_background_child_keeps_the_finished_parent_working() {
+    with_codex_rollout(|cx, window, agent, path, started| {
+        std::fs::write(path, started).unwrap();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        poll_codex(cx, window);
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+
+        let check = |cx: &mut TestAppContext| {
+            let held = window
+                .read_with(cx, |app, cx| {
+                    app.terminals[&agent.pane].read(cx).runtime_snapshot()
+                })
+                .unwrap();
+            assert_eq!(held.status, AgentStatus::Working);
+            assert!(held.attributable);
+            assert!(held.background.is_some_and(|work| work.subagents));
+        };
+        check(cx);
+        // An incomplete end, an empty file and a failed read cannot retire known work.
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"helper"}});
+        std::fs::write(path, format!("{started}{end}")).unwrap();
+        poll_codex(cx, window);
+        check(cx);
+        std::fs::write(path, "").unwrap();
+        poll_codex(cx, window);
+        check(cx);
+        std::fs::remove_file(path).unwrap();
+        poll_codex(cx, window);
+        check(cx);
+    });
+}
+
+#[test]
+fn codex_background_short_turn_during_catch_up_rings_once() {
+    use super::super::{NotifKind, StatusSample, apply_status_sample};
+    with_codex_rollout(|cx, window, agent, path, started| {
+        let mut seen = None;
+        let mut tick = |cx: &mut TestAppContext| {
+            let runtime = window
+                .read_with(cx, |app, cx| {
+                    app.terminals[&agent.pane].read(cx).runtime_snapshot()
+                })
+                .unwrap();
+            assert_eq!(runtime.status, AgentStatus::Done);
+            assert!(runtime.attributable);
+            assert_eq!(runtime.background, None);
+            let sample = StatusSample::from_runtime(
+                runtime,
+                agent.session.binding_revision(),
+                runtime.status,
+                false,
+                false,
+            );
+            apply_status_sample(&mut seen, None, sample, 100).notify
+        };
+        let short = b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07";
+        agent.session.process_probe_output(short);
+        agent.read_status(cx);
+        assert_eq!(tick(cx), Some(NotifKind::Done));
+
+        // Leave a start record without its newline. The entire next turn
+        // runs between samples, so only the completion revision can ring.
+        std::fs::write(path, started.trim_end()).unwrap();
+        poll_codex(cx, window);
+        agent.session.process_probe_output(short);
+        agent.read_status(cx);
+        assert_eq!(tick(cx), Some(NotifKind::Done));
+        assert_eq!(tick(cx), None);
+
+        // Once the log catches up there is still no running child.
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"helper"}});
+        std::fs::write(path, format!("{started}{end}\n")).unwrap();
+        poll_codex(cx, window);
+        assert_eq!(tick(cx), None);
+    });
+}
+
 /// It shows nothing under its prompt that a menu's choice couldn't have as well.
 #[test]
 fn a_codex_that_has_just_started_gets_an_enter_only_for_the_prompt() {
@@ -541,7 +683,10 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
                     instance.worktree_id = Some(worktree.id);
                     app.with_workflow_engine(window, cx, |_, host, _| {
                         let draft = host.holds_draft(agent.pane);
-                        (draft, host.discard_worktree(&worktree))
+                        (
+                            draft,
+                            host.discard_worktree(&worktree, [Some(agent.pane), None]),
+                        )
                     })
                     .unwrap()
                 })
@@ -573,6 +718,122 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
         let reply = answered(cx, reply);
         assert_eq!(agent.session.input_rev(), before, "it typed: {reply:?}");
         assert_eq!(reply.reason.as_deref(), Some("prompt_hidden"), "{reply:?}");
+    });
+}
+
+#[test]
+fn claude_shell_review_live_interrupt_hint_stops_the_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        agent.claude_busy("");
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "it typed: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+        assert!(refused.get("pasted").is_none(), "{refused}");
+    });
+}
+
+#[test]
+fn claude_shell_review_live_interrupt_hint_after_paste_stops_enter() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        // The same words above the box have no bearing on the send.
+        agent.draw(
+            &format!("● Try esc to interrupt\n{rule}\n❯ \n{rule}\n  ? for shortcuts"),
+            (3, 3),
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.claude_busy("a prompt");
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+    });
+}
+
+#[test]
+fn claude_shell_settle_auto_withholds_enter_while_the_live_footer_is_busy() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        let session = &agent.session;
+        session.write_input(b"continue");
+        let typed = session.prompt_input_rev();
+        window
+            .update(cx, |app, _, cx| {
+                app.auto.entry(agent.pane).or_default().enable();
+                let check = |footer: &str| {
+                    agent.draw(
+                        &format!("{rule}\n❯ continue\n{rule}\n  [project]\n  {footer}"),
+                        (2, 11),
+                    );
+                    app.press_continue_enter(agent.pane, session, typed, "continue", cx)
+                };
+                assert!(check("⏵⏵ auto mode on · esc to interrupt"));
+                assert_eq!(session.prompt_input_rev(), typed);
+                assert!(!check("⏵⏵ auto mode on\n  stale esc to interrupt"));
+                assert!(session.prompt_input_rev() > typed);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn claude_shell_settle_auto_does_not_type_while_the_live_footer_is_busy() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        let session = &agent.session;
+        agent.draw(
+            &format!("3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on"),
+            (3, 3),
+        );
+        session.process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        // Simulate Claude resuming work inside the 50ms status scan throttle:
+        // status still reads Done, while the live footer already says esc to interrupt.
+        agent.draw(
+            &format!(
+                "3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on · esc to interrupt"
+            ),
+            (3, 3),
+        );
+        let before = session.input_rev();
+        window
+            .update(cx, |app, _, cx| {
+                app.toggle_auto_continue(agent.pane, cx);
+                for _ in 0..10 {
+                    app.tick_auto_continue(cx);
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            session.input_rev(),
+            before,
+            "Auto typed into working Claude"
+        );
+
+        agent.draw(
+            &format!("3 pending, 1 completed\n{rule}\n❯ \n{rule}\n  [project]\n  ⏵⏵ auto mode on"),
+            (3, 3),
+        );
+        window
+            .update(cx, |app, _, cx| {
+                for _ in 0..10 {
+                    app.tick_auto_continue(cx);
+                }
+            })
+            .unwrap();
+        assert_ne!(session.input_rev(), before, "Auto should type once idle");
     });
 }
 

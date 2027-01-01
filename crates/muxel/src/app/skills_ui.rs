@@ -32,8 +32,7 @@ pub(super) struct SkillsPage {
     snapshot: Option<Snapshot>,
     scanning: bool,
     scan_error: Option<String>,
-    /// Bumped when the machine or scope changes; results for an older one are
-    /// dropped.
+    /// Changes with the machine or scope. Repository searches span targets.
     generation: u64,
     /// The skill whose details are shown (by folder name); `None` = Add.
     selected: Option<String>,
@@ -83,6 +82,30 @@ impl SkillsPage {
             })
             .map(|(i, _)| i)
             .collect();
+    }
+}
+
+/// Track the controls to release even if the worker panics.
+enum SkillsJob {
+    Scan,
+    Find,
+    Change(Vec<String>),
+    CheckUpdates,
+}
+
+impl SkillsPage {
+    fn set_running(&mut self, job: &SkillsJob, running: bool) {
+        match job {
+            SkillsJob::Scan => self.scanning = running,
+            SkillsJob::Find => self.fetching = running,
+            SkillsJob::CheckUpdates => self.checking = running,
+            SkillsJob::Change(keys) if running => self.busy.extend(keys.iter().cloned()),
+            SkillsJob::Change(keys) => {
+                for key in keys {
+                    self.busy.remove(key);
+                }
+            }
+        }
     }
 }
 
@@ -392,6 +415,7 @@ impl MuxelApp {
         page.busy.clear();
         page.notices.clear();
         page.scan_error = None;
+        page.scanning = false;
         page.checking = false;
     }
 
@@ -410,39 +434,47 @@ impl MuxelApp {
             return;
         };
         self.skills_page.loaded = true;
-        self.skills_page.scanning = true;
         self.skills_page.scan_error = None;
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Scan, cx, move || {
             SkillsOutcome::Scanned(sk::connect(machine).and_then(|h| sk::scan(&h, &scope)))
         });
     }
 
-    /// Run `job` on its own thread; apply its outcome if the page still shows
-    /// the same machine and scope.
+    /// Only the repository contents are independent of the machine and scope.
     fn skills_spawn(
         &mut self,
+        job: SkillsJob,
         cx: &mut Context<Self>,
-        job: impl FnOnce() -> SkillsOutcome + Send + 'static,
+        run: impl FnOnce() -> SkillsOutcome + Send + 'static,
     ) {
         let generation = self.skills_page.generation;
+        self.skills_page.set_running(&job, true);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                .unwrap_or_else(|_| {
-                    SkillsOutcome::Scanned(Err(
-                        t("The skills job stopped unexpectedly.").to_string()
-                    ))
-                });
-            let _ = tx.send_blocking(outcome);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let _ = tx.send_blocking(outcome.ok());
         });
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             if let Ok(outcome) = rx.recv().await {
                 let _ = view.update(cx, |this, cx| {
-                    if this.skills_page.generation == generation {
-                        this.skills_apply(outcome, cx);
-                    } else if let SkillsOutcome::Fetched(Ok(f)) = outcome {
-                        release(Some(Arc::new(f)));
+                    let page = &mut this.skills_page;
+                    if page.generation != generation && !matches!(job, SkillsJob::Find) {
+                        return;
                     }
+                    page.set_running(&job, false);
+                    if let Some(outcome) = outcome {
+                        this.skills_apply(outcome, cx);
+                        return;
+                    }
+                    let stopped = t("The skills job stopped unexpectedly.").to_string();
+                    match job {
+                        SkillsJob::Scan => page.scan_error = Some(stopped),
+                        SkillsJob::Find => page.fetch_error = Some(stopped),
+                        SkillsJob::Change(_) | SkillsJob::CheckUpdates => {
+                            page.notices = vec![(stopped, true)];
+                        }
+                    }
+                    cx.notify();
                 });
             }
         })
@@ -453,40 +485,29 @@ impl MuxelApp {
     fn skills_apply(&mut self, outcome: SkillsOutcome, cx: &mut Context<Self>) {
         let page = &mut self.skills_page;
         match outcome {
-            SkillsOutcome::Scanned(res) => {
-                page.scanning = false;
-                match res {
-                    Ok(snap) => {
-                        // Recompute once per target. Later scans keep explicit choices.
-                        if page.snapshot.replace(snap).is_none() {
-                            page.tick_new_skills();
-                        }
-                    }
-                    Err(e) => page.scan_error = Some(e),
+            SkillsOutcome::Scanned(Ok(snap)) => {
+                // Recompute once per target. Later scans keep explicit choices.
+                if page.snapshot.replace(snap).is_none() {
+                    page.tick_new_skills();
                 }
             }
-            SkillsOutcome::Fetched(res) => {
-                page.fetching = false;
-                match res {
-                    Ok(f) => {
-                        if f.skills.is_empty() {
-                            page.fetch_error =
-                                Some(t("No skills were found in that repository.").to_string());
-                        }
-                        release(page.fetched.replace(Arc::new(f)));
-                        page.unchecked.clear();
-                        page.tick_new_skills();
-                    }
-                    Err(e) => page.fetch_error = Some(e),
+            SkillsOutcome::Scanned(Err(e)) => page.scan_error = Some(e),
+            SkillsOutcome::Fetched(Ok(f)) => {
+                if f.skills.is_empty() {
+                    page.fetch_error =
+                        Some(t("No skills were found in that repository.").to_string());
                 }
+                release(page.fetched.replace(Arc::new(f)));
+                page.unchecked.clear();
+                page.tick_new_skills();
             }
+            SkillsOutcome::Fetched(Err(e)) => page.fetch_error = Some(e),
             SkillsOutcome::Changed {
                 keys,
                 report,
                 snapshot,
             } => {
                 for k in &keys {
-                    page.busy.remove(k);
                     page.updates.remove(k);
                 }
                 page.notices = report
@@ -516,7 +537,6 @@ impl MuxelApp {
                 }
             }
             SkillsOutcome::Updates(map) => {
-                page.checking = false;
                 let fresh = map.values().all(|s| *s == UpdateState::UpToDate);
                 page.updates = map;
                 page.notices = if fresh {
@@ -544,11 +564,10 @@ impl MuxelApp {
         };
         let env = self.git_env.clone();
         let page = &mut self.skills_page;
-        page.fetching = true;
         page.fetch_error = None;
         page.picks.clear();
         release(page.fetched.take());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Find, cx, move || {
             SkillsOutcome::Fetched(sk::fetch(&env, &work, &input).map_err(|e| fetch_error_text(&e)))
         });
     }
@@ -580,8 +599,7 @@ impl MuxelApp {
             .filter_map(|&i| fetched.skills.get(i).map(|c| c.name.clone()))
             .collect();
         let agents = self.skills_targets();
-        self.skills_page.busy.extend(keys.iter().cloned());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Change(keys.clone()), cx, move || {
             change_job(machine, scope, keys, |host, snap| {
                 sk::install(host, snap, &fetched, &picks, &agents)
             })
@@ -602,8 +620,7 @@ impl MuxelApp {
         let env = self.git_env.clone();
         let agents = self.skills_targets();
         let busy = format!("curated:{id}");
-        self.skills_page.busy.insert(busy.clone());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Change(vec![busy.clone()]), cx, move || {
             let (report, snapshot) = install_curated(&env, &work, machine, &scope, c, &agents);
             SkillsOutcome::Changed {
                 keys: vec![busy],
@@ -622,8 +639,7 @@ impl MuxelApp {
         let (Some(machine), Some(scope)) = (self.skills_machine(), self.skills_scope()) else {
             return;
         };
-        self.skills_page.busy.insert(key.clone());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Change(vec![key.clone()]), cx, move || {
             change_job(machine, scope, vec![key.clone()], move |host, snap| {
                 sk::set_agents(host, snap, &key, &agents)
             })
@@ -634,8 +650,7 @@ impl MuxelApp {
         let (Some(machine), Some(scope)) = (self.skills_machine(), self.skills_scope()) else {
             return;
         };
-        self.skills_page.busy.insert(key.clone());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Change(vec![key.clone()]), cx, move || {
             change_job(machine, scope, vec![key.clone()], move |host, snap| {
                 sk::remove(host, snap, &key)
             })
@@ -651,8 +666,7 @@ impl MuxelApp {
             return;
         };
         let env = self.git_env.clone();
-        self.skills_page.busy.insert(key.clone());
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::Change(vec![key.clone()]), cx, move || {
             change_job(machine, scope, vec![key.clone()], move |host, snap| {
                 sk::update(&env, &work, host, snap, &key)
             })
@@ -665,9 +679,8 @@ impl MuxelApp {
             return;
         };
         let env = self.git_env.clone();
-        self.skills_page.checking = true;
         self.skills_page.notices.clear();
-        self.skills_spawn(cx, move || {
+        self.skills_spawn(SkillsJob::CheckUpdates, cx, move || {
             SkillsOutcome::Updates(sk::check_updates(&env, &work, &snap))
         });
     }
@@ -1505,14 +1518,80 @@ impl MuxelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{SkillsOutcome, sk};
+    use super::{MuxelApp, SkillsJob, SkillsOutcome, SkillsPage, sk};
     use crate::app::remote_editor_tests::with_app;
     use crate::integrations::GitEnv;
     use crate::test_support::{TestRepo, file_url};
+    use gpui::{TestAppContext, WindowHandle};
     use muxel_core::RemoteOs;
     use muxel_core::skills::{Scope, SkillHome};
     use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn running(page: &SkillsPage) -> bool {
+        page.scanning || page.fetching || page.checking || !page.busy.is_empty()
+    }
+
+    fn wait_until_done(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window
+            .read_with(cx, |app, _| running(&app.skills_page))
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "the page is still busy");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    }
+
+    #[test]
+    fn a_panicked_job_releases_its_controls_and_reports_the_failure() {
+        with_app(|cx, window| {
+            for job in [
+                SkillsJob::Scan,
+                SkillsJob::Find,
+                SkillsJob::Change(vec!["pdf".into()]),
+                SkillsJob::CheckUpdates,
+            ] {
+                window
+                    .update(cx, |app, _, cx| {
+                        app.skills_page = SkillsPage::default();
+                        app.skills_spawn(job, cx, || panic!("unreadable skill"));
+                        assert!(running(&app.skills_page));
+                    })
+                    .unwrap();
+                wait_until_done(cx, window);
+                window
+                    .read_with(cx, |app, _| {
+                        let page = &app.skills_page;
+                        let told = page.scan_error.is_some() || page.fetch_error.is_some();
+                        assert!(told || !page.notices.is_empty());
+                    })
+                    .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_search_finishes_when_another_host_or_project_is_picked() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, _, cx| {
+                    // A blank repository returns an error without a download.
+                    app.skills_find(cx);
+                    assert!(app.skills_page.fetching);
+                    app.skills_reset_view();
+                })
+                .unwrap();
+            wait_until_done(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    assert!(app.skills_page.fetch_error.is_some(), "lost the result");
+                })
+                .unwrap();
+        });
+    }
 
     const ALPHA: &str = "---\nname: alpha\ndescription: The alpha skill.\n---\n";
 

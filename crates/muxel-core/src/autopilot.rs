@@ -212,6 +212,19 @@ impl AutoContinue {
         }
     }
 
+    /// A tick in which the agent itself promised to continue later (such as
+    /// Claude's usage-limit reset). Reset stillness and wait counters so that
+    /// cancelling the wait still requires a settled screen before nudging.
+    pub fn waiting_for_agent(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.last_screen = None;
+        self.stable_ticks = 0;
+        self.keyless_ticks = 0;
+        self.boxless_ticks = 0;
+    }
+
     /// A tick in which something else in tmux has the keyboard, such as a split or copy mode.
     /// Nothing is typed then, and the screen counts as still only from when the agent has it
     /// back. That can last, so the user is told if there's work left, or if muxel can't tell.
@@ -1046,5 +1059,21 @@ Wrapped up.
             }
         }
         assert_eq!(continues, 1 + super::MAX_NO_PROGRESS_CONTINUES);
+    }
+
+    #[test]
+    fn waiting_for_agent_resets_stillness_without_disarming() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        for _ in 0..STABLE_TICKS_REQUIRED {
+            assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+        }
+        a.waiting_for_agent();
+        assert!(a.enabled);
+        // After the agent's own wait ends, Auto must wait for a settled screen again.
+        for _ in 0..STABLE_TICKS_REQUIRED {
+            assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+        }
+        assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::Continue);
     }
 }

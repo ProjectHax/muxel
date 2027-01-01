@@ -1395,29 +1395,22 @@ impl CommandSpec {
         }
     }
 
-    /// A batch file has its arguments parsed again by cmd.exe, and
-    /// CreateProcessW takes 32,767 UTF-16 units in all. The length is an
-    /// estimate on the high side: quoting can double a quote or a backslash,
-    /// and the rest of the limit is left for what muxel adds as it spawns.
+    /// A batch file has its arguments parsed again by cmd.exe.
     #[cfg(windows)]
     fn command_line_carries(&self, task: &str) -> bool {
-        const MAX_UNITS: usize = 31_000;
         let Ok(program) = self.program_for_spawn() else {
             return false;
         };
-        let units = std::iter::once(program.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .chain([task])
-            .map(|arg| {
-                let doubled = arg.bytes().filter(|byte| b"\"\\".contains(byte)).count();
-                arg.encode_utf16().count() + doubled + 3
-            })
-            .sum::<usize>();
+        let units = command_line_units(
+            std::iter::once(program.as_str())
+                .chain(self.args.iter().map(String::as_str))
+                .chain([task]),
+        );
         // A program not found here is looked up again as it spawns, and may turn
         // out to be a batch file.
         let path = std::path::Path::new(&program);
         let found = path.components().count() > 1 && path.is_file();
-        found && !is_windows_batch_program(&program) && units <= MAX_UNITS
+        found && !is_windows_batch_program(&program) && units <= MAX_COMMAND_UNITS
     }
 
     /// Linux refuses a single argument of 128 KiB, counting its NUL.
@@ -1426,17 +1419,25 @@ impl CommandSpec {
         task.len() < 128 * 1024
     }
 
-    fn spawn_command_error(error: anyhow::Error, task_in_argv: bool) -> anyhow::Error {
+    /// The PTY error can contain the entire command line, which can hold a task
+    /// or a system prompt. On Windows the system's own reason follows it.
+    fn spawn_command_error(
+        error: anyhow::Error,
+        program: &str,
+        task_in_argv: bool,
+    ) -> anyhow::Error {
+        let shown = error.to_string();
+        let quotes_command_line = shown.starts_with("CreateProcessW `");
+        let reason = quotes_command_line
+            .then(|| shown.rsplit_once("` failed: "))
+            .flatten()
+            .map_or(String::new(), |(_, reason)| format!(": {reason}"));
         if task_in_argv {
-            // The PTY error can contain the entire command line. On Windows the
-            // system's own reason follows it.
-            let error = error.to_string();
-            let reason = error
-                .starts_with("CreateProcessW `")
-                .then(|| error.rsplit_once("` failed: "))
-                .flatten()
-                .map_or(String::new(), |(_, reason)| format!(": {reason}"));
             anyhow::anyhow!("could not spawn the agent with its initial task{reason}")
+        } else if quotes_command_line {
+            anyhow::anyhow!("could not spawn `{program}`{reason}")
+        } else if shown.starts_with("invalid encoding for command line argument") {
+            anyhow::anyhow!("could not spawn `{program}`: an argument contains NUL")
         } else {
             error.context("spawn command")
         }
@@ -2041,9 +2042,40 @@ fn next_input_state(state: u64, submitted: Option<bool>) -> u64 {
     (revision << 1) | u64::from(draft)
 }
 
+/// Classification of keyboard input while startup automation is pending.
+pub(crate) enum StartupKey {
+    /// Enter (confirms the current option on a card).
+    Answer,
+    /// Single ASCII digit choosing a numbered option on a card.
+    Digit(u8),
+    /// `y` / `Y` approving a `y/n` card.
+    Yes,
+    /// Card navigation (arrows, Tab/Shift+Tab, Home/End, PageUp/PageDown, Space).
+    Navigate,
+    /// Any other key (typed text, Esc/Ctrl+C cancel, Ctrl+R, Backspace, paste):
+    /// takes over the keyboard from startup.
+    Text,
+}
+
+impl StartupKey {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        match bytes {
+            b"\r" => Self::Answer,
+            [digit] if digit.is_ascii_digit() => Self::Digit(*digit),
+            b"y" | b"Y" => Self::Yes,
+            b"\t" | b" " | b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1bOA"
+            | b"\x1bOB" | b"\x1bOC" | b"\x1bOD" | b"\x1b[Z" | b"\x1b[H" | b"\x1b[F" | b"\x1bOH"
+            | b"\x1bOF" | b"\x1b[1~" | b"\x1b[4~" | b"\x1b[5~" | b"\x1b[6~" => Self::Navigate,
+            _ => Self::Text,
+        }
+    }
+}
+
 /// See [`crate::send_check::SinceEnter`].
 #[derive(Clone, Copy, Default)]
 struct InputSinceEnter {
+    /// Input revision at the last key or paste. Pointer reports leave it alone.
+    key_rev: u64,
     typed: Option<Instant>,
     pasted: Option<Instant>,
     /// See [`TerminalSession::unsent_text`].
@@ -2319,7 +2351,7 @@ pub struct TerminalSession {
     path_paste_error: Mutex<Option<crate::PathPasteErrorHandler>>,
     text_paste_error: Mutex<Option<crate::TextPasteErrorHandler>>,
     paste_shell: PasteShell,
-    control_paste: crate::control_paste::ControlPaste,
+    pub(crate) control_paste: crate::control_paste::ControlPaste,
     /// The local working directory the child was spawned in — the base for
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
     /// locally with no cwd set and resolve remote paths via `remote_cwd`.
@@ -2403,6 +2435,7 @@ pub struct TerminalSession {
     tmux_input: Option<crate::control_input::TmuxInput>,
     tmux_titles: Option<Arc<TmuxTitles>>,
     pending_startup: Arc<crate::startup::InputState>,
+    pub(crate) startup_keyboard: std::sync::OnceLock<crate::view::StartupKeyboard>,
     /// The job this pane's local process tree runs in, when it has a memory
     /// limit (see [`crate::pane_job`]). Dropped after the child is killed;
     /// processes still in it keep running.
@@ -2745,7 +2778,7 @@ impl TerminalSession {
             .flatten();
         // The retry is for a program that never started, so only one gets the task.
         let spawned = {
-            let _quiet = task_in_argv.then(TaskSpawn::begin);
+            let _quiet = ProgramSpawn::begin();
             spawn_on_pty(pair, builder, open_pty)
         };
         if task_in_argv && let Some(owner) = &spec.startup_turn {
@@ -2756,8 +2789,11 @@ impl TerminalSession {
                     .as_millis() as i64
             }));
         }
-        let (pair, child) =
-            spawned.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
+        let (pair, child) = spawned.map_err(|error| {
+            let error = CommandSpec::spawn_command_error(error, &program_name, task_in_argv);
+            log::error!("starting `{program_name}` failed: {error:#}");
+            error
+        })?;
         // portable-pty retries without a job Windows refused; only a child
         // really inside it is limited.
         #[cfg(windows)]
@@ -3067,6 +3103,7 @@ impl TerminalSession {
                 .map(|route| crate::control_input::TmuxInput::new(route, input_gate.clone())),
             tmux_titles,
             pending_startup: Arc::default(),
+            startup_keyboard: std::sync::OnceLock::new(),
             #[cfg(windows)]
             pane_job,
             _reader: reader_handle,
@@ -3436,7 +3473,11 @@ impl TerminalSession {
             // The wheel in a full-screen program that doesn't know the mouse.
             Some(MouseInput::Arrows) => {
                 let wheel = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
-                self.term.lock().mode().contains(wheel)
+                let sends_keys = self.term.lock().mode().contains(wheel);
+                if sends_keys && self.check_input_gate().is_ok() {
+                    self.note_keyboard_input(StartupKey::Navigate);
+                }
+                sends_keys
             }
             None => false,
         };
@@ -3657,15 +3698,39 @@ impl TerminalSession {
     /// PTY. An error means the terminal's writer is gone (its program exited and
     /// a write has already failed); `Ok` only means the bytes were queued.
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        self.check_input_gate()?;
+        if !data.is_empty() {
+            self.note_keyboard_input(StartupKey::from_bytes(data));
+        }
+        self.try_write_typed(data, puts_in_text(data))
+    }
+
+    /// Startup's own mode keys and Enter don't take the keyboard away from it.
+    pub(crate) fn write_startup_key(&self, data: &[u8]) {
+        let _ = self.try_write_typed(data, false);
+    }
+
+    fn note_keyboard_input(&self, key: StartupKey) {
+        if self.pending_startup_input()
+            && let Some(keyboard) = self.startup_keyboard.get()
+        {
+            keyboard.note_input(self, key);
+        }
+    }
+
+    /// A paste can be encoded as key records beginning with Esc. Recognize its
+    /// text before encoding so it still counts as a draft.
+    fn try_write_typed(&self, data: &[u8], text: bool) -> std::io::Result<()> {
         let mut writer = self.writer.lock();
         self.check_input_gate()?;
         // A local edit withholds ctl's delayed Enter even if the PTY refuses
         // it. The departure fence separately tracks bytes the writer accepted.
-        let text = puts_in_text(data) && !self.submission_pending.load(Ordering::Acquire);
-        self.admit_input(!data.is_empty(), data != b"\x1b");
-        if text {
-            self.since_enter.lock().text = true;
-        }
+        self.admit_input(!data.is_empty(), |since| {
+            if data != b"\x1b" {
+                since.typed = Some(Instant::now());
+            }
+            since.text |= text;
+        });
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
@@ -3684,9 +3749,8 @@ impl TerminalSession {
         }
     }
 
-    /// `typed` unless it puts nothing in the program's input box, as a bare Esc, or
-    /// hasn't yet, as input tmux still has to take.
-    fn admit_input(&self, nonempty: bool, typed: bool) {
+    /// Record every key. For tmux the worker records what landed later.
+    fn admit_input(&self, nonempty: bool, edit: impl FnOnce(&mut InputSinceEnter)) {
         self.scroll_input_to_bottom();
         if nonempty {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
@@ -3694,8 +3758,10 @@ impl TerminalSession {
             if submitted_enter {
                 *self.since_enter.lock() = InputSinceEnter::default();
                 self.trigger_runtime();
-            } else if typed {
-                self.since_enter.lock().typed = Some(Instant::now());
+            } else {
+                let mut since = self.since_enter.lock();
+                since.key_rev = self.input_rev();
+                edit(&mut since);
             }
             self.mark_interactive();
         }
@@ -3709,6 +3775,10 @@ impl TerminalSession {
         // This API admits a known prompt after `paste_prompt` has checked
         // the pane and input revision. Generic keyboard Enter uses
         // `mark_turn_submitted` and cannot prove prompt intent.
+        self.check_input_gate()?;
+        if !data.is_empty() {
+            self.note_keyboard_input(StartupKey::from_bytes(data));
+        }
         self.try_submit(data, true)
     }
 
@@ -3771,6 +3841,30 @@ impl TerminalSession {
         self.control_write_inner(input, true)
     }
 
+    fn note_control_input(&self, input: &crate::ControlInput) {
+        use crate::ControlInput;
+        // Check the card at dispatch. It may be gone when tmux reports delivery.
+        // ctl sends each press separately, except for a numbered answer
+        // whose digits together choose one option.
+        match input {
+            ControlInput::Keys { keys, .. } if self.pending_startup_input() => {
+                for key in keys {
+                    self.note_keyboard_input(StartupKey::from_bytes(&key.bytes(false)));
+                }
+            }
+            ControlInput::Answer { keys, .. } if !keys.is_empty() => {
+                self.note_keyboard_input(StartupKey::Answer);
+            }
+            ControlInput::Paste(text) if !text.is_empty() => {
+                self.note_keyboard_input(StartupKey::Text);
+            }
+            ControlInput::Submit | ControlInput::SubmitKey => {
+                self.note_keyboard_input(StartupKey::Answer)
+            }
+            _ => {}
+        }
+    }
+
     fn control_write_inner(
         self: &Arc<Self>,
         input: crate::ControlInput,
@@ -3779,28 +3873,46 @@ impl TerminalSession {
         use crate::control_input::Landing;
         use crate::{ControlInput, ControlWrite, ControlWriteError};
         let Some(tmux) = &self.tmux_input else {
+            if let Err(error) = self.check_input_gate() {
+                return ControlWrite::done(Err(ControlWriteError::Closed(error.to_string())));
+            }
+            let write_keys = |keys: &[muxel_core::control::Key], app_cursor| {
+                let data: Vec<_> = keys.iter().flat_map(|key| key.bytes(app_cursor)).collect();
+                self.try_write_typed(&data, puts_in_text(&data))
+            };
             let written = match &input {
                 ControlInput::Paste(text) => match self.control_paste.encode(text) {
-                    Ok(Some(encoded)) => self.try_write_input(encoded.as_bytes()),
-                    Ok(None) => self.try_paste(text),
+                    Ok(Some(encoded)) => {
+                        self.note_control_input(&input);
+                        self.try_write_typed(encoded.as_bytes(), !text.is_empty())
+                    }
+                    Ok(None) => match self.prepare_paste(text) {
+                        Ok(payload) => {
+                            self.note_control_input(&input);
+                            self.try_write_typed(&payload, !text.is_empty())
+                        }
+                        Err(error) => Err(error),
+                    },
                     Err(why) => {
                         return ControlWrite::done(Err(ControlWriteError::InvalidInput(why)));
                     }
                 },
-                ControlInput::Keys { keys, app_cursor } => self.try_write_input(
-                    &keys
-                        .iter()
-                        .flat_map(|key| key.bytes(*app_cursor))
-                        .collect::<Vec<u8>>(),
-                ),
-                ControlInput::Answer { keys, .. } => self.try_write_input(
-                    &keys
-                        .iter()
-                        .flat_map(|key| key.bytes(false))
-                        .collect::<Vec<u8>>(),
-                ),
-                ControlInput::Submit => self.try_submit_input(b"\r"),
-                ControlInput::SubmitKey => self.try_submit(b"\r", false),
+                ControlInput::Keys { keys, app_cursor } => {
+                    self.note_control_input(&input);
+                    write_keys(keys, *app_cursor)
+                }
+                ControlInput::Answer { keys, .. } => {
+                    self.note_control_input(&input);
+                    write_keys(keys, false)
+                }
+                ControlInput::Submit => {
+                    self.note_control_input(&input);
+                    self.try_submit(b"\r", true)
+                }
+                ControlInput::SubmitKey => {
+                    self.note_control_input(&input);
+                    self.try_submit(b"\r", false)
+                }
             };
             if written.is_ok() && matches!(input, ControlInput::Paste(_)) {
                 self.paste_landed();
@@ -3809,6 +3921,10 @@ impl TerminalSession {
                 written.map_err(|error| ControlWriteError::Closed(error.to_string())),
             );
         };
+        if let Err(error) = self.check_input_gate() {
+            return ControlWrite::done(Err(ControlWriteError::Closed(error.to_string())));
+        }
+        self.note_control_input(&input);
         let epoch = self.input_epoch();
         let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
         let (nonempty, landing) = match &input {
@@ -3828,7 +3944,7 @@ impl TerminalSession {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
             } else {
-                self.admit_input(nonempty, false);
+                self.admit_input(nonempty, |_| {});
             }
         }) {
             Ok(write) => write,
@@ -3839,11 +3955,17 @@ impl TerminalSession {
     /// A prompt ctl pasted is in the input box, or may be.
     pub(crate) fn paste_landed(&self) {
         let now = Some(Instant::now());
-        *self.since_enter.lock() = InputSinceEnter {
-            typed: now,
-            pasted: now,
-            text: true,
-        };
+        let mut since = self.since_enter.lock();
+        since.typed = now;
+        since.pasted = now;
+        since.text = true;
+    }
+
+    /// The last key revision (zero after submission) and whether a person
+    /// took over before the paste. Submitting a prompt doesn't undo that.
+    pub(crate) fn startup_input_state(&self) -> (u64, bool) {
+        let taken = self.startup_keyboard.get().is_some_and(|keys| keys.taken());
+        (self.since_enter.lock().key_rev, taken)
     }
 
     /// Whether text went in since the last Enter, for an agent whose input box muxel can't
@@ -4001,15 +4123,15 @@ impl TerminalSession {
     }
 
     fn scroll_input_to_bottom(&self) {
-        // Skip scroll work when already pinned to the live row — every key
-        // otherwise takes the term mutex for a no-op scroll under load.
-        {
-            let mut term = self.term.lock();
-            if term.grid().display_offset() != 0 {
-                term.scroll_display(Scroll::Bottom);
-                self.pending_damage.lock().merge(ContentDamage::Full);
-                self.bump_content();
-            }
+        self.set_display_offset(0);
+    }
+
+    fn scrolled(&self, returned_to_bottom: bool) {
+        self.bump_content();
+        // A reply may have finished in scrollback with no more output to
+        // wake the status reader once the live prompt is visible again.
+        if returned_to_bottom {
+            self.trigger_runtime();
         }
     }
 
@@ -4337,19 +4459,33 @@ impl TerminalSession {
     /// Paste text and report admission to the PTY writer. Success does not
     /// confirm that the child consumed the text.
     pub fn try_paste(&self, text: &str) -> std::io::Result<()> {
+        self.check_input_gate()?;
+        let payload = self.prepare_paste(text)?;
+        if !text.is_empty() {
+            self.note_keyboard_input(StartupKey::Text);
+        }
+        self.try_write_typed(&payload, !text.is_empty())
+    }
+
+    pub(crate) fn write_paste(&self, text: &str) -> std::io::Result<()> {
+        let payload = self.prepare_paste(text)?;
+        self.try_write_typed(&payload, !text.is_empty())
+    }
+
+    fn prepare_paste(&self, text: &str) -> std::io::Result<Vec<u8>> {
         if let Some(encoded) = self
             .control_paste
             .clipboard(text)
             .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?
         {
-            return self.try_write_input(encoded.as_bytes());
+            return Ok(encoded.into_bytes());
         }
         let payload = if self.is_bracketed_paste() {
             format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
-        self.try_write_input(payload.as_bytes())
+        Ok(payload.into_bytes())
     }
 
     /// Paste filesystem paths into the PTY (drag-drop / clipboard files).
@@ -4432,7 +4568,7 @@ impl TerminalSession {
 
         // Decide what the wheel means, reading every relevant mode under one lock.
         enum Wheel {
-            Scrolled,
+            Scrolled { returned_to_bottom: bool },
             MouseReport { sgr: bool },
             Arrows { app_cursor: bool },
         }
@@ -4450,16 +4586,17 @@ impl TerminalSession {
                     app_cursor: mode.contains(TermMode::APP_CURSOR),
                 }
             } else {
+                let in_history = term.grid().display_offset() != 0;
                 term.scroll_display(Scroll::Delta(lines));
-                Wheel::Scrolled
+                Wheel::Scrolled {
+                    returned_to_bottom: in_history && term.grid().display_offset() == 0,
+                }
             }
         };
 
         let count = lines.unsigned_abs().min(100) as usize;
         match action {
-            Wheel::Scrolled => {
-                self.bump_content();
-            }
+            Wheel::Scrolled { returned_to_bottom } => self.scrolled(returned_to_bottom),
             Wheel::MouseReport { sgr } => {
                 let mut buf = Vec::with_capacity(count * 16);
                 for _ in 0..count {
@@ -4468,6 +4605,10 @@ impl TerminalSession {
                 self.write_pointer(&buf, true);
             }
             Wheel::Arrows { app_cursor } => {
+                // Alternate scroll sends actual keys to the program.
+                if self.check_input_gate().is_ok() {
+                    self.note_keyboard_input(StartupKey::Navigate);
+                }
                 let seq: &[u8] = match (lines > 0, app_cursor) {
                     (true, true) => b"\x1bOA", // scroll up → Up arrow
                     (true, false) => b"\x1b[A",
@@ -4606,12 +4747,13 @@ impl TerminalSession {
     /// to the bottom.
     pub fn clear_scrollback(&self) {
         let mut term = self.term.lock();
+        let in_history = term.grid().display_offset() != 0;
         term.grid_mut().clear_history();
         term.scroll_display(Scroll::Bottom);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
         self.viewers.changed();
-        self.bump_content();
+        self.scrolled(in_history);
     }
 
     /// Set the search needle the element highlights (empty string clears it).
@@ -4872,7 +5014,7 @@ impl TerminalSession {
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
             drop(term);
-            self.bump_content();
+            self.scrolled(target == 0);
         }
     }
 
@@ -5205,6 +5347,11 @@ impl TerminalSession {
     /// rather than treating a cached spinner frame as permanent Working.
     pub fn title_age(&self) -> Option<Duration> {
         self.title_changed_at.lock().as_ref().map(Instant::elapsed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_title_age_for_test(&self, age: Duration) {
+        *self.title_changed_at.lock() = Some(Instant::now() - age);
     }
 
     /// The running TUI switched provider conversations at some instant in
@@ -5745,6 +5892,74 @@ pub fn resolve_program_for_spawn(program: &str) -> String {
     }
 }
 
+/// What a Windows batch file's runner refuses in an argument (`BATCH_RUNNER`).
+pub const BATCH_SYNTAX: [char; 9] = ['"', '%', '&', '|', '<', '>', '^', '\r', '\n'];
+
+/// CreateProcessW takes 32,767 UTF-16 units in all; the rest is left for what
+/// muxel adds as it spawns.
+#[cfg(windows)]
+const MAX_COMMAND_UNITS: usize = 31_000;
+
+/// The length of a Windows command line, estimated on the high side: quoting
+/// can double a quote or a backslash.
+#[cfg(windows)]
+fn command_line_units<'a>(args: impl Iterator<Item = &'a str>) -> usize {
+    args.map(|arg| {
+        let doubled = arg.bytes().filter(|byte| b"\"\\".contains(byte)).count();
+        arg.encode_utf16().count() + doubled + 3
+    })
+    .sum()
+}
+
+/// Why Windows can't start a program with the arguments it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMisfit {
+    /// It is a batch file, and an argument holds [`BATCH_SYNTAX`].
+    BatchSyntax,
+    /// It is a batch file, whose whole command line cmd.exe limits to 8,191.
+    BatchLength,
+    Length,
+}
+
+/// How complete the arguments given to [`launch_misfit`] are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchArgs {
+    /// Before the pane exists: muxel adds a few more as it starts.
+    Planned,
+    Final,
+}
+
+/// Whether starting `program` with `args` is sure to fail. Never, elsewhere
+/// than on Windows: the limits there are far above what a pane is given.
+pub fn launch_misfit(program: &str, args: &[String], stage: LaunchArgs) -> Option<LaunchMisfit> {
+    #[cfg(windows)]
+    {
+        let program = resolve_program_for_spawn(program);
+        let units = command_line_units(
+            std::iter::once(program.as_str()).chain(args.iter().map(String::as_str)),
+        );
+        if !is_windows_batch_program(&program) {
+            return (units > MAX_COMMAND_UNITS).then_some(LaunchMisfit::Length);
+        }
+        // npm's shim builds a second command line, with the longer path of the
+        // script it runs, so a planned launch leaves room for that as well.
+        let limit = match stage {
+            LaunchArgs::Planned => 7_000,
+            LaunchArgs::Final => 8_100,
+        };
+        if args.iter().any(|arg| arg.contains(BATCH_SYNTAX)) {
+            Some(LaunchMisfit::BatchSyntax)
+        } else {
+            (units > limit).then_some(LaunchMisfit::BatchLength)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, args, stage);
+        None
+    }
+}
+
 /// Hook configuration contains JSON and must never cross cmd.exe reparsing.
 pub fn muse_config_supported(program: &str) -> bool {
     #[cfg(windows)]
@@ -5759,27 +5974,28 @@ pub fn muse_config_supported(program: &str) -> bool {
 }
 
 thread_local! {
-    static SPAWNING_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPAWNING_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is starting a program with a task in its command line.
-/// The PTY library logs that whole line when the spawn fails.
-pub fn spawning_task() -> bool {
-    SPAWNING_TASK.get()
+/// Whether `target` is logging while this thread starts a program. On Windows
+/// the PTY library logs the whole command line when that fails, with any task or
+/// system prompt in it; muxel logs the reason itself.
+pub fn log_quotes_command_line(target: &str) -> bool {
+    target == "portable_pty::win::psuedocon" && SPAWNING_PROGRAM.get()
 }
 
-struct TaskSpawn;
+struct ProgramSpawn;
 
-impl TaskSpawn {
+impl ProgramSpawn {
     fn begin() -> Self {
-        SPAWNING_TASK.set(true);
+        SPAWNING_PROGRAM.set(true);
         Self
     }
 }
 
-impl Drop for TaskSpawn {
+impl Drop for ProgramSpawn {
     fn drop(&mut self) {
-        SPAWNING_TASK.set(false);
+        SPAWNING_PROGRAM.set(false);
     }
 }
 
@@ -9250,6 +9466,23 @@ mod runtime_fact_tests {
     }
 
     #[test]
+    fn a_paste_encoded_as_windows_codex_keys_is_still_a_draft() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let (mut session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn fixture");
+        let inner = std::sync::Arc::get_mut(&mut session).expect("fresh session");
+        inner.control_paste = crate::control_paste::ControlPaste::WindowsCodex;
+        session.try_paste("half a prompt").unwrap();
+        assert!(session.unsent_text());
+        session.kill();
+    }
+
+    #[test]
     fn only_text_that_was_not_sent_is_unsent() {
         let session = fixture();
         let shortcuts = ["\t", "\x1b", "\x1b[A", "\x1b[Z", "\x7f", "\x1bv", "\x03"];
@@ -10533,25 +10766,87 @@ mod startup_tests {
     #[test]
     fn a_spawn_failure_hides_the_task_and_keeps_the_reason() {
         let marker = "fake task marker for launch failure";
-        for task in [
-            format!("--prompt-interactive={marker}"),
-            format!("-- \"{marker}` failed: {marker}\""),
-        ] {
-            let error = CommandSpec::spawn_command_error(
-                anyhow::anyhow!(
-                    "CreateProcessW `{task}` in cwd `None` failed: Access is denied. (os error 5)"
-                ),
-                true,
-            );
-            let shown = format!("{error:#}");
-            assert!(shown.contains("spawn") && shown.contains("(os error 5)"));
-            assert!(!shown.contains(marker), "the task is in {shown:?}");
+        for task_in_argv in [true, false] {
+            for task in [
+                format!("--prompt-interactive={marker}"),
+                format!("-- \"{marker}` failed: {marker}\""),
+            ] {
+                let error = CommandSpec::spawn_command_error(
+                    anyhow::anyhow!(
+                        "CreateProcessW `{task}` in cwd `None` failed: Access is denied. (os error 5)"
+                    ),
+                    "agent.exe",
+                    task_in_argv,
+                );
+                let shown = format!("{error:#}");
+                assert!(shown.contains("spawn") && shown.contains("(os error 5)"));
+                assert!(!shown.contains(marker), "the task is in {shown:?}");
+            }
         }
         // Another failure can quote the task as well, and the task can look like
         // the words before the reason.
         let refused = format!("invalid encoding for \"x` failed: {marker}\"");
-        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), true);
+        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), "a", true);
         assert!(!format!("{refused:#}").contains(marker));
+        let refused = format!("invalid encoding for command line argument \"{marker}\\0\"");
+        let refused = CommandSpec::spawn_command_error(anyhow::anyhow!(refused), "a", false);
+        assert!(!format!("{refused:#}").contains(marker));
+        // One that names only the program stays whole.
+        let missing = anyhow::anyhow!("Unable to spawn a because it does not exist");
+        let missing = CommandSpec::spawn_command_error(missing, "a", false);
+        assert!(format!("{missing:#}").contains("does not exist"));
+    }
+
+    /// The error of a real failed launch, whose argument only the PTY library saw.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_windows_launch_keeps_its_arguments_out_of_the_error() {
+        let marker = "fake system prompt marker";
+        let file =
+            std::env::temp_dir().join(format!("muxel-not-a-program-{}.exe", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "not a program").unwrap();
+        let spec = CommandSpec::program(file.to_str().unwrap(), vec![marker.into()]);
+        let error = TerminalSession::spawn(spec, 80, 24)
+            .err()
+            .expect("no such format");
+        std::fs::remove_file(&file).unwrap();
+        let shown = format!("{error:#}");
+        assert!(shown.contains("os error"), "{shown}");
+        assert!(!shown.contains(marker), "{shown}");
+        assert!(!super::log_quotes_command_line(
+            "portable_pty::win::psuedocon"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_windows_cannot_start_is_told_beforehand() {
+        use super::{LaunchArgs, LaunchMisfit, launch_misfit};
+        let shim = std::env::temp_dir().join(format!("muxel-shim-{}.cmd", uuid::Uuid::new_v4()));
+        std::fs::write(&shim, "@exit /b 0").unwrap();
+        let native = std::env::current_exe().unwrap();
+        let misfit = |program: &std::path::Path, arg: &str, stage| {
+            launch_misfit(program.to_str().unwrap(), &[arg.to_string()], stage)
+        };
+        for stage in [LaunchArgs::Planned, LaunchArgs::Final] {
+            assert_eq!(misfit(&shim, "be terse, it's 'fine'", stage), None);
+            for syntax in ["\"", "%", "&", "|", "<", ">", "^", "\n"] {
+                assert_eq!(
+                    misfit(&shim, syntax, stage),
+                    Some(LaunchMisfit::BatchSyntax)
+                );
+                assert_eq!(misfit(&native, syntax, stage), None);
+            }
+            let long = "x".repeat(10_000);
+            assert_eq!(misfit(&shim, &long, stage), Some(LaunchMisfit::BatchLength));
+            assert_eq!(misfit(&native, &long, stage), None);
+            let longer = "x".repeat(32_767);
+            assert_eq!(misfit(&native, &longer, stage), Some(LaunchMisfit::Length));
+        }
+        let between = "x".repeat(7_500);
+        assert!(misfit(&shim, &between, LaunchArgs::Planned).is_some());
+        assert!(misfit(&shim, &between, LaunchArgs::Final).is_none());
+        std::fs::remove_file(shim).unwrap();
     }
 
     #[test]

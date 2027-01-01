@@ -36,6 +36,27 @@ fn dir_names(dir: &Path) -> DirNames {
 /// recursion, because only it reports `dir` being removed or renamed on every
 /// platform. Losing either detaches the watch from where the hook writes.
 pub(crate) fn claude_records(dir: &Path) -> WatchSpec {
+    watch_dir(
+        dir,
+        WatchFilter::RecordFiles {
+            dir: dir_names(dir),
+        },
+    )
+}
+
+/// Follow atomic replacements of just the choice, ignoring the other files
+/// that the app writes in this directory.
+pub(crate) fn local_theme(dir: &Path) -> WatchSpec {
+    let files = TrackedFiles::new(
+        dir_names(dir),
+        [PathBuf::from(muxel_store::local_theme::FILE_NAME)],
+        vec![],
+        vec![],
+    );
+    watch_dir(dir, WatchFilter::Tracked(Arc::new(files)))
+}
+
+fn watch_dir(dir: &Path, filter: WatchFilter) -> WatchSpec {
     let mut paths = vec![(dir.to_path_buf(), Recursion::Dir)];
     let mut lose_on = vec![dir_names(dir)];
     if let Some(parent) = dir.parent() {
@@ -44,9 +65,7 @@ pub(crate) fn claude_records(dir: &Path) -> WatchSpec {
     }
     WatchSpec {
         paths,
-        filter: WatchFilter::RecordFiles {
-            dir: dir_names(dir),
-        },
+        filter,
         lose_on,
     }
 }

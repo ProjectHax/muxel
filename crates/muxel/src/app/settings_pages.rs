@@ -57,7 +57,7 @@ impl MuxelApp {
     /// The theme chooser as a menu: what the search shows, where the swatch
     /// grid would not fit in a row.
     fn theme_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current_theme = cx.theme().theme_name().clone();
+        let current_theme = self.local_theme.picker_name(&self.theme, cx);
         DropdownButton::new("settings-theme")
             .small()
             .button(
@@ -186,14 +186,14 @@ impl MuxelApp {
         let pal = form.pal;
         let rem = form.rem;
         let swatches = &self.settings_ui.theme_swatches;
-        let current = cx.theme().theme_name().clone();
+        let current = self.local_theme.picker_name(&self.theme, cx);
         let gap = rem * 0.75;
         // As many columns as fit at a comfortable swatch width.
         let cols = (((form.w + gap) / (rem * 10.0 + gap)).floor() as usize).clamp(2, 6);
         let cell_w = (form.w - gap * (cols as f32 - 1.0)) / cols as f32;
         let expanded = self.settings_ui.themes_expanded;
 
-        // Collapsed: two rows, the theme in use first so it is always in view.
+        // Collapsed: put the Settings choice first, even while following a file.
         let mut order: Vec<usize> = (0..swatches.len()).collect();
         if !expanded {
             if let Some(at) = swatches.iter().position(|s| s.name == current) {

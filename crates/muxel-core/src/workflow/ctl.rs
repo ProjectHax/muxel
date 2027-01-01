@@ -52,8 +52,7 @@ fn ambiguous(query: &str, hits: &[&WorkflowRef]) -> String {
 /// ambiguity only when no name matches it.
 pub fn resolve_workflow(query: &str, all: &[WorkflowRef]) -> Result<Uuid, Error> {
     let query = query.trim();
-    let digits = query.chars().filter(char::is_ascii_hexdigit).count();
-    let by_id: Vec<&WorkflowRef> = if id_like(query) && digits >= 4 {
+    let by_id: Vec<&WorkflowRef> = if id_like(query) {
         all.iter().filter(|w| id_matches(w.id, query)).collect()
     } else {
         Vec::new()

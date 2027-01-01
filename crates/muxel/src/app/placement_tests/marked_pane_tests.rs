@@ -752,12 +752,16 @@ fn a_workflow_discarding_its_unchanged_worktree_keeps_enter_out_of_the_main_wind
         });
         let own = pop_out(cx, &panes.app, main, step.iid);
         cx.simulate_input(own, "half a sen");
+        // Removal waits for the check of the other terminal's folder.
+        panes.app.update(cx, |app, cx| {
+            app.discard_run_worktree(wid, cx);
+        });
+        cx.run_until_parked();
         assert!(
             panes
                 .app
-                .update(cx, |app, cx| app.discard_run_worktree(wid, cx))
+                .read_with(cx, |app, _| app.workspace.worktree(wid).is_none())
         );
-        cx.run_until_parked();
         assert_eq!(panes.closed(cx), "closed: two");
         to_front(cx, main);
         let session = &panes.get("one").session;
@@ -1973,6 +1977,29 @@ fn a_project_that_comes_back_without_the_pane_typed_in_is_typed_in_again() {
     });
 }
 
+/// Its search closed with the window, and you go on in the pane you were in.
+#[test]
+fn a_project_that_comes_back_is_typed_in_after_its_search() {
+    in_its_own_window(|cx, own, panes| {
+        let app = panes.app.clone();
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        click_beside_the_panes(cx, main, panes);
+        to_front(cx, own);
+        cx.simulate_keystrokes(own, SEARCH);
+        assert!(app.read_with(cx, |app, _| app.term_search.is_some()));
+        cx.update_window(own, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        to_front(cx, main);
+        assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: four, typed in: four, closed: "
+        );
+    });
+}
+
 #[test]
 fn a_project_that_gets_its_own_window_is_typed_in_there() {
     for (before, expected) in [
@@ -2933,8 +2960,7 @@ fn a_question_in_a_popped_out_window_keeps_the_keyboard_from_no_other_pane() {
     });
 }
 
-/// The bar is drawn in the main window. What you type for it must not run in the shell
-/// you opened it from.
+/// What you type for it must not run in the shell you opened it from.
 #[test]
 fn a_search_from_a_projects_own_window_is_typed_in_no_pane() {
     in_its_own_window(|cx, own, panes| {

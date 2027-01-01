@@ -82,6 +82,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings   # warnings are errors
 cargo test --workspace                                   # unit/integration tests
 cargo build -p muxel                                     # the GUI binary
+scripts/check-secrets.sh --all                           # secret scan (.betterleaks.toml)
 ```
 
 - **Where tests go** — pure logic in `muxel-core` (pane ops, worktree, presets,
@@ -162,6 +163,7 @@ The release workflow refuses to build a tag whose catalogs are incomplete
 ## Git commits
 
 - Never put personal email, phone, home paths, API keys, or session URLs in commits.
+- Run `scripts/check-secrets.sh --staged` (or wire it into a `pre-commit` hook) to catch leaked credentials before committing; CI runs `scripts/check-secrets.sh --all` with `.betterleaks.toml` (Betterleaks v2).
 - Do not append `Claude-Session:`, `Co-Authored-By:`, or other attribution trailers unless I explicitly ask.
 - Before committing, run `git config user.email` and confirm it is the project's intended commit identity (not a personal address).
 - Commit messages: subject + body only — no tooling metadata or session links.

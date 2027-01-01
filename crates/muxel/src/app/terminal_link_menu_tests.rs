@@ -55,10 +55,19 @@ fn spawn_host(
     .with_cwd(cwd.to_string_lossy().into_owned());
 
     let pane = Uuid::new_v4();
+    let pane_size = size(px(900.0), px(300.0));
     let mut terminal_view = None;
-    let window = cx.add_window(|window, cx| {
-        let launch = TerminalLaunch::spawn(spec, (80, 12)).expect("spawn");
-        let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
+    let window = cx.open_window(pane_size, |window, cx| {
+        // A column resize during the drag clears the selection. Start at the grid we paint.
+        let family = gpui::SharedString::default();
+        let font_size = 14.0;
+        let grid = muxel_terminal::pane_grid(window, &family, font_size, pane_size);
+        let launch = TerminalLaunch::spawn(spec, grid).expect("spawn");
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(launch, pane, Instant::now(), window, cx);
+            view.set_config(family, font_size);
+            view
+        });
         terminal_view = Some(view.clone());
         let host = cx.new(|_| PaneHost {
             view,
@@ -71,7 +80,6 @@ fn spawn_host(
     let session = view.read_with(cx, |v, _| v.session().clone());
 
     let mut visual = VisualTestContext::from_window(handle, cx);
-    visual.simulate_resize(size(px(900.0), px(300.0)));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         visual

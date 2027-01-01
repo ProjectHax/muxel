@@ -569,23 +569,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             project,
             mut options,
         }) => {
-            if options.prompt.as_deref() == Some("-") {
-                let mut text = String::new();
-                match std::io::stdin().read_to_string(&mut text) {
-                    Ok(_) if !text.trim().is_empty() => {
-                        options.prompt = Some(text.trim_end_matches(['\r', '\n']).to_string())
-                    }
-                    Ok(_) => {
-                        return fail(
-                            "`new --prompt -` read no text from stdin".into(),
-                            2,
-                            Task::None,
-                        );
-                    }
-                    Err(error) => {
-                        return fail(format!("reading stdin: {error}").into(), 2, Task::None);
-                    }
-                }
+            if let Err(error) = read_new_texts(&mut options, &mut std::io::stdin()) {
+                return fail(error.into(), 2, Task::None);
             }
             options.requesting_pane = std::env::var(control::INSTANCE_ID_ENV)
                 .ok()
@@ -610,6 +595,56 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         Err(error) => fail(error, 1, task),
     }
+}
+
+/// Fill in the texts `new` was told to read from stdin or a file. Both are read
+/// here, so a relative path is the caller's and muxel is sent only the text.
+fn read_new_texts(
+    options: &mut control::NewOptions,
+    stdin: &mut impl std::io::Read,
+) -> Result<(), String> {
+    for (flag, option) in [
+        ("--prompt", &mut options.prompt),
+        ("--system-prompt", &mut options.system_prompt),
+    ] {
+        if option.as_deref() != Some("-") {
+            continue;
+        }
+        let mut text = String::new();
+        stdin
+            .read_to_string(&mut text)
+            .map_err(|error| format!("reading stdin: {error}"))?;
+        if text.trim().is_empty() {
+            return Err(format!("`new {flag} -` read no text from stdin"));
+        }
+        *option = Some(text.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if let Some(path) = options.system_prompt_file.take() {
+        // Bound the read before UTF-8 decoding so a huge file cannot exhaust
+        // memory while still accepting pipes and process substitutions.
+        const MAX_FILE_BYTES: u64 = 1 << 20;
+        let file = std::fs::File::open(&path)
+            .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        std::io::Read::take(file, MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!(
+                "{} is larger than 1 MiB (--system-prompt is limited to {} characters)",
+                path.display(),
+                control::MAX_PROMPT_CHARS
+            ));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if text.trim().is_empty() {
+            return Err(format!("{} has no text in it", path.display()));
+        }
+        options.system_prompt = Some(text.to_string());
+    }
+    options.validate()
 }
 
 /// Where a failed command stood with the task (prompt text) it carried.
@@ -884,7 +919,14 @@ fn process_alive(pid: u32) -> bool {
 /// One request to the running app. For mutations, only failures before sending
 /// are known to have done nothing. Read-only creation status can safely retry a
 /// transport failure after sending as well.
-fn request(command: Command) -> Result<Value, control::Error> {
+fn request(mut command: Command) -> Result<Value, control::Error> {
+    if let Command::Theme {
+        request: control::ThemeRequest::Follow(control::ThemeChoice::File { path, .. }),
+    } = &mut command
+    {
+        // Relative to the hook. Keep a symlink that the desktop may retarget.
+        *path = std::path::absolute(&*path).map_err(|e| format!("resolving theme path: {e}"))?;
+    }
     let path = endpoint_path()?
         .ok_or_else(|| control::Error::new(ErrorCode::HostUnavailable, "no data directory"))?;
     // Chosen once per `ctl` run, so `wait`'s repeated checks stay on one window.
@@ -2309,6 +2351,54 @@ mod tests {
             assert!(error.message.contains("v2 host refuses"));
         }
         assert_eq!(legacy.join().unwrap(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_reads_its_texts_from_stdin_and_a_file() {
+        use super::read_new_texts;
+        let dir = scratch("new-texts");
+        let file = dir.join("rules.md");
+        let from_file = || control::NewOptions {
+            prompt: Some("-".into()),
+            system_prompt_file: Some(file.clone()),
+            ..Default::default()
+        };
+        std::fs::write(&file, "\u{feff}# Rules\r\nbe terse\r\n").unwrap();
+        let mut options = from_file();
+        read_new_texts(&mut options, &mut "the task\r\n".as_bytes()).unwrap();
+        assert_eq!(options.prompt.as_deref(), Some("the task"));
+        assert_eq!(
+            options.system_prompt.as_deref(),
+            Some("# Rules\r\nbe terse\r\n")
+        );
+        assert_eq!(options.system_prompt_file, None);
+
+        let mut options = control::NewOptions {
+            system_prompt: Some("-".into()),
+            ..Default::default()
+        };
+        read_new_texts(&mut options, &mut "rules\n".as_bytes()).unwrap();
+        assert_eq!(options.system_prompt.as_deref(), Some("rules"));
+        options.system_prompt = Some("-".into());
+        let error = read_new_texts(&mut options, &mut "\n".as_bytes()).unwrap_err();
+        assert!(error.contains("--system-prompt -"), "{error}");
+
+        let too_long = "a".repeat(control::MAX_PROMPT_CHARS + 1);
+        let oversized = vec![b' '; (1 << 20) + 1];
+        for (bytes, why) in [
+            (b" \n".as_slice(), "no text"),
+            // What Windows PowerShell's `>` writes.
+            (b"\xff\xfeh\0i\0".as_slice(), "UTF-8"),
+            (too_long.as_bytes(), "limited to"),
+            (oversized.as_slice(), "1 MiB"),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let error = read_new_texts(&mut from_file(), &mut "task".as_bytes()).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_new_texts(&mut from_file(), &mut "task".as_bytes()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

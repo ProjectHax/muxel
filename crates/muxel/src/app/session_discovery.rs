@@ -1452,6 +1452,13 @@ impl MuxelApp {
         }
         if self.try_persist() {
             for update in updates {
+                if let Some(pane) = self.workspace.instance(update.pane)
+                    && is_codex_program(pane.program.as_deref())
+                    && pane.session_id != update.previous_id
+                    && let Some(view) = self.discovery_terminal(update.pane)
+                {
+                    view.update(cx, |view, cx| view.clear_codex_subagents(cx));
+                }
                 if let Some(claude) = update.claude {
                     self.remember_claude_hook(update.pane, Some(claude.launch), claude.handled);
                     session_binding::acknowledge_claude_binding(claude.record);
@@ -3295,7 +3302,11 @@ mod tests {
         ]
         .map(|(key, path)| (key.to_string(), path.display().to_string()));
         let pane = Uuid::new_v4();
-        assert!(session_binding::prepare_muse_hooks(&data, pane, &env, &[], None, false).is_some());
+        assert!(
+            session_binding::prepare_muse_hooks(&data, pane, &env, &[], None, false)
+                .unwrap()
+                .is_some()
+        );
         let launch = data.join(format!("provider-session-bindings/muse/{pane}/launch.json"));
         let launch: serde_json::Value =
             serde_json::from_slice(&std::fs::read(launch).unwrap()).unwrap();

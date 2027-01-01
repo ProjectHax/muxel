@@ -2,7 +2,7 @@
 //! Domain selection, validation and policy are real; the only replacements are
 //! window identity and the final methods that would focus, persist and spawn.
 
-use super::super::{ConfirmAction, PlacementMode, WorktreeChoice};
+use super::super::{ConfirmAction, PlacementMode, WorktreeChoice, resolve_agent_launch};
 use super::{ControlTurn, CtlResult, control_launch_spec, control_program_writable};
 use muxel_core::control::{self as ctl, CreationPolicy, ErrorCode};
 use muxel_core::readaloud;
@@ -58,6 +58,8 @@ struct MuxelApp {
     current_preset: usize,
     current_workspace: Option<Uuid>,
     workspace_busy: Option<Uuid>,
+    use_tmux: bool,
+    tmux_available: bool,
     confirm_quit: bool,
     restart_preparing: bool,
     show_quit_confirm: bool,
@@ -99,6 +101,8 @@ impl MuxelApp {
             current_preset: 0,
             current_workspace: Some(Uuid::new_v4()),
             workspace_busy: None,
+            use_tmux: false,
+            tmux_available: false,
             confirm_quit: false,
             restart_preparing: false,
             show_quit_confirm: false,
@@ -256,6 +260,106 @@ fn control_new_parameters_validate_before_mutation_and_preserve_allow_policy() {
         json!(["--model", "sonnet", "--effort", "high"])
     );
     assert_eq!(app.launches, 1);
+}
+
+#[test]
+fn a_system_prompt_is_refused_before_a_pane_opens_when_the_launch_cannot_carry_it() {
+    let mut app = MuxelApp::fixture();
+    app.presets = vec![AgentPreset::claude()];
+    app.current_preset = 0;
+    let rules = |text: &str| ctl::NewOptions {
+        system_prompt: Some(text.into()),
+        ..Default::default()
+    };
+    app.presets[0].injection = muxel_core::InjectionMode::TypeIn;
+    app.refuses_without_mutation(rules("be terse"), "no channel");
+    app.presets[0] = AgentPreset::claude();
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join(format!("muxel-rules-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(&shim, "@echo off\r\n").unwrap();
+        app.presets[0].program = Some(shim.display().to_string());
+        for syntax in ["say \"hi\"", "100%", "a & b", "a | b", "<b>", "a ^ b"] {
+            app.refuses_without_mutation(rules(syntax), "from it");
+        }
+        app.refuses_without_mutation(rules(&"x".repeat(9_000)), "too long");
+        app.open(rules("be terse\nand kind"), &mut Window::default())
+            .unwrap();
+        assert_eq!(app.launches, 1);
+        // Not the caller's doing, so the reply doesn't ask them to change it.
+        app.workspace.projects[0].accomplishments_enabled = true;
+        app.refuses_without_mutation(rules("be terse"), "turn off accomplishments");
+        app.open(ctl::NewOptions::default(), &mut Window::default())
+            .unwrap();
+        app.workspace.projects[0].accomplishments_enabled = false;
+        app.launches = 1;
+        std::fs::remove_dir_all(dir).unwrap();
+        app.presets[0] = AgentPreset::claude();
+        app.presets[0].program = Some(std::env::current_exe().unwrap().display().to_string());
+        app.open(rules("say \"hi\" & <b>"), &mut Window::default())
+            .unwrap();
+        app.open(rules(&"x".repeat(10_000)), &mut Window::default())
+            .unwrap();
+        assert_eq!(app.launches, 3);
+    }
+}
+
+#[test]
+fn a_system_prompt_too_long_for_tmux_is_refused_before_a_pane_opens() {
+    let mut app = MuxelApp::fixture();
+    let mut preset = AgentPreset::claude();
+    preset.program = Some(std::env::current_exe().unwrap().display().to_string());
+    app.presets = vec![preset];
+    let rules = |text: String| ctl::NewOptions {
+        system_prompt: Some(text),
+        ..Default::default()
+    };
+    (app.use_tmux, app.tmux_available) = (true, true);
+    app.refuses_without_mutation(rules("é".repeat(10_000)), "too long");
+    app.open(rules("x".repeat(10_000)), &mut Window::default())
+        .unwrap();
+    // tmux isn't used where it isn't installed.
+    app.tmux_available = false;
+    app.open(rules("é".repeat(10_000)), &mut Window::default())
+        .unwrap();
+    assert_eq!(app.launches, 2);
+}
+
+/// Muse gets the text only through a hook, so where muxel can't add one the
+/// request is refused. The reply doesn't quote this computer's settings.
+#[test]
+fn a_system_prompt_muse_would_never_see_is_refused_before_a_pane_opens() {
+    let root = std::env::temp_dir().join(format!("muxel-muse-new-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("muse")).unwrap();
+    let settings = root.join("muse/settings.json");
+    let mut app = MuxelApp::fixture();
+    let mut preset = AgentPreset::muse();
+    // Never started: only its name and that it is no batch file matter.
+    preset.program = Some(root.join("muse.exe").display().to_string());
+    for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        preset.env.push(muxel_core::EnvVar {
+            key: name.into(),
+            value: root.display().to_string(),
+        });
+    }
+    app.presets = vec![preset];
+    let rules = || ctl::NewOptions {
+        system_prompt: Some("be terse".into()),
+        ..Default::default()
+    };
+    std::fs::write(&settings, "not JSON").unwrap();
+    app.refuses_without_mutation(rules(), "can't add its hook");
+    let error = app.open(rules(), &mut Window::default()).unwrap_err();
+    assert!(!error.message.contains("JSON"), "{error}");
+    // An ordinary pane still opens, without the hook.
+    app.open(ctl::NewOptions::default(), &mut Window::default())
+        .unwrap();
+    std::fs::write(&settings, "{}").unwrap();
+    app.open(rules(), &mut Window::default()).unwrap();
+    assert_eq!(app.launches, 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 const COMMAND_SETTING: &str = "Also allow typing into shell panes";

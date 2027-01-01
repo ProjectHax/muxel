@@ -34,7 +34,11 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings   # warnings are errors
 cargo test --workspace
 cargo build -p muxel
+scripts/check-secrets.sh --all
 ```
+
+To scan staged changes automatically before every commit, invoke
+`scripts/check-secrets.sh --staged` from a git `pre-commit` hook.
 
 `CLAUDE.md` documents the workspace layout and project conventions. Keep pure,
 testable logic in `muxel-core`, and add a `FEATURES.md` entry when you add or

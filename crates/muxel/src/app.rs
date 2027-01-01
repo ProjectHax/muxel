@@ -27,6 +27,7 @@ use gpui_component::tag::Tag;
 use gpui_component::{button::*, *};
 use muxel_core::accomplishments::{self, Accomplishment};
 use muxel_core::autopilot::{self, AutoAction, AutoContinue, BoxSeen, PaneActivity};
+use muxel_core::control::cursor_on_a_choice;
 use muxel_core::import::ImportCandidate;
 use muxel_core::library::menu::menu_list_max_height;
 use muxel_core::library::resolve::{SnippetStep, snippet_send_action};
@@ -78,6 +79,7 @@ mod claude_launch;
 mod claude_loop_tests;
 mod close_probes;
 mod cloud_ui;
+mod codex_background;
 #[cfg(all(test, windows))]
 mod codex_capture_tests;
 #[cfg(all(test, windows))]
@@ -115,6 +117,7 @@ mod last_pane_worktree_tests;
 mod libraries_ui;
 #[cfg(test)]
 mod local_save_tests;
+mod local_theme;
 #[cfg(all(test, not(target_os = "macos")))]
 mod markdown_copy_tests;
 pub(crate) mod markdown_links;
@@ -236,6 +239,7 @@ mod workflows_ui;
 mod worktree_discard_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
+mod worktree_users;
 
 use failed_launches::FailedLaunches;
 use front_dialog::{ByYou, FrontDialog};
@@ -2958,6 +2962,107 @@ mod page_icon_tests {
     }
 }
 
+/// Format a failed terminal launch error, preserving the original cause and
+/// adding an actionable hint when a remote pane's SSH client isn't on PATH.
+fn ssh_client_launch_error(
+    is_remote: bool,
+    program: &str,
+    on_path: bool,
+    error: &anyhow::Error,
+) -> String {
+    let original = format!("{error:#}");
+    if !is_remote || on_path {
+        return original;
+    }
+    let hint = match program {
+        "sshpass" => Some(t(
+            "Password auth needs `sshpass`. Use a key file or ssh-agent instead.",
+        )),
+        "ssh" => Some(t("Install the OpenSSH client (`ssh`).")),
+        _ => None,
+    };
+    match hint {
+        Some(hint) => format!("{original}\n{hint}"),
+        None => original,
+    }
+}
+
+#[cfg(test)]
+mod ssh_client_launch_error_tests {
+    use super::remote_editor_tests::with_app;
+    use super::ssh_client_launch_error;
+    use muxel_core::{Instance, PaneNode, Project, RemoteRef};
+    use uuid::Uuid;
+
+    #[test]
+    fn hints_apply_only_when_remote_ssh_client_is_missing_from_path() {
+        let err = anyhow::anyhow!("spawn failed");
+        let ssh = ssh_client_launch_error(true, "ssh", false, &err);
+        assert!(ssh.contains("spawn failed"), "{ssh}");
+        assert!(ssh.contains("Install the OpenSSH client (`ssh`)."), "{ssh}");
+
+        let sshpass = ssh_client_launch_error(true, "sshpass", false, &err);
+        assert!(sshpass.contains("spawn failed"), "{sshpass}");
+        assert!(
+            sshpass.contains("Password auth needs `sshpass`."),
+            "{sshpass}"
+        );
+
+        assert_eq!(
+            ssh_client_launch_error(true, "ssh", true, &err),
+            "spawn failed"
+        );
+        assert_eq!(
+            ssh_client_launch_error(false, "ssh", false, &err),
+            "spawn failed"
+        );
+        assert_eq!(
+            ssh_client_launch_error(true, "claude", false, &err),
+            "spawn failed"
+        );
+    }
+
+    #[test]
+    fn remote_project_with_missing_host_refuses_to_open_local_shell() {
+        with_app(|cx, window| {
+            window
+                .update(cx, |app, window, cx| {
+                    let mut project = Project::new("Gone host", "/srv/app");
+                    project.remote = Some(RemoteRef {
+                        host_id: Uuid::new_v4(),
+                        remote_root: "/srv/app".into(),
+                    });
+                    let pid = app.workspace.add_project(project);
+                    let mut inst = Instance::shell(pid);
+                    inst.tmux_session = Some("elsewhere".into());
+                    inst.is_runner = true;
+                    inst.system_prompt = Some("run task".into());
+                    inst.auto_submit = true;
+                    let iid = inst.id;
+                    app.workspace.add_instance(inst);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+
+                    assert!(app.command_for(iid, None).is_err());
+                    app.spawn_terminal(iid, window, cx);
+                    assert!(!app.terminals.contains_key(&iid));
+                    let shown = app.failed_launches.get(&iid).expect("launch error shown");
+                    assert!(shown.contains("not configured"), "{shown}");
+                    assert!(
+                        shown.contains(
+                            "Closing this pane won't stop any agent already running on the host."
+                        ),
+                        "{shown}"
+                    );
+                    assert!(!app.close_ends_session(iid, cx));
+                    let pane = app.workspace.instance(iid).unwrap();
+                    assert!(!pane.auto_submit);
+                    assert_eq!(pane.system_prompt.as_deref(), Some("run task"));
+                })
+                .unwrap();
+        });
+    }
+}
+
 /// Whether `program` resolves to an executable: a path is checked directly,
 /// otherwise each `PATH` entry is searched (so the agent picker can hide agents
 /// whose binary isn't installed).
@@ -3048,6 +3153,7 @@ const PROGRAM_SCAN_BACKSTOP: Duration = Duration::from_secs(60);
 /// What `refresh_status`'s probes last saw, so a quiet workspace starts no `git`
 /// and scans no `PATH` on most one-second ticks.
 struct StatusPolls {
+    codex: codex_background::Index,
     branches: RefreshGate<Uuid, integrations::GitRefStamp>,
     worktrees: RefreshGate<Uuid, PathBuf>,
     programs: RefreshGate<(), ProgramStamp>,
@@ -3056,6 +3162,7 @@ struct StatusPolls {
 impl Default for StatusPolls {
     fn default() -> Self {
         Self {
+            codex: Default::default(),
             // An unchanged project's branches wait for the stamp's own backstop.
             branches: RefreshGate::per_stamp(integrations::GitRefStamp::backstop),
             worktrees: RefreshGate::new(QUIET_WORKTREE_CHANGES_EVERY),
@@ -3117,6 +3224,11 @@ fn resolve_agent_launch(
     } else {
         None
     };
+    // The caller's own system prompt goes where a preset's would, ahead of
+    // muxel's instructions.
+    if let Some(text) = instance.control_instructions.take() {
+        instance.system_prompt = Some(text);
+    }
     let mut codex_instructions = Vec::new();
     let is_codex = instance
         .program
@@ -3128,6 +3240,11 @@ fn resolve_agent_launch(
         // A TypeIn-only preset has no separate instruction channel. Keep the
         // caller's task exact rather than joining instructions onto its turn.
         instance.injection = InjectionMode::None;
+    }
+    if control_prompt {
+        // The task was taken out above, so what is left here is rules, which
+        // `take_codex_rules_prompt` would leave a runner to type.
+        instance.is_runner = false;
     }
     if is_codex && let Some(custom) = take_codex_rules_prompt(&mut instance, resuming) {
         codex_instructions.push(custom);
@@ -3304,6 +3421,69 @@ mod launch_instruction_transport_tests {
             let resumed = resolve_agent_launch(&instance, Some(&project), true);
             assert!(resumed.startup_input.is_none());
             assert!(!resumed.submit);
+        }
+    }
+
+    /// The caller's system prompt goes ahead of muxel's own instructions in the
+    /// one place the agent reads them, never into the task, and is still there
+    /// once the task has been erased.
+    #[test]
+    fn ctl_system_prompt_leads_the_instructions_and_never_reaches_the_task() {
+        let mut project = Project::new("repo", std::env::current_dir().unwrap());
+        project.memory_enabled = true;
+        for mut preset in [
+            AgentPreset::claude(),
+            AgentPreset::codex(),
+            AgentPreset::muse(),
+        ] {
+            preset.system_prompt = Some("preset rules".into());
+            let name = preset.name.clone();
+            let instructions = |launch: &muxel_core::ResolvedLaunch| match name.as_str() {
+                "Claude" => {
+                    let flags = launch
+                        .args
+                        .iter()
+                        .filter(|arg| *arg == "--append-system-prompt")
+                        .count();
+                    assert!(flags <= 1, "{:?}", launch.args);
+                    (flags == 1).then(|| launch.args.last().unwrap().clone())
+                }
+                "Codex" => launch.args.iter().find_map(|arg| {
+                    arg.strip_prefix("developer_instructions='''")
+                        .map(str::to_owned)
+                }),
+                _ => launch.session_context.clone(),
+            };
+            for task in [None, Some("the task".to_string())] {
+                let has_task = task.is_some();
+                let mut instance = muxel_core::control::NewOptions {
+                    system_prompt: Some("caller rules".into()),
+                    prompt: task.clone(),
+                    ..Default::default()
+                }
+                .instance(&project, std::slice::from_ref(&preset), 0)
+                .unwrap();
+                let launch = resolve_agent_launch(&instance, Some(&project), false);
+                assert_eq!(launch.startup_input, task, "{name}");
+                let sent = instructions(&launch).expect(&name);
+                assert!(sent.starts_with("caller rules"), "{name}: {sent}");
+                assert!(sent.contains("MEMORY.md"), "{name}: {sent}");
+                assert!(!sent.contains("preset rules"), "{name}: {sent}");
+                assert!(!sent.contains("the task"), "{name}: {sent}");
+
+                instance.consume_runner_prompt();
+                let fresh = resolve_agent_launch(&instance, Some(&project), false);
+                assert_eq!(fresh.startup_input, None);
+                assert_eq!(instructions(&fresh), Some(sent), "{name}, {has_task}");
+                // A resumed Codex would take them as a new turn.
+                let resumed = resolve_agent_launch(&instance, Some(&project), true);
+                assert_eq!(resumed.startup_input, None);
+                assert_eq!(
+                    instructions(&resumed).as_deref(),
+                    (name != "Codex").then_some("caller rules"),
+                    "{name}, {has_task}"
+                );
+            }
         }
     }
 
@@ -7538,17 +7718,7 @@ impl ReplySource {
         opts: &muxel_core::readaloud::SpeakOptions,
     ) -> Option<String> {
         use muxel_core::readaloud;
-        let screen = self.screen;
-        // The transcript is exact — the model's own markdown, with every tool call
-        // a separate entry — but only while it is the conversation on screen: a
-        // stale session binding must never read out some other conversation.
-        let reply = self
-            .transcript
-            .as_deref()
-            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(&jsonl, scope))
-            .filter(|reply| readaloud::reply_on_screen(reply, &screen))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))?;
+        let reply = self.last_reply(scope)?;
         let spoken = readaloud::speakable(&reply, opts);
         if spoken.is_empty() {
             return None;
@@ -7561,25 +7731,21 @@ impl ReplySource {
         })
     }
 
+    /// Keep the verified transcript with the reply so `ctl show` can take
+    /// its prompt from the same conversation.
+    fn transcript_reply(&self, scope: muxel_core::ReadAloudScope) -> Option<(String, String)> {
+        let jsonl = read_file_tail(self.transcript.as_deref()?, READ_ALOUD_TRANSCRIPT_BYTES)?;
+        let reply = muxel_core::readaloud::visible_claude_reply(&jsonl, &self.screen, scope)?;
+        Some((jsonl, reply))
+    }
+
     /// The pane's last reply as written, not as it would be spoken: the way
     /// `ctl show` finds it. The transcript's, while it is the conversation on
     /// screen; otherwise the screen's. Blocking — call it off the UI thread.
-    fn last_reply(self, scope: muxel_core::ReadAloudScope) -> Option<String> {
-        use muxel_core::readaloud;
-        let screen = self.screen;
-        let transcript = self
-            .transcript
-            .as_deref()
-            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .filter(|jsonl| {
-                // A stale session binding must never answer for another conversation.
-                readaloud::reply_from_claude_transcript(jsonl, scope)
-                    .is_some_and(|reply| readaloud::reply_on_screen(&reply, &screen))
-            });
-        transcript
-            .as_deref()
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(jsonl, scope))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))
+    fn last_reply(&self, scope: muxel_core::ReadAloudScope) -> Option<String> {
+        self.transcript_reply(scope)
+            .map(|(_, reply)| reply)
+            .or_else(|| muxel_core::readaloud::reply_from_screen(&self.screen, scope))
     }
 }
 
@@ -7762,6 +7928,10 @@ pub struct MuxelApp {
     /// Live browser panes, keyed by instance id (parallel to `editors`). On
     /// Linux these are placeholder views — the real browser is a separate window.
     browsers: HashMap<Uuid, Entity<crate::browser::BrowserView>>,
+    /// Tabs added by ctl open in this workspace that have never had a view.
+    waiting_pages: HashSet<Uuid>,
+    /// One visibility update after a change, even when it moves several tabs.
+    browser_visibility_pending: bool,
     /// The pane the toolbar actions target.
     active_instance: Option<Uuid>,
     /// The agent preset library and the one currently selected for new panes.
@@ -7876,9 +8046,11 @@ pub struct MuxelApp {
     codex_unconfirmed_resumes: HashSet<Uuid>,
     /// Full persisted settings (source of truth for config not mirrored above).
     settings: muxel_core::Settings,
-    /// Active theme name + mode override (persisted).
+    /// Only the Settings pick belongs in the saved appearance.
     theme: String,
     theme_mode: String,
+    local_theme: theme::local::LocalTheme,
+    poll_local_theme: bool,
     /// Toolbar toggles applied to newly-created agents.
     use_tmux: bool,
     use_worktree: bool,
@@ -8092,6 +8264,9 @@ pub struct MuxelApp {
     /// couldn't spawn), with the error. The pane shows it in place; Restart
     /// retries.
     failed_launches: FailedLaunches,
+    /// No SSH client started here. Restart clears the error before it can
+    /// ask for a password or find tmux. Neither gives Close a session to end.
+    unstarted_ssh: HashSet<Uuid>,
     /// Local save failures already reported (per target), so a persistent
     /// failure (disk full, read-only config dir) notifies once per cause
     /// instead of on every autosave. Cleared when that target saves again.
@@ -8556,9 +8731,15 @@ enum SearchItem {
     OpenIssue { issue: String, url: String },
 }
 
-/// Active terminal-scrollback search: the searching pane's match lines (buffer
+/// Active terminal-scrollback search: the window its bar is in, the bar, the
+/// searched pane and the terminal it had then, that terminal's match lines (buffer
 /// line indices, oldest→newest) and the current index.
 struct TermSearch {
+    window: AnyWindowHandle,
+    /// Has the box and the buttons in it.
+    bar: FocusHandle,
+    pane: Uuid,
+    terminal: EntityId,
     matches: Vec<i32>,
     idx: usize,
 }
@@ -8849,6 +9030,8 @@ struct PopoutAppState {
     reconnecting: bool,
     session_left: Option<SessionLeft>,
     claude_advice: Option<SharedString>,
+    /// A terminal's Auto switch, what its button reads and its tooltip.
+    auto: Option<(bool, SharedString, String)>,
     confirm: Option<PopoutConfirmState>,
 }
 
@@ -8862,7 +9045,7 @@ struct PopoutConfirmState {
 }
 
 impl PopoutAppState {
-    fn read(app: &MuxelApp, iid: Uuid) -> Self {
+    fn read(app: &MuxelApp, iid: Uuid, cx: &App) -> Self {
         let confirm = app
             .confirm
             .as_ref()
@@ -8881,6 +9064,14 @@ impl PopoutAppState {
             reconnecting: app.reconnecting.contains_key(&iid),
             session_left: app.session_left.get(&iid).copied(),
             claude_advice: app.claude_advice(iid),
+            auto: app
+                .popouts
+                .get(&iid)
+                .and_then(PopOut::terminal_view)
+                .map(|view| {
+                    let tip = app.auto_tooltip(iid, Some(view.read(cx)), false);
+                    (app.auto_continue_on(iid), app.auto_label(iid), tip)
+                }),
             confirm,
         }
     }
@@ -8906,7 +9097,7 @@ impl PopoutView {
         {
             cx.observe(&app, |this, app, cx| {
                 let app = app.read(cx);
-                let state = PopoutAppState::read(app, this.iid);
+                let state = PopoutAppState::read(app, this.iid, cx);
                 if this.app_state.as_ref() != Some(&state) {
                     this.close_confirm = app
                         .confirm
@@ -9243,9 +9434,10 @@ impl Render for WorkspaceWindow {
             let shown = self.shown.clone();
             app.update(cx, |app, cx| {
                 // Here as well as in the main window's render: a minimized main
-                // window draws nothing, and a diff pane this window shows
-                // still refreshes as it comes into view.
+                // window draws nothing, and a diff pane or overlay in this window
+                // still needs to refresh and hide native browser panes.
                 app.sync_diff_visibility(cx);
+                app.sync_browser_visibility(cx);
                 app.render_secondary_content(pid, &focus, &shown, window, cx)
             })
         } else {
@@ -10081,6 +10273,7 @@ impl Render for PopoutView {
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
         let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
+        let auto = self.app_state.as_ref().and_then(|state| state.auto.clone());
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -10209,6 +10402,25 @@ impl Render for PopoutView {
                                             .tooltip(t("Save"))
                                             .on_click(cx.listener(|this, _e, window, cx| {
                                                 this.save(window, cx)
+                                            }))
+                                    }))
+                                    .children(auto.map(|(on, label, tip)| {
+                                        Button::new("auto")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(on)
+                                            .label(label)
+                                            .tooltip(tip)
+                                            .on_click(cx.listener(|this, _e, _window, cx| {
+                                                let iid = this.iid;
+                                                if let Some(app) = cx
+                                                    .try_global::<MuxelHandle>()
+                                                    .and_then(|h| h.0.upgrade())
+                                                {
+                                                    app.update(cx, |app, cx| {
+                                                        app.toggle_auto_continue(iid, cx)
+                                                    });
+                                                }
                                             }))
                                     }))
                                     .child(
@@ -10935,6 +11147,9 @@ impl MuxelApp {
                     .update_in(cx, |this, window, cx| {
                         this.tick_loops(window, cx);
                         this.tick_workflows(window, cx);
+                        if this.poll_local_theme {
+                            this.sync_local_theme(cx);
+                        }
                     })
                     .is_err()
                     && view.upgrade().is_none()
@@ -11013,6 +11228,7 @@ impl MuxelApp {
         // theme), so deriving the saved theme here clobbered the user's choice.
         // The saved theme is set only on an explicit pick (see `set_theme`).
         cx.observe_global::<gpui_component::Theme>(|this, cx| {
+            this.local_theme.keep_active(cx);
             this.refresh_terminal_palettes(cx);
             cx.notify();
         })
@@ -11055,6 +11271,11 @@ impl MuxelApp {
 
         // After whatever made another pane the active one is done, and not while drawing.
         cx.observe_self(|this, cx| {
+            // A restart or workspace change can remove the searched terminal
+            // without anyone closing its bar. Uncover the pages in that case too.
+            if this.term_search.is_some() && this.searched_terminal().is_none() {
+                this.end_term_search(cx);
+            }
             let Some(main) = this.main_window.filter(|_| this.palette_is_over(cx)) else {
                 return;
             };
@@ -11240,23 +11461,7 @@ impl MuxelApp {
             _ => {}
         });
 
-        let term_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search terminal…")));
-        cx.subscribe_in(
-            &term_search_input,
-            window,
-            |this, input, ev: &InputEvent, _window, cx| match ev {
-                InputEvent::Change => {
-                    let q = input.read(cx).value().to_string();
-                    this.refresh_term_search(&q, cx);
-                }
-                // Enter steps to the previous (older) match — terminal search
-                // usually walks backward through recent scrollback.
-                InputEvent::PressEnter { .. } => this.term_search_step(-1, cx),
-                _ => {}
-            },
-        )
-        .detach();
+        let term_search_input = Self::term_search_box(window, cx);
 
         let talk_keys = TalkKeys::default();
         cx.set_global(talk_keys.clone());
@@ -11454,6 +11659,8 @@ impl MuxelApp {
             rich_clipboard: None,
             rich_copy_convert: muxel_core::rich_copy::markdown_to_html,
             browsers: HashMap::new(),
+            waiting_pages: HashSet::new(),
+            browser_visibility_pending: false,
             active_instance: None,
             presets,
             current_preset,
@@ -11501,6 +11708,8 @@ impl MuxelApp {
             codex_unconfirmed_resumes: HashSet::new(),
             theme: settings.theme.clone(),
             theme_mode: settings.theme_mode.clone(),
+            local_theme: Default::default(),
+            poll_local_theme: false,
             use_tmux: settings.default_use_tmux,
             use_worktree: settings.default_use_worktree,
             // Started behind other windows, it doesn't have the keyboard.
@@ -11723,6 +11932,7 @@ impl MuxelApp {
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
             failed_launches: FailedLaunches::default(),
+            unstarted_ssh: HashSet::new(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
             memory_ensured: HashSet::new(),
@@ -12281,9 +12491,11 @@ impl MuxelApp {
 
     /// Whether closing `iid` ends the tmux session on record for it: only if its terminal
     /// here was started in tmux. Otherwise that can be another computer's, which runs the
-    /// pane in tmux. Without a terminal here muxel can't tell.
+    /// pane in tmux. A failed SSH spawn never attached here. With no terminal
+    /// and no such failure, muxel can't tell.
     fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
-        self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx)
+        !self.unstarted_ssh.contains(&iid)
+            && (self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx))
     }
 
     /// Whether an agent can still be at work in the session on record for `iid` after a
@@ -12818,30 +13030,58 @@ impl MuxelApp {
             agent_program.as_deref(),
             session_resume.as_ref().map(|(args, _)| args.as_slice()),
         );
-        // Muse reports its root session through a managed hook file added for
-        // this launch. A tmux reattach keeps the surviving process's launch.
-        if muxel_core::muse::is_program(agent_program.as_deref())
+        // A `ctl new --system-prompt` pane never starts without the caller's text.
+        // One whose agent already runs in tmux has it.
+        let must_carry = inst.is_some_and(|i| i.control_instructions.is_some());
+        let reattaching = || {
+            inst.and_then(|i| {
+                let name = i.tmux_session.clone()?;
+                Some(SessionTarget::new(name, i.tmux_socket.clone()))
+            })
+            .is_some_and(|session| session_discovery::tmux_session_running(&session) == Some(true))
+        };
+        // Muse reports its root session, and gets its instructions, through a
+        // managed hook file added for this launch. A tmux reattach keeps the
+        // surviving process's launch.
+        if let Some(program) = agent_program.as_deref()
+            && muxel_core::muse::is_program(Some(program))
             && project.is_some_and(|project| project.remote.is_none())
-            && agent_program
-                .as_deref()
-                .is_some_and(muxel_terminal::muse_config_supported)
-            && let Some(data_dir) = muxel_store::data_dir()
-            && let Some(config) = crate::session_binding::prepare_muse_hooks(
-                &data_dir,
-                instance_id,
-                &resolved.env,
-                &resolved.args,
-                resolved.session_context.as_deref(),
-                inst.and_then(|i| {
-                    let name = i.tmux_session.clone()?;
-                    Some(SessionTarget::new(name, i.tmux_socket.clone()))
-                })
-                .is_some_and(|session| {
-                    session_discovery::tmux_session_running(&session) == Some(true)
-                }),
-            )
         {
-            muxel_core::muse::insert_hook_config(&mut resolved.args, config);
+            let reattaching = reattaching();
+            let hooks = if !muxel_terminal::muse_config_supported(program) {
+                Err(anyhow::anyhow!("a Windows batch file can't take its hooks"))
+            } else if let Some(data_dir) = muxel_store::data_dir() {
+                crate::session_binding::prepare_muse_hooks(
+                    &data_dir,
+                    instance_id,
+                    &resolved.env,
+                    &resolved.args,
+                    resolved.session_context.as_deref(),
+                    reattaching,
+                )
+            } else {
+                Err(anyhow::anyhow!("muxel has no data folder"))
+            };
+            let missing = match hooks {
+                Ok(Some(config)) => {
+                    muxel_core::muse::insert_hook_config(&mut resolved.args, config);
+                    None
+                }
+                Ok(None) => must_carry.then(|| "the preset's Extra args replace its hooks".into()),
+                Err(error) => {
+                    log::warn!("Muse pane session hooks unavailable: {error:#}");
+                    Some(format!("{error:#}"))
+                }
+            };
+            if must_carry
+                && !reattaching
+                && let Some(reason) = missing
+            {
+                anyhow::bail!(tf(
+                    "Muse wasn't started: its system prompt can't be passed to it ({reason}).",
+                    &[("reason", &reason)],
+                ));
+            }
         }
 
         // Claude emits an exact SessionStart event for an in-process `/resume`.
@@ -12935,6 +13175,12 @@ impl MuxelApp {
                 .effective(&self.identities);
             Some((host, r))
         });
+        if project.is_some_and(Project::is_remote) && remote.is_none() {
+            anyhow::bail!(
+                "{}",
+                t("The remote host for this project is not configured.")
+            );
+        }
         let local = remote.is_none();
 
         let remote_paste_shell = remote.as_ref().map(|(host, _)| {
@@ -12963,6 +13209,8 @@ impl MuxelApp {
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec =
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            // A fallback shell would run commands meant for the host on this computer.
+            spec.allow_shell_fallback = false;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -13128,6 +13376,26 @@ impl MuxelApp {
             };
             (spec, cwd, extra_env)
         };
+        if must_carry && local {
+            let in_tmux = inst.is_some_and(|i| i.tmux_session.is_some());
+            let too_long = if in_tmux {
+                muxel_core::tmux::command_bytes(spec.args.iter().map(String::as_str))
+                    > muxel_core::tmux::COMMAND_BYTES
+            } else {
+                // The runner of a batch file says itself which characters it refuses.
+                muxel_terminal::launch_misfit(
+                    &spec.program,
+                    &spec.args,
+                    muxel_terminal::LaunchArgs::Final,
+                )
+                .is_some_and(|misfit| misfit != muxel_terminal::LaunchMisfit::BatchSyntax)
+            };
+            if too_long && !reattaching() {
+                anyhow::bail!(t(
+                    "The agent wasn't started: its system prompt and muxel's instructions make too long a command line."
+                ));
+            }
+        }
         if !armed_resume {
             self.codex_unconfirmed_resumes.remove(&instance_id);
         }
@@ -13267,14 +13535,63 @@ impl MuxelApp {
     }
 
     /// Preparation refusals never reach TerminalLaunch's fallback-shell path.
-    fn refuse_terminal_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
+    fn refuse_terminal_launch(&mut self, iid: Uuid, mut error: String, cx: &mut Context<Self>) {
         // Immediate launches may fail preparation before claiming their task.
         // Settling the signal also covers that unowned Pending interval.
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
         self.terminal_launches.remove(&iid);
+        if self.is_remote_instance(iid) && self.mark_unstarted_remote_launch(iid, &mut error) {
+            self.persist();
+        }
         self.show_failed_launch(iid, error, cx);
         cx.notify();
+    }
+
+    fn is_remote_instance(&self, iid: Uuid) -> bool {
+        self.workspace
+            .instance(iid)
+            .and_then(|i| self.workspace.project(i.project_id))
+            .is_some_and(Project::is_remote)
+    }
+
+    /// Record that no SSH client started for remote pane `iid`: leave any
+    /// host tmux session alone on Close, disarm auto-submit so reopening
+    /// doesn't fire old loop tasks, and warn if a host session is on record.
+    /// Returns whether workspace state changed and needs persisting.
+    fn mark_unstarted_remote_launch(&mut self, iid: Uuid, pane_error: &mut String) -> bool {
+        self.unstarted_ssh.insert(iid);
+        let host_is_windows = self
+            .remote_host_for_instance(iid)
+            .is_some_and(|h| h.os.is_windows());
+        let disarmed = self
+            .workspace
+            .instance_mut(iid)
+            .is_some_and(|inst| !inst.control_prompt && inst.consume_runner_prompt());
+        if !host_is_windows
+            && self
+                .workspace
+                .instance(iid)
+                .is_some_and(|i| !i.literal_argv && i.tmux_session.is_some())
+        {
+            pane_error.push('\n');
+            pane_error.push_str(&t(
+                "Closing this pane won't stop any agent already running on the host.",
+            ));
+        }
+        disarmed
+    }
+
+    fn ssh_program_on_path(program: &str) -> bool {
+        #[cfg(all(test, windows))]
+        {
+            remote_reconnect_tests::program_on_path_override()
+                .unwrap_or_else(|| program_on_path(program))
+        }
+        #[cfg(not(all(test, windows)))]
+        {
+            program_on_path(program)
+        }
     }
 
     /// Pane `iid` couldn't be launched: it shows `error`, and Restart tries again.
@@ -13617,10 +13934,19 @@ impl MuxelApp {
     }
 
     fn fail_tmux_launch(&mut self, iid: Uuid, message: String) {
+        self.fail_tmux_launch_with_pane(iid, message.clone(), message);
+    }
+
+    fn fail_tmux_launch_with_pane(
+        &mut self,
+        iid: Uuid,
+        pane_error: String,
+        notice_message: String,
+    ) {
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
-        self.failed_launches.insert(iid, message.clone());
-        self.add_event(NotifKind::Error, t("Launch failed"), message);
+        self.failed_launches.insert(iid, pane_error);
+        self.add_event(NotifKind::Error, t("Launch failed"), notice_message);
     }
 
     /// Resolve legacy local ownership and move an extinct Default session only
@@ -13770,7 +14096,20 @@ impl MuxelApp {
                 let prepared = match prepared {
                     Ok(target) => target,
                     Err(error) => {
-                        this.fail_tmux_launch(iid, format!("{error:#}"));
+                        let program = if host.auth == SshAuth::Password
+                            && this.remote_password(&host).is_some()
+                        {
+                            "sshpass"
+                        } else {
+                            "ssh"
+                        };
+                        let on_path = Self::ssh_program_on_path(program);
+                        let message = ssh_client_launch_error(true, program, on_path, &error);
+                        let mut pane_error = message.clone();
+                        if this.mark_unstarted_remote_launch(iid, &mut pane_error) {
+                            this.persist();
+                        }
+                        this.fail_tmux_launch_with_pane(iid, pane_error, message);
                         cx.notify();
                         return true;
                     }
@@ -14090,15 +14429,27 @@ impl MuxelApp {
             Ok(launch) => launch,
             Err(error) => {
                 self.terminal_launches.remove(&instance_id);
-                if self.workspace.set_task_launch_hash(instance_id, None) {
+                let is_remote = self.is_remote_instance(instance_id);
+                let on_path = Self::ssh_program_on_path(&program);
+                let message = ssh_client_launch_error(is_remote, &program, on_path, &error);
+                let task_launch_changed = self.workspace.set_task_launch_hash(instance_id, None);
+                let mut pane_error = message.clone();
+                // Reopening a failed host pane after SSH returns must not send
+                // old tasks from a loop that's now off. Keep the task text
+                // so Restart still types it for the user to send.
+                let remote_changed =
+                    is_remote && self.mark_unstarted_remote_launch(instance_id, &mut pane_error);
+                if task_launch_changed || remote_changed {
                     self.persist();
+                }
+                if task_launch_changed {
                     self.sync_control(cx);
                 }
-                self.show_failed_launch(instance_id, format!("{error:#}"), cx);
+                self.show_failed_launch(instance_id, pane_error, cx);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
-                    format!("tried `{program}` in `{cwd}` — {error:#}"),
+                    format!("tried `{program}` in `{cwd}` — {message}"),
                 );
                 cx.notify();
                 return;
@@ -14111,6 +14462,7 @@ impl MuxelApp {
         }
         muxel_terminal::startup_event(instance_id, &program, "pty-spawn", started.elapsed(), 0);
         self.failed_launches.remove(&instance_id);
+        self.unstarted_ssh.remove(&instance_id);
         self.session_left.remove(&instance_id);
         let task_launch_hash = if let Some(error) = launch.launch_error().map(str::to_string) {
             self.add_event(
@@ -14411,14 +14763,19 @@ impl MuxelApp {
     /// saved theme is written, so background Theme-global mutations (zoom, OS
     /// appearance) can never overwrite it. The observer re-skins terminals.
     fn set_theme(&mut self, name: SharedString, cx: &mut Context<Self>) {
-        theme::apply_theme(&name, cx);
+        self.local_theme.stop(cx);
         self.theme = name.to_string();
+        self.local_theme.apply(&self.theme, cx);
         self.theme_mode = if cx.theme().mode.is_dark() {
             "dark".to_string()
         } else {
             "light".to_string()
         };
         self.persist_settings();
+        // Publish the Settings pick before other windows see the removal.
+        if let Err(e) = muxel_store::local_theme::clear() {
+            self.report_save_error(SaveTarget::Settings, format!("{e:#}"));
+        }
         cx.notify();
     }
 
@@ -14512,6 +14869,7 @@ impl MuxelApp {
                 }) && !self.terminals.contains_key(&iid)
                     && !self.editors.contains_key(&iid)
                     && !self.browsers.contains_key(&iid)
+                    && !self.waiting_pages.contains(&iid)
                     && !self.popouts.contains_key(&iid)
             });
         if !needs && !first_sync {
@@ -16012,7 +16370,18 @@ impl MuxelApp {
                 }
             }
             InstanceKind::Browser => {
-                if !self.browsers.contains_key(&iid) {
+                if !self.is_closing(iid) && !self.browsers.contains_key(&iid) {
+                    if self.waiting_pages.contains(&iid) {
+                        // Even creating a hidden native child can activate the app.
+                        if !window.is_window_active()
+                            || !self.shows_project(pid, window)
+                            || !self.on_screen(iid)
+                        {
+                            return;
+                        }
+                        self.waiting_pages.remove(&iid);
+                        cx.notify();
+                    }
                     let instance = self.workspace.instance(iid);
                     let url = instance.and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
@@ -16028,6 +16397,7 @@ impl MuxelApp {
                     let view =
                         cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
                     self.browsers.insert(iid, view);
+                    self.project_panes_changed(cx);
                 }
             }
         }
@@ -16190,6 +16560,7 @@ impl MuxelApp {
         self.show_close_list = false;
 
         self.failed_launches.clear();
+        self.unstarted_ssh.clear();
         self.control_turns.clear();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
@@ -16212,6 +16583,7 @@ impl MuxelApp {
         }
         self.pending_editor_redock.clear();
         self.pending_browser_redock.clear();
+        self.waiting_pages.clear();
         // Drop the native webviews with their workspace. Left alive, they keep
         // instance ids the new workspace will reuse, and the orphaned WebView2
         // children outlive the panes they belonged to.
@@ -17013,6 +17385,7 @@ impl MuxelApp {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
+        self.project_panes_changed(cx);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
             p.last_focused_instance = Some(iid);
         }
@@ -17091,6 +17464,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if self.waiting_pages.contains(&iid) {
+            self.spawn_project_pane(iid, window, cx);
         }
         let mut has_view = true;
         if let Some(view) = self.terminals.get(&iid) {
@@ -18080,12 +18456,27 @@ impl MuxelApp {
         if self.pane_keeps_worktree(wid, &w.name, cx) {
             return;
         }
-        let done = self.when_done();
         let Some(loc) = self.repo_loc(w.project_id) else {
             let why = t("The remote host for this project is not configured.");
             self.add_event(NotifKind::Error, t("Delete worktree failed"), why);
             return cx.notify();
         };
+        if matches!(loc, integrations::RepoLoc::Local(_)) {
+            return self.when_unused(Some(wid), w.path.clone(), cx, move |app, cx| {
+                app.delete_unused_worktree(w, loc, cx)
+            });
+        }
+        self.delete_unused_worktree(w, loc, cx);
+    }
+
+    fn delete_unused_worktree(
+        &mut self,
+        w: Worktree,
+        loc: integrations::RepoLoc,
+        cx: &mut Context<Self>,
+    ) {
+        let wid = w.id;
+        let done = self.when_done();
         self.worktrees_going.insert(wid);
         cx.spawn(async move |this, cx| {
             let delete = async move {
@@ -18527,11 +18918,12 @@ impl MuxelApp {
             })
             .then(home_dir)
             .flatten();
+        let mut parents = self.codex_parents(codex_home.as_deref(), cx);
         let mut codex_name_index = std::mem::take(&mut self.codex_name_index);
         let mut polls = std::mem::take(&mut self.status_polls);
         let writes = std::mem::take(&mut self.worktree_writes);
         cx.spawn(async move |this, cx| {
-            let (programs, branches, changes, codex_names, codex_name_index, polls) = cx
+            let (programs, branches, changes, codex_names, codex_name_index, polls, parents) = cx
                 .background_executor()
                 .spawn(async move {
                     let now = Instant::now();
@@ -18604,6 +18996,7 @@ impl MuxelApp {
                             Some((id, count))
                         })
                         .collect();
+                    parents.refresh(&mut polls.codex);
                     let codex_names = codex_home.map(|home| {
                         codex_name_index
                             .refresh(&home)
@@ -18616,12 +19009,14 @@ impl MuxelApp {
                         codex_names,
                         codex_name_index,
                         polls,
+                        parents,
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.status_refresh_in_flight = false;
                 this.status_polls = polls;
+                parents.apply(this, cx);
                 this.codex_name_index = codex_name_index;
                 let mut changed = false;
                 if let Some((available, gh, sshpass, tmux)) = programs {
@@ -18967,8 +19362,10 @@ impl MuxelApp {
             }
             self.editors.remove(&iid);
             self.browsers.remove(&iid);
+            self.waiting_pages.remove(&iid);
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
+            self.unstarted_ssh.remove(&iid);
             self.claude_background.remove(&iid);
             self.claude_left.remove(&iid);
             if let Some(data_dir) = muxel_store::data_dir() {
@@ -19005,6 +19402,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.project_panes_changed(cx);
         if self.active_instance.is_some_and(|a| closed.contains(&a)) {
             self.active_instance = self
                 .workspace
@@ -20238,6 +20636,8 @@ impl MuxelApp {
         self.last_activity_labels
             .retain(|iid, _| live.contains(iid));
         self.exit_logged.retain(|iid| live.contains(iid));
+        self.auto.retain(|iid, _| live.contains(iid));
+        self.readings.retain(&live);
         let closed_mid_outage: Vec<Uuid> = self
             .reconnecting
             .keys()
@@ -20260,7 +20660,7 @@ impl MuxelApp {
             .retain(|iid, _| workspace.instance(*iid).is_some());
         self.attaching
             .retain(|iid| workspace.instance(*iid).is_some());
-        // Auto, the popup for its message and reading aloud are for docked panes only.
+        // Only docked panes have a popup for editing the Auto message.
         if self
             .auto_message_popup
             .is_some_and(|iid| !self.terminals.contains_key(&iid))
@@ -20276,9 +20676,6 @@ impl MuxelApp {
                 self.note_cut_off(window);
             }
         }
-        let docked: HashSet<Uuid> = self.terminals.keys().copied().collect();
-        self.auto.retain(|iid, _| docked.contains(iid));
-        self.readings.retain(&docked);
         // Auto-continue: nudge armed panes whose agent has stalled with work left.
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
@@ -20293,6 +20690,46 @@ impl MuxelApp {
             }
             cx.notify();
         }
+    }
+
+    /// “Auto*” means the pane is using its own message.
+    fn auto_label(&self, iid: Uuid) -> SharedString {
+        if self.auto_continue_on(iid) && self.has_own_continue_message(iid) {
+            SharedString::from(format!("{}*", t("Auto")))
+        } else {
+            t("Auto")
+        }
+    }
+
+    /// The Auto button's tooltip, and whether a right-click on it changes the message.
+    fn auto_tooltip(&self, iid: Uuid, view: Option<&TerminalView>, menu: bool) -> String {
+        let message = self.continue_message_for(iid);
+        let args = [("message", message.as_str())];
+        let tip = match (self.auto_continue_on(iid), menu) {
+            (true, true) => tf(
+                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
+                &args,
+            ),
+            (true, false) => tf(
+                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off.",
+                &args,
+            ),
+            (false, true) => tf(
+                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
+                &args,
+            ),
+            (false, false) => tf(
+                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen.",
+                &args,
+            ),
+        };
+        if !view.is_some_and(Self::auto_goes_by_keys) {
+            return tip;
+        }
+        let limit = t(
+            "muxel can't read this agent's input box. Auto-continue skips highlighted numbered choices and unsent text, but can miss other questions.",
+        );
+        format!("{tip} {limit}")
     }
 
     /// Whether pane `iid` has auto-continue switched on.
@@ -20326,8 +20763,7 @@ impl MuxelApp {
             return;
         }
         let Some(session) = self
-            .terminals
-            .get(&iid)
+            .terminal_view(iid)
             .map(|v| v.read(cx).session().clone())
         else {
             return;
@@ -20384,7 +20820,7 @@ impl MuxelApp {
         let Some(auto) = self.auto.get(&iid).filter(|auto| auto.enabled) else {
             return false;
         };
-        let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return false;
         };
         if !Arc::ptr_eq(view.session(), session) || view.exited() {
@@ -20394,17 +20830,23 @@ impl MuxelApp {
         if !session.keys_reach_agent()
             || view.status() == AgentStatus::Blocked
             || session.output_unparsed()
+            || view.claude_interrupt_hint()
         {
             return true;
         }
-        let alone = match view.input_box() {
+        let Some((input_box, screen)) = view.auto_continue_screen() else {
+            return false;
+        };
+        let alone = match input_box {
             Some(InputBox::Text(text)) => is_message(&text, message),
             Some(_) => false,
             // The menu of commands takes away what muxel knows Codex's box by. In one before
             // 0.179 any text can.
             None if view.codex_holds(message) => true,
-            // There's nothing to read in this agent's pane.
-            None => !auto.box_read() && Self::auto_goes_by_keys(view),
+            // A choice can replace the prompt after Auto typed its message.
+            None => {
+                !auto.box_read() && Self::auto_goes_by_keys(view) && !cursor_on_a_choice(&screen)
+            }
         };
         if alone {
             session.mark_prompt_submitted();
@@ -20576,18 +21018,27 @@ impl MuxelApp {
             .collect();
 
         for iid in armed {
-            let (Some(v), Some(a)) = (self.terminals.get(&iid), self.auto.get_mut(&iid)) else {
+            let v = terminal_view_in(iid, &self.terminals, &self.popouts, PopOut::terminal_view);
+            let (Some(v), Some(a)) = (v, self.auto.get_mut(&iid)) else {
                 continue;
             };
             let v = v.read(cx);
             let session = v.session().clone();
+            let keyboard = session.keys_reach_agent();
+            // What the screen doesn't show yet can be a question.
+            if keyboard && (v.exited() || session.output_unparsed()) {
+                continue;
+            }
+            let Some((input_box, screen)) = v.auto_continue_screen() else {
+                a.waiting_for_agent();
+                continue;
+            };
             // In tmux another pane can have the keyboard.
-            if !session.keys_reach_agent() {
+            if !keyboard {
                 // One that has ended waits for nothing.
                 let waiting = matches!(v.status(), AgentStatus::Idle | AgentStatus::Done)
                     && !v.exited()
                     && !session.agent_is_gone();
-                let screen = v.visible_text();
                 let in_sight = !screen.trim().is_empty();
                 let action = a.without_keyboard(waiting, in_sight.then_some(screen.as_str()));
                 if action == AutoAction::WaitsForKeyboard {
@@ -20597,22 +21048,22 @@ impl MuxelApp {
                 }
                 continue;
             }
-            // What the screen doesn't show yet can be a question.
-            if v.exited() || session.output_unparsed() {
-                continue;
-            }
-            let (input_box, screen) = v.input_box_and_rest();
             let seen = match &input_box {
                 Some(InputBox::Empty) => BoxSeen::Empty,
                 Some(InputBox::Settling) => BoxSeen::Settling,
                 Some(InputBox::Text(text)) => BoxSeen::Text(text),
                 None => BoxSeen::Unread,
             };
-            let typed = Self::auto_goes_by_keys(v)
+            let waiting_on_choice =
+                input_box.is_none() && Self::auto_goes_by_keys(v) && cursor_on_a_choice(&screen);
+            let typed = (input_box.is_none() && Self::auto_goes_by_keys(v) && !waiting_on_choice)
                 .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
             let activity = match v.status() {
                 AgentStatus::Working => a.working(seen, typed),
                 AgentStatus::Blocked => PaneActivity::Blocked,
+                AgentStatus::Idle | AgentStatus::Done if v.claude_interrupt_hint() => {
+                    a.working(seen, typed)
+                }
                 AgentStatus::Idle | AgentStatus::Done => a.paused(seen, typed),
             };
             let box_agent = v.box_agent();
@@ -20626,13 +21077,18 @@ impl MuxelApp {
                     cx,
                 ),
                 AutoAction::WaitsForBox => {
-                    let why = match box_agent {
-                        Some(agent) => tf(
-                            "muxel can't find {agent}'s input box. {agent} may be asking you something, or a new version draws the box in a way that muxel doesn't know yet. Auto-continue stays on, and goes on once it can read the box.",
-                            &[("agent", agent)],
-                        ),
-                        None => t("muxel can't find an input box of Claude or Codex. The agent may have ended or be asking you something. Auto-continue stays on, and goes on once it can read one.")
-                            .to_string(),
+                    let why = if waiting_on_choice {
+                        t("The agent is showing a highlighted numbered choice on screen. Answer it, and auto-continue goes on.")
+                            .to_string()
+                    } else {
+                        match box_agent {
+                            Some(agent) => tf(
+                                "muxel can't find {agent}'s input box. {agent} may be asking you something, or a new version draws the box in a way that muxel doesn't know yet. Auto-continue stays on, and goes on once it can read the box.",
+                                &[("agent", agent)],
+                            ),
+                            None => t("muxel can't find an input box of Claude or Codex. The agent may have ended or be asking you something. Auto-continue stays on, and goes on once it can read one.")
+                                .to_string(),
+                        }
                     };
                     self.tell_auto_waits(iid, why, cx);
                 }
@@ -20681,6 +21137,16 @@ impl MuxelApp {
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
@@ -21078,7 +21544,21 @@ impl MuxelApp {
                 if let Some(run) = self.running_loops.get_mut(iid) {
                     run.give_up();
                 }
+                let headline = if matches!(why, TaskNotStarted::KeyboardInput { .. }) {
+                    tf(
+                        "{title}: its startup input wasn't sent",
+                        &[("title", &title)],
+                    )
+                } else {
+                    tf("{title}: its task wasn't started", &[("title", &title)])
+                };
                 let why = match why {
+                    TaskNotStarted::KeyboardInput { pasted: false } => t(
+                        "This pane received keyboard input before the task started. Check the prompt before starting the task again.",
+                    ),
+                    TaskNotStarted::KeyboardInput { pasted: true } => t(
+                        "You pressed a key after muxel pasted the startup input. Check the text in the pane before sending it.",
+                    ),
                     TaskNotStarted::Asked(StartupQuestion::FolderTrust) => t(
                         "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
                     ),
@@ -21095,11 +21575,7 @@ impl MuxelApp {
                         "The agent ended, or its pane was moved out of its tmux session, so the task was typed but not sent.",
                     ),
                 };
-                self.add_event(
-                    NotifKind::Error,
-                    tf("{title}: its task wasn't started", &[("title", &title)]),
-                    why,
-                );
+                self.add_event(NotifKind::Error, headline, why);
             }
         }
         !notices.is_empty()
@@ -21776,6 +22252,7 @@ impl MuxelApp {
                 self.spawn_terminal_deferred(iid, reason, window, cx)
             }
         }
+        self.project_panes_changed(cx);
         if focus {
             self.focus_instance_with_attendance(iid, true, window, cx);
         }
@@ -22607,6 +23084,38 @@ impl MuxelApp {
         });
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn browser_showing(&self, pid: Uuid, url: &str, cx: &App) -> Option<Uuid> {
+        // Web resources require an exact URL match. Local files reuse by decoded
+        // path so raw/file URI spellings and source fragments share one pane.
+        // A popped-out page has left the layout but is still open. A page is
+        // matched by the page it's on now, as its webview reports it, which a
+        // link clicked in it or a redirect changes before the tick syncs the
+        // instance's URL; an address-bar navigation that hasn't committed
+        // counts as where it is going.
+        self.workspace
+            .project(pid)
+            .map(|p| p.instances())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.workspace.instance(*iid).is_some_and(|instance| {
+                    instance.kind == InstanceKind::Browser
+                        && instance.project_id == pid
+                        && match self.browser_view(*iid) {
+                            Some(view) => {
+                                same_browser_resource(&view.read(cx).current_url(cx), url)
+                            }
+                            None => instance
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|existing| same_browser_resource(existing, url)),
+                        }
+                })
+            })
+    }
+
     /// Open the embedded browser pane on `url` in `pid`, placed as `placement`
     /// asks or else by where `origin` is (or seeding an empty project), or
     /// refresh the pane already showing it; either is then focused or brought
@@ -22625,36 +23134,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        // Web resources require an exact URL match. Local files reuse by decoded
-        // path so raw/file URI spellings and source fragments share one pane.
-        // A popped-out page has left the layout but is still open. A page is
-        // matched by the page it's on now, as its webview reports it, which a
-        // link clicked in it or a redirect changes before the tick syncs the
-        // instance's URL; an address-bar navigation that hasn't committed
-        // counts as where it is going.
-        if let Some(iid) = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.popouts.keys().copied())
-            .find(|iid| {
-                self.workspace.instance(*iid).is_some_and(|instance| {
-                    instance.kind == InstanceKind::Browser
-                        && instance.project_id == pid
-                        && match self.browser_view(*iid) {
-                            Some(view) => {
-                                same_browser_resource(&view.read(cx).current_url(cx), &url)
-                            }
-                            None => instance
-                                .browser_url
-                                .as_deref()
-                                .is_some_and(|existing| same_browser_resource(existing, &url)),
-                        }
-                })
-            })
-        {
+        if let Some(iid) = self.browser_showing(pid, &url, cx) {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
@@ -22679,6 +23159,7 @@ impl MuxelApp {
         }
         let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
         self.browsers.insert(iid, view);
+        self.project_panes_changed(cx);
         self.focus_resource(iid, focus, window, cx);
         self.persist();
         cx.notify();
@@ -23141,7 +23622,7 @@ impl MuxelApp {
             || self.broadcasting
             || self.stt_state != SttState::Idle
             || !self.open_tab_menus.is_empty()
-            || self.term_search.is_some()
+            || self.searched_terminal().is_some()
             || cx.has_active_drag()
     }
 
@@ -23222,25 +23703,46 @@ impl MuxelApp {
     /// Browser instances whose pane content is actually on screen: those among
     /// [`Self::shown_layout_tabs`], in the main window and in secondary windows
     /// alike. None while a hotbar view replaces the main window's panes.
-    fn visible_browser_ids(&self) -> Vec<Uuid> {
+    fn visible_browser_ids(&self) -> HashSet<Uuid> {
         if self.browsers.is_empty() || self.main_view_replaced() {
-            return Vec::new();
+            return HashSet::new();
         }
-        let mut shown = self.shown_layout_tabs();
-        shown.retain(|iid| self.browsers.contains_key(iid));
-        shown
+        self.shown_layout_tabs()
+            .into_iter()
+            .filter(|iid| self.browsers.contains_key(iid))
+            .collect()
     }
 
-    /// Show/hide the native browser webviews to match what's actually visible
-    /// this frame (deferred so it runs right after the render pass).
-    fn sync_browser_visibility(&self, cx: &mut Context<Self>) {
-        if self.browsers.is_empty() {
+    /// Project windows keep working when the main window is minimized. Their
+    /// pane changes must reach native pages without waiting for either to draw.
+    fn project_panes_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.secondary_windows.is_empty() {
+            self.sync_browser_visibility(cx);
+        }
+    }
+
+    /// Read the final layout after the event. Moving the search bar between
+    /// windows, for example, mustn't briefly show the pages under it.
+    fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
+        if cfg!(target_os = "linux") || self.browsers.is_empty() || self.browser_visibility_pending
+        {
             return;
         }
+        self.browser_visibility_pending = true;
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| {
+                app.browser_visibility_pending = false;
+                app.apply_browser_visibility(cx);
+            });
+        });
+    }
+
+    fn apply_browser_visibility(&self, cx: &mut Context<Self>) {
         let overlay = self.any_overlay_open(cx);
         let profile_visibility = cfg!(target_os = "windows") && ui_profile::is_enabled();
         let pane_active = if overlay && !profile_visibility {
-            Vec::new()
+            HashSet::new()
         } else {
             self.visible_browser_ids()
         };
@@ -23249,31 +23751,22 @@ impl MuxelApp {
             active.extend(self.secondary_windows.iter().map(|window| window.pid));
             active
         });
-        let updates: Vec<_> = self
-            .browsers
-            .iter()
-            .map(|(iid, view)| {
-                let project_active = active_projects.as_ref().is_some_and(|active| {
-                    self.workspace
-                        .instance(*iid)
-                        .is_some_and(|instance| active.contains(&instance.project_id))
-                });
-                let pane_active = pane_active.contains(iid);
-                (
-                    view.clone(),
-                    !overlay && pane_active,
-                    project_active,
-                    pane_active,
-                )
-            })
-            .collect();
-        cx.defer(move |cx| {
-            for (view, show, project_active, pane_active) in updates {
-                view.update(cx, |v, cx| {
-                    v.set_native_visible(show, project_active, pane_active, overlay, cx)
-                });
+        for (iid, view) in &self.browsers {
+            let project_active = active_projects.as_ref().is_some_and(|active| {
+                self.workspace
+                    .instance(*iid)
+                    .is_some_and(|instance| active.contains(&instance.project_id))
+            });
+            let pane_active = pane_active.contains(iid);
+            let show = !overlay && pane_active;
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if !profile_visibility && view.read(cx).native_visible() == show {
+                continue;
             }
-        });
+            view.update(cx, |v, cx| {
+                v.set_native_visible(show, project_active, pane_active, overlay, cx)
+            });
+        }
     }
 
     /// Open `path` (None = a new Untitled buffer) as an editor pane in `pid`,
@@ -23787,6 +24280,7 @@ impl MuxelApp {
             // The link's open then gives every window its focus back and keeps
             // the tab holding it in front.
             self.workspace.show_tab(iid);
+            self.project_panes_changed(cx);
             cx.notify();
             return;
         }
@@ -23847,6 +24341,9 @@ impl MuxelApp {
                     .flatten()
             };
             holders.extend(holder);
+        }
+        if !holders.is_empty() {
+            self.project_panes_changed(cx);
         }
         for iid in holders {
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
@@ -25488,6 +25985,7 @@ impl MuxelApp {
         closed_worktree: muxel_core::tmux::ClosedWorktree,
         cx: &mut Context<Self>,
     ) {
+        self.unstarted_ssh.remove(&iid);
         if let muxel_core::WorktreeCleanup::Registered(wid) = &worktree_cleanup
             && let Some(answers) = self.deferred_worktree_dispose.get_mut(&project_id)
             && let Some(answer) = answers.get_mut(wid)
@@ -25694,8 +26192,20 @@ impl MuxelApp {
                             path.display()
                         ));
                     } else {
-                        let left = integrations::remove_clean_worktree(&root, &path);
-                        self.report_worktree_removal(&path, left, None, None);
+                        self.when_unused(None, path.clone(), cx, move |app, cx| {
+                            let pending = app
+                                .workspace
+                                .project(project_id)
+                                .is_some_and(|p| p.close_pending_in(&path));
+                            let landed = integrations::unlanded_work(&root, &path, None, None)
+                                .is_ok_and(|work| work.is_none() && !work.submodules);
+                            if pending || !landed {
+                                return;
+                            }
+                            let left = integrations::remove_clean_worktree(&root, &path);
+                            app.report_worktree_removal(&path, left, None, None);
+                            cx.notify();
+                        });
                     }
                 }
             }
@@ -26282,6 +26792,12 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        self.guard_popout_handoff(iid, cx);
+        self.close_pane(iid, reason, ends_session, cx);
+    }
+
+    /// An outside close can also take away the pop-out with the keyboard.
+    fn guard_popout_handoff(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if let Some(popout) = self.popouts.get(&iid)
             && cx.active_window() == Some(popout.window.into())
         {
@@ -26291,7 +26807,6 @@ impl MuxelApp {
                 let _ = this.update(cx, |this, _| this.popout_handoff = None);
             }));
         }
-        self.close_pane(iid, reason, ends_session, cx);
     }
 
     /// [`Self::close_instance_inner`], which leaves tmux alone without `ends_session`.
@@ -26350,8 +26865,12 @@ impl MuxelApp {
         }
         // Editors just drop (their buffer is in memory); nothing to kill.
         self.editors.remove(&iid);
+        // A clean editor closed during a window move mustn't come back on the next frame.
+        self.pending_editor_rebuild.retain(|(id, _)| *id != iid);
+        self.pending_editor_redock.retain(|(id, ..)| *id != iid);
         // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
         self.browsers.remove(&iid);
+        self.waiting_pages.remove(&iid);
 
         // Tear down tmux (local or remote) + worktree (capture info before drop).
         let info = self.workspace.instance(iid).map(|i| {
@@ -26390,6 +26909,7 @@ impl MuxelApp {
         if self.active_instance == Some(iid) {
             self.active_instance = self.active_after_close(pid, survivor);
         }
+        self.project_panes_changed(cx);
         self.persist();
         cx.notify();
     }
@@ -26577,10 +27097,41 @@ impl MuxelApp {
             return;
         };
         let root = project.root_path.clone();
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        let branch_gone =
-            !integrations::removal_refused(&left) && integrations::delete_branch(&root, &w.branch);
-        self.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        let w = w.clone();
+        self.when_unused(Some(w.id), w.path.clone(), cx, move |app, cx| {
+            let work = integrations::unlanded_work(
+                &root,
+                &w.path,
+                Some(w.branch.as_str()),
+                w.base.as_deref(),
+            );
+            match work {
+                Ok(work) if work.is_none() && !work.submodules => {
+                    let left = integrations::remove_clean_worktree(&root, &w.path);
+                    let branch_gone = !integrations::removal_refused(&left)
+                        && integrations::delete_branch(&root, &w.branch);
+                    app.finish_worktree_removal(
+                        w.id,
+                        &w.path,
+                        left,
+                        Some((&w.branch, branch_gone)),
+                        cx,
+                    );
+                }
+                Ok(work) if work.submodules => {
+                    app.add_event(
+                        NotifKind::Error,
+                        t("Worktree kept"),
+                        worktree_submodules_note(&w.name),
+                    );
+                    app.keep_worktree(w.id, cx);
+                }
+                other => {
+                    app.note_worktree_kept(&w.name, &root, other);
+                    app.keep_worktree(w.id, cx);
+                }
+            }
+        });
     }
 
     /// Manually re-open the dispose modal for an existing (kept) worktree so the
@@ -26930,17 +27481,20 @@ impl MuxelApp {
         else {
             return;
         };
-        let loc = integrations::RepoLoc::Local(root.clone());
-        let left = integrations::left_behind(&loc, &w.path, &w.branch, target);
-        if !self.worktree_has_landed(&w.name, target, left) {
-            return self.keep_worktree(wid, cx);
-        }
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        // Also when only the folder is left: git no longer has the branch checked
-        // out there.
-        let branch_gone = !integrations::removal_refused(&left)
-            && integrations::delete_landed_branch(&root, &w.branch, target);
-        self.finish_worktree_removal(wid, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        let target = target.to_owned();
+        self.when_unused(Some(wid), w.path.clone(), cx, move |app, cx| {
+            let loc = integrations::RepoLoc::Local(root.clone());
+            let left = integrations::left_behind(&loc, &w.path, &w.branch, &target);
+            if !app.worktree_has_landed(&w.name, &target, left) {
+                return app.keep_worktree(wid, cx);
+            }
+            let left = integrations::remove_clean_worktree(&root, &w.path);
+            // Also when only the folder is left: git no longer has the branch checked
+            // out there.
+            let branch_gone = !integrations::removal_refused(&left)
+                && integrations::delete_landed_branch(&root, &w.branch, &target);
+            app.finish_worktree_removal(wid, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        });
     }
 
     /// Remove worktree `wid`, at `path` in `root`, and its `branch`, whatever they
@@ -26954,9 +27508,12 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let loc = integrations::RepoLoc::Local(root.to_path_buf());
-        let (left, branch_gone) = integrations::delete_worktree(&loc, path, branch);
-        let branch = Some((branch, branch_gone.unwrap_or(false)));
-        self.finish_worktree_removal(wid, path, left, branch, cx);
+        let (path, branch) = (path.to_path_buf(), branch.to_owned());
+        self.when_unused(Some(wid), path.clone(), cx, move |app, cx| {
+            let (left, branch_gone) = integrations::delete_worktree(&loc, &path, &branch);
+            let branch = Some((branch.as_str(), branch_gone.unwrap_or(false)));
+            app.finish_worktree_removal(wid, &path, left, branch, cx);
+        });
     }
 
     /// Say what removing worktree `wid` didn't do (see
@@ -26978,9 +27535,17 @@ impl MuxelApp {
         if refused {
             return self.keep_worktree(wid, cx);
         }
+        let project_id = self.workspace.worktree(wid).map(|w| w.project_id);
         self.workspace.remove_worktree_meta(wid);
+        if let Some(pid) = project_id {
+            self.take_deferred_worktree_dispose(pid, wid);
+        }
         self.worktree_changes.remove(&wid);
         self.forget_commit_draft(wid);
+        let workflow_ids: Vec<Uuid> = self.workflows.iter().map(|w| w.id).collect();
+        if let Some(engine) = &mut self.workflow_engine {
+            engine.worktree_removed(wid, &workflow_ids);
+        }
         self.persist();
         self.request_changes(cx);
         cx.notify();
@@ -27134,8 +27699,10 @@ impl MuxelApp {
         }
         // Not forced: a commit doesn't hold what is inside a submodule, or in a
         // repository cloned into the worktree, and git refuses.
-        let left = integrations::remove_clean_worktree(&d.root, &d.path);
-        self.finish_worktree_removal(d.wid, &d.path, left, None, cx);
+        self.when_unused(Some(d.wid), d.path.clone(), cx, move |app, cx| {
+            let left = integrations::remove_clean_worktree(&d.root, &d.path);
+            app.finish_worktree_removal(d.wid, &d.path, left, None, cx);
+        });
     }
 
     /// Say what removing the worktree at `path` (`left`) and its branch
@@ -28130,8 +28697,15 @@ impl MuxelApp {
         if let Some(before) = &old_layout {
             self.workspace.put_back_only_here(pid, before);
         }
+        // A pull replaces even panes it keeps. Forget only those actually gone.
+        if !self.unstarted_ssh.is_empty() || !self.waiting_pages.is_empty() {
+            let present: HashSet<_> = self.workspace.instances.iter().map(|i| i.id).collect();
+            self.unstarted_ssh.retain(|iid| present.contains(iid));
+            self.waiting_pages.retain(|iid| present.contains(iid));
+        }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.project_panes_changed(cx);
         self.active_instance = self
             .workspace
             .project(pid)
@@ -29423,6 +29997,7 @@ impl MuxelApp {
     fn toggle_maximize(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
+        self.project_panes_changed(cx);
         cx.notify();
     }
 
@@ -29589,7 +30164,11 @@ impl MuxelApp {
             self.cut_off_typing(window, cx);
         }
         if !self.active_pane_in_use(window) {
-            self.active_instance = self.window_pane(window, cx);
+            let pane = self.window_pane(window, cx);
+            if self.active_instance != pane {
+                self.active_instance = pane;
+                self.project_panes_changed(cx);
+            }
         }
     }
 
@@ -29690,6 +30269,41 @@ impl MuxelApp {
                 cut_off: true,
             });
             last.cut_off = true;
+        }
+    }
+
+    /// The person closes something in `window` that has its keyboard. They go on in what's
+    /// still open over the panes, the topmost first, if that took the keyboard when it opened.
+    /// Else [`Self::pass_keyboard_on`] decides. That one is also for what goes by itself: the
+    /// rest of a sentence must not end up in the palette, where Enter runs a command.
+    fn give_keyboard_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn =
+            self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
+        let topmost = if drawn {
+            [
+                (self.show_keys, None),
+                (
+                    self.password_prompt.is_some(),
+                    Some(&self.password_prompt_input),
+                ),
+                (self.import.is_some(), None),
+                (self.show_new_remote, None),
+                (self.git_modal.is_some(), Some(&self.git_action_input)),
+                (self.main_draws_quit(), None),
+                (self.tmux_install_shown(), None),
+                (self.show_update_modal, None),
+                (self.show_find_panel, Some(&self.find_input)),
+                (self.show_search_palette, Some(&self.search_input)),
+            ]
+            .into_iter()
+            .find(|(open, _)| *open)
+            .and_then(|(_, input)| input.map(|input| input.read(cx).focus_handle(cx)))
+        } else {
+            None
+        };
+        match topmost {
+            Some(field) => window.focus(&field, cx),
+            None => self.pass_keyboard_on(window, cx),
         }
     }
 
@@ -30290,6 +30904,7 @@ impl MuxelApp {
                                 .update(cx, |_, window, _| window.is_window_active())
                                 .unwrap_or(false),
                         });
+                        this.project_panes_changed(cx);
                     }
                     let prev_geom = this
                         .workspace
@@ -30357,6 +30972,7 @@ impl MuxelApp {
             return;
         };
         let sec = self.secondary_windows.remove(ix);
+        self.sync_browser_visibility(cx);
         self.keyboard_panes.remove(&window_id);
         self.keyboard_waits.remove(&window_id);
         self.picked.remove(&window_id);
@@ -30364,6 +30980,13 @@ impl MuxelApp {
         self.safe_focus.remove(&window_id);
         self.hidden_fields.remove(&window_id);
         self.end_hold_if_away(cx);
+        if self
+            .term_search
+            .as_ref()
+            .is_some_and(|s| s.window.window_id() == window_id)
+        {
+            self.end_term_search(cx);
+        }
         for iid in self
             .workspace
             .project(sec.pid)
@@ -30476,6 +31099,7 @@ impl MuxelApp {
                     geom: None,
                 });
         self.workspace.project_windows.insert(pid, carried);
+        self.project_panes_changed(cx);
         // The sidebar state belongs to the window, not the project it happens to
         // show — and the click that got us here came *from* that sidebar, so it was
         // open. Carry it across rather than snapping shut under the cursor.
@@ -30822,6 +31446,10 @@ impl MuxelApp {
                         ),
                 )
         }))
+        .children(
+            self.term_search_in(window)
+                .then(|| self.render_term_search_bar(cx)),
+        )
         // "Close terminal?" and friends act on a pane in *this* window, so the
         // dialog has to appear here, not over on the main window's monitor.
         .children(
@@ -30873,11 +31501,19 @@ impl MuxelApp {
                 bv.read(cx).url().to_string(),
                 std::rc::Rc::new(std::cell::RefCell::new(requested)),
             )
+        } else if self.waiting_pages.remove(&iid) {
+            let url = self
+                .workspace
+                .instance(iid)
+                .and_then(|i| i.browser_url.clone())
+                .unwrap_or_else(|| "about:blank".to_string());
+            PopoutContent::Browser(url, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())))
         } else {
             self.redock_into_layout(iid, pid, redock, cx);
             return;
         };
         self.maximized = maximize_anchor_after_leave(self.maximized, &max_group, &[iid]);
+        self.project_panes_changed(cx);
 
         let title = self
             .workspace
@@ -31251,6 +31887,7 @@ impl MuxelApp {
         redock: RedockAnchor,
         cx: &mut Context<Self>,
     ) {
+        self.project_panes_changed(cx);
         let alive = |this: &Self, id: Uuid| {
             this.workspace
                 .project(pid)
@@ -31488,7 +32125,7 @@ impl MuxelApp {
                 (remote_fields, &self.nr_name),
                 (commit_field, &self.dispose_commit_input),
                 (run_field, &self.runner_input),
-                (self.term_search.is_some(), &self.term_search_input),
+                (self.term_search_in(window), &self.term_search_input),
                 (self.broadcasting, &self.broadcast_input),
             ]
             .into_iter()
@@ -32638,62 +33275,108 @@ impl MuxelApp {
         }
     }
 
-    /// The active terminal's session, if the active pane is a terminal.
-    fn active_session(&self, cx: &App) -> Option<Arc<TerminalSession>> {
-        self.active_instance
-            .and_then(|iid| self.terminals.get(&iid))
-            .map(|v| v.read(cx).session().clone())
+    /// A box for the terminal search bar in `window`. Made in another window, it
+    /// would show no caret here.
+    fn term_search_box(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search terminal…")));
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.refresh_term_search(&q, cx);
+                }
+                // Enter steps to the previous (older) match — terminal search
+                // usually walks backward through recent scrollback.
+                InputEvent::PressEnter { .. } => this.term_search_step(-1, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        input
     }
 
-    /// Repaint the active terminal (so it re-reads the search needle to highlight).
-    fn notify_active_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self
-            .active_instance
-            .and_then(|iid| self.terminals.get(&iid))
-            .cloned()
-        {
-            v.update(cx, |_, cx| cx.notify());
-        }
-    }
-
-    /// Open the search bar for the active terminal.
+    /// Open the search bar in `window`, for the terminal that has its keyboard. The
+    /// active pane can be in another window, as while you dictate.
     fn open_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_term = self
-            .active_instance
-            .and_then(|iid| self.workspace.instance(iid))
-            .map(|i| i.kind)
-            == Some(InstanceKind::Terminal);
-        if !is_term {
+        let pane = self
+            .pane_with_keyboard(window, cx)
+            .or_else(|| self.project_pane(self.window_pid(window)));
+        let Some((pane, view)) = pane.and_then(|iid| Some((iid, self.terminal_view(iid)?))) else {
             return;
-        }
+        };
+        let terminal = view.entity_id();
+        let here = window.window_handle();
+        let moved_from = self
+            .term_search
+            .as_ref()
+            .filter(|s| s.window != here)
+            .map(|s| (s.window, s.bar.clone()));
+        self.end_term_search(cx);
         self.term_search = Some(TermSearch {
+            window: here,
+            bar: cx.focus_handle(),
+            pane,
+            terminal,
             matches: Vec::new(),
             idx: 0,
         });
-        self.term_search_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        if let Some(session) = self.active_session(cx) {
-            session.set_search("");
+        let old_input = std::mem::replace(
+            &mut self.term_search_input,
+            Self::term_search_box(window, cx),
+        );
+        // There is one search, so a bar in another window goes. Keep the old
+        // input alive until the deferred check runs so its focus handle stays
+        // intact while returning focus in that window.
+        if let Some((there, bar)) = moved_from {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, there, cx, |this, window, cx| {
+                    if bar.contains_focused(window, cx) {
+                        this.give_keyboard_back(window, cx);
+                    }
+                });
+                drop(old_input);
+            });
         }
+        self.sync_browser_visibility(cx);
         let handle = self.term_search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
-        self.notify_active_terminal(cx);
         cx.notify();
+    }
+
+    fn term_search_in(&self, window: &Window) -> bool {
+        let here = window.window_handle();
+        self.searched_terminal().is_some()
+            && self.term_search.as_ref().is_some_and(|s| s.window == here)
+    }
+
+    /// The terminal being searched. The search is over once that one has left its
+    /// pane: closed, restarted, put to sleep or gone with its workspace.
+    fn searched_terminal(&self) -> Option<&Entity<TerminalView>> {
+        let search = self.term_search.as_ref()?;
+        self.terminal_view(search.pane)
+            .filter(|view| view.entity_id() == search.terminal)
     }
 
     /// Recompute matches for `query`, highlight, and jump to the newest match.
     fn refresh_term_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.active_session(cx) else {
+        let Some(view) = self.searched_terminal().cloned() else {
             return;
         };
+        let session = view.read(cx).session().clone();
         session.set_search(query);
         let matches = session.search_match_lines(query);
         let idx = matches.len().saturating_sub(1); // newest match
         if let Some(&line) = matches.get(idx) {
             session.scroll_to_line(line);
         }
-        self.term_search = Some(TermSearch { matches, idx });
-        self.notify_active_terminal(cx);
+        if let Some(search) = self.term_search.as_mut() {
+            search.matches = matches;
+            search.idx = idx;
+        }
+        view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -32711,26 +33394,40 @@ impl MuxelApp {
             ts.idx = (ts.idx as i32 + delta).rem_euclid(n) as usize;
             ts.matches[ts.idx]
         };
-        if let Some(session) = self.active_session(cx) {
-            session.scroll_to_line(line);
+        if let Some(view) = self.searched_terminal().cloned() {
+            view.read(cx).session().scroll_to_line(line);
+            view.update(cx, |_, cx| cx.notify());
         }
-        self.notify_active_terminal(cx);
         cx.notify();
     }
 
-    /// Close the search bar and clear the highlight. The pane gets the keyboard back: see
-    /// [`Self::pass_keyboard_on`]. Not if you're typing in another text box by now.
-    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_session(cx) {
-            session.set_search("");
+    /// End the search and clear its highlight.
+    fn end_term_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.term_search.take() else {
+            return;
+        };
+        if let Some(view) = self
+            .terminal_view(search.pane)
+            .filter(|v| v.entity_id() == search.terminal)
+            .cloned()
+        {
+            view.read(cx).session().set_search("");
+            view.update(cx, |_, cx| cx.notify());
         }
-        self.term_search = None;
-        let field = self.term_search_input.read(cx).focus_handle(cx);
-        if field.is_focused(window) || !in_a_text_box(window, cx) {
-            self.pass_keyboard_on(window, cx);
-        }
-        self.notify_active_terminal(cx);
+        self.sync_browser_visibility(cx);
         cx.notify();
+    }
+
+    /// Close the search bar in `window`. The pane gets the keyboard back, or the palette if
+    /// that's still open: see [`Self::give_keyboard_back`]. Not if you're typing in another
+    /// text box by now: the bar can be clicked away meanwhile.
+    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.term_search.as_ref().map(|search| search.bar.clone());
+        let in_the_bar = bar.is_some_and(|bar| bar.contains_focused(window, cx));
+        self.end_term_search(cx);
+        if in_the_bar || !in_a_text_box(window, cx) {
+            self.give_keyboard_back(window, cx);
+        }
     }
 
     /// Toggle the broadcast bar; focus its input when opening.
@@ -33851,8 +34548,7 @@ impl MuxelApp {
             self.read_aloud_speech = None;
             while let Some(iid) = self.readings.queue.pop_front() {
                 // Another tmux window can have come in front since it finished.
-                let there = self.terminals.contains_key(&iid) && !self.reply_out_of_sight(iid, cx);
-                if there && self.read_aloud_pane(iid, cx) {
+                if !self.reply_out_of_sight(iid, cx) && self.read_aloud_pane(iid, cx) {
                     break;
                 }
             }
@@ -35222,6 +35918,7 @@ impl MuxelApp {
             .project_mut(pid)
             .is_some_and(|p| swap_instances(&mut p.layout, a, b));
         if ok {
+            self.project_panes_changed(cx);
             self.persist();
             cx.notify();
         }
@@ -35263,6 +35960,7 @@ impl MuxelApp {
             }
         });
         if ok {
+            self.project_panes_changed(cx);
             self.persist();
             cx.notify();
         }
@@ -36521,6 +37219,25 @@ impl MuxelApp {
                         )
                         .child(bv.clone())
                         .into_any_element()
+                } else if self.waiting_pages.contains(&iid) {
+                    // Both project windows redraw on activation. A close can
+                    // also reveal a tab without focusing it.
+                    if let Some(owner) = self
+                        .workspace
+                        .instance(iid)
+                        .and_then(|inst| self.window_showing(inst.project_id))
+                        && cx.active_window() == Some(owner)
+                    {
+                        let app = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            Self::update_in_window(&app, owner, cx, |app, window, cx| {
+                                if app.waiting_pages.contains(&iid) {
+                                    app.spawn_project_pane(iid, window, cx);
+                                }
+                            });
+                        });
+                    }
+                    div().size_full().into_any_element()
                 } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                     && !self.terminal_launching.contains_key(&iid)
                 {
@@ -36665,38 +37382,13 @@ impl MuxelApp {
                     // button; diff panes get a "refresh" button instead.
                     .children((kind == InstanceKind::Terminal).then(|| {
                         let on = self.auto_continue_on(iid);
-                        let message = self.continue_message_for(iid);
-                        // "Auto*": on, and typing this pane's own message rather
-                        // than the default from Settings.
-                        let own_message = self.has_own_continue_message(iid);
-                        let label = if on && own_message {
-                            SharedString::from(format!("{}*", t("Auto")))
-                        } else {
-                            t("Auto")
-                        };
-                        let mut tip = if on {
-                            tf(
-                                "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
-                                &[("message", &message)],
-                            )
-                        } else {
-                            tf(
-                                "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen. Right-click to change the message for this pane.",
-                                &[("message", &message)],
-                            )
-                        };
-                        let by_keys = |view: &Entity<TerminalView>| {
-                            Self::auto_goes_by_keys(view.read(cx))
-                        };
-                        if self.terminals.get(&iid).is_some_and(by_keys) {
-                            let limit = t("muxel can't read this agent's input box. Auto-continue can't see its questions, and only waits for text that you typed here and haven't sent.");
-                            tip = format!("{tip} {limit}");
-                        }
+                        let view = self.terminals.get(&iid).map(|view| view.read(cx));
+                        let tip = self.auto_tooltip(iid, view, true);
                         Button::new(SharedString::from(format!("auto-{sid}")))
                             .ghost()
                             .xsmall()
                             .selected(on)
-                            .label(label)
+                            .label(self.auto_label(iid))
                             .tooltip(tip)
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.toggle_auto_continue(iid, cx)
@@ -36716,9 +37408,9 @@ impl MuxelApp {
                             Icon::empty().path("icons/diff.svg"),
                             t("Show changes (git diff)"),
                         )
-                        .on_click(cx.listener(move |this, _e, window, cx| {
-                            this.open_diff_for(iid, window, cx)
-                        }))
+                        .on_click(cx.listener(
+                            move |this, _e, window, cx| this.open_diff_for(iid, window, cx),
+                        ))
                     }))
                     // This pane's own read-aloud: read, pause/resume, start over, stop.
                     .children(
@@ -36734,9 +37426,11 @@ impl MuxelApp {
                             .xsmall()
                             .label("↻")
                             .tooltip(t("Refresh diff"))
-                            .on_click(cx.listener(move |this, _e, _window, cx| {
-                                this.request_diff(iid, cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _e, _window, cx| {
+                                    this.request_diff(iid, cx)
+                                }),
+                            )
                     }))
                     .children(
                         self.editors
@@ -36748,9 +37442,9 @@ impl MuxelApp {
                                     Icon::empty().path("icons/save.svg"),
                                     t("Save"),
                                 )
-                                .on_click(cx.listener(move |this, _e, window, cx| {
-                                    this.save_editor(iid, window, cx)
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _e, window, cx| this.save_editor(iid, window, cx),
+                                ))
                             }),
                     )
                     // Image/markdown editors get a rendered/raw toggle.
@@ -36820,10 +37514,10 @@ impl MuxelApp {
                                         // project, which a secondary window may show
                                         // while another project is active.
                                         #[cfg(not(target_os = "linux"))]
-                                        if let Some(path) = this
-                                            .editors
-                                            .get(&iid)
-                                            .and_then(|editor| editor.read(cx).path().map(PathBuf::from))
+                                        if let Some(path) =
+                                            this.editors.get(&iid).and_then(|editor| {
+                                                editor.read(cx).path().map(PathBuf::from)
+                                            })
                                             && let Some(pid) =
                                                 this.workspace.instance(iid).map(|i| i.project_id)
                                         {
@@ -36857,9 +37551,9 @@ impl MuxelApp {
                             IconName::ExternalLink,
                             t("Pop out"),
                         )
-                        .on_click(cx.listener(move |this, _e, window, cx| {
-                            this.pop_out_instance(iid, window, cx)
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _e, window, cx| this.pop_out_instance(iid, window, cx),
+                        )),
                     )
                     .child(
                         StripIconButton::new(
@@ -36867,9 +37561,11 @@ impl MuxelApp {
                             IconName::Close,
                             t("Close"),
                         )
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.request_close_instance(iid, cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _e, _w, cx| {
+                                this.request_close_instance(iid, cx)
+                            }),
+                        ),
                     );
 
                 // The tab strip is the pane's title bar: a pill per tab (click to
@@ -43987,7 +44683,7 @@ impl MuxelApp {
         question_rows("unsaved-editors", warning, self.unsaved_rows(of, cx))
     }
 
-    /// The floating terminal-search bar (shown while `term_search` is Some).
+    /// The floating terminal-search bar, in the window it was opened in.
     fn render_term_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = match &self.term_search {
             Some(ts) if !ts.matches.is_empty() => format!("{}/{}", ts.idx + 1, ts.matches.len()),
@@ -44008,11 +44704,13 @@ impl MuxelApp {
             .border_1()
             .border_color(cx.theme().border)
             .shadow_md()
-            // It lies over the toolbar's lower edge and the pane below. What is open over
-            // those keeps clicks off them itself, and has to see this one to close.
-            .when(!self.overlay_holds_keyboard(), |bar| {
-                bar.block_mouse_except_scroll()
+            // It lies over the toolbar's lower edge and the pane below.
+            .occlude()
+            .when_some(self.term_search.as_ref(), |bar, search| {
+                bar.track_focus(&search.bar)
             })
+            // A click between its parts leaves the keyboard where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close_term_search(window, cx);
@@ -45335,8 +46033,7 @@ impl Render for MuxelApp {
                 ov(|| self.in_front(FrontDialog::ShortcutList, self.render_keys_overlay(cx), cx))
             }))
             .children(
-                self.term_search
-                    .is_some()
+                self.term_search_in(window)
                     .then(|| ov(|| self.render_term_search_bar(cx))),
             )
             .children(

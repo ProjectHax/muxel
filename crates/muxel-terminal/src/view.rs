@@ -9,7 +9,7 @@ use crate::listener::{codex_title_starting, session_thread_field};
 use crate::profile;
 use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapshot, RootStatus};
 use crate::session::{
-    CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, TerminalSession,
+    CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, StartupKey, TerminalSession,
 };
 use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
@@ -64,6 +64,8 @@ const GROK_SCREEN_WORKING_HOLD: Duration = Duration::from_secs(2);
 /// must not allocate a full grid string for every PTY read under stream load.
 const STATUS_SCREEN_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 const SILENT_SWITCH_SETTLE: Duration = Duration::from_secs(5);
+/// Muse can finish a turn without clearing its last spinner title.
+const MUSE_DONE_TITLE_SETTLE: Duration = Duration::from_secs(5);
 
 /// Pure paint-priority policy (see `docs/terminal-paint-architecture.md`).
 /// Extracted so we can unit-test without a full GPUI window.
@@ -283,6 +285,7 @@ struct RuntimeStatusState {
     program_status_active: bool,
     program_explicit_completions: u64,
     program_idle_completions: u64,
+    claude_turn_end: ClaudeTurnEnd,
     completion_revision: u64,
     codex_idle_done: bool,
     snapshot_seq: u64,
@@ -298,6 +301,8 @@ struct RuntimeStatusState {
     /// Only its choices tell that `provider_screen` is Blocked.
     choice_card: bool,
     provider_background: Option<BackgroundWork>,
+    /// Only a confirmed running Codex child marks its parent's binding.
+    codex_child_binding: Option<u64>,
     background_hold: BackgroundHold,
     background: Option<BackgroundWork>,
     prev_raw: Option<AgentStatus>,
@@ -336,6 +341,8 @@ struct RuntimeStatusState {
     muse_cwd_label: Option<String>,
     /// Latest state reported by Muse's root-session hooks.
     muse_hook_state: Option<muxel_core::muse::MuseState>,
+    /// A screen repaint can leave this same spinner in the title cache.
+    muse_retired_title: Option<u64>,
     deadline: Option<Instant>,
     /// Independent of the evidence window, which can settle before an old
     /// Working title has had enough quiet time to retire.
@@ -356,6 +363,7 @@ impl RuntimeStatusState {
             program_status_active: false,
             program_explicit_completions: 0,
             program_idle_completions: 0,
+            claude_turn_end: ClaudeTurnEnd::default(),
             completion_revision: 0,
             codex_idle_done: false,
             snapshot_seq: 0,
@@ -368,6 +376,7 @@ impl RuntimeStatusState {
             provider_screen: None,
             choice_card: false,
             provider_background: None,
+            codex_child_binding: None,
             background_hold: BackgroundHold::default(),
             background: None,
             prev_raw: None,
@@ -388,6 +397,7 @@ impl RuntimeStatusState {
             antigravity_ui: false,
             muse_cwd_label: None,
             muse_hook_state: None,
+            muse_retired_title: None,
             deadline: None,
             silent_switch_until: None,
             timer_generation: 0,
@@ -439,7 +449,8 @@ impl RuntimeStatusState {
         let binding_rev = session.binding_revision();
         let binding_changed = binding_rev != self.binding_rev;
         let program_root = (!exited).then_some(program_status.root.as_ref()).flatten();
-        let program_status_cleared = program_status.clear_revision > self.program_status_revision;
+        let previous_report = self.program_status_revision;
+        let program_status_cleared = program_status.clear_revision > previous_report;
         let program_status_changed_source =
             program_root.is_some() != self.program_status_active || program_status_cleared;
         self.program_status_revision = program_status.revision;
@@ -449,6 +460,7 @@ impl RuntimeStatusState {
             // visible facts from the retired binding. The current generation is
             // recaptured below; the current semantic title is handled separately.
             self.semantic_title_status = None;
+            self.muse_retired_title = None;
             self.prev_raw = None;
             self.done_latch = false;
             self.completion_armed = false;
@@ -460,9 +472,11 @@ impl RuntimeStatusState {
             self.blocked_marker = false;
             self.provider_screen = None;
             self.provider_background = None;
+            self.codex_child_binding = self.codex_child_binding.filter(|&rev| rev == binding_rev);
             self.background_hold = BackgroundHold::default();
             self.program_explicit_completions = 0;
             self.program_idle_completions = 0;
+            self.claude_turn_end = ClaudeTurnEnd::default();
             self.completion_revision = 0;
             self.codex_idle_done = false;
             // Read the new binding's title edges from its start: from the
@@ -497,7 +511,7 @@ impl RuntimeStatusState {
             .settles_at
             .map(|at| now + at.duration_since(wall).unwrap_or_default() + Duration::from_millis(1));
         let (title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
-        let (_, title_text) = session.title_snapshot();
+        let (title_generation, title_text) = session.title_snapshot();
         // Codex says Starting while it boots, also into a resumed conversation that nobody
         // has asked anything. In tmux the title is all muxel gets of that. It shows as work,
         // but Ready after it finishes no turn, also none that was still open. What had
@@ -511,7 +525,14 @@ impl RuntimeStatusState {
         let is_starting = starting(title_text.as_deref());
         let muse_cwd_label = self.muse_cwd_label.as_deref();
         let observed_title = if title_provider == TitleProvider::Muse {
-            muse_title_status(title_text.as_deref(), muse_cwd_label)
+            if self.muse_hook_state != Some(muxel_core::muse::MuseState::Done) {
+                self.muse_retired_title = None;
+            }
+            if self.muse_retired_title == Some(title_generation) {
+                Some(AgentStatus::Idle)
+            } else {
+                muse_title_status(title_text.as_deref(), muse_cwd_label)
+            }
         } else {
             title_status(title_provider, title_text.as_deref(), session.title_age())
         };
@@ -653,13 +674,17 @@ impl RuntimeStatusState {
         // Codex's own title covers its turns. Its questions are read from the
         // screen too, and none can be up under a title that says Working.
         let needs_provider_screen_scan = antigravity_cards
-            || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok)
+            || matches!(
+                title_provider,
+                TitleProvider::Claude | TitleProvider::Grok | TitleProvider::Muse
+            )
             || (title_provider == TitleProvider::Codex && title != Some(AgentStatus::Working));
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
             || !blocked_markers.is_empty()
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
+        let mut claude_frame = None;
         let away = session.agent_place() == PanePlace::Away;
         if away {
             // tmux shows something else, so what the agent's screen said last still holds,
@@ -730,6 +755,15 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                if title_provider == TitleProvider::Claude
+                    && program_root.is_some_and(|root| root.state == ProgramState::Working)
+                    && matches!(screen, Cow::Owned(_))
+                    && session.launch_work() != muxel_core::pane_work::LaunchWork::Client
+                    && !session.delivers_through_tmux()
+                    && session.grid_metrics().1 == 0
+                {
+                    claude_frame = claude_prompt_status(&captured);
+                }
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -745,6 +779,27 @@ impl RuntimeStatusState {
         }
         let bell = session.has_bell();
         let idle = session.idle_for();
+        if title_provider == TitleProvider::Muse
+            && !exited
+            && !gone
+            && program_root.is_none()
+            && !settling
+            && self.silent_switch_until.is_none()
+            && self.muse_hook_state == Some(muxel_core::muse::MuseState::Done)
+            && title == Some(AgentStatus::Working)
+        {
+            let quiet = idle.min(session.title_age().unwrap_or_default());
+            let remaining = MUSE_DONE_TITLE_SETTLE.saturating_sub(quiet);
+            if remaining.is_zero() {
+                title = Some(AgentStatus::Idle);
+                self.semantic_title_status = title;
+                self.muse_retired_title = Some(title_generation);
+                self.provider_settled = true;
+            } else {
+                let deadline = now + remaining;
+                next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
+            }
+        }
         // Until Muse's own title is read (never, on a remote or tmux pane), it
         // is judged by output activity like an unknown terminal. Its hooks
         // still report blocked and finished turns.
@@ -764,14 +819,76 @@ impl RuntimeStatusState {
             activity_fallback,
             idle,
         );
-        let new_explicit = program_status
+        let mut new_explicit = program_status
             .explicit_completions
             .saturating_sub(self.program_explicit_completions);
-        let new_idle = program_status
+        let mut new_idle = program_status
             .idle_completions
             .saturating_sub(self.program_idle_completions);
+        // Claude can leave its root Working until a background shell exits.
+        // A new report or Enter restarts the timer even on a quiet screen.
+        let mut screen_done = false;
+        let mut prompt_gap = false;
+        if title_provider == TitleProvider::Claude {
+            let end = &mut self.claude_turn_end;
+            if program_status_cleared || program_root.is_none() {
+                *end = ClaudeTurnEnd::default();
+            }
+            // The first native end acknowledges the screen count. Any
+            // subsequent Working starts fresh, even in this same read.
+            if end.counted && (new_explicit > 0 || new_idle > 0) {
+                if new_idle > 0 {
+                    new_idle -= 1;
+                } else {
+                    new_explicit -= 1;
+                }
+                end.counted = false;
+            }
+            if claude_frame == Some(AgentStatus::Working) {
+                end.counted = false;
+            }
+            if program_root.is_some_and(|root| root.state == ProgramState::Working)
+                && !settling
+                && !self.screen_held
+                && self.silent_switch_until.is_none()
+                && !self.blocked_marker
+                && self.provider_screen.is_none()
+                && fresh_title != Some(AgentStatus::Blocked)
+            {
+                let restart = program_status.revision != previous_report
+                    || end.submission != evidence.submission_seq;
+                end.submission = evidence.submission_seq;
+                let finished = match plan {
+                    StatusScreenCapture::Now => claude_frame == Some(AgentStatus::Done),
+                    _ => end.deadline.is_some(),
+                };
+                if !finished {
+                    end.deadline = None;
+                } else if restart || end.deadline.is_none() {
+                    end.deadline = Some(now + CLAUDE_DONE_SETTLE);
+                }
+                if let Some(deadline) = end.deadline {
+                    if now < deadline {
+                        next_deadline =
+                            Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
+                    } else if self.content_generation == content_generation
+                        || self.status == AgentStatus::Done
+                    {
+                        // A throttled scan must run before a new release.
+                        screen_done = true;
+                        new_explicit += u64::from(!end.counted);
+                        end.counted = true;
+                    }
+                }
+                prompt_gap = end.counted && !screen_done;
+            } else {
+                end.deadline = None;
+            }
+        }
         let turn_over = match program_root {
-            Some(root) => matches!(root.state, ProgramState::Done | ProgramState::Idle),
+            Some(root) => {
+                screen_done || matches!(root.state, ProgramState::Done | ProgramState::Idle)
+            }
             None => {
                 !matches!(title, Some(AgentStatus::Working | AgentStatus::Blocked))
                     && self.provider_screen.is_none()
@@ -779,6 +896,13 @@ impl RuntimeStatusState {
                     && !self.blocked_marker
             }
         };
+        let mut background = self.provider_background;
+        if !gone
+            && title_provider == TitleProvider::Codex
+            && self.codex_child_binding == Some(binding_rev)
+        {
+            background.get_or_insert_default().subagents = true;
+        }
         // A switch doesn't change this. Until a new turn says otherwise the pane has
         // nothing running in its foreground. Only a title reading Working would end the
         // screen hold, and between turns Claude's title reads Idle, or has no glyph at all
@@ -786,7 +910,7 @@ impl RuntimeStatusState {
         // life. The screen hold still keeps it from alerting, and work that ends under it
         // gets no wake grace: this conversation has run no turn.
         let ended_before_a_turn =
-            self.provider_background.is_none() && self.screen_held && program_root.is_none();
+            background.is_none() && self.screen_held && program_root.is_none();
         // Ordered parser facts retain a Working turn that ended in one batch.
         // A repeated Done or a Blocked-only menu cannot reopen a released turn.
         let turn_ran = if program_root.is_some() {
@@ -818,16 +942,15 @@ impl RuntimeStatusState {
             }
             (false, None)
         } else {
-            self.background_hold
-                .observe(self.provider_background, false, now)
+            self.background_hold.observe(background, false, now)
         };
         if let Some(deadline) = background_deadline {
             next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
         }
         // Returning metadata cannot reopen a released turn. Foreground evidence
         // still reports Working independently of the background hold.
-        let background_reads_working = background_holds
-            || (self.provider_background.is_some_and(|work| work.subagents) && !turn_over);
+        let background_reads_working =
+            background_holds || (background.is_some_and(|work| work.subagents) && !turn_over);
         let provider_screen = self
             .provider_screen
             .or(background_reads_working.then_some(AgentStatus::Working));
@@ -986,7 +1109,7 @@ impl RuntimeStatusState {
                 AgentStatus::Blocked
             } else if background_held {
                 AgentStatus::Working
-            } else if root.state == ProgramState::Idle && self.codex_idle_done {
+            } else if screen_done || root.state == ProgramState::Idle && self.codex_idle_done {
                 AgentStatus::Done
             } else {
                 program_status_state(root)
@@ -994,6 +1117,7 @@ impl RuntimeStatusState {
         });
         let raw_reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1082,6 +1206,7 @@ impl RuntimeStatusState {
 
         let reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1109,14 +1234,17 @@ impl RuntimeStatusState {
         } else {
             reason
         };
-        let attributable = status_is_attributable(settling, self.screen_held, reason);
+        // The root guards send and close while the prompt is covered. Don't
+        // record a new turn in the gap and ring again on the same finish.
+        let attributable =
+            !prompt_gap && status_is_attributable(settling, self.screen_held, reason);
         if exited {
             next_deadline = None;
         }
         // A report that the provider isn't working settles it, as an Idle
         // title does. A Working report alone is not readiness: Codex reports
         // Working while it boots a resumed session, with no prompt.
-        if program_root.is_some_and(|root| root.state != ProgramState::Working) {
+        if screen_done || program_root.is_some_and(|root| root.state != ProgramState::Working) {
             self.provider_settled = true;
         }
         let completion_ready = self.provider_settled || submitted_turn;
@@ -1129,7 +1257,7 @@ impl RuntimeStatusState {
         } else {
             self.fallback_coverage
         };
-        let background = self.provider_background.filter(|_| !exited);
+        let background = background.filter(|_| !exited);
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -1531,12 +1659,28 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
 fn startup_question(
     provider: TitleProvider,
     screen: &crate::startup::Screen,
+    own: bool,
 ) -> Option<StartupQuestion> {
     if folder_trust_card(provider, screen) {
         return Some(StartupQuestion::FolderTrust);
     }
-    let waiting = provider == TitleProvider::Claude
-        && is_claude_blocked_prompt(&status_screen_context(provider, screen));
+    let waiting = match provider {
+        TitleProvider::Claude | TitleProvider::Codex => {
+            let context = status_screen_context(provider, screen);
+            let keys = if provider == TitleProvider::Claude {
+                muxel_core::control::claude_question_keys
+            } else {
+                muxel_core::control::codex_question_keys
+            };
+            // A card quoted above or in a live composer isn't asking us.
+            (provider == TitleProvider::Claude && is_claude_blocked_prompt(&context))
+                || (matches!(context, Cow::Borrowed(_))
+                    && muxel_core::control::asks_for_a_choice(&context, own, keys))
+        }
+        TitleProvider::Grok => is_grok_question(&screen.text),
+        TitleProvider::Antigravity => screen.antigravity_waiting_for_answer(),
+        TitleProvider::Muse | TitleProvider::Other => false,
+    };
     waiting.then_some(StartupQuestion::Other)
 }
 
@@ -1562,8 +1706,41 @@ fn provider_screen_read(
             (status, work.background)
         }
         TitleProvider::Grok => grok_screen_read(screen),
+        TitleProvider::Muse => (None, muse_background(screen)),
         _ => (None, None),
     }
+}
+
+/// Muse leaves its Backgrounded message in the transcript. Only the tree
+/// below the composer lists live terminals. Its spinner can change every frame.
+fn muse_background(screen: &str) -> Option<BackgroundWork> {
+    let rows: Vec<_> = screen.lines().map(str::trim).collect();
+    let rule = rows
+        .iter()
+        .rposition(|row| !row.is_empty() && row.chars().all(|ch| ch == '─'))?;
+    let mut footer = rows[rule + 1..].iter().filter(|row| !row.is_empty());
+    if !footer.next()?.ends_with(" · ↓ to select") {
+        return None;
+    }
+    let shells = footer
+        .take_while(|row| row.starts_with(['├', '└', '│']))
+        .filter(|row| {
+            let row = row.trim_start_matches(['├', '└', '│', '─', ' ']);
+            let mut columns = row
+                .rsplit("  ")
+                .map(str::trim)
+                .filter(|column| !column.is_empty());
+            match columns.next() {
+                Some("running") => true,
+                Some(_) => columns.next() == Some("running"),
+                None => false,
+            }
+        })
+        .count() as u32;
+    (shells > 0).then_some(BackgroundWork {
+        shells,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -1665,7 +1842,18 @@ fn grok_panel_background(screen: &str) -> BackgroundWork {
         .filter(|row| !row.is_empty())
         .collect();
     let mut work = BackgroundWork::default();
-    let Some(composer) = rows.iter().rposition(|row| row.starts_with('╭')) else {
+    // Grok's custom status line below the box can start with a corner too.
+    // Look for one or more input rows and the matching bottom edge.
+    let Some(composer) = (0..rows.len()).rfind(|&i| {
+        let bottom = match rows[i].chars().next() {
+            Some('╭') => '╰',
+            Some('┌') => '└',
+            _ => return false,
+        };
+        let below = &rows[i + 1..];
+        let sides = below.iter().take_while(|row| row.starts_with('│')).count();
+        sides > 0 && below.get(sides).is_some_and(|row| row.starts_with(bottom))
+    }) else {
         return work;
     };
     let mut items: Vec<&str> = Vec::new();
@@ -1770,6 +1958,46 @@ fn is_grok_question(screen: &str) -> bool {
             >= 2
 }
 
+/// A redraw between tools can briefly leave Claude without an interrupt hint.
+const CLAUDE_DONE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ClaudeTurnEnd {
+    submission: u64,
+    deadline: Option<Instant>,
+    /// A finish has already counted and no new work has been seen.
+    counted: bool,
+}
+
+/// Only the last activity above the live prompt and its own footer count.
+/// A covered box says nothing about whether work resumed.
+fn claude_prompt_status(screen: &crate::startup::Screen) -> Option<AgentStatus> {
+    let rows = screen
+        .claude_input_rows(true)
+        .or_else(|| screen.claude_input_rows(false))?;
+    let busy = screen.claude_footer_busy(rows.end);
+    if busy == Some(true) {
+        return Some(AgentStatus::Working);
+    }
+    // Claude can add a wrapped recap below the finish.
+    let mut finished = None;
+    let mut recap = false;
+    for line in screen.text.lines().take(rows.start - 1).map(str::trim) {
+        if line.is_empty() {
+            recap = false;
+        } else if finished == Some(true) && line.starts_with("※ recap: ") {
+            recap = true;
+        } else if !recap {
+            finished = Some(is_claude_completed_foreground_row(line));
+        }
+    }
+    if finished? {
+        busy.map(|_| AgentStatus::Done)
+    } else {
+        Some(AgentStatus::Working)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ClaudeScreenWork {
     foreground: bool,
@@ -1829,13 +2057,11 @@ fn claude_screen_work(screen: &str) -> ClaudeScreenWork {
 /// agents`. `← 4 agents` is on every footer and is not a running count. Outer
 /// `None` when this isn't the footer, inner when it lists nothing.
 fn claude_mode_footer(line: &str) -> Option<Option<BackgroundWork>> {
-    let mut segments = line.trim().split(" · ").peekable();
-    let mode = segments.peek()?;
-    if !(mode.starts_with('⏵') || mode.starts_with('⏸') || mode.ends_with("for shortcuts")) {
+    if !crate::startup::claude_mode_line(line) {
         return None;
     }
     let mut work = BackgroundWork::default();
-    for segment in segments.skip(1) {
+    for segment in line.trim().split(" · ").skip(1) {
         let segment = segment.trim();
         if segment == "/tasks to see subagents" {
             work.subagents = true;
@@ -1979,6 +2205,10 @@ fn is_claude_completed_foreground_row(line: &str) -> bool {
     };
     let Some((activity, elapsed)) = summary.rsplit_once(" for ") else {
         return false;
+    };
+    let finished_at = match finished_at.rsplit_once(" · ") {
+        Some((time, _)) if claude_background_row_work(line).is_some() => time,
+        _ => finished_at,
     };
     !activity.trim().is_empty()
         && is_claude_elapsed(elapsed.trim())
@@ -3291,6 +3521,7 @@ const STARTUP_PRE_TYPE_MS: u64 = 300;
 // has finished ingesting the text and treats it as a deliberate submit rather
 // than a newline within a paste.
 const STARTUP_SUBMIT_DELAY_MS: u64 = 400;
+const STARTUP_TMUX_WAIT_MS: u64 = 2_000;
 /// How long a controller task keeps checking for a ready composer after the
 /// settle cap and its own fixed pauses, before it reports `NotReady`.
 const STARTUP_READY_GRACE_MS: u64 = 5_000;
@@ -3317,6 +3548,129 @@ fn controlled_startup_deadline(startup_delay_ms: u32, auto_mode_presses: u8) -> 
     )
 }
 
+/// A key to the program takes over the prompt, even if it only opens a
+/// search or recalls history. An answer goes to the card instead. Look at
+/// that card when the key is sent, before the program can dismiss it.
+pub(crate) struct StartupKeyboard {
+    provider: TitleProvider,
+    state: parking_lot::Mutex<StartupKeyboardState>,
+}
+
+enum StartupKeyboardState {
+    Waiting,
+    Answered(StartupQuestion, Option<Box<muxel_core::control::Question>>),
+    Taken,
+}
+
+/// Normalize a recognized question card so moving the highlight cursor
+/// (including on unnumbered cards like Claude's or Antigravity's trust card)
+/// does not make a late redraw look like a second distinct question.
+fn normalized_card(screen: &str, own: bool) -> Option<muxel_core::control::Question> {
+    let mut card = muxel_core::control::question_on(screen, own)?;
+    for option in &mut card.options {
+        option.selected = false;
+    }
+    if card.options.is_empty() {
+        card.text = card
+            .text
+            .lines()
+            .map(|line| {
+                line.trim_start()
+                    .trim_start_matches(['❯', '›', '>', '●', '•', '▸', '▶'])
+                    .trim_start()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    Some(card)
+}
+
+fn card_accepts_yes(
+    provider: TitleProvider,
+    kind: StartupQuestion,
+    screen: &str,
+    card: Option<&muxel_core::control::Question>,
+) -> bool {
+    if kind == StartupQuestion::FolderTrust && provider == TitleProvider::Grok {
+        return true;
+    }
+    let has_yes_hint = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("(y)")
+            || lower.contains("(y/n)")
+            || lower.contains("[y/n]")
+            || lower.contains("y to trust")
+    };
+    has_yes_hint(screen)
+        || card.is_some_and(|q| {
+            has_yes_hint(&q.text) || q.options.iter().any(|opt| has_yes_hint(&opt.label))
+        })
+}
+
+impl StartupKeyboard {
+    pub(crate) fn taken(&self) -> bool {
+        matches!(*self.state.lock(), StartupKeyboardState::Taken)
+    }
+
+    pub(crate) fn note_input(&self, session: &TerminalSession, key: StartupKey) {
+        use StartupKeyboardState::{Answered, Taken, Waiting};
+        let mut state = self.state.lock();
+        if matches!(*state, Taken) {
+            return;
+        }
+        if matches!(key, StartupKey::Text)
+            || matches!(self.provider, TitleProvider::Muse | TitleProvider::Other)
+        {
+            *state = Taken;
+            return;
+        }
+        let screen = session.startup_screen();
+        let own = session.shows_only_the_agent();
+        let Some(kind) = startup_question(self.provider, &screen, own) else {
+            *state = Taken;
+            return;
+        };
+        // Enter can reach the program before the last arrow's redraw reaches
+        // us. Moving the highlight doesn't make this a new question.
+        let card = normalized_card(&screen.text, own);
+        let same_card = matches!(
+            &*state,
+            Answered(previous, answered)
+                if *previous == kind
+                    && (kind == StartupQuestion::FolderTrust
+                        || answered.as_deref() == card.as_ref())
+        );
+        if same_card {
+            *state = Taken;
+            return;
+        }
+        *state = match key {
+            StartupKey::Navigate => Waiting,
+            StartupKey::Answer => Answered(kind, card.map(Box::new)),
+            StartupKey::Digit(digit) => {
+                let valid = card.as_ref().is_some_and(|q| {
+                    q.options
+                        .iter()
+                        .any(|option| option.key.as_bytes() == [digit])
+                });
+                if valid {
+                    Answered(kind, card.map(Box::new))
+                } else {
+                    Taken
+                }
+            }
+            StartupKey::Yes => {
+                if card_accepts_yes(self.provider, kind, &screen.text, card.as_ref()) {
+                    Answered(kind, card.map(Box::new))
+                } else {
+                    Taken
+                }
+            }
+            StartupKey::Text => Taken,
+        };
+    }
+}
+
 /// The terminal side of [`quiet_startup`], so its timing can be tested
 /// without a PTY.
 trait QuietStartupTarget {
@@ -3327,6 +3681,11 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
+    fn pending_tmux_input(&self) -> bool {
+        false
+    }
+    /// See [`TerminalSession::startup_input_state`].
+    fn startup_input_state(&self) -> (u64, bool);
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     fn keys_reach_agent(&self) -> bool;
@@ -3346,10 +3705,10 @@ impl QuietStartupTarget for TerminalSession {
         TerminalSession::idle_for(self)
     }
     fn write_input(&self, data: &[u8]) {
-        TerminalSession::write_input(self, data)
+        self.write_startup_key(data)
     }
     fn paste(&self, text: &str) -> std::io::Result<()> {
-        TerminalSession::try_paste(self, text)
+        self.write_paste(text)
     }
     fn mark_turn_submitted(&self) {
         TerminalSession::mark_prompt_submitted(self)
@@ -3357,8 +3716,18 @@ impl QuietStartupTarget for TerminalSession {
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
+    fn pending_tmux_input(&self) -> bool {
+        TerminalSession::pending_tmux_input(self)
+    }
+    fn startup_input_state(&self) -> (u64, bool) {
+        TerminalSession::startup_input_state(self)
+    }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
-        startup_question(provider, &self.startup_screen())
+        startup_question(
+            provider,
+            &self.startup_screen(),
+            self.shows_only_the_agent(),
+        )
     }
     fn keys_reach_agent(&self) -> bool {
         TerminalSession::keys_reach_agent(self)
@@ -3387,7 +3756,8 @@ enum Typed {
     /// Shift+Tab, which can open Claude's question about auto mode. The Enter that follows is
     /// there to answer that one, so only the folder-trust question counts.
     ModeKey,
-    Task,
+    /// The keyboard revision just after our paste.
+    Task(u64),
 }
 
 /// Whether startup automation may send its next key. If not, the task is given up: while the
@@ -3401,6 +3771,13 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     can_write: &impl Fn() -> bool,
 ) -> bool {
     let known = !matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other);
+    // Give any in-flight tmux control key (such as `ctl answer` or Enter)
+    // a moment to finish landing before deciding whether someone intervened.
+    let mut waited_tmux = 0;
+    while target.pending_tmux_input() && waited_tmux < STARTUP_TMUX_WAIT_MS {
+        timer(STARTUP_POLL_MS).await;
+        waited_tmux += STARTUP_POLL_MS;
+    }
     // Give output that has arrived a moment to reach the screen.
     let mut waited = 0;
     while known && target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
@@ -3410,15 +3787,32 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     if !can_write() {
         return false;
     }
-    let why = if !target.keys_reach_agent() {
+    // Before pasting, leave the keyboard to the person who took it.
+    // After the paste any key can edit the task. Enter sent it already.
+    let (revision, taken) = target.startup_input_state();
+    let busy = target.pending_tmux_input();
+    let intervened = match typed {
+        Typed::Task(pasted) => taken || busy || revision != pasted,
+        Typed::Nothing | Typed::ModeKey => taken || busy,
+    };
+    let pasted = matches!(typed, Typed::Task(_));
+    // If the keyboard also moved in tmux, don't suggest pressing Enter
+    // on a task the person has changed or already sent.
+    let why = if intervened {
+        (!pasted || revision != 0).then_some(TaskNotStarted::KeyboardInput { pasted })
+    } else if !target.keys_reach_agent() {
         Some(TaskNotStarted::NoKeyboard {
-            typed: typed == Typed::Task,
+            typed: pasted,
             gone: target.agent_is_gone(),
         })
     } else if known {
         target
             .question(plan.provider)
-            .filter(|asked| typed != Typed::ModeKey || *asked == StartupQuestion::FolderTrust)
+            .filter(|asked| {
+                typed != Typed::ModeKey
+                    || plan.provider != TitleProvider::Claude
+                    || *asked == StartupQuestion::FolderTrust
+            })
             .map(TaskNotStarted::Asked)
     } else {
         None // No question muxel knows.
@@ -3429,7 +3823,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     {
         target.task_not_started(why);
     }
-    why.is_none()
+    why.is_none() && !intervened
 }
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
@@ -3561,11 +3955,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
+        let pasted = Typed::Task(target.startup_input_state().0);
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, Typed::Task, &mut timer, &can_write).await {
+            if !may_type(target, &plan, pasted, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -4436,6 +4831,10 @@ impl TerminalView {
             // before its first poll as well as between its timed writes.
             let input_epoch = session.input_epoch();
             let automation_program = startup_program.clone();
+            session.startup_keyboard.get_or_init(|| StartupKeyboard {
+                provider: title_provider,
+                state: parking_lot::Mutex::new(StartupKeyboardState::Waiting),
+            });
             let plan = QuietStartup {
                 provider: title_provider,
                 input: startup_input,
@@ -5006,8 +5405,12 @@ impl TerminalView {
     /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
     /// either agent, which somebody can have started there.
     pub fn input_box(&self) -> Option<crate::InputBox> {
+        self.input_box_on(&self.session.send_screen())
+    }
+
+    fn input_box_on(&self, screen: &crate::send_check::SendScreen) -> Option<crate::InputBox> {
         use crate::send_check::Agent::{Claude, Codex};
-        let (screen, since) = (self.session.send_screen(), self.session.since_enter());
+        let since = self.session.since_enter();
         if self.title_provider == TitleProvider::Other {
             let mut read = [Claude, Codex]
                 .into_iter()
@@ -5018,19 +5421,25 @@ impl TerminalView {
         screen.input_box(self.send_agent()?, since)
     }
 
-    /// [`Self::input_box`], and the screen's text without what's in that box. All of it as
-    /// long as muxel can't tell what the box holds.
-    pub fn input_box_and_rest(&self) -> (Option<crate::InputBox>, String) {
+    /// The input box and the text outside it, unless Claude will continue on its own.
+    pub fn auto_continue_screen(&self) -> Option<(Option<crate::InputBox>, String)> {
         use crate::send_check::Agent::{Claude, Codex};
-        let input_box = self.input_box();
         let screen = self.session.send_screen();
+        if matches!(
+            self.title_provider,
+            TitleProvider::Claude | TitleProvider::Other
+        ) && screen.screen.claude_continues_automatically()
+        {
+            return None;
+        }
+        let input_box = self.input_box_on(&screen);
         let rest = match input_box {
             Some(crate::InputBox::Empty | crate::InputBox::Text(_)) => [Claude, Codex]
                 .into_iter()
                 .find_map(|agent| screen.beside_input_box(agent)),
             _ => None,
         };
-        (input_box, rest.unwrap_or(screen.screen.text))
+        Some((input_box, rest.unwrap_or(screen.screen.text)))
     }
 
     /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.
@@ -5048,12 +5457,17 @@ impl TerminalView {
     /// for it. A question may have come up over its input box. Never for another program,
     /// a shell too, whichever agent somebody started there.
     pub fn takes_enter(&self, prompt: &str) -> bool {
-        self.send_agent().is_some_and(|agent| {
-            let through_tmux = self.session.delivers_through_tmux();
-            self.session
-                .send_screen()
-                .takes_enter(agent, through_tmux, prompt)
-        })
+        self.checks_sends() && self.enter_refusal(prompt).is_none()
+    }
+
+    /// Check the live prompt and footer together, just before pressing Enter.
+    pub fn enter_refusal(&self, prompt: &str) -> Option<crate::SendRefusal> {
+        let agent = self.send_agent()?;
+        self.session.send_screen().enter_refusal(
+            agent,
+            self.session.delivers_through_tmux(),
+            prompt,
+        )
     }
 
     /// The agent that muxel started here, if it's one whose input box it can read.
@@ -5062,6 +5476,14 @@ impl TerminalView {
             crate::send_check::Agent::Claude => "Claude",
             crate::send_check::Agent::Codex => "Codex",
         })
+    }
+
+    /// Auto can also see Claude started in a shell.
+    pub fn claude_interrupt_hint(&self) -> bool {
+        matches!(
+            self.title_provider,
+            TitleProvider::Claude | TitleProvider::Other
+        ) && self.session.send_screen().screen.claude_interrupt_hint()
     }
 
     /// Whether `text` is all that's in Codex's prompt, also where [`Self::input_box`] can't
@@ -5229,6 +5651,37 @@ impl TerminalView {
 
     pub fn runtime_snapshot(&self) -> TerminalRuntimeSnapshot {
         self.runtime.snapshot(&self.session)
+    }
+
+    /// A saved tmux /resume can change conversations on the same binding.
+    /// The child's wake grace can still be running after its flag is gone.
+    pub fn clear_codex_subagents(&mut self, cx: &mut Context<Self>) {
+        if self.title_provider == TitleProvider::Codex
+            && (self.runtime.codex_child_binding.is_some() || self.runtime.background_hold.holding)
+        {
+            self.runtime.codex_child_binding = None;
+            self.runtime.background_hold = BackgroundHold::default();
+            self.refresh_runtime(cx);
+        }
+    }
+
+    /// A delayed observation cannot apply to a new process or conversation.
+    pub fn set_codex_subagents(
+        &mut self,
+        launch: Uuid,
+        binding: u64,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.exited
+            && self.title_provider == TitleProvider::Codex
+            && self.session.id == launch
+            && self.session.binding_revision() == binding
+            && (self.runtime.codex_child_binding == Some(binding)) != running
+        {
+            self.runtime.codex_child_binding = running.then_some(binding);
+            self.refresh_runtime(cx);
+        }
     }
 
     /// Current-binding background metadata, without capturing the input state.
@@ -7277,6 +7730,10 @@ mod startup_readiness_tests {
         away_from: Option<u64>,
         /// Whether the agent has ended by then.
         gone: bool,
+        /// A person's input and when it happens.
+        person: Option<(u64, &'static [u8])>,
+        /// Until when an in-flight tmux control key is still landing.
+        tmux_busy_until: Option<u64>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
@@ -7313,6 +7770,19 @@ mod startup_readiness_tests {
         }
         fn output_unparsed(&self) -> bool {
             false
+        }
+        fn pending_tmux_input(&self) -> bool {
+            self.tmux_busy_until
+                .is_some_and(|until| self.clock.get() < until)
+        }
+        fn startup_input_state(&self) -> (u64, bool) {
+            let writes = self.writes.borrow().len() as u64;
+            match self.person {
+                Some((at, keys)) if self.clock.get() >= at => {
+                    (if keys == b"\r" { 0 } else { writes + 1 }, true)
+                }
+                _ => (writes, false),
+            }
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -7592,6 +8062,9 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
+            fn startup_input_state(&self) -> (u64, bool) {
+                (0, false)
+            }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
             }
@@ -7694,6 +8167,151 @@ mod startup_readiness_tests {
         };
         assert!(startup_asked(&reopened, None).is_empty());
         assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_startup_task_is_given_up_at_a_persons_draft() {
+        const DRAFT: &[u8] = b"half a prompt";
+        const ALL: [&str; 4] = ["\x1b[Z", "\r", TASK, "\r"];
+        // When they press keys, how much goes in, and whether that's reported.
+        let cases: [(u64, &'static [u8], usize, bool); 11] = [
+            (0, DRAFT, 0, true),
+            (2_050, DRAFT, 1, true),
+            (2_200, DRAFT, 2, true),
+            (2_650, DRAFT, 3, true),
+            // Any key to the prompt takes over, even before the mode confirmation.
+            (0, b"\r", 0, true),
+            (0, b"\x1b[B", 0, true),
+            (2_050, b"\t", 1, true),
+            (2_200, b"\x7f", 2, true),
+            // After that, any key may have changed it. Their Enter sent it.
+            (2_650, b"\x1b[B", 3, true),
+            (2_650, b"\x7f", 3, true),
+            (2_650, b"\r", 3, false),
+        ];
+        for (at, keys, goes_in, told) in cases {
+            let ui = FakeUi {
+                output_at: Some(0),
+                person: Some((at, keys)),
+                ..Default::default()
+            };
+            let case = format!("{:?} at {at}", String::from_utf8_lossy(keys));
+            assert_eq!(startup_asked(&ui, Some(TASK)), ALL[..goes_in], "{case}");
+            assert_eq!(ui.submitted.get(), goes_in == 4, "{case}");
+            let given_up = if told {
+                vec![TaskNotStarted::KeyboardInput {
+                    pasted: goes_in == 3,
+                }]
+            } else {
+                vec![]
+            };
+            assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
+        }
+    }
+
+    #[test]
+    fn in_flight_tmux_answer_waits_instead_of_aborting_startup() {
+        let ui = FakeUi {
+            output_at: Some(0),
+            tmux_busy_until: Some(2_300),
+            ..Default::default()
+        };
+        assert_eq!(startup_asked(&ui, Some(TASK)), ["\x1b[Z", "\r", TASK, "\r"]);
+        assert!(ui.submitted.get());
+        assert!(ui.given_up.borrow().is_empty());
+    }
+
+    #[test]
+    fn startup_keyboard_card_rules_cover_yes_ascii_escape_and_unnumbered_redraws() {
+        use super::{StartupKeyboard, StartupKeyboardState};
+        use crate::session::{CommandSpec, TerminalSession};
+
+        fn new_session(
+            provider: TitleProvider,
+        ) -> (
+            std::sync::Arc<TerminalSession>,
+            crate::session::PtyReceiver,
+            crate::startup::PendingInput,
+        ) {
+            #[cfg(windows)]
+            let spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+            );
+            #[cfg(unix)]
+            let spec = CommandSpec::program("/bin/cat", vec![]);
+            let (session, rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn session");
+            let pending = session.begin_startup_input();
+            let _ = session.startup_keyboard.set(StartupKeyboard {
+                provider,
+                state: parking_lot::Mutex::new(StartupKeyboardState::Waiting),
+            });
+            (session, rx, pending)
+        }
+
+        // 1. Grok trust card: `y` answers cleanly; a subsequent key takes the keyboard.
+        let (session, _rx, _pending) = new_session(TitleProvider::Grok);
+        let grok_trust = "Do you trust the contents of this directory?\r\n/work/demo\r\n\r\nGrok Build may run or modify contents in this directory,\r\nposing security risks.\r\n\r\ny Yes, proceed\r\nn No, quit\r\n\r\nEnter or y to trust · n or Esc to quit";
+        session.process_probe_output(format!("\x1b[2J\x1b[H{grok_trust}").as_bytes());
+        session.try_write_input(b"y").unwrap();
+        assert!(
+            !session.startup_input_state().1,
+            "y should answer Grok trust"
+        );
+        session.try_write_input(b"f").unwrap();
+        assert!(
+            session.startup_input_state().1,
+            "typing after y on Grok trust must take the keyboard"
+        );
+        session.kill();
+
+        // 2. Claude unnumbered trust card: late highlight redraw after Enter still
+        // counts as the same card so the next key takes the keyboard.
+        let (session, _rx, _pending) = new_session(TitleProvider::Claude);
+        let claude_trust = "────────────────────────────────────────\r\n Trust this folder?\r\n\r\n /work/demo\r\n\r\n Files here can run code without asking.\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n\r\n enter to confirm · esc to cancel";
+        let claude_moved = claude_trust
+            .replace(" ❯ No, exit", "   No, exit")
+            .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+        session.process_probe_output(format!("\x1b[2J\x1b[H{claude_trust}").as_bytes());
+        session.try_write_input(b"\x1b[B").unwrap();
+        assert!(
+            !session.startup_input_state().1,
+            "Down navigates trust card"
+        );
+        session.try_write_input(b"\r").unwrap();
+        assert!(!session.startup_input_state().1, "Enter answers trust card");
+        session.process_probe_output(format!("\x1b[2J\x1b[H{claude_moved}").as_bytes());
+        session.try_write_input(b"\x1b[A").unwrap();
+        assert!(
+            session.startup_input_state().1,
+            "key after late highlight redraw on unnumbered trust card must take the keyboard"
+        );
+        session.kill();
+
+        // 3. Single-byte ASCII typing and Esc on a Codex approval card take the keyboard.
+        for key in [b"f".as_slice(), b"\x1b".as_slice(), b"\x03".as_slice()] {
+            let (session, _rx, _pending) = new_session(TitleProvider::Codex);
+            let approval = "Allow this command?\r\n› 1. Yes, proceed (y)\r\n  2. No, tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel";
+            session.process_probe_output(format!("\x1b[2J\x1b[H{approval}").as_bytes());
+            session.try_write_input(key).unwrap();
+            assert!(
+                session.startup_input_state().1,
+                "{key:?} on approval card must take the keyboard"
+            );
+            session.kill();
+        }
+
+        // 4. Refused paste writes zero bytes and must not cancel startup.
+        let (mut session, _rx, _pending) = new_session(TitleProvider::Codex);
+        std::sync::Arc::get_mut(&mut session)
+            .expect("unique session")
+            .control_paste = crate::control_paste::ControlPaste::WindowsCodex;
+        assert!(session.try_paste("bad\x01paste").is_err());
+        assert!(
+            !session.startup_input_state().1,
+            "a refused paste wrote nothing and must leave startup alone"
+        );
+        session.kill();
     }
 
     /// In tmux the keys go to the pane with the focus, and that can be a split.
@@ -10517,7 +11135,7 @@ mod provider_switch_tests {
     fn a_question_claude_rewords_still_stops_a_startup_task() {
         use crate::startup::StartupQuestion::{FolderTrust, Other};
         let claude = TitleProvider::from_program("claude");
-        let asked = |text| super::startup_question(claude, &drawn(text));
+        let asked = |text| super::startup_question(claude, &drawn(text), true);
         let recorded = trust_question("claude_2_1_356");
         let reworded = recorded
             .replace("No, exit", "Leave")
@@ -12597,6 +13215,351 @@ mod provider_switch_tests {
             session.kill();
         }
 
+        // Claude 2.1.358. The count on the finished row can outlive the
+        // shell. Only the footer below the live box says what's running now.
+        const SHELL_DONE: &str = "✻ Worked for 23s · done 6:36 AM · 1 shell still running";
+        const SHELL_FOOTER: &str = "⏵⏵ auto mode on · 1 shell · ← 5 agents · ↓ to manage";
+        const SHELL_BUSY: &str = "⏵⏵ auto mode on · 1 shell · esc to interrupt";
+
+        fn shell_screen(activity: &str, footer: &str) -> String {
+            format!(
+                "❯ Check the build.\n\n● Checked.\n\n{activity}\n\n{}",
+                input_box("", &format!("  [project]\n  {footer}"))
+            )
+        }
+
+        fn shell_reader(
+            session: &TerminalSession,
+        ) -> impl FnMut(u64, Option<&str>) -> (crate::view::TerminalRuntimeSnapshot, Option<Instant>) + '_
+        {
+            use std::time::Duration;
+            let (working, blocked) = builtin();
+            let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible);
+            let start = Instant::now();
+            session.mark_turn_submitted();
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            move |ms, screen| {
+                if let Some(screen) = screen {
+                    draw(session, None, screen);
+                }
+                let (_, deadline) = runtime.reconcile(
+                    session,
+                    TitleProvider::Claude,
+                    &working,
+                    &blocked,
+                    false,
+                    start + Duration::from_millis(ms),
+                );
+                (runtime.snapshot(session), deadline)
+            }
+        }
+
+        #[test]
+        fn claude_shell_turn_releases_the_prompt_once_after_a_stable_finish() {
+            use crate::send_check::Agent;
+            use crate::view::TerminalStatusReason;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            read(0, Some(&busy));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            // The interrupt hint returns just as the timer fires, inside
+            // the scan throttle. The older screen can't free the prompt.
+            read(5100, Some(&done));
+            read(8099, Some(&done));
+            assert_eq!(read(8100, Some(&busy)).0.status, AgentStatus::Working);
+            assert_eq!(read(9000, None).0.completion_revision, 0);
+            let (pending, deadline) = read(9100, Some(&done));
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(deadline.is_some(), "a silent pane needs a wake");
+            assert_eq!(read(12099, None).0.status, AgentStatus::Working);
+            let (finished, deadline) = read(12100, None);
+            assert_eq!(finished.status, AgentStatus::Done);
+            assert_eq!(finished.reason, TerminalStatusReason::ProviderScreen);
+            assert!(finished.is_attributable_to(session.binding_revision()));
+            assert!(finished.completion_ready);
+            assert_eq!(finished.completion_revision, 1);
+            assert_eq!(finished.background.unwrap().shells, 1);
+            assert_eq!(deadline, None);
+            assert_eq!(
+                session
+                    .send_screen()
+                    .refusal(Agent::Claude, false, session.since_enter()),
+                None
+            );
+            let same = read(13000, Some(&done)).0;
+            assert_eq!(same.snapshot_seq, finished.snapshot_seq);
+            let recap = done.replace("1 shell", "2 shells").replace(
+                "still running",
+                "still running\n\n※ recap: The checks\npassed.",
+            );
+            let updated = read(13100, Some(&recap)).0;
+            assert_eq!(updated.status, AgentStatus::Done);
+            assert_eq!(updated.background.unwrap().shells, 2);
+            assert_eq!(updated.completion_revision, 1);
+
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_return_to_the_live_prompt_wakes_a_quiet_pane() {
+            let (session, _receiver) = fixture();
+            let events = session.runtime_events();
+            let mut read = shell_reader(&session);
+            session.process_output("\r\n".repeat(40).as_bytes());
+            session.set_display_offset(2);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            assert_eq!(read(0, Some(&done)).0.status, AgentStatus::Working);
+            assert_ne!(session.grid_metrics().1, 0);
+            let _ = events.try_recv();
+            session.set_display_offset(1);
+            assert!(events.is_empty());
+            session.set_display_offset(0);
+            assert_eq!(events.try_recv(), Ok(()), "scrollbar");
+            read(100, None);
+            assert_eq!(read(3100, None).0.status, AgentStatus::Done);
+
+            session.scroll_wheel(2.0, 1.0, 0, 0);
+            assert_eq!(read(3200, None).0.status, AgentStatus::Working);
+            session.scroll_wheel(-1.0, 1.0, 0, 0);
+            assert!(events.is_empty());
+            session.scroll_wheel(-5.0, 1.0, 0, 0);
+            assert_eq!(events.try_recv(), Ok(()), "wheel past the bottom");
+            session.scroll_wheel(-1.0, 1.0, 0, 0);
+            assert!(events.is_empty());
+            assert_eq!(read(3300, None).0.status, AgentStatus::Working);
+            let back = read(6300, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_live_footer_stops_a_send_before_the_next_status_scan() {
+            use crate::send_check::Agent;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            read(3000, Some(&done));
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            assert_eq!(read(3001, Some(&busy)).0.status, AgentStatus::Done);
+            let screen = session.send_screen();
+            assert!(
+                screen
+                    .refusal(Agent::Claude, false, session.since_enter())
+                    .is_some()
+            );
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_review_bare_enter_does_not_count_a_late_done_twice() {
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for intervening_read in [true, false] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&done));
+                assert_eq!(read(3000, None).0.completion_revision, 1);
+                session.mark_turn_submitted();
+                if intervening_read {
+                    assert_eq!(read(3100, None).0.status, AgentStatus::Working);
+                    assert_eq!(read(3200, Some(&done)).0.status, AgentStatus::Working);
+                }
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                let late = read(3300, None).0;
+                assert_eq!(late.status, AgentStatus::Done);
+                assert_eq!(late.completion_revision, 1);
+                session.test_program_status(b"\x1b]7501;state=working\x07");
+                read(3400, None);
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                assert_eq!(read(3500, None).0.completion_revision, 2);
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_settle_a_new_report_restarts_the_three_seconds() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            read(1000, Some(&done));
+            assert_eq!(read(3999, None).0.status, AgentStatus::Working);
+            assert_eq!(read(4000, None).0.status, AgentStatus::Done);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_turn_needs_a_current_finish_and_a_live_prompt() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for (i, screen) in [
+                shell_screen(SHELL_DONE, ""),
+                shell_screen(&format!("{SHELL_DONE}\n❯ Next task."), SHELL_FOOTER),
+                shell_screen("✻ Reading… (12s · ↑ 45 tokens)", SHELL_FOOTER),
+                done.replace("❯ \n", "Menu\n"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ms = i as u64 * 6000;
+                read(ms, Some(screen));
+                assert_eq!(read(ms + 5000, None).0.status, AgentStatus::Working);
+            }
+            session.process_output("\r\n".repeat(40).as_bytes());
+            read(24000, Some(&done));
+            session.set_display_offset(2);
+            assert_ne!(session.grid_metrics().1, 0);
+            read(25000, None);
+            assert_eq!(read(30000, None).0.status, AgentStatus::Working);
+            session.set_display_offset(0);
+            read(31000, None);
+            assert_eq!(read(35000, None).0.status, AgentStatus::Done);
+            session.kill();
+
+            let (tmux, _receiver) = super::fixture_in_tmux();
+            let mut read = shell_reader(&tmux);
+            read(0, Some(&done));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            tmux.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_text_after_the_footer_does_not_block_a_send() {
+            use crate::send_check::Agent;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(
+                SHELL_DONE,
+                &format!("{SHELL_FOOTER}\n  stale esc to interrupt"),
+            );
+            read(0, Some(&done));
+            assert_eq!(read(3000, None).0.status, AgentStatus::Done);
+            let screen = session.send_screen();
+            assert_eq!(
+                screen.refusal(Agent::Claude, false, session.since_enter()),
+                None
+            );
+            assert_eq!(screen.enter_refusal(Agent::Claude, false, "continue"), None);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_wrapped_interrupt_hint_keeps_working_and_blocks_send() {
+            use crate::send_check::{Agent, SendRefusal};
+            for footer in [
+                "⏵⏵ auto mode on (shift+tab to cycle) · 1 shell\n  · esc to interrupt",
+                "⏵⏵ auto mode on (shift+tab to cycle) · 1 shell ·\n  esc to interrupt",
+                "⏵⏵ auto mode on (shift+tab to cycle)\n  · 1 shell\n  · esc to interrupt",
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                let busy = shell_screen(SHELL_DONE, footer);
+                read(0, Some(&busy));
+                assert_eq!(read(5000, None).0.status, AgentStatus::Working, "{footer}");
+                let screen = session.send_screen();
+                assert_eq!(
+                    screen.refusal(Agent::Claude, false, session.since_enter()),
+                    Some(SendRefusal::Working),
+                    "{footer}"
+                );
+                assert_eq!(
+                    screen.enter_refusal(Agent::Claude, false, "continue"),
+                    Some(SendRefusal::Working),
+                    "{footer}"
+                );
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_settle_bare_enter_needs_no_redraw_or_native_done() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            read(0, Some(&shell_screen(SHELL_DONE, SHELL_FOOTER)));
+            assert_eq!(read(3000, None).0.completion_revision, 1);
+            session.mark_turn_submitted();
+            let (pending, wake) = read(3100, None);
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(wake.is_some());
+            assert_eq!(read(6099, None).0.status, AgentStatus::Working);
+            let back = read(6100, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_a_report_under_a_cover_cannot_rearm_attention() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            read(0, Some(&done));
+            assert_eq!(read(3000, None).0.completion_revision, 1);
+            assert!(!read(3100, Some("Loading…")).0.attributable);
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            let covered = read(3200, None).0;
+            read(7000, Some(&done));
+            let pending = read(9999, None).0;
+            let back = read(10000, None).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(!covered.attributable && !pending.attributable);
+            assert!(back.attributable);
+            session.test_program_status(b"\x1b]7501;state=done\x07");
+            assert_eq!(read(11000, None).0.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_settle_identical_replies_count_when_work_was_visible() {
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for work in [
+                shell_screen(SHELL_DONE, SHELL_BUSY),
+                shell_screen(&format!("{SHELL_DONE}\n❯ Next task."), SHELL_FOOTER),
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&done));
+                assert_eq!(read(3000, None).0.completion_revision, 1);
+                assert_eq!(read(3100, Some(&work)).0.status, AgentStatus::Working);
+                read(3200, Some(&done));
+                let second = read(6200, None).0;
+                assert_eq!(second.status, AgentStatus::Done);
+                assert_eq!(second.completion_revision, 2);
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                assert_eq!(read(6300, None).0.completion_revision, 2);
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_settle_only_a_start_after_a_native_end_is_new_work() {
+            for (reports, expected) in [
+                ("working\x07\x1b]7501;state=done", 1),
+                ("done\x07\x1b]7501;state=working", 1),
+                ("idle\x07\x1b]7501;state=working", 1),
+                ("done\x07\x1b]7501;state=working\x07\x1b]7501;state=done", 2),
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&shell_screen(SHELL_DONE, SHELL_FOOTER)));
+                assert_eq!(read(4000, None).0.completion_revision, 1);
+                session.test_program_status(format!("\x1b]7501;state={reports}\x07").as_bytes());
+                assert_eq!(
+                    read(5000, None).0.completion_revision,
+                    expected,
+                    "{reports:?}"
+                );
+                session.kill();
+            }
+        }
+
         /// Shell and monitor listings finish normally; only subagents get a hold.
         #[test]
         fn only_subagents_hold_a_finished_turn() {
@@ -13432,6 +14395,64 @@ mod provider_switch_tests {
             Instant::now(),
         );
         assert_eq!(runtime.reason, TerminalStatusReason::ProcessExit);
+        session.kill();
+    }
+
+    #[test]
+    fn muse_background_terminals_stay_listed_beside_a_finished_reply() {
+        use muxel_core::control::BackgroundWork;
+        use muxel_core::muse::MuseState;
+        let (session, _receiver) = fixture();
+        let mut viewer = Viewer::new(TitleProvider::Muse);
+        viewer.runtime.muse_hook_state = Some(MuseState::Done);
+        let prompt = "◆ Backgrounded\r\n──────────────\r\n❯\r\n──────────────\r\n";
+        let tasks = "main · ↓ to select\r\n\
+                     ├ ◈ Preview  running  13s\r\n\
+                     ├ ◇ Tests  completed  2s\r\n\
+                     └ ◆ Watch  running  8s";
+        session.process_output(format!("{prompt}{tasks}").as_bytes());
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(
+            viewer.runtime.background,
+            Some(BackgroundWork {
+                shells: 2,
+                ..Default::default()
+            })
+        );
+
+        // Only the live tree counts. Its old rows and the Backgrounded message
+        // can still be in view after the last terminal exits.
+        session.process_output(format!("\r\n{prompt}  project").as_bytes());
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(viewer.runtime.background, None);
+        session.kill();
+    }
+
+    #[test]
+    fn muse_background_redraw_does_not_restart_a_quiet_spinner() {
+        use muxel_core::muse::MuseState;
+        let (session, _receiver) = fixture();
+        let mut viewer = Viewer::new(TitleProvider::Muse);
+        viewer.runtime.muse_cwd_label = Some("repo".into());
+        viewer.runtime.muse_hook_state = Some(MuseState::Done);
+        let spinner = "\x1b]0;⠋ repo\x07".as_bytes();
+        session.process_output(spinner);
+        let quiet = Duration::from_secs(5);
+        session.set_idle_for_test(quiet);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
+        session.set_title_age_for_test(quiet);
+        session.process_output(b"reply");
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
+
+        session.set_idle_for_test(quiet);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        let finished = viewer.runtime.snapshot_seq;
+        session.process_output(b"\r\nrepaint");
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Done);
+        assert_eq!(viewer.runtime.snapshot_seq, finished);
+        // The same spinner sent again is a fresh title event.
+        session.process_output(spinner);
+        assert_eq!(viewer.sample(&session).0, AgentStatus::Working);
         session.kill();
     }
 

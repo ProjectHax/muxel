@@ -128,8 +128,9 @@ libraries GPUI `dlopen`s, which is what makes `cargo run -p muxel` work there.
 GPUI can't be cross-compiled across operating systems (Metal on macOS, DirectX on
 Windows, Vulkan on Linux), so each platform builds on its own native runner.
 
-- **CI** (`.github/workflows/ci.yml`) — `fmt`, `clippy`, and tests on Linux
-  (x86_64 + arm64), macOS, and Windows on every push / PR.
+- **CI** (`.github/workflows/ci.yml`) — Betterleaks secret scanning, `fmt`,
+  `clippy`, and tests on Linux (x86_64 + arm64), macOS, and Windows on every
+  push / PR.
 - **Releases** (`.github/workflows/release.yml`) — triggered by a `vX.Y.Z` tag;
   builds every package above and attaches them to the GitHub Release:
 

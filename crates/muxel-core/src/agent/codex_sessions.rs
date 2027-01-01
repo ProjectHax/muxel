@@ -134,6 +134,15 @@ pub(super) fn filename_id(path: &Path) -> Option<Uuid> {
     Uuid::parse_str(filename_uuid(path.file_name()?)?).ok()
 }
 
+/// Identify an uncompressed rollout before opening it, using its UUIDv7 launch time.
+pub fn codex_rollout_identity(path: &Path) -> Option<(&str, SystemTime)> {
+    if path.extension()? != "jsonl" {
+        return None;
+    }
+    let id = filename_uuid(path.file_name()?)?;
+    Some((id, creation_time(id)?.into()))
+}
+
 pub fn codex_session_from_hint(home: &Path, hint: &str, cwd: &Path) -> Option<CodexSession> {
     let prefix = hint
         .strip_suffix("...")
