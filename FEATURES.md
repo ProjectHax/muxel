@@ -1270,8 +1270,9 @@ feature is added or changed, update the matching entry here in the same change**
   startup's working, can go unseen and then waits for the cap. An Exit pane stays
   open while something you typed to Claude or Codex there isn't sent, and the loop
   doesn't run again before you have sent or deleted it. At the cap it does, and that
-  pane stays. muxel can't read the input box of other agents, so there the pane
-  closes all the same.
+  pane stays. muxel can't read the input box of other agents. For any agent
+  that lists background work, Exit waits for that work too. At the 30-minute
+  cap the loop can run again and a pane with work still running stays open.
   Cleanup requires current attributable evidence from the launch and
   conversation known before the first submitted turn: the one muxel launched
   the pane into (a Claude loop's minted session id), or the first one an agent
@@ -1306,7 +1307,8 @@ feature is added or changed, update the matching entry here in the same change**
   or the run ends at the step's time limit, which counts the wait. Text you leave in
   the author's input box holds the fix back as well. A pane stays open when the run is
   done with it if you typed something there and didn't send it. So does the reviewer's
-  if you typed into it after its verdict.
+  if you typed into it after its verdict. If you type after a fix is pasted,
+  muxel leaves Enter to you.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of
   day, on the days you pick (single days, every day, or weekdays).
 - **Only when changed, and a daily limit** — skip a run when the project's latest
@@ -1315,7 +1317,14 @@ feature is added or changed, update the matching entry here in the same change**
   passes review. A choice that would make workflows run after each other in a
   circle is not offered.
 - **Worktree or in place** — each run gets a new git worktree, or works in the
-  project folder itself. A worktree in which a run changed nothing is removed again,
+  project folder itself. If git finds no changes while the author has background
+  work running, muxel checks again until it finds changes, the work ends or the
+  step times out. Changes can go to review with a server still running.
+  Even with **Keep panes open**, a server that makes no changes can keep the
+  step waiting until its time limit (one hour by default). Cleanup leaves
+  panes with background work open, along with an author that has started
+  working again or is waiting for an answer.
+  A worktree in which a run changed nothing is removed again,
   unless submodules are set up in it, since they can hold commits of their own.
   **Discard worktree…** in the sidebar removes it then. With five worktrees left
   from earlier runs, the workflow starts no more. The feed says so once: merge what

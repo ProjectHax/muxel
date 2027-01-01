@@ -665,6 +665,31 @@ fn a_workflows_fix_is_not_added_to_what_may_be_a_draft() {
     });
 }
 
+#[test]
+fn a_workflows_fix_does_not_submit_a_key_typed_after_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.prompt_input_rev();
+        agent.type_fix(cx, window);
+        assert!(
+            agent.session.prompt_input_rev() > before,
+            "the fix was not pasted"
+        );
+        agent.session.write_user_input(b"x");
+        let typed = agent.session.prompt_input_rev();
+        agent.draw_box("Fix what the review found.x");
+        assert_eq!(
+            fix_delivery(cx, window),
+            Delivery::FixSent(Err(DeliveryFailure::Busy))
+        );
+        assert_eq!(
+            agent.session.prompt_input_rev(),
+            typed,
+            "Enter submitted the edit"
+        );
+    });
+}
+
 /// A run closes its panes when it is done with them, or removes its worktree with the
 /// panes in it.
 #[test]
@@ -682,9 +707,9 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
                     let instance = app.workspace.instance_mut(agent.pane).unwrap();
                     instance.worktree_id = Some(worktree.id);
                     app.with_workflow_engine(window, cx, |_, host, _| {
-                        let draft = host.holds_draft(agent.pane);
+                        let keep = host.keep_pane(agent.pane);
                         (
-                            draft,
+                            keep,
                             host.discard_worktree(&worktree, [Some(agent.pane), None]),
                         )
                     })
@@ -694,6 +719,19 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
         };
         agent.draw_box("");
         assert_eq!(look(cx), (false, true), "{}", agent.program);
+        if agent.program == "claude" {
+            let rule = "─".repeat(40);
+            agent.draw(
+                &format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · 1 shell · ← 4 agents"),
+                (2, 3),
+            );
+            agent.read_status(cx);
+            assert_eq!(agent.check(cx, window)["admitted"], true);
+            assert_eq!(look(cx), (true, false), "a shell is still running");
+            agent.draw_box("");
+            agent.read_status(cx);
+            assert_eq!(look(cx), (false, true));
+        }
         agent.session.write_user_input(b"half a message");
         agent.draw_box("half a message");
         assert_eq!(look(cx), (true, false), "{}", agent.program);
