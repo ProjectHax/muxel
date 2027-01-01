@@ -353,7 +353,7 @@ fn post_run(value: Option<&Value>) -> Result<PostRunAction, IssueKind> {
 
 fn runner_placement(value: Option<&Value>) -> Result<RunnerPlacement, IssueKind> {
     match value {
-        None => Ok(RunnerPlacement::RightPane),
+        None => Ok(RunnerPlacement::default()),
         Some(Value::String(s)) => match s.as_str() {
             "tab" => Ok(RunnerPlacement::Tab),
             "left_pane" => Ok(RunnerPlacement::LeftPane),

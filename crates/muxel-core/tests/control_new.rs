@@ -947,49 +947,31 @@ fn background_tab_preserves_the_selected_tab_and_splits_keep_existing_selection(
 
 #[test]
 fn place_new_pane_beside_splits_left_or_right_of_target() {
-    let target = Uuid::new_v4();
-    let left = Uuid::new_v4();
-    let right = Uuid::new_v4();
-
-    let mut left_layout = Some(PaneNode::leaf(target));
-    assert!(place_new_pane_beside(
-        &mut left_layout,
-        Some(target),
-        left,
-        Some(SplitDirection::Horizontal),
-        true,
-        false,
-    ));
-    let PaneNode::Split {
-        direction,
-        children,
-        ..
-    } = left_layout.unwrap()
-    else {
-        panic!("expected horizontal split");
-    };
-    assert_eq!(direction, SplitDirection::Horizontal);
-    assert_eq!(children[0].collect_instances(), vec![left]);
-    assert_eq!(children[1].collect_instances(), vec![target]);
-
-    let mut right_layout = Some(PaneNode::leaf(target));
-    assert!(place_new_pane_beside(
-        &mut right_layout,
-        Some(target),
-        right,
-        Some(SplitDirection::Horizontal),
-        false,
-        false,
-    ));
-    let PaneNode::Split {
-        direction,
-        children,
-        ..
-    } = right_layout.unwrap()
-    else {
-        panic!("expected horizontal split");
-    };
-    assert_eq!(direction, SplitDirection::Horizontal);
-    assert_eq!(children[0].collect_instances(), vec![target]);
-    assert_eq!(children[1].collect_instances(), vec![right]);
+    for before in [true, false] {
+        let (target, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut layout = Some(PaneNode::leaf(target));
+        let split = Some((SplitDirection::Horizontal, before));
+        assert!(place_new_pane_beside(
+            &mut layout,
+            Some(target),
+            new,
+            split,
+            false
+        ));
+        let Some(PaneNode::Split {
+            direction,
+            children,
+            ..
+        }) = layout
+        else {
+            panic!("expected a split");
+        };
+        assert_eq!(direction, SplitDirection::Horizontal);
+        let panes: Vec<_> = children
+            .iter()
+            .flat_map(|c| c.collect_instances())
+            .collect();
+        let order = if before { [new, target] } else { [target, new] };
+        assert_eq!(panes, order);
+    }
 }

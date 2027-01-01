@@ -151,11 +151,7 @@ function Line({ line }: { line: Wanted }) {
   const chosen = among.map(({ id }) => id).filter((id) => !left.includes(id));
   const missing = Boolean(line.required && !text.trim());
   const send = (): void => {
-    if (missing) {
-      field.current?.focus();
-      return;
-    }
-    if (line.among && !chosen.length) return;
+    if (missing || (line.among && !chosen.length)) return;
     close();
     line.done(text, chosen);
   };
@@ -263,7 +259,7 @@ export function rename(what: Named, value: string): void {
 }
 
 export function runTask(
-  runner: { id: string; name: string; requireInput?: boolean },
+  runner: { id: string; name: string; requireInput: boolean },
   project: string,
   beside: string | null,
   worktree: string | null = null,
@@ -271,7 +267,7 @@ export function runTask(
   askDetails(
     runner.name,
     (details) => run({ name: "runRunner", runner: runner.id, project, beside, details, worktree }),
-    Boolean(runner.requireInput),
+    runner.requireInput,
   );
 }
 
@@ -280,7 +276,7 @@ export function runSharedTask(
   shared: Shared,
   project: string,
   beside: string | null,
-  required = false,
+  required: boolean,
 ): void {
   askDetails(
     shared.item,

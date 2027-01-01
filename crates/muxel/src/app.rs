@@ -7002,6 +7002,17 @@ enum PlacementMode {
     Tab,
 }
 
+impl PlacementMode {
+    /// The split (direction, before) this makes; `None` for a tab.
+    fn to_split(self) -> Option<(SplitDirection, bool)> {
+        match self {
+            Self::Split(direction) => Some((direction, false)),
+            Self::SplitBefore(direction) => Some((direction, true)),
+            Self::Tab => None,
+        }
+    }
+}
+
 fn selected_copy_text(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
@@ -11203,9 +11214,6 @@ impl MuxelApp {
             let mut kept = this.run_details.iter_mut();
             if let Some(typed) = kept.find(|typed| Some(typed.pane) == shown) {
                 typed.text = field.read(cx).value().trim().to_owned();
-            }
-            if this.show_run_dialog {
-                cx.notify();
             }
         })
         .detach();
@@ -21739,18 +21747,12 @@ impl MuxelApp {
             }
         }
 
-        let (direction, before) = match placement {
-            PlacementMode::Split(direction) => (Some(direction), false),
-            PlacementMode::SplitBefore(direction) => (Some(direction), true),
-            PlacementMode::Tab => (None, false),
-        };
         if !self.workspace.project_mut(pid).is_some_and(|project| {
             muxel_core::control::place_new_pane_beside(
                 &mut project.layout,
                 placed_target,
                 iid,
-                direction,
-                before,
+                placement.to_split(),
                 !focus,
             )
         }) {
@@ -23902,14 +23904,12 @@ impl MuxelApp {
                 return true;
             }
             let anchor = || origin.anchor().or_else(|| project.first_instance());
-            match placement {
-                Some(PlacementMode::Tab) => {
+            match placement.map(PlacementMode::to_split) {
+                Some(None) => {
                     anchor().is_some_and(|anchor| add_tab(&mut project.layout, anchor, iid))
                 }
-                Some(PlacementMode::Split(direction)) => anchor()
-                    .is_some_and(|anchor| split(&mut project.layout, anchor, direction, iid)),
-                Some(PlacementMode::SplitBefore(direction)) => anchor().is_some_and(|anchor| {
-                    split_beside(&mut project.layout, anchor, direction, iid, true)
+                Some(Some((direction, before))) => anchor().is_some_and(|anchor| {
+                    split_beside(&mut project.layout, anchor, direction, iid, before)
                 }),
                 None => muxel_core::placement::place_resource(
                     &mut project.layout,
@@ -24473,17 +24473,7 @@ impl MuxelApp {
         let (pid, panes) = (project.id, project.instances());
         let near = self.palette_pane(cx).filter(|iid| panes.contains(iid));
         let target = near.or_else(|| self.window_active_instance(project));
-        if runner.require_input {
-            let asked = AskedFor {
-                project: pid,
-                agent: self.current_preset_id(),
-                target,
-                worktree: None,
-            };
-            self.show_details_dialog_for(ActiveRunner::Local(runner.id), Some(asked), window, cx);
-            return;
-        }
-        self.run_runner_inner(runner, String::new(), pid, target, None, window, cx);
+        self.ask_or_run(runner, pid, target, None, window, cx);
     }
 
     /// The pane the palette was opened on, when it is a Markdown editor showing its
@@ -25206,9 +25196,6 @@ impl MuxelApp {
 
     /// Run-dialog "Run": read the typed details and launch the active runner.
     fn execute_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_runner.is_none() {
-            return;
-        }
         let details = self.runner_input.read(cx).value().trim().to_string();
         if self.run_dialog_requires_input() && details.is_empty() {
             self.runner_input
@@ -25304,7 +25291,14 @@ impl MuxelApp {
                 project.preferred_instance()
             }
         });
-        let worktree = asked.worktree.map(WorktreeChoice::Resume);
+        // It can have been deleted while the run-dialog was open.
+        let worktree = match self.resume_worktree(pid, asked.worktree) {
+            Ok(worktree) => worktree,
+            Err(why) => {
+                self.say_not_started(&runner.name, why, cx);
+                return None;
+            }
+        };
         runner.preset_id = runner.preset_id.or(asked.agent);
         self.run_runner_inner(runner, details, pid, target, worktree, window, cx)
     }
@@ -25324,6 +25318,9 @@ impl MuxelApp {
         let Some(pid) = self.workspace.worktree(wid).map(|w| w.project_id) else {
             return;
         };
+        if self.worktree_going(wid, cx) {
+            return;
+        }
         // Anchor the new pane beside one of the worktree's panes, else the active one.
         let target = self
             .workspace
@@ -25331,25 +25328,48 @@ impl MuxelApp {
             .into_iter()
             .next()
             .or(self.active_instance);
+        self.ask_or_run(runner, pid, target, Some(wid), window, cx);
+    }
+
+    /// Run `runner` without details, or ask for them first if it requires some.
+    fn ask_or_run(
+        &mut self,
+        runner: Runner,
+        pid: Uuid,
+        target: Option<Uuid>,
+        worktree: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if runner.require_input {
             let asked = AskedFor {
                 project: pid,
                 agent: self.current_preset_id(),
                 target,
-                worktree: Some(wid),
+                worktree,
             };
             self.show_details_dialog_for(ActiveRunner::Local(runner.id), Some(asked), window, cx);
             return;
         }
-        self.run_runner_inner(
-            runner,
-            String::new(),
-            pid,
-            target,
-            Some(WorktreeChoice::Resume(wid)),
-            window,
-            cx,
-        );
+        let worktree = worktree.map(WorktreeChoice::Resume);
+        self.run_runner_inner(runner, String::new(), pid, target, worktree, window, cx);
+    }
+
+    /// The choice to open in worktree `wid` of project `pid`, if one was asked for, or why
+    /// that can't be: the project's own folder is no stand-in for it.
+    fn resume_worktree(
+        &self,
+        pid: Uuid,
+        wid: Option<Uuid>,
+    ) -> Result<Option<WorktreeChoice>, String> {
+        let Some(wid) = wid else {
+            return Ok(None);
+        };
+        let there = self.workspace.worktree(wid);
+        match there.is_some_and(|worktree| worktree.project_id == pid) {
+            true => Ok(Some(WorktreeChoice::Resume(wid))),
+            false => Err(t("That worktree is gone").to_string()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

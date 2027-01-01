@@ -22,7 +22,7 @@ use crate::workflow::{
 };
 use crate::{
     AgentPreset, Identity, KeyBindingCfg, Loop, LoopSchedule, PostRunAction, RemoteHost, Runner,
-    Settings, Snippet,
+    RunnerPlacement, Settings, Snippet,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -114,9 +114,11 @@ pub struct RunnerItem {
     pub auto_mode_presses: u8,
     #[serde(default)]
     pub prompt: String,
-    #[serde(default)]
-    pub placement: crate::RunnerPlacement,
-    #[serde(default)]
+    /// This and `require_input` are left out at their defaults, so a runner from
+    /// before them is the item it always was, and its content hash does not move.
+    #[serde(default, skip_serializing_if = "RunnerPlacement::is_default")]
+    pub placement: RunnerPlacement,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_input: bool,
 }
 
@@ -1143,6 +1145,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.runners[0].preset_id, Some(Uuid::from_u128(99)));
+    }
+
+    #[test]
+    fn a_default_runner_is_the_item_it_was_before_placement() {
+        let carry = HashMap::new();
+        let r = Resolver {
+            presets: &[],
+            projects: &[],
+            carry: &carry,
+        };
+        let id = Uuid::from_u128(5);
+        let old = json!({
+            "name": "x",
+            "preset_name": null,
+            "auto_mode_presses": 1,
+            "prompt": "p",
+        });
+        let mut s = Settings::default();
+        s.runners.clear();
+        apply(&mut s, &r, Collection::Runners, id, Some(&old), &|_| false).unwrap();
+        assert_eq!(extract(&s, &r, &[Collection::Runners])[0].data, old);
+
+        // Anything else travels, and going back to the defaults does too.
+        s.runners[0].placement = crate::RunnerPlacement::Tab;
+        s.runners[0].require_input = true;
+        let set = extract(&s, &r, &[Collection::Runners])[0].data.clone();
+        assert_eq!(set["placement"], "tab");
+        assert_eq!(set["require_input"], true);
+        apply(&mut s, &r, Collection::Runners, id, Some(&old), &|_| true).unwrap();
+        assert!(s.runners[0].placement.is_default());
+        assert!(!s.runners[0].require_input);
     }
 
     #[test]

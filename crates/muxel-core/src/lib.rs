@@ -2730,6 +2730,12 @@ pub enum RunnerPlacement {
     RightPane,
 }
 
+impl RunnerPlacement {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// A reusable task launcher: spawn an agent, flip it into auto-accept mode
 /// (send Shift+Tab `auto_mode_presses` times), then type `prompt` (with the
 /// user's run-time details substituted for `{{input}}`, else appended) + Enter.
@@ -2764,7 +2770,7 @@ impl Runner {
             preset_id: None,
             auto_mode_presses: 3,
             prompt: prompt.to_string(),
-            placement: crate::RunnerPlacement::default(),
+            placement: RunnerPlacement::default(),
             require_input: false,
         }
     }

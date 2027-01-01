@@ -3,7 +3,7 @@ use super::diff_refresh_tests::{Fixture, Main, with_app};
 use super::project_window_tests::own_window;
 use super::{MuxelApp, NotifKind, OpenFocus, PlacementMode, ResourceOrigin, WaitingPane};
 use crate::test_support::TestRepo;
-use gpui::{App, Context, Focusable as _, TestAppContext, Window};
+use gpui::{App, Context, Focusable as _, TestAppContext, VisualTestContext, Window};
 use gpui_component::input::Position;
 use muxel_core::cloud::tasks::{Task, TaskStatus};
 use muxel_core::ssh::PANE_WORKTREE_GONE_EXIT;
@@ -633,6 +633,43 @@ fn a_pane_doesnt_open_after_its_project_was_closed_or_moved() {
                 let said = said.unwrap_or_default();
                 assert!(said.contains(&format!("/home/fixture/{name}")), "{said}");
             }
+        });
+    });
+}
+
+/// Run waits for the input that a task requires, and is there as soon as some is typed.
+#[test]
+fn run_is_enabled_once_required_input_is_typed() {
+    with_app(|cx, main, _fx| {
+        main.update(cx, |app, window, cx| {
+            app.use_tmux = false;
+            app.use_worktree = false;
+            app.runners = vec![Runner {
+                id: Uuid::new_v4(),
+                name: "Ask first".into(),
+                preset_id: Some(app.presets[0].id),
+                auto_mode_presses: 0,
+                prompt: "Run with {{input}}".into(),
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: true,
+            }];
+            app.open_run_dialog(0, window, cx);
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+        let mut click_run = || {
+            let run = visual.debug_bounds("run-go").expect("Run isn't drawn");
+            visual.simulate_click(run.center(), gpui::Modifiers::none());
+        };
+        click_run();
+        main.update(cx, |app, _, _| assert!(app.show_run_dialog));
+
+        cx.simulate_input(main.window.into(), "x");
+        cx.run_until_parked();
+        click_run();
+        main.update(cx, |app, _, _| {
+            assert!(!app.show_run_dialog, "Run is still disabled");
+            assert_eq!(app.workspace.instances.len(), 1);
         });
     });
 }

@@ -533,27 +533,20 @@ impl MuxelApp {
                 cx.listener(move |this, _e, _w, cx| this.set_runner_preset(Some(id), cx)),
             ));
         }
-        let placements = vec![
+        let placements = [
+            (RunnerPlacement::Tab, t("New tab")),
+            (RunnerPlacement::LeftPane, t("Left pane")),
+            (RunnerPlacement::RightPane, t("Right pane")),
+        ]
+        .into_iter()
+        .map(|(place, label)| {
             Seg::new(
-                t("New tab"),
-                ui.r_placement == RunnerPlacement::Tab,
-                cx.listener(|this, _e, _w, cx| this.set_runner_placement(RunnerPlacement::Tab, cx)),
-            ),
-            Seg::new(
-                t("Left pane"),
-                ui.r_placement == RunnerPlacement::LeftPane,
-                cx.listener(|this, _e, _w, cx| {
-                    this.set_runner_placement(RunnerPlacement::LeftPane, cx)
-                }),
-            ),
-            Seg::new(
-                t("Right pane"),
-                ui.r_placement == RunnerPlacement::RightPane,
-                cx.listener(|this, _e, _w, cx| {
-                    this.set_runner_placement(RunnerPlacement::RightPane, cx)
-                }),
-            ),
-        ];
+                label,
+                ui.r_placement == place,
+                cx.listener(move |this, _e, _w, cx| this.set_runner_placement(place, cx)),
+            )
+        })
+        .collect();
         let name = unnamed_or(&runner.name);
         let delete = self.delete_action("del-runner", SavedKind::Runner, runner.id, cx);
         v_flex()

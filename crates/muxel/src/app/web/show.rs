@@ -232,11 +232,8 @@ impl MuxelApp {
                 .runners
                 .iter()
                 .map(|runner| web::Launchable {
-                    id: runner.id,
-                    name: runner.name.clone(),
-                    icon: None,
-                    url: None,
                     require_input: runner.require_input,
+                    ..named(runner.id, &runner.name)
                 })
                 .collect(),
             snippets: self

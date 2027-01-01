@@ -311,17 +311,17 @@ pub fn place_new_pane(
     direction: Option<SplitDirection>,
     background: bool,
 ) -> bool {
-    place_new_pane_beside(layout, target, iid, direction, false, background)
+    let split = direction.map(|direction| (direction, false));
+    place_new_pane_beside(layout, target, iid, split, background)
 }
 
-/// Like [`place_new_pane`], with `before == true` splitting ahead of `target`
-/// (left for horizontal splits, above for vertical splits).
+/// Like [`place_new_pane`], with a split as (direction, before): `before` puts the new
+/// pane ahead of `target` (left for horizontal splits, above for vertical splits).
 pub fn place_new_pane_beside(
     layout: &mut Option<PaneNode>,
     target: Option<Uuid>,
     iid: Uuid,
-    direction: Option<SplitDirection>,
-    before: bool,
+    split: Option<(SplitDirection, bool)>,
     background: bool,
 ) -> bool {
     if layout.is_none() {
@@ -329,8 +329,8 @@ pub fn place_new_pane_beside(
         return true;
     }
     let Some(target) = target else { return false };
-    match direction {
-        Some(direction) => split_beside(layout, target, direction, iid, before),
+    match split {
+        Some((direction, before)) => split_beside(layout, target, direction, iid, before),
         None => {
             let previous = layout
                 .as_ref()
