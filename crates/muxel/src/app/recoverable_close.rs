@@ -1754,6 +1754,9 @@ impl MuxelApp {
             .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
             .collect();
         for wid in worktrees {
+            if self.committing_worktrees.contains_key(&wid) {
+                continue;
+            }
             let members = self.workspace.instances_using(wid);
             let member_ids: HashSet<_> = members.iter().copied().collect();
             if !members

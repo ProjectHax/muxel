@@ -8012,6 +8012,9 @@ pub struct MuxelApp {
     worktree_changes: HashMap<Uuid, usize>,
     /// Worktrees that git is deleting right now, in which nothing may open.
     worktrees_going: HashSet<Uuid>,
+    /// A commit still owns its question. Leaving the workspace cancels the
+    /// follow-up even if we come back before the hook exits.
+    committing_worktrees: HashMap<Uuid, bool>,
     /// Whether the GitHub CLI (`gh`) is installed (gates worktree PR actions).
     gh_available: bool,
     /// Whether `sshpass` is installed (needed for saved-password SSH auth).
@@ -9931,6 +9934,9 @@ enum WorktreeDisposeAction {
     Discard,
     Commit(String),
     Merge(String),
+    // Resume after a successful commit without staging a hook's edits again.
+    Committed,
+    MergeCommitted,
 }
 
 /// What an in-app notification is about (drives its color/label). `Blocked`/`Done`
@@ -11717,6 +11723,7 @@ impl MuxelApp {
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
             worktrees_going: HashSet::new(),
+            committing_worktrees: HashMap::new(),
             gh_available: program_on_path("gh"),
             sshpass_available: program_on_path("sshpass"),
             tmux_available,
@@ -16594,6 +16601,9 @@ impl MuxelApp {
         self.close_requests.clear();
         self.close_client_counts.clear();
         self.deferred_worktree_dispose.clear();
+        for continue_here in self.committing_worktrees.values_mut() {
+            *continue_here = false;
+        }
         self.show_close_list = false;
 
         self.failed_launches.clear();
@@ -26914,6 +26924,9 @@ impl MuxelApp {
     /// worktree (clean tree + nothing unmerged); otherwise queue the dispose modal
     /// so uncommitted changes / unmerged commits aren't lost silently.
     fn dispose_worktree_if_orphaned(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.committing_worktrees.contains_key(&wid) {
+            return;
+        }
         if self.finish_deferred_worktree_dispose(wid, cx) {
             return;
         }
@@ -27119,7 +27132,9 @@ impl MuxelApp {
     /// user can commit / merge / discard it from the sidebar. A fully-landed
     /// worktree (clean + merged) is just removed.
     fn review_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.pending_worktree_dispose.iter().any(|d| d.wid == wid) {
+        if self.committing_worktrees.contains_key(&wid)
+            || self.pending_worktree_dispose.iter().any(|d| d.wid == wid)
+        {
             return; // already queued
         }
         if self.keep_worktree_for_pending_close(wid, cx) {
@@ -27569,12 +27584,7 @@ impl MuxelApp {
     /// Commit everything in the worktree a question is about. Not with a conflict
     /// that nobody has marked resolved, as staging it would commit its markers. Nor
     /// with no branch checked out, as only the worktree would hold the commit.
-    fn commit_disposed_worktree(
-        &mut self,
-        d: &WorktreeDispose,
-        message: &str,
-        cx: &App,
-    ) -> anyhow::Result<()> {
+    fn checked_worktree_for_commit(d: &WorktreeDispose) -> anyhow::Result<integrations::RepoLoc> {
         let worktree = integrations::RepoLoc::Local(d.path.clone());
         anyhow::ensure!(
             !integrations::has_conflicts(&worktree)?,
@@ -27592,13 +27602,83 @@ impl MuxelApp {
                 &[("name", &d.name)],
             )
         );
-        integrations::git_commit(&worktree, message)?;
-        // It's used up now. Anything else was typed since, or nobody saw it: see
-        // [`Self::message_for_changes`].
-        if self.commit_draft(d.wid, cx) == message {
-            self.forget_commit_draft(d.wid);
+        Ok(worktree)
+    }
+
+    fn commit_disposed_worktree(
+        &mut self,
+        d: WorktreeDispose,
+        message: String,
+        after: WorktreeDisposeAction,
+        cx: &mut Context<Self>,
+    ) {
+        let wid = d.wid;
+        let worktree = match Self::checked_worktree_for_commit(&d) {
+            Ok(worktree) => worktree,
+            Err(error) => return self.worktree_dispose_failed(wid, error, cx),
+        };
+        self.committing_worktrees.insert(wid, true);
+        self.workspace.joined_worktrees.remove(&wid);
+        // If we leave before Git answers, the worktree stays in the sidebar.
+        if self.workspace.detach_unused_worktrees(|w| w.id == wid) {
+            self.persist();
         }
-        Ok(())
+        cx.notify();
+        let workspace = self.current_workspace;
+        let done = self.when_done();
+        let commit = cx.background_executor().spawn(async move {
+            let result = integrations::git_commit(&worktree, &message);
+            (result, message)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, message) = commit.await;
+            done.say(&this, cx, |app, cx| {
+                let continue_here = app.committing_worktrees.remove(&wid);
+                cx.notify();
+                if continue_here != Some(true)
+                    || app.current_workspace != workspace
+                    || app.confirm_quit
+                    || app.close_departure.is_some()
+                {
+                    return;
+                }
+                let Some(w) = app.workspace.worktree(wid) else {
+                    return;
+                };
+                if w.path != d.path
+                    || w.branch != d.branch
+                    || w.project_id != d.project_id
+                    || app.local_root(d.project_id).as_ref().ok() != Some(&d.root)
+                {
+                    return;
+                }
+                if let Err(error) = result {
+                    return app.worktree_dispose_failed(wid, error, cx);
+                }
+                if app.commit_draft(wid, cx) == message {
+                    app.forget_commit_draft(wid);
+                }
+                if app
+                    .workspace
+                    .joined_worktrees
+                    .get(&wid)
+                    .is_some_and(|ids| !ids.is_empty())
+                {
+                    if app.workspace.detach_unused_worktrees(|w| w.id == wid) {
+                        app.persist();
+                    }
+                    return;
+                }
+                app.execute_worktree_dispose(d, after, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn worktree_dispose_failed(&mut self, wid: Uuid, error: anyhow::Error, cx: &mut Context<Self>) {
+        log::warn!("worktree disposal failed, keeping it: {error}");
+        self.add_event(NotifKind::Error, t("Worktree kept"), error.to_string());
+        self.keep_worktree(wid, cx);
     }
 
     fn execute_worktree_dispose(
@@ -27607,19 +27687,23 @@ impl MuxelApp {
         action: WorktreeDisposeAction,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.instances_using(d.wid).is_empty()
+        if self.committing_worktrees.contains_key(&d.wid)
+            || !self.workspace.instances_using(d.wid).is_empty()
             || self.keep_worktree_for_pending_close(d.wid, cx)
         {
             return;
         }
         let mut merged_into = None;
+        let mut commit = None;
         let result = match &action {
-            WorktreeDisposeAction::Keep => Ok(()),
-            WorktreeDisposeAction::Discard => Ok(()),
+            WorktreeDisposeAction::Keep
+            | WorktreeDisposeAction::Discard
+            | WorktreeDisposeAction::Committed => Ok(()),
             WorktreeDisposeAction::Commit(message) => {
-                self.commit_disposed_worktree(&d, message, cx)
+                commit = Some((message.clone(), WorktreeDisposeAction::Committed));
+                Ok(())
             }
-            WorktreeDisposeAction::Merge(message) => {
+            WorktreeDisposeAction::Merge(_) | WorktreeDisposeAction::MergeCommitted => {
                 let root = integrations::RepoLoc::Local(d.root.clone());
                 // On no branch, nothing would hold the merge once this one goes.
                 integrations::checked_out_branch(&root)
@@ -27653,8 +27737,14 @@ impl MuxelApp {
                                 )
                             );
                             // Recheck at execution: the agent could edit during its hold.
-                            if integrations::uncommitted_files(&worktree)? > 0 {
-                                self.commit_disposed_worktree(&d, message, cx)?;
+                            if let WorktreeDisposeAction::Merge(message) = &action
+                                && integrations::uncommitted_files(&worktree)? > 0
+                            {
+                                commit = Some((
+                                    message.clone(),
+                                    WorktreeDisposeAction::MergeCommitted,
+                                ));
+                                return Ok(());
                             }
                         }
                         integrations::merge_branch(&root, &d.branch)?;
@@ -27663,16 +27753,17 @@ impl MuxelApp {
                     })
             }
         };
+        if let Some((message, after)) = commit {
+            return self.commit_disposed_worktree(d, message, after, cx);
+        }
         if let Some(target) = merged_into {
             self.remove_landed_worktree(d.wid, &target, cx);
             return;
         }
-        let keep = matches!(action, WorktreeDisposeAction::Keep) || result.is_err();
         if let Err(error) = result {
-            log::warn!("worktree disposal failed, keeping it: {error}");
-            self.add_event(NotifKind::Error, t("Worktree kept"), error.to_string());
+            return self.worktree_dispose_failed(d.wid, error, cx);
         }
-        if keep {
+        if matches!(action, WorktreeDisposeAction::Keep) {
             return self.keep_worktree(d.wid, cx);
         }
         if matches!(action, WorktreeDisposeAction::Discard) {
@@ -38637,6 +38728,7 @@ impl MuxelApp {
         let color = worktree_color(w.color);
         let name: SharedString = w.name.clone().into();
         let detached = w.detached;
+        let committing = self.committing_worktrees.contains_key(&wid);
         let changes = self.worktree_changes.get(&wid).copied().unwrap_or(0);
         // Runner list (id + name) for the per-runner "review" menu items.
         let runners: Vec<(Uuid, SharedString)> = self
@@ -38707,7 +38799,13 @@ impl MuxelApp {
                         &[("changes", &changes.to_string())],
                     ))
             }))
-            .children(detached.then(|| compact_tag(Tag::new()).child(t("kept"))))
+            .children((committing || detached).then(|| {
+                compact_tag(Tag::new()).child(if committing {
+                    t("Committing…")
+                } else {
+                    t("kept")
+                })
+            }))
             .context_menu(move |menu, window, _cx| {
                 let mut menu = menu
                     .item(
@@ -38800,7 +38898,7 @@ impl MuxelApp {
                             })),
                     );
                 // Kept worktrees can also be resolved (commit / merge / keep).
-                if detached {
+                if detached && !committing {
                     menu = menu.separator().item(
                         PopupMenuItem::new(t("Resolve…"))
                             .icon(IconName::Check)

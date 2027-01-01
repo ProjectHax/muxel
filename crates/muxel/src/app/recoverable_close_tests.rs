@@ -5254,7 +5254,6 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
             window
                 .update(cx, |app, window, cx| {
                     app._status_timer = gpui::Task::ready(());
-                    let root = app.workspace.project(pid).unwrap().root_path.clone();
                     app.request_close_instance(pane, cx);
                     match choice {
                         "discard" => app.dispose_worktree_discard(cx),
@@ -5272,6 +5271,12 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                     assert!(app.pending_worktree_dispose.is_empty(), "it asks twice");
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(pane).is_none());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    let root = &app.workspace.project(pid).unwrap().root_path;
                     assert_eq!(path.is_dir(), choice == "keep");
                     assert_eq!(app.workspace.worktree(wid).is_some(), choice == "keep");
                     assert!(app.pending_worktree_dispose.is_empty());
@@ -5282,7 +5287,7 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                         );
                     } else if choice == "commit" {
                         let output = std::process::Command::new("git")
-                            .current_dir(&root)
+                            .current_dir(root)
                             .args(["show", "muxel/clean-close-fixture:draft.txt"])
                             .output()
                             .unwrap();

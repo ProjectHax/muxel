@@ -68,6 +68,7 @@ fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
         let question: WorktreeDispose = app.pending_worktree_dispose.pop_front().unwrap();
         app.execute_worktree_dispose(question, answer, cx);
     });
+    cx.run_until_parked();
 }
 
 /// Answer the question that is showing with **Commit & close**.
@@ -90,6 +91,141 @@ const BY_FORCE: [Step; 2] = [
         cx.run_until_parked();
     },
 ];
+
+#[test]
+fn worktree_commit_returns_to_the_window_before_cleanup() {
+    for merge in [false, true] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            std::fs::write(wt.path.join("draft.txt"), "to save\n").unwrap();
+            last_pane_closed(cx, main, &wt);
+            write_message(cx, main, "chosen message");
+            main.update(cx, |app, window, cx| {
+                if merge {
+                    app.dispose_worktree_merge(window, cx);
+                } else {
+                    app.dispose_worktree_commit(cx);
+                }
+                assert!(wt.path.exists(), "Git ran in the window");
+                let project = app.workspace.project(fx.pid).unwrap();
+                assert!(app.kept_without_panes(project).contains(&wt.wid));
+                app.review_worktree(wt.wid, cx);
+                assert!(app.pending_worktree_dispose.is_empty(), "asked twice");
+            });
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [false, !merge, false]);
+            let branch = if merge { "main" } else { "muxel/wt" };
+            assert_eq!(
+                fx.a.git(&["log", "-1", "--format=%s", branch]),
+                "chosen message"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_worktree_commit_cannot_merge_or_remove_after_leaving() {
+    for leaving in ["pane", "workspace", "quit"] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            let before = fx.a.git(&["rev-parse", "main"]);
+            std::fs::write(wt.path.join("draft.txt"), "keep me\n").unwrap();
+            last_pane_closed(cx, main, &wt);
+            write_message(cx, main, "save mine");
+            main.update(cx, |app, window, cx| {
+                app.dispose_worktree_merge(window, cx);
+                match leaving {
+                    "pane" => {
+                        let mut pane = Instance::shell(fx.pid);
+                        pane.worktree_id = Some(wt.wid);
+                        app.workspace.add_instance(pane);
+                    }
+                    "workspace" => {
+                        let here = app.current_workspace.unwrap();
+                        let other = Uuid::new_v4();
+                        app.enter_workspace(other, window, cx);
+                        assert_eq!(app.current_workspace, Some(other));
+                        app.enter_workspace(here, window, cx);
+                        assert_eq!(app.current_workspace, Some(here));
+                    }
+                    _ => {
+                        app.confirm_quit = true;
+                        app.save_closes_for_quit(cx);
+                        let doc = muxel_store::workspace_doc_path(app.current_workspace.unwrap())
+                            .unwrap();
+                        let saved = muxel_store::load_workspace_from(&doc).unwrap();
+                        assert!(saved.worktree(wt.wid).unwrap().detached);
+                    }
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3], "{leaving}");
+            assert_eq!(fx.a.git(&["rev-parse", "main"]), before);
+            assert_eq!(
+                fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]),
+                "save mine"
+            );
+        });
+    }
+}
+
+#[test]
+fn merge_keeps_the_worktree_if_a_hook_refuses_edits_or_switches_branches() {
+    for change in ["reject", "edit", "switch"] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            let before = fx.a.git(&["rev-parse", "main"]);
+            let hooks = fx.a.path().join(".git/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            fx.a.git(&[
+                "config",
+                "core.hooksPath",
+                &hooks.to_string_lossy().replace('\\', "/"),
+            ]);
+            let (hook, script) = match change {
+                "reject" => ("pre-commit", "#!/bin/sh\nexit 1\n"),
+                "edit" => ("post-commit", "#!/bin/sh\necho later > late.txt\n"),
+                _ => (
+                    "post-commit",
+                    r#"#!/bin/sh
+common=$(git rev-parse --git-common-dir)
+unset $(git rev-parse --local-env-vars)
+git -C "$common/.." switch -q -c other
+"#,
+                ),
+            };
+            let hook = hooks.join(hook);
+            std::fs::write(&hook, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(wt.path.join("draft.txt"), "save\n").unwrap();
+            last_pane_closed(cx, main, &wt);
+            write_message(cx, main, "chosen message");
+            merge_and_close(cx, main);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            if change == "reject" {
+                assert_eq!(fx.a.git(&["rev-parse", "main"]), before);
+                review(cx, main, &wt);
+                assert_eq!(message(cx, main), "chosen message");
+                return;
+            }
+            assert_eq!(
+                fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]),
+                "chosen message"
+            );
+            if change == "switch" {
+                assert_eq!(fx.a.git(&["rev-parse", "other"]), before);
+                assert_eq!(fx.a.git(&["rev-parse", "main"]), before);
+            } else {
+                assert_eq!(git_out(&wt.path, &["status", "--porcelain"]), "?? late.txt");
+                assert_eq!(fx.a.git(&["show", "main:draft.txt"]), "save");
+            }
+        });
+    }
+}
 
 #[test]
 fn a_landed_worktree_goes_by_itself() {
@@ -1101,6 +1237,7 @@ fn keep(cx: &mut TestAppContext, main: &Main) {
 
 fn merge_and_close(cx: &mut TestAppContext, main: &Main) {
     main.update(cx, |app, window, cx| app.dispose_worktree_merge(window, cx));
+    cx.run_until_parked();
 }
 
 /// What you wrote for one worktree was there as the message for the next one, and
