@@ -26,8 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
+mod close;
 mod conversation;
 mod new;
+mod open;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
 #[cfg(all(test, windows))]
@@ -38,7 +40,7 @@ mod new_tests;
 #[cfg(test)]
 mod pending_input_tests;
 #[cfg(all(test, windows))]
-mod request_tests;
+pub(super) mod request_tests;
 #[cfg(all(test, windows))]
 mod send_check_tests;
 #[cfg(all(test, windows))]
@@ -352,17 +354,27 @@ pub(super) fn control_launch_spec(
 /// once any other muxel's claim on the agent has been checked.
 pub(super) enum Answer {
     Now(CtlResult<Value>),
+    ChangeTheme {
+        selection: Option<muxel_store::local_theme::Selection>,
+        generation: u64,
+    },
     Later(Box<dyn FnOnce() -> CtlResult<Value> + Send>),
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    Close(close::CloseRequest),
+    Page {
+        project: Uuid,
+        url: String,
+        caller: Option<Uuid>,
+    },
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
     Open {
         project: String,
-        options: ctl::NewOptions,
+        options: Box<ctl::NewOptions>,
     },
 }
 
@@ -1202,6 +1214,29 @@ impl MuxelApp {
             Err(error) => ctl::Response::err(error),
         };
         match answer {
+            Answer::ChangeTheme {
+                selection,
+                generation,
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let change = local_theme::Change::read(selection, cx).await;
+                    let result = this
+                        .update(cx, |app, cx| {
+                            if !app.settings.control_enabled {
+                                return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
+                            }
+                            if app.local_theme.generation != generation {
+                                return Err("a newer theme choice superseded this request".into());
+                            }
+                            change.save().map_err(|e| format!("{e:#}"))?;
+                            app.apply_local_theme(change, cx);
+                            Ok(app.local_theme.status(cx))
+                        })
+                        .unwrap_or_else(|_| Err("the muxel window closed".into()));
+                    let _ = reply.send(respond(result));
+                })
+                .detach();
+            }
             Answer::Held(HeldSend {
                 iid,
                 in_flight,
@@ -1240,8 +1275,30 @@ impl MuxelApp {
                 })
                 .detach();
             }
+            Answer::Close(request) => self.control_close(request, reply, cx),
+            Answer::Page {
+                project,
+                url,
+                caller,
+            } => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                cx.defer(move |cx| {
+                    let result =
+                        Self::in_project_or_main(&app, Some(project), cx, |app, window, cx| {
+                            if app.current_workspace != workspace {
+                                return Err(
+                                    "the workspace changed before the page could open".into()
+                                );
+                            }
+                            app.control_open_page(project, url, caller, window, cx)
+                        })
+                        .unwrap_or_else(|| Err("the project window is unavailable".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Open { project, options } => {
-                self.admit_control_new(project, options, reply, cx);
+                self.admit_control_new(project, *options, reply, cx);
             }
             Answer::Now(result) => {
                 let _ = reply.send(respond(result));
@@ -1355,6 +1412,20 @@ impl MuxelApp {
         if matches!(command, Command::Capabilities) {
             return Answer::Now(Ok(ctl::capabilities()));
         }
+        if let Command::Theme { request } = command {
+            let selection = match request {
+                ctl::ThemeRequest::Show => return Answer::Now(Ok(self.local_theme.status(cx))),
+                ctl::ThemeRequest::Follow(choice) => Some(muxel_store::local_theme::Selection {
+                    revision: Uuid::new_v4(),
+                    choice,
+                }),
+                ctl::ThemeRequest::Clear => None,
+            };
+            return Answer::ChangeTheme {
+                selection,
+                generation: self.local_theme.begin_change(),
+            };
+        }
         if self.pending_inputs.departing()
             && matches!(
                 command,
@@ -1377,12 +1448,27 @@ impl MuxelApp {
         self.control_turns.retain(|id, _| live.contains(id));
         let now = now_ms();
         match command {
-            Command::New { project, options } => Answer::Open { project, options },
-            Command::Capabilities | Command::NewStatus { .. } => {
+            Command::New { project, options } => Answer::Open {
+                project,
+                options: Box::new(options),
+            },
+            Command::Open { project, url } => match self.control_new_destination(&project) {
+                Ok(project) => Answer::Page {
+                    project,
+                    url,
+                    caller: caller_instance_id,
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
+            Command::Close { agents, force } => {
+                self.control_close_request(agents, force, caller_instance_id, cx)
+            }
+            Command::Capabilities | Command::Theme { .. } | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
+            Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
@@ -1470,7 +1556,7 @@ impl MuxelApp {
         }
     }
 
-    fn control_new_destination(&self, query: &str) -> Result<Uuid, String> {
+    fn control_new_destination(&self, query: &str) -> CtlResult<Uuid> {
         let named: Vec<_> = self
             .workspace
             .projects
@@ -1509,7 +1595,51 @@ impl MuxelApp {
         out
     }
 
+    fn control_label(
+        &mut self,
+        agent: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> CtlResult<Value> {
+        if self.pending_inputs.departing()
+            || self.restart_in_progress()
+            || self.confirm_quit
+            || self.show_quit_confirm
+            || self.workspace_busy.is_some()
+        {
+            return Err(departing());
+        }
+        let text = ctl::pane_label(text)?;
+        let label = (!text.is_empty()).then_some(text);
+        let iid = self.control_resolve(agent)?;
+        if let Some(error) = self.closing_control_error(iid) {
+            return Err(error);
+        }
+        let inst = self.workspace.instance_mut(iid).expect("resolved pane");
+        if inst.label.as_deref() != label {
+            let previous = std::mem::replace(&mut inst.label, label.map(str::to_owned));
+            if !self.try_persist() {
+                self.workspace
+                    .instance_mut(iid)
+                    .expect("resolved pane")
+                    .label = previous;
+                cx.notify();
+                return Err("could not save the pane label to the workspace".into());
+            }
+            cx.notify();
+        }
+        let inst = self.workspace.instance(iid).expect("resolved pane");
+        Ok(json!({
+            "id": ctl::short_id(iid), "uuid": iid, "name": inst.display_name(), "label": inst.label
+        }))
+    }
+
     pub(super) fn control_resolve(&self, query: &str) -> CtlResult<Uuid> {
+        self.control_resolver(self.active_instance)(query)
+    }
+
+    /// Build the list once for a command that names several panes.
+    fn control_resolver(&self, focused: Option<Uuid>) -> impl Fn(&str) -> CtlResult<Uuid> + '_ {
         let mut instances = self.control_instances();
         instances.extend(
             self.workspace
@@ -1518,25 +1648,28 @@ impl MuxelApp {
                 .filter(|inst| self.is_closing(inst.id)),
         );
         let entries: Vec<AgentEntry> = instances
-            .iter()
+            .into_iter()
             .map(|inst| AgentEntry {
                 id: inst.id,
-                name: inst.display_name(),
+                name: inst.name_without_label(),
+                label: inst.label.as_deref(),
                 project: self
                     .workspace
                     .project(inst.project_id)
                     .map_or("", |p| p.name.as_str()),
             })
             .collect();
-        if let Ok(iid) = Uuid::parse_str(query)
-            && self.workspace.instance(iid).is_none()
-        {
-            return Err(ctl::Error::new(
-                ErrorCode::Exited,
-                "the pane has closed or is no longer in this workspace",
-            ));
+        move |query| {
+            if let Ok(iid) = Uuid::parse_str(query)
+                && self.workspace.instance(iid).is_none()
+            {
+                return Err(ctl::Error::new(
+                    ErrorCode::Exited,
+                    "the pane has closed or is no longer in this workspace",
+                ));
+            }
+            ctl::resolve_agent(query, &entries, focused)
         }
-        Ok(ctl::resolve_agent(query, &entries, self.active_instance)?)
     }
 
     fn control_resolve_for_typing(
@@ -1666,6 +1799,7 @@ impl MuxelApp {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
             name: inst.display_name().to_string(),
+            label: inst.label.clone(),
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),
@@ -1779,7 +1913,7 @@ impl MuxelApp {
                     .collect();
                 match ctl::resolve_project(query, &named, self.workspace.active_project) {
                     Ok(pid) => vec![pid],
-                    Err(error) => return Answer::Now(Err(error.into())),
+                    Err(error) => return Answer::Now(Err(error)),
                 }
             }
             None => self.workspace.projects.iter().map(|p| p.id).collect(),

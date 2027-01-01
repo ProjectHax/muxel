@@ -8,6 +8,8 @@ use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeRegistry};
 use muxel_terminal::TerminalPalette;
 use rust_embed::RustEmbed;
 
+pub mod local;
+
 /// Fallback interface font size (gpui-component's `Root` drives the window
 /// `rem_size` from `theme.font_size`, so this sizes all non-terminal UI text +
 /// spacing). Overridable per-user via [`UiFontSize`].
@@ -34,7 +36,7 @@ fn ui_font_size(cx: &App) -> f32 {
 /// Re-apply the interface font size × zoom to the active theme's font size.
 /// Called after every theme/mode change (which resets `font_size`) and whenever
 /// the UI font size or zoom changes. The terminal font is sized separately.
-fn apply_scaled_theme(config: Option<&std::rc::Rc<ThemeConfig>>, cx: &mut App) {
+pub(super) fn apply_scaled_theme(config: Option<&std::rc::Rc<ThemeConfig>>, cx: &mut App) {
     let size = ui_font_size(cx) * ui_scale(cx);
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let linux_mono = config
@@ -101,25 +103,18 @@ pub fn theme_names(cx: &App) -> Vec<SharedString> {
         .collect()
 }
 
-/// Apply the saved theme by name at startup (falls back to the default dark theme).
-pub fn apply_initial_theme(name: &str, cx: &mut App) {
-    let config = {
-        let registry = ThemeRegistry::global(cx);
-        registry
-            .themes()
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| registry.default_dark_theme().clone())
-    };
-    apply_scaled_theme(Some(&config), cx);
+pub fn saved_theme<'a>(name: &str, cx: &'a App) -> &'a std::rc::Rc<ThemeConfig> {
+    let registry = ThemeRegistry::global(cx);
+    registry
+        .themes()
+        .get(name)
+        .unwrap_or_else(|| registry.default_dark_theme())
 }
 
-/// Apply a theme by name at runtime and refresh open windows.
-pub fn apply_theme(name: &str, cx: &mut App) {
-    let config = ThemeRegistry::global(cx).themes().get(name).cloned();
-    if let Some(config) = config {
-        apply_scaled_theme(Some(&config), cx);
-    }
+/// Apply the saved theme by name at startup (falls back to the default dark theme).
+pub fn apply_initial_theme(name: &str, cx: &mut App) {
+    let config = saved_theme(name, cx).clone();
+    apply_scaled_theme(Some(&config), cx);
 }
 
 fn hsla_to_u32(c: Hsla) -> u32 {

@@ -174,7 +174,11 @@ core-foundation = "0.10"
 # version gpui_windows already pins, so this adds nothing new to the tree.
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows-webview = { package = "windows", version = "0.62" }
+windows-webview = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows = { version = "0.57", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

@@ -171,6 +171,7 @@ pub(crate) fn omp_session_exists(root: &Path, session_id: &str) -> std::io::Resu
 
 /// A separate managed source leaves native user/project hook loading intact.
 /// Existing managed handlers are copied verbatim before adding our handlers.
+/// `None` when `args` choose the hooks themselves.
 pub(crate) fn prepare_muse_hooks(
     data_dir: &Path,
     instance_id: Uuid,
@@ -178,20 +179,29 @@ pub(crate) fn prepare_muse_hooks(
     args: &[String],
     context: Option<&str>,
     reattaching: bool,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let prepared = prepare_muse_hooks_inner(data_dir, instance_id, env, args, context, reattaching);
     if !reattaching && !matches!(&prepared, Ok(Some(_))) {
         // A plain replacement process cannot produce the previous launch's
         // hooks. Do not let its old metadata masquerade as a current binding.
         invalidate_muse_launch(data_dir, instance_id);
     }
-    match prepared {
-        Ok(argument) => argument,
-        Err(error) => {
-            log::warn!("Muse pane session hooks unavailable: {error:#}");
-            None
-        }
+    prepared
+}
+
+/// Whether [`prepare_muse_hooks`] can add the hooks to a new launch, without
+/// writing anything.
+pub(crate) fn muse_hooks_check(
+    data_dir: &Path,
+    env: &[(String, String)],
+    args: &[String],
+) -> Result<()> {
+    if muxel_core::muse::has_hook_override(args) {
+        bail!("the preset's Extra args replace Muse's hooks");
     }
+    muse_hook_document(data_dir, Uuid::nil(), Uuid::nil(), env)?;
+    muse_data_dir(env).context("could not resolve Muse session root")?;
+    Ok(())
 }
 
 fn prepare_muse_hooks_inner(
@@ -234,6 +244,26 @@ fn prepare_muse_hooks_inner(
     if muxel_core::muse::has_hook_override(args) {
         return Ok(None);
     }
+    let nonce = Uuid::new_v4();
+    let document = muse_hook_document(data_dir, instance_id, nonce, env)?;
+    let launch = MuseLaunch {
+        launch_id: nonce,
+        session_root: muse_data_dir(env).context("could not resolve Muse session root")?,
+        context: context.map(str::to_string),
+    };
+    write_muse_json(&pane_dir.join("launch.json"), &launch)?;
+    write_muse_json(&hooks_path, &document)?;
+    cleanup_muse_launch_files(&pane_dir, Some(nonce))?;
+    Ok(Some(muse_hook_argument(&hooks_path)?))
+}
+
+/// The user's managed Muse hooks with muxel's added. Reads only.
+fn muse_hook_document(
+    data_dir: &Path,
+    instance_id: Uuid,
+    nonce: Uuid,
+    env: &[(String, String)],
+) -> Result<Value> {
     let config = muse_env("XDG_CONFIG_HOME", env)
         .map(PathBuf::from)
         .or_else(|| muse_home(env).map(|home| home.join(".config")))
@@ -273,24 +303,14 @@ fn prepare_muse_hooks_inner(
     let data = data_dir
         .to_str()
         .context("Muse hook data path is not UTF-8")?;
-    let nonce = Uuid::new_v4();
     let command = muxel_core::muse::hook_command(exe, data, instance_id, nonce, cfg!(windows));
-    let document = muxel_core::muse::merge_hook_document(prior, &command)
+    muxel_core::muse::merge_hook_document(prior, &command)
         .map_err(|error| anyhow::anyhow!(match error {
             muxel_core::muse::HookDocumentError::StrictSchema =>
-                "existing managed Muse hooks use the strict name/timeout_ms schema; launching without Muxel hook integration",
+                "existing managed Muse hooks use the strict name/timeout_ms schema, which can't hold muxel's",
             muxel_core::muse::HookDocumentError::Malformed =>
                 "existing managed Muse hook document is malformed",
-        }))?;
-    let launch = MuseLaunch {
-        launch_id: nonce,
-        session_root: muse_data_dir(env).context("could not resolve Muse session root")?,
-        context: context.map(str::to_string),
-    };
-    write_muse_json(&pane_dir.join("launch.json"), &launch)?;
-    write_muse_json(&hooks_path, &document)?;
-    cleanup_muse_launch_files(&pane_dir, Some(nonce))?;
-    Ok(Some(muse_hook_argument(&hooks_path)?))
+        }))
 }
 
 fn muse_hook_argument(path: &Path) -> Result<String> {
@@ -514,14 +534,48 @@ mod omp_tests {
 #[cfg(test)]
 mod muse_tests {
     use super::{
-        MuseBinding, MuseLaunch, clear_muse_binding, muse_pane_dir, muse_session_exists,
-        prepare_muse_hooks, prepare_muse_hooks_inner, read_muse_binding, wait_for_muse_hook,
+        MuseBinding, MuseLaunch, clear_muse_binding, muse_hooks_check, muse_pane_dir,
+        muse_session_exists, prepare_muse_hooks_inner, read_muse_binding, wait_for_muse_hook,
         write_muse_binding_from_reader, write_muse_json,
     };
     use muxel_core::muse::MuseState;
     use serde_json::json;
     use std::io::Cursor;
     use uuid::Uuid;
+
+    /// Tests here ask only whether the hooks were added.
+    fn prepare_muse_hooks(
+        data_dir: &std::path::Path,
+        pane: Uuid,
+        env: &[(String, String)],
+        args: &[String],
+        context: Option<&str>,
+        reattaching: bool,
+    ) -> Option<String> {
+        super::prepare_muse_hooks(data_dir, pane, env, args, context, reattaching)
+            .ok()
+            .flatten()
+    }
+
+    #[test]
+    fn muse_hooks_are_checked_without_writing_anything() {
+        let (root, _, env) = hook_fixture();
+        let settings = root.join("config/muse/settings.json");
+        let check = |args: &[String]| muse_hooks_check(&root, &env, args);
+        check(&[]).unwrap();
+        let error = check(&["-c".into(), "hooks={}".into()]).unwrap_err();
+        assert!(error.to_string().contains("Extra args"), "{error}");
+        std::fs::write(&settings, "not JSON").unwrap();
+        let error = check(&[]).unwrap_err();
+        assert!(error.to_string().contains("Muse settings"), "{error}");
+        std::fs::write(&settings, r#"{"managed_hooks_path":"managed.json"}"#).unwrap();
+        let strict = json!({"hooks":{"Stop":[{"hooks":[{"name":"policy"}]}]}});
+        std::fs::write(root.join("config/muse/managed.json"), strict.to_string()).unwrap();
+        let error = check(&[]).unwrap_err();
+        assert!(error.to_string().contains("strict"), "{error}");
+        assert!(!root.join(super::MUSE_BINDING_DIR).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn hook_fixture() -> (std::path::PathBuf, Uuid, Vec<(String, String)>) {
         let root = std::env::temp_dir().join(format!("muxel-muse-lifecycle-{}", Uuid::new_v4()));

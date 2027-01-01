@@ -594,8 +594,8 @@ impl MuxelApp {
     }
 
     /// Make the UI follow the current appearance settings.
-    fn cloud_apply_appearance(&mut self, cx: &mut Context<Self>) {
-        theme::apply_theme(&self.theme, cx);
+    pub(super) fn cloud_apply_appearance(&mut self, cx: &mut Context<Self>) {
+        self.local_theme.apply_synced(&self.theme, cx);
         theme::set_ui_scale(self.settings.zoom, cx);
         theme::set_ui_font_size(self.settings.ui_font_size, cx);
         if let Some(lang) = &self.settings.language {

@@ -5405,8 +5405,12 @@ impl TerminalView {
     /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
     /// either agent, which somebody can have started there.
     pub fn input_box(&self) -> Option<crate::InputBox> {
+        self.input_box_on(&self.session.send_screen())
+    }
+
+    fn input_box_on(&self, screen: &crate::send_check::SendScreen) -> Option<crate::InputBox> {
         use crate::send_check::Agent::{Claude, Codex};
-        let (screen, since) = (self.session.send_screen(), self.session.since_enter());
+        let since = self.session.since_enter();
         if self.title_provider == TitleProvider::Other {
             let mut read = [Claude, Codex]
                 .into_iter()
@@ -5417,19 +5421,25 @@ impl TerminalView {
         screen.input_box(self.send_agent()?, since)
     }
 
-    /// [`Self::input_box`], and the screen's text without what's in that box. All of it as
-    /// long as muxel can't tell what the box holds.
-    pub fn input_box_and_rest(&self) -> (Option<crate::InputBox>, String) {
+    /// The input box and the text outside it, unless Claude will continue on its own.
+    pub fn auto_continue_screen(&self) -> Option<(Option<crate::InputBox>, String)> {
         use crate::send_check::Agent::{Claude, Codex};
-        let input_box = self.input_box();
         let screen = self.session.send_screen();
+        if matches!(
+            self.title_provider,
+            TitleProvider::Claude | TitleProvider::Other
+        ) && screen.screen.claude_continues_automatically()
+        {
+            return None;
+        }
+        let input_box = self.input_box_on(&screen);
         let rest = match input_box {
             Some(crate::InputBox::Empty | crate::InputBox::Text(_)) => [Claude, Codex]
                 .into_iter()
                 .find_map(|agent| screen.beside_input_box(agent)),
             _ => None,
         };
-        (input_box, rest.unwrap_or(screen.screen.text))
+        Some((input_box, rest.unwrap_or(screen.screen.text)))
     }
 
     /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.

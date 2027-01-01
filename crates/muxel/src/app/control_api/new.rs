@@ -86,6 +86,84 @@ impl MuxelApp {
         Ok(instance)
     }
 
+    /// Whether the agent would get the caller's system prompt. Asked before the
+    /// card, so nobody approves a pane that can't open, and again as it opens.
+    /// The caller isn't approved yet: the reply says nothing about this
+    /// computer, and the log has the rest.
+    pub(super) fn check_control_new_launch(&self, instance: &Instance) -> CtlResult<()> {
+        let Some(text) = &instance.control_instructions else {
+            return Ok(());
+        };
+        let refuse = |why: &str, detail: &str| {
+            log::warn!("`ctl new --system-prompt` refused: {why} ({detail})");
+            Err(ctl::Error::new(
+                ErrorCode::ParameterUnsupported,
+                format!("this --system-prompt can't reach the agent: {why}"),
+            ))
+        };
+        let project = self.workspace.project(instance.project_id);
+        let launch = resolve_agent_launch(instance, project, false);
+        let Some(program) = launch.program else {
+            return Ok(());
+        };
+        if muxel_core::muse::is_program(Some(&program)) {
+            if !muxel_terminal::muse_config_supported(&program) {
+                return refuse(
+                    "Muse runs through a Windows batch file here, which can't take the hook that carries it",
+                    &program,
+                );
+            }
+            let hooks = muxel_store::data_dir()
+                .ok_or_else(|| anyhow::anyhow!("no data folder"))
+                .and_then(|dir| {
+                    crate::session_binding::muse_hooks_check(&dir, &launch.env, &launch.args)
+                });
+            if let Err(error) = hooks {
+                return refuse(
+                    "muxel can't add its hook to Muse's settings; muxel's log says why",
+                    &format!("{error:#}"),
+                );
+            }
+        }
+        const TOO_LONG: &str = "it and muxel's own instructions make too long a command line; shorten it, or put the instructions in a file and have it name that file";
+        // As `place_and_spawn_with_focus` decides.
+        if self.use_tmux && self.tmux_available {
+            // Leaves room for what muxel wraps around the agent's command.
+            const PLANNED_BYTES: usize = 14_000;
+            let bytes = muxel_core::tmux::command_bytes(
+                std::iter::once(program.as_str()).chain(launch.args.iter().map(String::as_str)),
+            );
+            if bytes > PLANNED_BYTES {
+                return refuse(TOO_LONG, &format!("{bytes} bytes for tmux"));
+            }
+            return Ok(());
+        }
+        use muxel_terminal::{LaunchArgs, LaunchMisfit};
+        let is_codex = muxel_core::is_codex_program(&program);
+        let caller_batch_syntax = text
+            .chars()
+            .any(|ch| !ch.is_whitespace() && muxel_terminal::BATCH_SYNTAX.contains(&ch))
+            || (is_codex
+                && (text.contains("'''")
+                    || text
+                        .chars()
+                        .any(|ch| !ch.is_whitespace() && ch.is_control())));
+        match muxel_terminal::launch_misfit(&program, &launch.args, LaunchArgs::Planned) {
+            None => Ok(()),
+            // `'''` or non-whitespace control characters make Codex's value
+            // fall back to a double-quoted TOML string.
+            Some(LaunchMisfit::BatchSyntax) if caller_batch_syntax => refuse(
+                "the agent runs through a Windows batch file; remove \" % & | < > ^ and ''' from it, or put the instructions in a file and have it name that file",
+                &program,
+            ),
+            Some(LaunchMisfit::BatchSyntax) => refuse(
+                "the agent runs through a Windows batch file, which can't take muxel's own instructions for this project or the preset's Extra args; turn off accomplishments and reminders for the project, or point the preset at the agent's .exe",
+                &program,
+            ),
+            Some(LaunchMisfit::BatchLength | LaunchMisfit::Length) => refuse(TOO_LONG, &program),
+        }
+    }
+
     pub(super) fn control_new(
         &mut self,
         pid: Uuid,
@@ -130,6 +208,7 @@ impl MuxelApp {
                     .map_err(|error| error.to_string())?,
             );
         }
+        self.check_control_new_launch(&instance)?;
         // A pane's own request opens in its group, where the agent asking can
         // be seen beside what it started; any other caller gets the group the
         // user has focused. The caller's id is declared, not verified, so it

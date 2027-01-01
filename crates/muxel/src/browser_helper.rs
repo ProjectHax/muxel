@@ -14,7 +14,7 @@ use gtk::prelude::*;
 /// Run one browser window on the current thread until it's closed. Never
 /// returns; exits the process non-zero when GTK/WebKit can't start. Never
 /// substitute a default persistent context when isolated construction fails.
-pub fn run(url: &str) -> ! {
+pub fn run(url: &str, background: bool) -> ! {
     // NVIDIA (proprietary driver) + WebKitGTK on Wayland kills the process with
     // "Error 71 (Protocol error) dispatching to Wayland display" the moment the
     // window maps — WebKit's DMA-BUF renderer path. Disable that renderer when
@@ -33,6 +33,9 @@ pub fn run(url: &str) -> ! {
     }
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    if background {
+        window.set_focus_on_map(false);
+    }
     window.set_title("muxel browser");
     window.set_default_size(1100, 800);
     // Ties the window to muxel's icon theme entry (grouping/wmclass follows the

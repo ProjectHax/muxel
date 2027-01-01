@@ -252,9 +252,7 @@ impl log::Log for LaunchLogger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        // portable-pty can log its own spawn error, command line and all,
-        // before returning it to us.
-        if record.target().starts_with("portable_pty::") && muxel_terminal::spawning_task() {
+        if muxel_terminal::log_quotes_command_line(record.target()) {
             return;
         }
         log::Log::log(&self.0, record);
@@ -370,7 +368,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "--browser") {
         match args.get(1).and_then(|arg| arg.to_str()) {
-            Some(url) => browser_helper::run(url),
+            Some(url) => {
+                browser_helper::run(url, args.get(2).is_some_and(|arg| arg == "--background"))
+            }
             None => {
                 eprintln!("usage: muxel --browser <url>");
                 std::process::exit(2);
@@ -541,6 +541,7 @@ fn open_main_window(cx: &mut App, busy_workspace: Option<uuid::Uuid>) {
         window.set_window_title("muxel");
         let view = cx.new(|cx| {
             let mut app = MuxelApp::new(window, cx);
+            app.watch_local_theme(cx);
             if let Some(id) = busy_workspace {
                 app.report_restart_wait_timeout(id);
             }
