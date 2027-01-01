@@ -1809,6 +1809,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<WorktreeDispose> {
         let choice = self.pending_worktree_dispose.pop_front()?;
+        // The next question needs its own message even when the worktree
+        // we just answered for disappeared and no Git action will run.
+        cx.notify();
         let captured: HashSet<_> = choice.close_after.iter().copied().collect();
         if self
             .workspace
@@ -1823,7 +1826,6 @@ impl MuxelApp {
                 .or_default()
                 .insert(choice.wid, WorktreeAnswer::outdated(choice));
             self.continue_close_request(ids, cx);
-            cx.notify();
             return None;
         }
         Some(choice)
