@@ -620,7 +620,23 @@ fn read_new_texts(
         *option = Some(text.trim_end_matches(['\r', '\n']).to_string());
     }
     if let Some(path) = options.system_prompt_file.take() {
-        let text = std::fs::read_to_string(&path)
+        // Bound the read before UTF-8 decoding so a huge file cannot exhaust
+        // memory while still accepting pipes and process substitutions.
+        const MAX_FILE_BYTES: u64 = 1 << 20;
+        let file = std::fs::File::open(&path)
+            .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        std::io::Read::take(file, MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!(
+                "{} is larger than 1 MiB (--system-prompt is limited to {} characters)",
+                path.display(),
+                control::MAX_PROMPT_CHARS
+            ));
+        }
+        let text = String::from_utf8(bytes)
             .map_err(|error| format!("reading {} as UTF-8: {error}", path.display()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         if text.trim().is_empty() {
@@ -2369,11 +2385,13 @@ mod tests {
         assert!(error.contains("--system-prompt -"), "{error}");
 
         let too_long = "a".repeat(control::MAX_PROMPT_CHARS + 1);
+        let oversized = vec![b' '; (1 << 20) + 1];
         for (bytes, why) in [
             (b" \n".as_slice(), "no text"),
             // What Windows PowerShell's `>` writes.
             (b"\xff\xfeh\0i\0".as_slice(), "UTF-8"),
             (too_long.as_bytes(), "limited to"),
+            (oversized.as_slice(), "1 MiB"),
         ] {
             std::fs::write(&file, bytes).unwrap();
             let error = read_new_texts(&mut from_file(), &mut "task".as_bytes()).unwrap_err();

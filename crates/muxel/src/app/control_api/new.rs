@@ -139,19 +139,23 @@ impl MuxelApp {
             return Ok(());
         }
         use muxel_terminal::{LaunchArgs, LaunchMisfit};
+        let is_codex = muxel_core::is_codex_program(&program);
+        let caller_batch_syntax = text
+            .chars()
+            .any(|ch| !ch.is_whitespace() && muxel_terminal::BATCH_SYNTAX.contains(&ch))
+            || (is_codex
+                && (text.contains("'''")
+                    || text
+                        .chars()
+                        .any(|ch| !ch.is_whitespace() && ch.is_control())));
         match muxel_terminal::launch_misfit(&program, &launch.args, LaunchArgs::Planned) {
             None => Ok(()),
-            // `'''` is what makes Codex's value need a double quote.
-            Some(LaunchMisfit::BatchSyntax)
-                if text.chars().any(|ch| {
-                    !ch.is_whitespace() && muxel_terminal::BATCH_SYNTAX.contains(&ch)
-                }) || text.contains("'''") =>
-            {
-                refuse(
-                    "the agent runs through a Windows batch file; remove \" % & | < > ^ and ''' from it, or put the instructions in a file and have it name that file",
-                    &program,
-                )
-            }
+            // `'''` or non-whitespace control characters make Codex's value
+            // fall back to a double-quoted TOML string.
+            Some(LaunchMisfit::BatchSyntax) if caller_batch_syntax => refuse(
+                "the agent runs through a Windows batch file; remove \" % & | < > ^ and ''' from it, or put the instructions in a file and have it name that file",
+                &program,
+            ),
             Some(LaunchMisfit::BatchSyntax) => refuse(
                 "the agent runs through a Windows batch file, which can't take muxel's own instructions for this project or the preset's Extra args; turn off accomplishments and reminders for the project, or point the preset at the agent's .exe",
                 &program,

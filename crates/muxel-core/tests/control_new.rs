@@ -565,6 +565,7 @@ fn a_system_prompt_is_refused_where_it_could_only_be_typed_or_would_clash() {
             AgentPreset::codex(),
             AgentPreset::grok(),
             AgentPreset::muse(),
+            AgentPreset::omp(),
         ] {
             let name = preset.name.clone();
             assert!(options.instance(&project, &[preset], 0).is_ok(), "{name}");
@@ -601,6 +602,19 @@ fn a_system_prompt_is_refused_where_it_could_only_be_typed_or_would_clash() {
         literal.instance(&project, &[], 0).unwrap_err().code,
         Some(ErrorCode::ParameterUnsupported)
     );
+
+    let CliCommand::Request(combined) = parse_cli(&words(&[
+        "new",
+        "repo",
+        "--label",
+        "review",
+        "--system-prompt",
+        "be terse",
+    ]))
+    .unwrap() else {
+        panic!("expected new");
+    };
+    assert_eq!(muxel_core::control::request_version(&combined), 14);
 }
 
 #[test]

@@ -2163,8 +2163,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
-  `new.label` (v14), `new_status`, `label` (v14), `send.launch_id`,
-  `send.session_id`, `close` (v9) and `open` (v17).
+  `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
+  `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
