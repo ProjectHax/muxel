@@ -84,6 +84,11 @@ impl MuxelApp {
         #[cfg(not(target_os = "linux"))]
         {
             let iid = if let Some(iid) = self.browser_showing(pid, &url, cx) {
+                if let Some(id) = caller.filter(|id| !self.is_closing(*id))
+                    && self.record_reopen(iid, ResourceOrigin::Pane(id))
+                {
+                    self.persist();
+                }
                 iid
             } else {
                 let Some(project) = self.workspace.project_mut(pid) else {
@@ -106,7 +111,11 @@ impl MuxelApp {
                 if !ctl::place_new_pane(&mut project.layout, target, iid, None, true) {
                     return Err("couldn't add a tab to this project".into());
                 }
-                self.workspace.add_instance(page);
+                let opener = caller
+                    .filter(|id| !self.is_closing(*id))
+                    .and_then(|id| self.resource_opener(pid, ResourceOrigin::Pane(id)));
+                page.record_opener(opener, chrono::Utc::now().timestamp_millis());
+                self.record_opened_instance(page);
                 self.waiting_pages.insert(iid);
                 if target.is_none() {
                     // The first tab may already be in front in the active window.

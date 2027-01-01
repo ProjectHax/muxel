@@ -1207,7 +1207,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && status == AgentStatus::Done {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1223,7 +1223,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && status == AgentStatus::Done && activity.has_unattended_completion() {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -2145,7 +2145,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && status == AgentStatus::Done {
+        if attended && activity.is_unread() {
             effect.activity_changed |= activity.attend(now);
         }
     }
@@ -16982,7 +16982,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -17397,8 +17397,8 @@ impl MuxelApp {
         let Some(pid) = another else {
             return self.focus_instance_with_attendance(iid, true, window, cx);
         };
-        self.bring_tab_forward(iid, true, cx);
-        self.focus_where_shown(iid, pid, cx);
+        self.bring_tab_forward(iid, cx);
+        self.focus_where_shown(iid, pid, true, cx);
         cx.notify();
     }
 
@@ -17420,9 +17420,8 @@ impl MuxelApp {
         });
     }
 
-    /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
-    /// `attend` take it as seen.
-    fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
+    /// Show the picked tab. Its window records attendance after switching focus.
+    fn bring_tab_forward(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
@@ -17435,9 +17434,6 @@ impl MuxelApp {
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
         }
-        if attend {
-            self.attend_instance(iid, cx);
-        }
     }
 
     /// Someone looked at pane `iid`, here or in a browser.
@@ -17446,7 +17442,9 @@ impl MuxelApp {
         self.clear_notifications_for(iid);
         let runtime_completion = self.terminals.get(&iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.status() == AgentStatus::Done && view.status_attributable()
+            view.status() == AgentStatus::Done
+                && view.status_attributable()
+                && !self.program_failed(iid, cx)
         });
         let can_attend = self
             .workspace
@@ -17487,12 +17485,12 @@ impl MuxelApp {
         }
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.bring_tab_forward(iid, attend, cx);
+        self.bring_tab_forward(iid, cx);
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
             // Only a window that shows the pane gets the keyboard for it. What is typed next
             // in this one can be meant for that pane, so no other one gets it.
-            self.focus_where_shown(iid, pid, cx);
+            self.focus_where_shown(iid, pid, attend, cx);
             self.cut_off_typing(window, cx);
             return;
         }
@@ -17505,6 +17503,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if attend && self.on_screen(iid) {
+            self.attend_instance(iid, cx);
         }
         if self.waiting_pages.contains(&iid) {
             self.spawn_project_pane(iid, window, cx);
@@ -20147,7 +20148,8 @@ impl MuxelApp {
             // it cannot reappear as unseen after restart.
             let pane_active = Some(iid) == focused;
             let owning_window_active = self.instance_window_active(iid);
-            let attended = owning_window_active && pane_active;
+            let attended = owning_window_active && pane_active && self.on_screen(iid);
+            let failed = self.program_failed(iid, cx);
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -20160,6 +20162,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     runtime,
@@ -20214,9 +20217,6 @@ impl MuxelApp {
             if changed {
                 dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
             }
-            // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
-            // is said below.
-            let failed = self.program_failed(iid, cx);
             if effect.completed && !failed {
                 if self.auto_read_wanted(iid, pane_active, cx) {
                     to_read_aloud.push(iid);
@@ -21461,7 +21461,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -22278,7 +22278,7 @@ impl MuxelApp {
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -22437,8 +22437,8 @@ impl MuxelApp {
             cx,
         );
         if focus && stayed {
-            self.bring_tab_forward(iid, false, cx);
-            self.focus_where_shown(iid, pid, cx);
+            self.bring_tab_forward(iid, cx);
+            self.focus_where_shown(iid, pid, false, cx);
         }
     }
 
@@ -22934,6 +22934,9 @@ impl MuxelApp {
                 .open_editor_view(iid)
                 .is_some_and(|editor| editor.read(cx).is_dirty(cx))
         {
+            if self.record_reopen(iid, link.origin) {
+                self.persist();
+            }
             self.focus_resource(iid, link.focus, window, cx);
             self.goto_editor_source_position(iid, link.line, link.column, window, cx);
             if link.focus == OpenFocus::Focus {
@@ -23182,6 +23185,7 @@ impl MuxelApp {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
+            self.record_reopen(iid, origin);
             if let Some(view) = self.browser_view(iid).cloned() {
                 view.update(cx, |v, cx| {
                     if v.url() == url {
@@ -23288,6 +23292,7 @@ impl MuxelApp {
                 {
                     self.navigate_browser(page, url, cx);
                 }
+                self.record_reopen(page, origin);
                 self.focus_resource(page, focus, window, cx);
                 Some(page)
             }
@@ -23839,6 +23844,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
         }
@@ -23895,6 +23903,9 @@ impl MuxelApp {
                         editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                     });
                 }
+            }
+            if self.record_reopen(iid, origin) {
+                self.persist();
             }
             self.focus_resource(iid, focus, window, cx);
             // A remote file is being read again, and says so once it has been.
@@ -24252,6 +24263,9 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
             return open;
@@ -24426,7 +24440,7 @@ impl MuxelApp {
     fn place_resource_instance(
         &mut self,
         pid: Uuid,
-        instance: Instance,
+        mut instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
     ) -> bool {
@@ -24461,9 +24475,42 @@ impl MuxelApp {
             }
         });
         if placed {
-            self.workspace.add_instance(instance);
+            instance.record_opener(
+                self.resource_opener(pid, origin),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.record_opened_instance(instance);
         }
         placed
+    }
+
+    fn record_opened_instance(&mut self, mut instance: Instance) {
+        instance.created_at.get_or_insert_with(|| {
+            instance
+                .opened_at
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        });
+        self.workspace.add_instance(instance);
+    }
+
+    fn resource_opener(&self, pid: Uuid, origin: ResourceOrigin) -> Option<Uuid> {
+        self.workspace
+            .opener_session(origin.opener()?, pid)
+            .filter(|&session| !self.is_closing(session))
+    }
+
+    fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
+        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+            return false;
+        };
+        let Some(session) = self.resource_opener(pid, origin) else {
+            return false;
+        };
+        let Some(instance) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
+        true
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -31527,7 +31574,7 @@ impl MuxelApp {
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
                     if typing {
-                        self.focus_where_shown(iid, pid, cx);
+                        self.focus_where_shown(iid, pid, false, cx);
                     }
                 }
             }
@@ -31569,7 +31616,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
         true
@@ -31586,7 +31633,7 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
     }
@@ -31596,7 +31643,7 @@ impl MuxelApp {
     /// is. A box that has the keyboard keeps it, and so does every pane while the active
     /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
     /// nothing, and isn't the active one.
-    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, attend: bool, cx: &mut Context<Self>) {
         if self.asker().is_some() {
             return;
         }
@@ -31632,7 +31679,7 @@ impl MuxelApp {
                 if this.typing_in_a_box(window, cx) {
                     return;
                 }
-                this.focus_instance_with_attendance(iid, false, window, cx);
+                this.focus_instance_with_attendance(iid, attend, window, cx);
                 // Behind another window, it's the active one when that comes forward.
                 if others || this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
@@ -33061,7 +33108,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.record_opened_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -34061,7 +34108,10 @@ impl MuxelApp {
     fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
         self.terminal_view(iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.exited() && view.exit_code() != Some(0)
+            view.exited()
+                && (view.exit_code() != Some(0)
+                    || view.exit_read_error().is_some()
+                    || view.exit_signal().is_some())
         })
     }
 
@@ -34179,7 +34229,7 @@ impl MuxelApp {
                     (
                         *iid,
                         self.terminal_activity_sample(*iid, view),
-                        view.exited() && view.exit_code() != Some(0),
+                        self.program_failed(*iid, cx),
                         popout.window,
                     )
                 })
@@ -34202,6 +34252,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     sample.runtime,

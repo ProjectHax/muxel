@@ -72,6 +72,8 @@ pub const CLOSE_VERSION: u32 = 9;
 pub const LABEL_VERSION: u32 = 14;
 /// Open a web page in a project.
 pub const OPEN_VERSION: u32 = 17;
+/// Refuse to silently attach a parent on a host that predates --top-level.
+pub const TOP_LEVEL_VERSION: u32 = 18;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -755,6 +757,12 @@ pub struct AgentInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub project: String,
     pub project_id: String,
     /// `terminal`, `editor` or `browser`.
@@ -775,6 +783,11 @@ pub struct AgentInfo {
     /// When the agent last started working, finished or blocked (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_since: Option<i64>,
+    /// Last finish or request for input, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spoke_at: Option<i64>,
+    #[serde(default)]
+    pub is_unread: bool,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -831,14 +844,7 @@ pub fn short_id(id: Uuid) -> String {
 
 /// The latest lifecycle transition an agent has recorded (unix ms).
 pub fn status_since(activity: &AgentActivity) -> Option<i64> {
-    [
-        activity.work_started_at,
-        activity.completed_at,
-        activity.blocked_at,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    activity.last_lifecycle_at()
 }
 
 /// The [`AgentInfo::launch_id`] of an agent in `state` whose pane's terminal has
@@ -1882,7 +1888,7 @@ usage: muxel ctl <command> [args]
                                  show, follow or clear a local desktop theme
   projects                       list projects
   panes [PROJECT]                pane layout and agents (all projects, or one)
-  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
               [--system-prompt TEXT | --system-prompt-file PATH]
               [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]
@@ -1987,7 +1993,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --top-level leaves the pane without a recorded parent. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply. The --top-level option requires protocol v18."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
@@ -2596,11 +2602,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   many agents are working / blocked / done / idle.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
   program, model, status, which pane it's in, and which one the user has focused.
-- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
   [--focus] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]` - open a terminal as a
   new tab: in your own pane's group when you run it from one of that project's
   panes, otherwise in the group the user has focused. `--split right|down` makes
   a new pane beside that group instead. PROJECT resolves as for `panes`.
+  `--top-level` leaves the new session without a recorded parent.
   DIR must be an existing absolute directory; it defaults to the project root
   and may be a linked worktree or another directory. A preset matches its name
   or id; omitting both launch choices uses the toolbar's preset for that project.
@@ -3856,6 +3863,9 @@ mod tests {
             uuid: id(7),
             name: "Claude".into(),
             label: None,
+            opened_by: None,
+            opened_at: None,
+            created_at: None,
             project: "p".into(),
             project_id: "11111111".into(),
             kind: "terminal".into(),
@@ -3866,6 +3876,8 @@ mod tests {
             status: Some(AgentState::NotRunning),
             blocked_by: None,
             status_since: None,
+            last_spoke_at: None,
+            is_unread: false,
             launch_id: None,
             session_id: None,
             send: None,

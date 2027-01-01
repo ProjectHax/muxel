@@ -76,6 +76,7 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("top_level", super::TOP_LEVEL_VERSION),
             ("system_prompt", SYSTEM_PROMPT_VERSION),
             ("label", LABEL_VERSION),
         ],
@@ -290,6 +291,7 @@ mod tests {
                     cwd: Some("x".into()),
                     name: text(),
                     label: text(),
+                    top_level: true,
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
@@ -442,6 +444,10 @@ mod tests {
             ),
             (serde_json::json!({"cmd":"new_status","request_id":id}), 2),
             (serde_json::json!({"cmd":"new","project":"p"}), 2),
+            (
+                serde_json::json!({"cmd":"new","project":"p","top_level":true}),
+                18,
+            ),
             (
                 serde_json::json!({"cmd":"new","project":"p","name":"QA","label":null}),
                 2,

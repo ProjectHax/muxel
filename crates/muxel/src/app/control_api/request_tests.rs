@@ -469,7 +469,8 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
                 app.settings.control_allow_new = muxel_core::control::CreationPolicy::Off;
                 app.settings.control_allow_shells = false;
                 let pid = app.workspace.active_project.unwrap();
-                let editor = Instance::editor(pid, None);
+                let mut editor = Instance::editor(pid, None);
+                editor.record_opener(Some(pane), 1);
                 let beside = editor.id;
                 app.workspace.add_instance(editor);
                 let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
@@ -487,7 +488,7 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             opened["result"]["agent"],
             muxel_core::control::short_id(page)
         );
-        let again = ask(cx, window, 17, command);
+        let again = ask(cx, window, 17, command.clone());
         assert_eq!(again["result"]["uuid"], page.to_string(), "{again}");
         window
             .update(cx, |app, window, _| {
@@ -497,6 +498,8 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
                 assert!(app.browser_view(page).is_none());
                 let tab = app.workspace.instance(page).unwrap();
                 assert_eq!(tab.title, "example.test");
+                assert_eq!(tab.opened_by, Some(pane));
+                assert!(tab.created_at.is_some());
                 assert_eq!(
                     tab.browser_url.as_deref(),
                     Some("https://example.test/@x?y#z")
@@ -507,6 +510,23 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             .unwrap();
         assert_eq!(opened["result"]["waiting"], true, "{opened}");
         assert_eq!(again["result"]["waiting"], true, "{again}");
+        let (other, created) = window
+            .update(cx, |app, _, _| {
+                let other = Instance::shell(pid);
+                let id = other.id;
+                app.workspace.add_instance(other);
+                (id, app.workspace.instance(page).unwrap().created_at)
+            })
+            .unwrap();
+        let reused = ask_from(cx, &app, 17, command, Some(other), |_| {});
+        assert_eq!(reused["result"]["uuid"], page.to_string());
+        window
+            .read_with(cx, |app, _| {
+                let tab = app.workspace.instance(page).unwrap();
+                assert_eq!(tab.opened_by, Some(other));
+                assert_eq!(tab.created_at, created);
+            })
+            .unwrap();
     });
 }
 
@@ -571,12 +591,46 @@ fn ctl_open_checks_the_address_and_browser_setting_on_the_host() {
 }
 
 #[test]
+fn status_remembers_an_unread_question_during_the_next_turn() {
+    use muxel_core::AgentActivityState::{Blocked, Done, Working};
+
+    with_app_drawing(false, |cx, window| {
+        let (pane, _session) = add_shell(cx, window);
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status", "agent":pane}))["result"].clone()
+        };
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.observe(None, Done, 100);
+                activity.attend(110);
+                activity.observe(Some(Done), Blocked, 120);
+                activity.observe(Some(Blocked), Working, 130);
+            })
+            .unwrap();
+        let before = status(cx);
+        assert_eq!(before["last_spoke_at"], 120, "{before}");
+        assert_eq!(before["is_unread"], true);
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.attend(140);
+            })
+            .unwrap();
+        let after = status(cx);
+        assert_eq!(after["last_spoke_at"], 120);
+        assert_eq!(after["is_unread"], false);
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
         {"name":"theme","version":16},
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
+        {"name":"new.top_level","version":18},
         {"name":"new.system_prompt","version":4},
         {"name":"new.label","version":14},
         {"name":"new_status","version":2},
