@@ -20789,12 +20789,13 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
-        let Some(session) = self
-            .terminal_view(iid)
-            .map(|v| v.read(cx).session().clone())
-        else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
+        if view.antigravity_busy() {
+            return;
+        }
+        let session = view.session().clone();
         let Ok(pending) = self
             .pending_inputs
             .begin(pending_input::PendingKind::AutoContinue, Some(iid))
@@ -20850,7 +20851,7 @@ impl MuxelApp {
         let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return false;
         };
-        if !Arc::ptr_eq(view.session(), session) || view.exited() {
+        if !Arc::ptr_eq(view.session(), session) || view.exited() || view.antigravity_busy() {
             return false;
         }
         // What the screen doesn't show yet can be a question.

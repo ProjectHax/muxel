@@ -719,6 +719,9 @@ impl AppHost<'_, '_> {
             .terminal_view(pane)
             .ok_or(nothing_to_type_into)?
             .read(cx);
+        if view.antigravity_busy() {
+            return Err(FixRefusal::Busy);
+        }
         let (reads_box, input_box) = (view.checks_sends(), view.input_box());
         // A run types without being asked, so only a box that is empty for sure will do.
         let drafting = match reads_box {
