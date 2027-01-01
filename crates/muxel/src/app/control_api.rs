@@ -26,8 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
+mod close;
 mod conversation;
 mod new;
+mod open;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
 #[cfg(all(test, windows))]
@@ -38,7 +40,7 @@ mod new_tests;
 #[cfg(test)]
 mod pending_input_tests;
 #[cfg(all(test, windows))]
-mod request_tests;
+pub(super) mod request_tests;
 #[cfg(all(test, windows))]
 mod send_check_tests;
 #[cfg(all(test, windows))]
@@ -361,6 +363,12 @@ pub(super) enum Answer {
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    Close(close::CloseRequest),
+    Page {
+        project: Uuid,
+        url: String,
+        caller: Option<Uuid>,
+    },
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
@@ -1267,6 +1275,28 @@ impl MuxelApp {
                 })
                 .detach();
             }
+            Answer::Close(request) => self.control_close(request, reply, cx),
+            Answer::Page {
+                project,
+                url,
+                caller,
+            } => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                cx.defer(move |cx| {
+                    let result =
+                        Self::in_project_or_main(&app, Some(project), cx, |app, window, cx| {
+                            if app.current_workspace != workspace {
+                                return Err(
+                                    "the workspace changed before the page could open".into()
+                                );
+                            }
+                            app.control_open_page(project, url, caller, window, cx)
+                        })
+                        .unwrap_or_else(|| Err("the project window is unavailable".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
@@ -1419,6 +1449,17 @@ impl MuxelApp {
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
+            Command::Open { project, url } => match self.control_new_destination(&project) {
+                Ok(project) => Answer::Page {
+                    project,
+                    url,
+                    caller: caller_instance_id,
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
+            Command::Close { agents, force } => {
+                self.control_close_request(agents, force, caller_instance_id, cx)
+            }
             Command::Capabilities | Command::Theme { .. } | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }
@@ -1512,7 +1553,7 @@ impl MuxelApp {
         }
     }
 
-    fn control_new_destination(&self, query: &str) -> Result<Uuid, String> {
+    fn control_new_destination(&self, query: &str) -> CtlResult<Uuid> {
         let named: Vec<_> = self
             .workspace
             .projects
@@ -1591,6 +1632,11 @@ impl MuxelApp {
     }
 
     pub(super) fn control_resolve(&self, query: &str) -> CtlResult<Uuid> {
+        self.control_resolver(self.active_instance)(query)
+    }
+
+    /// Build the list once for a command that names several panes.
+    fn control_resolver(&self, focused: Option<Uuid>) -> impl Fn(&str) -> CtlResult<Uuid> + '_ {
         let mut instances = self.control_instances();
         instances.extend(
             self.workspace
@@ -1599,7 +1645,7 @@ impl MuxelApp {
                 .filter(|inst| self.is_closing(inst.id)),
         );
         let entries: Vec<AgentEntry> = instances
-            .iter()
+            .into_iter()
             .map(|inst| AgentEntry {
                 id: inst.id,
                 name: inst.name_without_label(),
@@ -1610,15 +1656,17 @@ impl MuxelApp {
                     .map_or("", |p| p.name.as_str()),
             })
             .collect();
-        if let Ok(iid) = Uuid::parse_str(query)
-            && self.workspace.instance(iid).is_none()
-        {
-            return Err(ctl::Error::new(
-                ErrorCode::Exited,
-                "the pane has closed or is no longer in this workspace",
-            ));
+        move |query| {
+            if let Ok(iid) = Uuid::parse_str(query)
+                && self.workspace.instance(iid).is_none()
+            {
+                return Err(ctl::Error::new(
+                    ErrorCode::Exited,
+                    "the pane has closed or is no longer in this workspace",
+                ));
+            }
+            ctl::resolve_agent(query, &entries, focused)
         }
-        Ok(ctl::resolve_agent(query, &entries, self.active_instance)?)
     }
 
     fn control_resolve_for_typing(
@@ -1862,7 +1910,7 @@ impl MuxelApp {
                     .collect();
                 match ctl::resolve_project(query, &named, self.workspace.active_project) {
                     Ok(pid) => vec![pid],
-                    Err(error) => return Answer::Now(Err(error.into())),
+                    Err(error) => return Answer::Now(Err(error)),
                 }
             }
             None => self.workspace.projects.iter().map(|p| p.id).collect(),

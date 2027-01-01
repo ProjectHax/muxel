@@ -22,6 +22,7 @@ pub(crate) enum LinuxBrowserRequest<'a> {
     Preset(&'a str),
     Restored(&'a str),
     Link(&'a str),
+    BackgroundLink(&'a str),
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -32,7 +33,7 @@ pub(crate) enum LinuxBrowserDispatch {
     Refused,
 }
 
-/// All Linux built-in browser entry points share one fallback policy.
+/// The system browser cannot promise to leave a background request in the background.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn dispatch_linux_browser(
     request: LinuxBrowserRequest<'_>,
@@ -49,13 +50,13 @@ pub(crate) fn dispatch_linux_browser(
                 url
             })
         }
-        LinuxBrowserRequest::Restored(url) | LinuxBrowserRequest::Link(url) => {
-            std::borrow::Cow::Borrowed(url)
-        }
+        LinuxBrowserRequest::Restored(url)
+        | LinuxBrowserRequest::Link(url)
+        | LinuxBrowserRequest::BackgroundLink(url) => std::borrow::Cow::Borrowed(url),
     };
     if spawn(&url) {
         LinuxBrowserDispatch::Helper
-    } else if isolated {
+    } else if isolated || matches!(request, LinuxBrowserRequest::BackgroundLink(_)) {
         LinuxBrowserDispatch::Refused
     } else {
         open_system(&url);
@@ -64,18 +65,18 @@ pub(crate) fn dispatch_linux_browser(
 }
 
 /// Spawn the separate Linux browser window (`muxel --browser <url>`), returning
-/// whether the helper was launched. Only normal profiles fall back to the OS
-/// browser on spawn failure; an isolated profile reports the failure.
+/// whether the helper was launched.
 #[cfg(target_os = "linux")]
-fn spawn_browser_window(url: &str) -> bool {
+fn spawn_browser_window(url: &str, background: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    muxel_core::child_env::command(exe)
-        .arg("--browser")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    let mut helper = muxel_core::child_env::command(exe);
+    helper.arg("--browser").arg(url);
+    if background {
+        helper.arg("--background");
+    }
+    helper.spawn().is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -83,16 +84,17 @@ pub(crate) fn launch_linux_browser(
     request: LinuxBrowserRequest<'_>,
     cx: &mut App,
 ) -> LinuxBrowserDispatch {
+    let background = matches!(request, LinuxBrowserRequest::BackgroundLink(_));
     dispatch_linux_browser(
         request,
         crate::user_data_dir::is_isolated(),
-        spawn_browser_window,
+        |url| spawn_browser_window(url, background),
         |url| cx.open_url(url),
     )
 }
 
 /// A short label for a browser tab: the URL's host (falls back to the URL).
-fn tab_label(url: &str) -> String {
+pub(crate) fn tab_label(url: &str) -> String {
     let url_without_fragment = url.split('#').next().unwrap_or(url);
     if let Some(name) = muxel_terminal::path_from_file_uri(url_without_fragment)
         .and_then(|path| {
@@ -213,12 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn a_background_page_never_falls_back_to_the_system_browser() {
+        use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
+        for isolated in [false, true] {
+            assert_eq!(
+                dispatch_linux_browser(
+                    LinuxBrowserRequest::BackgroundLink("https://example.test"),
+                    isolated,
+                    |_| false,
+                    |_| panic!("a system browser could take the keyboard"),
+                ),
+                LinuxBrowserDispatch::Refused
+            );
+        }
+    }
+
+    #[test]
     fn linux_browser_success_and_link_failure_use_the_same_dispatch_policy() {
         use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
         for request in [
             LinuxBrowserRequest::Preset(""),
             LinuxBrowserRequest::Restored("about:blank"),
             LinuxBrowserRequest::Link("https://example.test"),
+            LinuxBrowserRequest::BackgroundLink("https://example.test"),
         ] {
             assert_eq!(
                 dispatch_linux_browser(request, true, |_| true, |_| panic!("helper succeeded")),
@@ -276,6 +295,97 @@ mod imp {
     #[cfg(target_os = "windows")]
     use wry::WebViewExtWindows as _;
     use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // gpui-wry calls focus_parent even when dropping a background page.
+    // Restore only if that parent took focus and the old target is still visible.
+    #[cfg(target_os = "windows")]
+    fn preserve_native_focus(webview: &wry::WebView, cx: &mut App) {
+        use windows_webview::Win32::Foundation::HWND;
+        use windows_webview::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_webview::Win32::UI::WindowsAndMessaging::{
+            GetParent, IsChild, IsWindowVisible,
+        };
+
+        // Windows shares one input queue across our windows. GPUI drops all
+        // released wrappers before deferred effects run. Only the first one
+        // sees the original keyboard target, even when that target is null.
+        struct ReleaseBatch {
+            focus: HWND,
+            parents: Vec<HWND>,
+        }
+        impl Global for ReleaseBatch {}
+
+        if !cx.has_global::<ReleaseBatch>() {
+            cx.set_global(ReleaseBatch {
+                // SAFETY: read the input queue on its UI thread.
+                focus: unsafe { GetFocus() },
+                parents: Vec::new(),
+            });
+            cx.defer(|cx| {
+                let batch = cx.remove_global::<ReleaseBatch>();
+                // SAFETY: still on the UI thread. Restore a surviving target
+                // only if one of the wrappers' parents took the keyboard.
+                unsafe {
+                    let current = GetFocus();
+                    if batch.focus != HWND::default()
+                        && current != batch.focus
+                        && batch.parents.contains(&current)
+                        && IsWindowVisible(batch.focus).as_bool()
+                    {
+                        let _ = SetFocus(Some(batch.focus));
+                    }
+                }
+            });
+        }
+
+        let batch = cx.global_mut::<ReleaseBatch>();
+        if batch.focus == HWND::default() {
+            return;
+        }
+        // SAFETY: the controller and its container are live until this
+        // release callback returns. Never restore focus into a closing page.
+        unsafe {
+            let mut child = HWND::default();
+            if webview.controller().ParentWindow(&mut child).is_err() {
+                return;
+            }
+            if batch.focus == child || IsChild(child, batch.focus).as_bool() {
+                batch.focus = HWND::default();
+            } else if let Ok(parent) = GetParent(child) {
+                batch.parents.push(parent);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn preserve_native_focus(webview: &wry::WebView, cx: &mut App) {
+        use objc2::rc::Retained;
+        use wry::WebViewExtMacOS as _;
+
+        let page = webview.webview();
+        let Some(window) = page.window() else { return };
+        // SAFETY: the child is still attached to this window. Retain its
+        // superview, the view that wry will make first responder on hide.
+        let Some(parent) = (unsafe { page.superview() }) else {
+            return;
+        };
+        let Some(focus) = window.firstResponder().and_then(|r| r.downcast().ok()) else {
+            return;
+        };
+        if Retained::as_ptr(&parent) == Retained::as_ptr(&focus) || focus.isDescendantOf(&page) {
+            return;
+        }
+        cx.defer(move |_| {
+            if window
+                .firstResponder()
+                .is_some_and(|r| Retained::as_ptr(&r).cast() == Retained::as_ptr(&parent))
+                && focus.isDescendantOf(&parent)
+                && !focus.isHiddenOrHasHiddenAncestor()
+            {
+                window.makeFirstResponder(Some(&focus));
+            }
+        });
+    }
 
     /// The gpui window's native handle, detached from the `&Window` it came from.
     ///
@@ -888,6 +998,16 @@ mod imp {
                 focused = Some(next);
             }
             focused
+        }
+
+        /// GPUI may keep the wrapper alive past removal from the layout.
+        /// Observe its actual release. Deferred effects run after the drop,
+        /// before the UI thread returns to the event loop.
+        pub(crate) fn keep_other_page_focused(&self, cx: &App) {
+            if let Some(child) = &self.webview {
+                cx.observe_release(child, |view, cx| preserve_native_focus(view.raw(), cx))
+                    .detach();
+            }
         }
 
         /// Hand the OS keyboard focus to the native webview, so typing (and paste)

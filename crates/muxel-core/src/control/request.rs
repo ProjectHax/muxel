@@ -4,8 +4,8 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, PARAMETERIZED_NEW_VERSION,
-    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, OPEN_VERSION,
+    PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -104,6 +104,18 @@ const COMMANDS: &[CommandSpec] = &[
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
+    CommandSpec {
+        name: "close",
+        version: CLOSE_VERSION,
+        fields: &["agents", "force"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "open",
+        version: OPEN_VERSION,
+        fields: &["project", "url"],
+        versioned: &[],
+    },
     plain("task_list", &[]),
     plain("task_show", &["task"]),
     plain("task_take", &["task"]),
@@ -322,6 +334,14 @@ mod tests {
                 agent: "x".into(),
                 keys: vec!["esc".into()],
                 force: true,
+            },
+            Command::Close {
+                agents: vec!["x".into()],
+                force: true,
+            },
+            Command::Open {
+                project: "x".into(),
+                url: "https://example.test/".into(),
             },
             Command::TaskList,
             Command::TaskShow { task: "x".into() },

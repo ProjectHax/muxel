@@ -1,6 +1,6 @@
 //! Pure close admission and expiry checks. The app supplies current launch facts.
 
-use crate::control::AgentState;
+use crate::control::{AgentState, ErrorCode};
 use crate::{PaneNode, TerminalLaunchReason, remove};
 use std::time::Duration;
 use uuid::Uuid;
@@ -202,6 +202,23 @@ pub fn close_class(facts: CloseFacts) -> CloseClass {
 
 pub fn close_reason(facts: CloseFacts) -> Option<CloseReason> {
     classify_close(facts).1
+}
+
+/// An outside caller can't use Undo. Even inconclusive evidence needs explicit force.
+pub fn close_refusal(facts: CloseFacts) -> Option<(ErrorCode, Option<&'static str>)> {
+    let reason = close_reason(facts)?;
+    Some(match reason {
+        CloseReason::SessionMayOutlive => (ErrorCode::Busy, Some("session_may_outlive")),
+        _ if !facts.attributable || facts.status == AgentState::Working => {
+            (ErrorCode::Working, None)
+        }
+        _ if facts.status == AgentState::Blocked => (ErrorCode::Blocked, None),
+        _ if facts.status == AgentState::Starting => (ErrorCode::Starting, None),
+        _ if facts.evidence == CloseEvidence::Settling => (ErrorCode::Busy, Some("settling")),
+        _ if facts.awaiting_reply => (ErrorCode::Busy, Some("awaiting_reply")),
+        CloseReason::AnotherClient => (ErrorCode::Busy, Some("another_client")),
+        _ => (ErrorCode::Busy, Some("unconfirmed_idle")),
+    })
 }
 
 pub fn decide(facts: CloseFacts, ask_busy: bool) -> CloseDecision {

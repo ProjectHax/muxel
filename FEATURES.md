@@ -1624,7 +1624,8 @@ feature is added or changed, update the matching entry here in the same change**
   toolbar act on the browser, not on whichever pane you were in before — and hands
   it the keyboard. A page loading or coming back with the workspace leaves the
   keyboard where it is. Enter in the address bar goes to the page once it is
-  ready if you are still in that pane.
+  ready if you are still in that pane. A page can open a sign-in popup in
+  front before you click into it.
   The toolbar can open the current page in the system browser. Native page context
   menus remain usable, and WebView2 stores its profile under muxel's app-data
   directory rather than beside the executable. On Windows, other panes can
@@ -1720,6 +1721,36 @@ feature is added or changed, update the matching entry here in the same change**
   `answer` refuse until then, because an agent can drop an Enter that arrives
   while it initializes. `send --force` and `keys --force` type as soon as the
   pane has a terminal.
+- **Open a web page from another tool** — `muxel ctl open PROJECT URL` accepts
+  http and https addresses without user names or passwords when outside control
+  and the built-in browser are enabled. On Windows and macOS a new tab joins
+  the caller's group in that project or the project's current group. The tab
+  shows the site's name. Muxel creates the webview and loads the page only
+  when the tab is in front and its window is active. This includes the first
+  tab of an empty project. A matching tab keeps its state and position.
+  The reply includes `agent`, `uuid` and `waiting`, true while the new tab
+  awaits its first view. Reopening a workspace restores its pages as usual.
+  On Linux a separate browser window opens. Both IDs are null and
+  `waiting` is false. If the helper fails to start,
+  `ctl open` returns an error and leaves the system browser alone.
+- **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
+  closes only the named terminals, pages and editors. If one refuses, all
+  stay open. A file closes immediately unless it has unsaved text, which
+  refuses even with `--force`. Undo reopens a page at its last address, as
+  when moving a page between windows. Page history and form entries are lost.
+  Closing a background page leaves the keyboard with the current page.
+  Terminals require the same permissions as typing.
+  Running terminals and pages share one 15-second Undo
+  countdown that names the caller. An exited pane with no session left closes
+  immediately. Busy or uncertain panes require `--force`, which skips the final
+  work check for those panes. Quiet panes still get checked. Without `--force`,
+  an agent needs a visibly empty input box at admission and expiry. `focused`,
+  `active` and `.` require a pane with the keyboard in an active muxel window,
+  including a pop-out. When another app is in front or a web page has the
+  keyboard, name the pane explicitly. Refusals follow caller order
+  and distinguish `unknown_agent` from `ambiguous_agent`. When the last pane
+  closes, muxel can remove a clean, fully merged worktree. It asks what to do
+  with unmerged work or changed files, even with `--force`.
 - **Open panes from another tool** — `muxel ctl new PROJECT` opens a tab using
   that project's toolbar preset. Run from one of that project's panes, the tab
   joins the caller's own group; otherwise it joins the focused group.
@@ -2112,9 +2143,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
-  `new.label` (v14), `new_status`, `label` (v14), `send.launch_id` and
-  `send.session_id`. Check for a versioned option in this list before using it.
-  A request that uses
+  `new.label` (v14), `new_status`, `label` (v14), `send.launch_id`,
+  `send.session_id`, `close` (v9) and `open` (v17).
+  Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from
