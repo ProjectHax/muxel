@@ -60,7 +60,7 @@ impl MuxelApp {
                     self.theme = name;
                     self.theme_mode = mode;
                 }
-                self.local_theme.stop(cx);
+                self.local_theme.clear_active(cx);
                 self.local_theme.apply(&self.theme, cx);
             }
         }
@@ -68,6 +68,7 @@ impl MuxelApp {
 
     pub(super) fn sync_local_theme(&mut self, cx: &mut Context<Self>) {
         let revision = self.local_theme.revision();
+        let generation = self.local_theme.generation;
         self.local_theme.reload = Some(cx.spawn(async move |this, cx| {
             let selection = match cx
                 .background_executor()
@@ -84,7 +85,11 @@ impl MuxelApp {
                 return;
             }
             let change = Change::read(selection, cx).await;
-            let _ = this.update(cx, |app, cx| app.apply_local_theme(change, cx));
+            let _ = this.update(cx, |app, cx| {
+                if app.local_theme.generation == generation {
+                    app.apply_local_theme(change, cx);
+                }
+            });
         }));
     }
 }

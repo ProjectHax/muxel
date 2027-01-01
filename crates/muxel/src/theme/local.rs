@@ -117,6 +117,9 @@ pub struct LocalTheme {
     /// any pending load of an older selection.
     pub reload: Option<gpui::Task<()>>,
     selection: Option<Selection>,
+    /// Last revision observed on disk, including a failed reload, so polling
+    /// fallback does not re-read a broken file every tick while keeping a good palette.
+    seen_revision: Option<Uuid>,
     active: Option<Rc<ThemeConfig>>,
     problem: Option<String>,
     // apply_config leaves optional attributes such as fonts and highlighting
@@ -132,7 +135,7 @@ impl LocalTheme {
     }
 
     pub fn revision(&self) -> Option<Uuid> {
-        self.selection.as_ref().map(|s| s.revision)
+        self.seen_revision
     }
 
     /// A desktop palette is separate from the Settings pick. Otherwise mark
@@ -162,6 +165,7 @@ impl LocalTheme {
 
     pub fn failed_load(&mut self, selection: Selection, error: anyhow::Error) {
         log::warn!("could not load desktop theme: {error:#}");
+        self.seen_revision = Some(selection.revision);
         // Keep a good palette on screen. On startup Settings is already in
         // use, but show which file to fix and retry on the next launch.
         if self.active.is_none() {
@@ -214,6 +218,11 @@ impl LocalTheme {
         self.reset(cx);
     }
 
+    /// Clear the active local theme without superseding an in-flight command.
+    pub fn clear_active(&mut self, cx: &mut App) {
+        self.reset(cx);
+    }
+
     // Finishing a read (including the deferred startup read) is not a
     // new choice. It must not displace a hook that is still loading.
     fn reset(&mut self, cx: &mut App) {
@@ -228,6 +237,7 @@ impl LocalTheme {
 
     pub fn install(&mut self, selection: Selection, resolved: Resolved, saved: &str, cx: &mut App) {
         self.reset(cx);
+        self.seen_revision = Some(selection.revision);
         self.selection = Some(selection);
         self.previous = Some(Box::new(cx.theme().clone()));
         self.active = Some(match resolved {
@@ -261,5 +271,39 @@ mod tests {
             let error = parse_file(&oversized, Some("Desk")).unwrap_err();
             assert!(format!("{error:#}").contains("16 themes"), "{error:#}");
         }
+    }
+
+    #[test]
+    fn failed_load_records_seen_revision_without_replacing_working_selection() {
+        use super::LocalTheme;
+        use muxel_core::control::ThemeChoice;
+        use muxel_store::local_theme::Selection;
+        use uuid::Uuid;
+
+        let first = Uuid::new_v4();
+        let broken = Uuid::new_v4();
+        let mut local = LocalTheme {
+            selection: Some(Selection {
+                revision: first,
+                choice: ThemeChoice::Bundled {
+                    name: "Tokyo Night".into(),
+                },
+            }),
+            seen_revision: Some(first),
+            active: Some(std::rc::Rc::new(gpui_component::ThemeConfig::default())),
+            ..LocalTheme::default()
+        };
+        local.failed_load(
+            Selection {
+                revision: broken,
+                choice: ThemeChoice::Bundled {
+                    name: "Missing".into(),
+                },
+            },
+            anyhow::anyhow!("unknown theme"),
+        );
+        assert_eq!(local.revision(), Some(broken));
+        assert_eq!(local.selection.as_ref().map(|s| s.revision), Some(first));
+        assert!(local.problem.is_some());
     }
 }
