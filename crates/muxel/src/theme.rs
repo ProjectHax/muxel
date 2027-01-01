@@ -8,6 +8,8 @@ use gpui_component::{ActiveTheme, Theme, ThemeRegistry};
 use muxel_terminal::TerminalPalette;
 use rust_embed::RustEmbed;
 
+pub mod local;
+
 /// Fallback interface font size (gpui-component's `Root` drives the window
 /// `rem_size` from `theme.font_size`, so this sizes all non-terminal UI text +
 /// spacing). Overridable per-user via [`UiFontSize`].
@@ -90,28 +92,19 @@ pub fn theme_names(cx: &App) -> Vec<SharedString> {
         .collect()
 }
 
-/// Apply the saved theme by name at startup (falls back to the default dark theme).
-pub fn apply_initial_theme(name: &str, cx: &mut App) {
-    let config = {
-        let registry = ThemeRegistry::global(cx);
-        registry
-            .themes()
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| registry.default_dark_theme().clone())
-    };
-    Theme::global_mut(cx).apply_config(&config);
-    apply_scale(cx);
+pub fn saved_theme<'a>(name: &str, cx: &'a App) -> &'a std::rc::Rc<gpui_component::ThemeConfig> {
+    let registry = ThemeRegistry::global(cx);
+    registry
+        .themes()
+        .get(name)
+        .unwrap_or_else(|| registry.default_dark_theme())
 }
 
-/// Apply a theme by name at runtime and refresh open windows.
-pub fn apply_theme(name: &str, cx: &mut App) {
-    let config = ThemeRegistry::global(cx).themes().get(name).cloned();
-    if let Some(config) = config {
-        Theme::global_mut(cx).apply_config(&config);
-        apply_scale(cx);
-        cx.refresh_windows();
-    }
+/// Apply the saved theme by name at startup (falls back to the default dark theme).
+pub fn apply_initial_theme(name: &str, cx: &mut App) {
+    let config = saved_theme(name, cx).clone();
+    Theme::global_mut(cx).apply_config(&config);
+    apply_scale(cx);
 }
 
 fn hsla_to_u32(c: Hsla) -> u32 {

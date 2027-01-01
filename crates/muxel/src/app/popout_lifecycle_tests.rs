@@ -394,6 +394,85 @@ fn unrelated_app_updates_do_not_render_three_quiet_popouts() {
 }
 
 #[test]
+fn ctl_theme_startup_and_watched_choices_reach_a_popout_without_partial_changes() {
+    use crate::file_watch::{FileWatch, test_backend::TestBackend};
+    use muxel_core::control::ThemeChoice;
+    use muxel_store::local_theme::{self as store, Selection};
+    with_app(|cx, window| {
+        let (_, view, _child) = popout_fixture(cx, window);
+        let background =
+            |cx: &TestAppContext| view.read_with(cx, |view, _| view.palette().background);
+        let dir = muxel_store::data_dir().unwrap();
+        let path = dir.join("desk.json");
+        let backend = TestBackend::default();
+        let (watch, signal) = FileWatch::start_with(|handler| backend.build(handler)).unwrap();
+        let save = || {
+            store::save(&Selection {
+                revision: Uuid::new_v4(),
+                choice: ThemeChoice::File {
+                    path: path.clone(),
+                    name: None,
+                },
+            })
+            .unwrap();
+        };
+        let changed = |cx: &mut TestAppContext| {
+            let event = notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            ))
+            .add_path(dir.join(store::FILE_NAME));
+            backend.send(Ok(event));
+            cx.run_until_parked();
+        };
+        window
+            .update(cx, |app, _, cx| {
+                app.set_theme("Tokyo Night".into(), cx);
+                app.follow_file_watch(watch, signal, cx);
+                save(); // The saved file has disappeared by startup.
+                app.watch_local_theme(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(backend.holds(&dir));
+        assert_eq!(background(cx), 0x1a1b26);
+        assert!(store::load().unwrap().is_some());
+        let status = window
+            .read_with(cx, |app, cx| app.local_theme.status(cx))
+            .unwrap();
+        assert_eq!(status["source"], "settings");
+        assert!(status["warning"].is_string(), "{status}");
+
+        let write = |color: &str| {
+            let file = serde_json::json!({"themes":[{"name":"Tokyo Night","mode":"dark","colors":{"background":color}}]});
+            std::fs::write(&path, file.to_string()).unwrap();
+            save();
+        };
+        write("#123456");
+        changed(cx);
+        assert_eq!(background(cx), 0x123456);
+        write("bad");
+        changed(cx);
+        assert_eq!(background(cx), 0x123456);
+        write("#654321");
+        changed(cx);
+        assert_eq!(background(cx), 0x654321);
+        store::clear().unwrap();
+        changed(cx);
+        assert_eq!(background(cx), 0x1a1b26);
+        write("#112233");
+        window
+            .update(cx, |app, _, cx| {
+                app.sync_local_theme(cx);
+                app.set_theme("Tokyo Night".into(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(background(cx), 0x1a1b26);
+        assert!(store::load().unwrap().is_none());
+    });
+}
+
+#[test]
 fn popout_theme_updates_the_terminal_palette() {
     with_app(|cx, window| {
         let (_, view, _child) = popout_fixture(cx, window);

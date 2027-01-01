@@ -48,6 +48,12 @@ const REQUEST_FIELDS: &[&str] = &[
 /// version no released muxel uses.
 const COMMANDS: &[CommandSpec] = &[
     plain("capabilities", &[]),
+    CommandSpec {
+        name: "theme",
+        version: super::theme::VERSION,
+        fields: &["request"],
+        versioned: &[],
+    },
     plain("projects", &[]),
     plain("panes", &["project"]),
     CommandSpec {
@@ -252,6 +258,9 @@ mod tests {
         let text = || Some("x".to_string());
         let every = [
             Command::Capabilities,
+            Command::Theme {
+                request: crate::control::ThemeRequest::Show,
+            },
             Command::Projects,
             Command::Panes { project: text() },
             Command::New {

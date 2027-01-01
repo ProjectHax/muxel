@@ -352,6 +352,10 @@ pub(super) fn control_launch_spec(
 /// once any other muxel's claim on the agent has been checked.
 pub(super) enum Answer {
     Now(CtlResult<Value>),
+    ChangeTheme {
+        selection: Option<muxel_store::local_theme::Selection>,
+        generation: u64,
+    },
     Later(Box<dyn FnOnce() -> CtlResult<Value> + Send>),
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
@@ -1202,6 +1206,29 @@ impl MuxelApp {
             Err(error) => ctl::Response::err(error),
         };
         match answer {
+            Answer::ChangeTheme {
+                selection,
+                generation,
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let change = local_theme::Change::read(selection, cx).await;
+                    let result = this
+                        .update(cx, |app, cx| {
+                            if !app.settings.control_enabled {
+                                return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
+                            }
+                            if app.local_theme.generation != generation {
+                                return Err("a newer theme choice superseded this request".into());
+                            }
+                            change.save().map_err(|e| format!("{e:#}"))?;
+                            app.apply_local_theme(change, cx);
+                            Ok(app.local_theme.status(cx))
+                        })
+                        .unwrap_or_else(|_| Err("the muxel window closed".into()));
+                    let _ = reply.send(respond(result));
+                })
+                .detach();
+            }
             Answer::Held(HeldSend {
                 iid,
                 in_flight,
@@ -1355,6 +1382,20 @@ impl MuxelApp {
         if matches!(command, Command::Capabilities) {
             return Answer::Now(Ok(ctl::capabilities()));
         }
+        if let Command::Theme { request } = command {
+            let selection = match request {
+                ctl::ThemeRequest::Show => return Answer::Now(Ok(self.local_theme.status(cx))),
+                ctl::ThemeRequest::Follow(choice) => Some(muxel_store::local_theme::Selection {
+                    revision: Uuid::new_v4(),
+                    choice,
+                }),
+                ctl::ThemeRequest::Clear => None,
+            };
+            return Answer::ChangeTheme {
+                selection,
+                generation: self.local_theme.begin_change(),
+            };
+        }
         if self.pending_inputs.departing()
             && matches!(
                 command,
@@ -1378,7 +1419,7 @@ impl MuxelApp {
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
-            Command::Capabilities | Command::NewStatus { .. } => {
+            Command::Capabilities | Command::Theme { .. } | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
