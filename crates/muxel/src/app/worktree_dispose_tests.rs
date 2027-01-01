@@ -111,6 +111,20 @@ fn worktree_commit_returns_to_the_window_before_cleanup() {
                 assert!(app.kept_without_panes(project).contains(&wt.wid));
                 app.review_worktree(wt.wid, cx);
                 assert!(app.pending_worktree_dispose.is_empty(), "asked twice");
+                app.notifications.clear();
+                app.run_git_source(
+                    super::GitSource::Worktree(wt.wid),
+                    "Staged".into(),
+                    "Stage failed".into(),
+                    |loc| crate::integrations::git_stage_path(loc, "draft.txt"),
+                    window,
+                    cx,
+                );
+                let notice = app.notifications.last().expect("Stage refused immediately");
+                assert!(notice.subtitle.contains("muxel is committing"));
+                // The Discard question may predate the hook.
+                app.discard_worktree_changes(wt.wid, cx);
+                assert!(wt.path.join("draft.txt").exists());
             });
             cx.run_until_parked();
             assert_eq!(there(cx, main, fx, &wt), [false, !merge, false]);
@@ -147,6 +161,14 @@ fn a_worktree_commit_cannot_merge_or_remove_after_leaving() {
                         assert_eq!(app.current_workspace, Some(other));
                         app.enter_workspace(here, window, cx);
                         assert_eq!(app.current_workspace, Some(here));
+                        // Resume the worktree and close the pane before the
+                        // interrupted commit reports back.
+                        let mut pane = Instance::shell(fx.pid);
+                        app.apply_worktree_choice(&mut pane, super::WorktreeChoice::Resume(wt.wid));
+                        let id = pane.id;
+                        app.workspace.add_instance(pane);
+                        app.workspace.remove_instance_meta(id);
+                        app.dispose_worktree_if_orphaned(wt.wid, cx);
                     }
                     _ => {
                         app.confirm_quit = true;
@@ -160,6 +182,12 @@ fn a_worktree_commit_cannot_merge_or_remove_after_leaving() {
             });
             cx.run_until_parked();
             assert_eq!(there(cx, main, fx, &wt), [true; 3], "{leaving}");
+            if leaving == "workspace" {
+                main.update(cx, |app, _, _| {
+                    let project = app.workspace.project(fx.pid).unwrap();
+                    assert!(app.kept_without_panes(project).contains(&wt.wid));
+                });
+            }
             assert_eq!(fx.a.git(&["rev-parse", "main"]), before);
             assert_eq!(
                 fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]),

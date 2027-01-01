@@ -941,6 +941,11 @@ impl Host for AppHost<'_, '_> {
     }
 
     fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob) {
+        if matches!(stage, PublishStage::Commit | PublishStage::Push)
+            && let Some(why) = self.app.worktree_write_error(job.worktree)
+        {
+            return self.deliver_later(ticket, Delivery::Published(Err(why)));
+        }
         self.queue(move || WorkflowResult::Delivery {
             ticket,
             delivery: Delivery::Published(publish_stage(stage, &job)),

@@ -1053,7 +1053,9 @@ feature is added or changed, update the matching entry here in the same change**
   still holds other work. Commit & close needs a branch checked out in the worktree, to
   hold the commit. Neither commits a conflict that isn't marked resolved.
   During the commit the worktree says “Committing…” and the window stays
-  responsive. Switching workspaces or quitting leaves that worktree for review.
+  responsive. You can inspect the worktree, but staging, unstaging, discarding
+  changes, committing and pushing there have to wait until the commit finishes.
+  Switching workspaces or quitting leaves that worktree for review.
   A merge and removal still run in the window.
   A merge that a hook refuses is undone, here
   and in the Changes panel, and what was staged in the project meanwhile stays. If

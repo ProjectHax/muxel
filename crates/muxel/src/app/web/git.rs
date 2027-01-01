@@ -1,7 +1,9 @@
 //! Git for a browser: what the desktop's Changes panel, its git menus and the menu of
 //! a worktree do.
 
-use super::super::{ConfirmAction, GitSource, MuxelApp, WorktreeChanges, git_read_error};
+use super::super::{
+    ConfirmAction, GitSource, MuxelApp, NotifKind, WorktreeChanges, git_read_error,
+};
 use super::ask::Did;
 use crate::i18n::{t, tf};
 use crate::integrations::{self, GitChange, RepoLoc};
@@ -34,6 +36,28 @@ fn shown(change: GitChange) -> web::Change {
 }
 
 impl MuxelApp {
+    /// Desktop and browser writes share the same handlers. Tell the caller
+    /// directly, including when an earlier Discard question is answered now.
+    pub(in super::super) fn refuse_worktree_write(
+        &mut self,
+        src: GitSource,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (GitSource::Worktree(wid) | GitSource::WorktreeCommits(wid)) = src else {
+            return false;
+        };
+        let Some(why) = self.worktree_write_error(wid) else {
+            return false;
+        };
+        if let Some(answer) = self.web.answer.take() {
+            answer.refused(why);
+        } else {
+            self.add_event(NotifKind::Error, t("Worktree busy"), why);
+            cx.notify();
+        }
+        true
+    }
+
     pub(super) fn repo_project(&self, at: Repo) -> Option<Uuid> {
         match at {
             Repo::Project(pid) => Some(pid),
@@ -183,6 +207,9 @@ impl MuxelApp {
 
     /// The desktop has GitHub's tool open the page, which opens on this computer.
     fn web_pull_request(&self, wid: Uuid, new: bool) -> Result<Look, String> {
+        if new && let Some(why) = self.worktree_write_error(wid) {
+            return Err(why);
+        }
         let RepoLoc::Local(folder) = self.web_repo(Repo::Worktree(wid))? else {
             return Err(t("it is on the project's host").to_string());
         };
@@ -342,6 +369,9 @@ impl MuxelApp {
 
     /// Ask before worktree `wid` goes back to its base.
     pub(in super::super) fn ask_discard_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return;
+        }
         self.request_confirm(
             t("Discard changes?"),
             "Reset this worktree to its base branch, discarding all the agent's work \
@@ -371,6 +401,9 @@ impl MuxelApp {
         listed_in: Option<integrations::RepoPlace>,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_worktree_write(src, cx) {
+            return;
+        }
         self.request_confirm(
             t("Discard changes?"),
             tf(

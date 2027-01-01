@@ -18032,6 +18032,14 @@ impl MuxelApp {
         self.asker().is_some() || self.changes_current()
     }
 
+    /// Git reads the index again after pre-commit. A change staged during
+    /// the hook could become part of the commit the user already approved.
+    fn worktree_write_error(&self, wid: Uuid) -> Option<String> {
+        self.committing_worktrees
+            .contains_key(&wid)
+            .then(|| t("muxel is committing this worktree.").to_string())
+    }
+
     /// Run a git op on a [`GitSource`]'s repo off the UI thread — like
     /// `run_project_git`, but for either the project or one of its worktrees. For
     /// a row of the Changes panel, so not until its list is current.
@@ -18046,7 +18054,7 @@ impl MuxelApp {
     ) where
         F: FnOnce(&integrations::RepoLoc) -> anyhow::Result<String> + Send + 'static,
     {
-        if !self.may_act_on_changes() {
+        if self.refuse_worktree_write(src, cx) || !self.may_act_on_changes() {
             return;
         }
         let Some(loc) = self.git_source_loc(src) else {
@@ -27132,7 +27140,7 @@ impl MuxelApp {
     /// user can commit / merge / discard it from the sidebar. A fully-landed
     /// worktree (clean + merged) is just removed.
     fn review_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.committing_worktrees.contains_key(&wid)
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx)
             || self.pending_worktree_dispose.iter().any(|d| d.wid == wid)
         {
             return; // already queued
@@ -27634,6 +27642,13 @@ impl MuxelApp {
             let (result, message) = commit.await;
             done.say(&this, cx, |app, cx| {
                 let continue_here = app.committing_worktrees.remove(&wid);
+                // A pane can resume and leave again while the hook runs,
+                // even after switching away and back cancelled the cleanup.
+                if app.current_workspace == workspace
+                    && app.workspace.detach_unused_worktrees(|w| w.id == wid)
+                {
+                    app.persist();
+                }
                 cx.notify();
                 if continue_here != Some(true)
                     || app.current_workspace != workspace
@@ -27664,9 +27679,6 @@ impl MuxelApp {
                     .get(&wid)
                     .is_some_and(|ids| !ids.is_empty())
                 {
-                    if app.workspace.detach_unused_worktrees(|w| w.id == wid) {
-                        app.persist();
-                    }
                     return;
                 }
                 app.execute_worktree_dispose(d, after, cx);
@@ -27687,7 +27699,7 @@ impl MuxelApp {
         action: WorktreeDisposeAction,
         cx: &mut Context<Self>,
     ) {
-        if self.committing_worktrees.contains_key(&d.wid)
+        if self.refuse_worktree_write(GitSource::Worktree(d.wid), cx)
             || !self.workspace.instances_using(d.wid).is_empty()
             || self.keep_worktree_for_pending_close(d.wid, cx)
         {
@@ -27983,6 +27995,9 @@ impl MuxelApp {
 
     /// Push a worktree's branch to `origin`.
     fn worktree_push_branch(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't push “{name}”", &[("name", name)]);
         let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
@@ -27999,6 +28014,9 @@ impl MuxelApp {
 
     /// Push a worktree's branch and open the PR-create page in a browser.
     fn worktree_create_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't create a PR for “{name}”", &[("name", name)]);
         let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
@@ -30013,6 +30031,9 @@ impl MuxelApp {
     /// Throw away everything an agent did in worktree `wid` (uncommitted + its
     /// commits) by resetting it to the base, keeping the worktree + its panes.
     fn discard_worktree_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;

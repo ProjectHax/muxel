@@ -155,6 +155,7 @@ pub(crate) struct VerdictJob {
 /// One stage of publishing a passed run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublishJob {
+    pub worktree: Uuid,
     pub dir: PathBuf,
     pub branch: String,
     /// The commit message.
@@ -637,11 +638,7 @@ impl ActiveRun {
                 let Some(workspace) = self.workspace.as_ref() else {
                     return Some(self.lacks("workspace", RunEvent::Published(false)));
                 };
-                let Some(branch) = workspace
-                    .worktree
-                    .as_ref()
-                    .map(|worktree| worktree.branch.clone())
-                else {
+                let Some(worktree) = workspace.worktree.as_ref() else {
                     return Some(self.lacks("worktree", RunEvent::Published(false)));
                 };
                 // A report that is only its verdict line has no summary.
@@ -652,8 +649,9 @@ impl ActiveRun {
                     .filter(|summary| !summary.is_empty())
                     .collect();
                 let job = PublishJob {
+                    worktree: worktree.id,
                     dir: workspace.dir.clone(),
-                    branch,
+                    branch: worktree.branch.clone(),
                     message: prompts::commit_message(&self.workflow.name),
                     title: prompts::pr_title(&self.workflow.name),
                     body: prompts::pr_body(&self.workflow.prompt, &summaries),
@@ -3711,6 +3709,7 @@ mod tests {
         rig.verdict(Verdict::Pass, PASS);
 
         let job = PublishJob {
+            worktree: worktree().id,
             dir: worktree().path,
             branch: BRANCH.to_string(),
             message: "Nightly: workflow run".to_string(),
