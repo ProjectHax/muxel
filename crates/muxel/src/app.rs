@@ -12157,8 +12157,8 @@ impl MuxelApp {
         // agent left running on a host reconnects on launch instead of waiting to be
         // clicked into. Skip any host that would pop a password prompt — a startup
         // password storm across several hosts is worse than reconnecting them lazily.
-        // The connect callback only focuses the active project, so these don't steal
-        // focus, and `remote_connecting` dedupes against the active connect above.
+        // These connections leave the selected project alone. `remote_connecting`
+        // dedupes against the active connect above.
         let reattach: Vec<Uuid> = self
             .workspace
             .projects
@@ -12663,6 +12663,12 @@ impl MuxelApp {
         }
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        // Return the keyboard before the field disappears. Losing it while
+        // typing a password would otherwise cut off input to the waiting pane.
+        let field = self.password_prompt_input.read(cx).focus_handle(cx);
+        if field.is_focused(window) {
+            self.give_keyboard_back(window, cx);
+        }
         match p.action {
             PasswordAction::Connect(pid) => {
                 self.connect_with_password(p.host_id, p.asked_for, pid, pw, window, cx)
@@ -14373,9 +14379,7 @@ impl MuxelApp {
                 .flatten();
             let finished = Self::in_project_or_main(&this, pid, cx, |this, window, cx| {
                 this.finish_terminal_spawn(meta, result, window, cx);
-                if this.keyboard_on_nothing(window, cx) {
-                    this.focus_launched(instance_id, false, window, cx);
-                }
+                this.focus_launched(instance_id, false, window, cx);
             });
             if finished.is_none() {
                 // No window took the result: the dropped result kills the child.
@@ -14979,14 +14983,8 @@ impl MuxelApp {
                             } else {
                                 this.spawn_project_terminals_now(pid, window, cx);
                             }
-                            // A pull may have replaced the layout (and the focused pane
-                            // no longer exists) — land focus on the (new) first pane.
-                            if first_sync
-                                && Some(pid) == this.workspace.active_project
-                                && let Some(iid) =
-                                    this.workspace.project(pid).and_then(|p| p.first_instance())
-                            {
-                                this.focus_instance_with_attendance(iid, false, window, cx);
+                            if first_sync {
+                                this.focus_after_connect(pid, window, cx);
                             }
                             this.connect_host_projects(host_id, waiting, window, cx);
                             cx.notify();
@@ -15043,6 +15041,29 @@ impl MuxelApp {
             self.spawn_project_terminals_deferred(pid, cx);
         } else {
             self.spawn_project_terminals_now(pid, window, cx);
+        }
+    }
+
+    /// A connection can finish in the main window for a project nobody is looking at.
+    /// Where it is shown, keep the pane picked during the wait, even if its view is still coming.
+    fn focus_after_connect(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_project(pid, window) {
+            return;
+        }
+        let here = window.window_handle().window_id();
+        // A pane that was only picked may be gone from the host. Fall back to the
+        // project's choice then, but never pass on a sentence somebody started in it.
+        if self.noted(here).is_some_and(|last| {
+            !last.cut_off
+                && last.focus.is_none()
+                && last
+                    .iid
+                    .is_some_and(|iid| self.workspace.instance(iid).is_none())
+        }) {
+            self.keyboard_panes.remove(&here);
+        }
+        if self.keyboard_free_for_launch(window, cx) {
+            self.pass_keyboard_on(window, cx);
         }
     }
 
@@ -15223,7 +15244,7 @@ impl MuxelApp {
                 PlacementMode::Tab,
                 anchor,
                 Some(WorktreeChoice::None),
-                true,
+                false,
                 window,
                 cx,
             );
@@ -15779,7 +15800,12 @@ impl MuxelApp {
                                             "create-pane",
                                             Some(iid),
                                         );
+                                        let had_view = this.has_view(iid);
                                         this.spawn_project_pane(iid, window, cx);
+                                        if !had_view && this.has_view(iid) {
+                                            // The keyboard can be waiting for this view.
+                                            cx.notify();
+                                        }
                                     });
                                 if created.is_none() {
                                     return;
@@ -16224,14 +16250,9 @@ impl MuxelApp {
         // A re-activation of the shown project adopts the result. The token
         // check inside still drops one a restart or a closed pane superseded.
         self.finish_terminal_spawn(meta, result, window, cx);
-        // `focus_instance` puts a not-yet-created pane on the app root. Focus the
-        // pane only if that neutral focus is still present, since a modal/input
-        // wins, and if it's the one picked last: any of them can have been clicked.
-        if self.keyboard_on_nothing(window, cx) {
-            // Restoring keyboard focus is not user attendance. Keep an unseen
-            // completion and its age latched.
-            self.focus_launched(iid, false, window, cx);
-        }
+        // Restoring keyboard focus is not user attendance. Keep an unseen
+        // completion and its age latched.
+        self.focus_launched(iid, false, window, cx);
     }
 
     /// Restore admission for project `pid`, given the rest of an activation's
@@ -17487,6 +17508,18 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// A field or another pane keeps the keyboard. The pane left beside a pop-out
+    /// can be active without anyone having picked it.
+    fn keyboard_free_for_launch(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_none_or(|focus| self.is_window_root(&focus, window))
+            && self
+                .project_in(window.window_handle().window_id())
+                .and_then(|project| project.last_focused_instance)
+                .is_none_or(|iid| !self.popouts.contains_key(&iid))
+    }
+
     /// Pane `iid` launched in `window`: give it the keyboard there if it is the
     /// one picked last in that window, unless typing was cut off there. Another
     /// window may have come to the front while it launched, and then that
@@ -17498,24 +17531,24 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.typing_is_cut_off(window.window_handle().window_id()) {
+        if !self.keyboard_free_for_launch(window, cx) {
             return;
         }
+        let here = window.window_handle().window_id();
         let active = self.active_instance;
-        // With the palette open there, the keyboard is in its search box.
         let picked = active == Some(iid)
             || (!self.active_pane_in_use(window)
-                && self
-                    .window_pid(window)
-                    .and_then(|pid| self.workspace.project(pid))
-                    .is_some_and(|project| {
-                        project.last_focused_instance == Some(iid)
-                            && self.window_active_instance(project) == Some(iid)
-                    }));
-        if picked {
-            let attend = attend && active == Some(iid);
-            self.focus_instance_with_attendance(iid, attend, window, cx);
-            self.active_instance = active.or(Some(iid));
+                && self.project_in(here).is_some_and(|project| {
+                    project.last_focused_instance == Some(iid)
+                        && self.window_active_instance(project) == Some(iid)
+                }));
+        if !picked || self.pane_to_type_in(here) != Some(iid) {
+            return;
+        }
+        if attend && active == Some(iid) && self.can_have_keyboard(iid, window) {
+            self.focus_instance_with_attendance(iid, true, window, cx);
+        } else {
+            self.pass_keyboard_on(window, cx);
         }
     }
 
@@ -28512,7 +28545,7 @@ impl MuxelApp {
         pid: Uuid,
         local: RemoteLayout,
         remote: RemoteLayout,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.backup_local_layout(pid, &local, remote.updated_at);
@@ -28616,10 +28649,16 @@ impl MuxelApp {
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
         self.project_panes_changed(cx);
-        self.active_instance = self
-            .workspace
-            .project(pid)
-            .and_then(|p| p.preferred_instance());
+        // Toolbar actions follow the active pane, even when another project's
+        // connection was handled in this window.
+        if self.window_pid(window) == Some(pid)
+            && self
+                .window_in_front()
+                .is_none_or(|front| front == window.window_handle())
+            && !self.active_pane_in_use(window)
+        {
+            self.active_instance = self.project_pane(Some(pid));
+        }
         self.persist();
         self.add_event(
             NotifKind::Success,

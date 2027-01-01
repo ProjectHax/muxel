@@ -2912,7 +2912,9 @@ feature is added or changed, update the matching entry here in the same change**
   wrong tmux server, as a copy of the layout from before a restart moved the
   session does, and a pane in another project on the same host (one nested in
   this project's folder, say) owns its own, so neither comes back as a second
-  pane on the same agent.
+  pane on the same agent. A project connecting in the background leaves your
+  active pane and keyboard alone. If you pick a tab or open the command palette
+  while a host connects, you can keep typing there when it finishes.
 - **Closing a remote agent really stops it** — closing a remote pane kills its tmux
   session on the host, and muxel *confirms* the session is gone rather than assuming
   the kill landed. A kill that fails (a blip, a host that is busy or briefly
