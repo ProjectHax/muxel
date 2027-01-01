@@ -278,6 +278,13 @@ impl MuxelApp {
             ),
             (t("Pane name"), ctl::card_value(preview.display_name())),
         ];
+        if let Some(label) = preview
+            .label
+            .as_deref()
+            .filter(|label| *label != preview.display_name())
+        {
+            details.push((t("Pane label"), ctl::card_value(label)));
+        }
         let parameters = [
             request
                 .options

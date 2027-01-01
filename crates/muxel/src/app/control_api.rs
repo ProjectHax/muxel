@@ -1557,7 +1557,12 @@ impl MuxelApp {
         text: &str,
         cx: &mut Context<Self>,
     ) -> CtlResult<Value> {
-        if self.pending_inputs.departing() || self.restart_in_progress() {
+        if self.pending_inputs.departing()
+            || self.restart_in_progress()
+            || self.confirm_quit
+            || self.show_quit_confirm
+            || self.workspace_busy.is_some()
+        {
             return Err(departing());
         }
         let text = ctl::pane_label(text)?;
