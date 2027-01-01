@@ -11,6 +11,64 @@ fn words(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn starting_label_yields_to_the_program_but_a_fixed_name_stays() {
+    let project = Project::new("repo", "/repo");
+    for (flag, expected) in [("--name", "Builder"), ("--label", "Reviewing changes")] {
+        let CliCommand::Request(muxel_core::control::Command::New { options, .. }) =
+            parse_cli(&words(&["new", "repo", flag, "Builder"])).unwrap()
+        else {
+            panic!("expected new");
+        };
+        let mut pane = options
+            .instance(&project, &[AgentPreset::codex()], 0)
+            .unwrap();
+        assert_eq!(pane.display_name(), "Builder");
+        assert!(pane.update_auto_name("Reviewing changes".into()));
+        assert_eq!(pane.display_name(), expected);
+        let with_prompt = NewOptions {
+            prompt: Some("Review the change".into()),
+            ..options
+        };
+        let mut prompted = with_prompt
+            .instance(&project, &[AgentPreset::codex()], 0)
+            .unwrap();
+        assert!(prompted.update_auto_name("Reviewing changes".into()));
+        assert_eq!(prompted.display_name(), expected);
+    }
+    for label in [
+        "",
+        "  ",
+        "1a2b",
+        "pane1a2b",
+        "repo/1a2b",
+        "active",
+        "focused",
+        " . ",
+        "repo/review",
+        "{1a2b3c4d-0000-0000-0000-000000000001}",
+        "urn:uuid:1a2b3c4d-0000-0000-0000-000000000001",
+        "--force",
+        "-h",
+        " -review ",
+    ] {
+        assert!(parse_cli(&words(&["new", "repo", "--label", label])).is_err());
+        let direct: NewOptions =
+            serde_json::from_value(serde_json::json!({"label":label})).unwrap();
+        assert!(direct.validate().is_err(), "{label}");
+    }
+    let CliCommand::Request(command) = parse_cli(&words(&[
+        "new", "repo", "--name", "QA", "--label", "review",
+    ]))
+    .unwrap() else {
+        panic!("expected new");
+    };
+    assert_eq!(muxel_core::control::request_version(&command), 14);
+    let sent = serde_json::to_value(command).unwrap();
+    assert_eq!(sent["name"], "QA");
+    assert_eq!(sent["label"], "review");
+}
+
+#[test]
 fn outside_creation_origin_survives_restore_and_local_duplicates_get_ui_policy() {
     let project = Project::new("repo", std::env::current_dir().unwrap());
     let preset = AgentPreset::codex();

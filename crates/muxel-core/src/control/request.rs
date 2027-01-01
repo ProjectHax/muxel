@@ -4,7 +4,7 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
+    Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, PARAMETERIZED_NEW_VERSION,
     PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
@@ -75,12 +75,19 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("label", LABEL_VERSION),
         ],
     },
     CommandSpec {
         name: "new_status",
         version: GUARDED_SEND_VERSION,
         fields: &["request_id"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "label",
+        version: LABEL_VERSION,
+        fields: &["agent", "text"],
         versioned: &[],
     },
     plain("status", &["agent"]),
@@ -268,6 +275,7 @@ mod tests {
                 options: NewOptions {
                     cwd: Some("x".into()),
                     name: text(),
+                    label: text(),
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
@@ -284,6 +292,10 @@ mod tests {
             },
             Command::NewStatus {
                 request_id: Uuid::nil(),
+            },
+            Command::Label {
+                agent: "x".into(),
+                text: "example".into(),
             },
             Command::Status { agent: text() },
             Command::Show {
@@ -406,6 +418,14 @@ mod tests {
             ),
             (serde_json::json!({"cmd":"new_status","request_id":id}), 2),
             (serde_json::json!({"cmd":"new","project":"p"}), 2),
+            (
+                serde_json::json!({"cmd":"new","project":"p","name":"QA","label":null}),
+                2,
+            ),
+            (
+                serde_json::json!({"cmd":"new","project":"p","label":"review","model":"m"}),
+                14,
+            ),
             (
                 serde_json::json!({"cmd":"new","project":"p","model":null}),
                 2,

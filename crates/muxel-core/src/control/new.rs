@@ -24,6 +24,9 @@ pub enum NewPlacement {
 pub struct NewOptions {
     pub cwd: Option<PathBuf>,
     pub name: Option<String>,
+    /// Optional stable address, independent of the manual display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub placement: NewPlacement,
     /// Legacy wire field. The host uses `focus`; CLI serialization mirrors the
     /// requested behavior here so older hosts also preserve focus by default.
@@ -49,7 +52,7 @@ pub struct NewOptions {
     pub wait_delivery: bool,
 }
 
-/// The longest `--name` or `--from`, in characters.
+/// The longest `--name`, `--label` or `--from`, in characters.
 pub const MAX_LABEL_CHARS: usize = 100;
 /// The longest `--prompt` task, in characters after trailing whitespace: all of
 /// it must fit on the approval card.
@@ -58,6 +61,11 @@ pub const MAX_PROMPT_CHARS: usize = 10_000;
 impl NewOptions {
     /// Also checked by the server: callers may send JSON without using the CLI.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(label) = &self.label
+            && super::pane_label(label)?.is_empty()
+        {
+            return Err("--label needs a non-empty label".into());
+        }
         for (param, value) in [
             (LaunchParam::Model, &self.model),
             (LaunchParam::Effort, &self.effort),
@@ -222,6 +230,7 @@ impl NewOptions {
         };
         instance.control_created = true;
         instance.custom_name = self.name.clone();
+        instance.label = self.label.as_deref().map(|label| label.trim().to_owned());
         instance.launch_dir = Some(
             self.cwd
                 .clone()
@@ -262,6 +271,7 @@ pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
             }
             "--cwd" => options.cwd = Some(PathBuf::from(value()?)),
             "--name" => options.name = Some(value()?),
+            "--label" => options.label = Some(value()?),
             "--preset" => options.preset = Some(value()?),
             "--model" => options.model = Some(value()?),
             "--effort" => options.effort = Some(value()?),

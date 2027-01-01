@@ -559,6 +559,9 @@ pub struct Instance {
     /// User-assigned name; when set it fully replaces the agent's own title.
     #[serde(default)]
     pub custom_name: Option<String>,
+    /// Stable address for outside control, independent of the current title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Last title reported by the running program. This is kept separate from
     /// `custom_name` so a manual rename remains an explicit, stable override.
     #[serde(default)]
@@ -764,9 +767,7 @@ impl Instance {
                 .is_none_or(|s| s.trim().is_empty())
     }
 
-    /// Display label precedence. Empty persisted values do not mask the next
-    /// useful source.
-    pub fn display_name(&self) -> &str {
+    fn chosen_name(&self) -> Option<&str> {
         self.custom_name
             .as_deref()
             .filter(|name| !name.trim().is_empty())
@@ -775,6 +776,17 @@ impl Instance {
                     .as_deref()
                     .filter(|name| is_useful_auto_name_for_program(name, self.program.as_deref()))
             })
+    }
+
+    /// A label can be shown on the tab without replacing the original name
+    /// as a ctl address.
+    pub fn name_without_label(&self) -> &str {
+        self.chosen_name().unwrap_or(&self.title)
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.chosen_name()
+            .or_else(|| self.label.as_deref().filter(|name| !name.trim().is_empty()))
             .unwrap_or(&self.title)
     }
 
@@ -818,6 +830,7 @@ impl Instance {
         self.session_path = None;
         self.claude_hook_record = None;
         self.session_started = false;
+        self.label = None;
         self.auto_name = None;
         // Duplication is a new local UI action, not the outside launch approval.
         self.control_created = false;
@@ -851,6 +864,7 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
             auto_name: None,
             program: preset.program.clone(),
             args: preset.compose_args(),
@@ -951,6 +965,7 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
             auto_name: None,
             program: None,
             args: Vec::new(),
@@ -3689,6 +3704,7 @@ mod instance_tests {
     fn duplicate_reset_keeps_settings_but_clears_conversation_state() {
         let mut instance = Instance::shell(Uuid::new_v4());
         instance.custom_name = Some("Manual name".into());
+        instance.label = Some("original".into());
         instance.auto_name = Some("Generated title".into());
         instance.session_id = Some(Uuid::new_v4().to_string());
         instance.claude_hook_record = Some("consumed receipt".into());
@@ -3697,6 +3713,7 @@ mod instance_tests {
         instance.reset_conversation_for_duplicate();
 
         assert_eq!(instance.custom_name.as_deref(), Some("Manual name"));
+        assert_eq!(instance.label, None);
         assert_eq!(instance.auto_name, None);
         assert_eq!(instance.session_id, None);
         assert_eq!(instance.claude_hook_record, None);
@@ -5321,6 +5338,26 @@ mod remote_layout_tests {
         ws.instances[0].custom_name = Some("My title".into());
         let renamed = RemoteLayout::capture(&proj, &ws, 1);
         assert_ne!(original.content_key(), renamed.content_key());
+    }
+
+    #[test]
+    fn the_shared_layout_tracks_a_label_change_and_an_explicit_clear() {
+        let mut project = remote_project("/srv/app");
+        let mut ws = Workspace::default();
+        let pane = Instance::shell(project.id);
+        project.layout = Some(PaneNode::leaf(pane.id));
+        ws.add_instance(pane);
+        let original = RemoteLayout::capture(&project, &ws, 1);
+        ws.instances[0].label = Some("review".into());
+        let changed = RemoteLayout::capture(&project, &ws, 2);
+        assert_ne!(original.content_key(), changed.content_key());
+        assert_ne!(original.edit_key(), changed.edit_key());
+        let shared = serde_json::to_value(&changed).unwrap();
+        assert_eq!(shared["instances"][0]["label"], "review");
+        let adopted = merge_peer_instances(&original.instances, changed.instances, project.id);
+        assert_eq!(adopted[0].label.as_deref(), Some("review"));
+        let cleared = merge_peer_instances(&adopted, original.instances, project.id);
+        assert_eq!(cleared[0].label, None);
     }
 
     #[test]
