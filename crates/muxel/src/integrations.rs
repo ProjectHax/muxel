@@ -263,12 +263,14 @@ fn git_command_at(loc: &RepoLoc, args: &[&str], read_only: bool) -> Command {
 /// repository with its worktrees inside. A path that can't be resolved and isn't
 /// plain (`..`, or not absolute) is refused too: git would resolve it differently.
 pub fn lands_in_stray_repository(root: &Path, folder: &Path) -> bool {
-    use std::path::Component;
     let resolved = folder.canonicalize();
+    // By its text: in a path written in full (`\\?\C:\…`) Windows takes neither
+    // `/` nor `..` for what it is, and git does.
     let plain = folder.is_absolute()
-        && folder
-            .components()
-            .all(|part| !matches!(part, Component::ParentDir | Component::CurDir));
+        && !folder
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part == ".");
     let folder = match &resolved {
         Ok(folder) => folder.as_path(),
         // Nothing is there: git would fail, whatever lies above it.

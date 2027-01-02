@@ -26,10 +26,20 @@ use uuid::Uuid;
 /// the host, say) would be read as commands. Outside the quotes both kinds of
 /// shell read `\\` as one backslash and `\'` as one quote.
 ///
+/// Not on Windows, where the backslash stays inside the quotes: an `ssh` built on
+/// MSYS or Cygwin (Git for Windows has one) reads `\\` in its arguments as one
+/// backslash, which would leave `\'` for the host's shell, a quote that ends the
+/// quoting. A host whose login shell is fish is as it was there.
+///
 /// A leading `=` is never bare: zsh — the login shell ssh runs the command in on
 /// a macOS host — expands `=word` to the path of command `word` and fails when
 /// there is none, which is every tmux exact-match target (`=muxel_…`).
 pub fn sh_quote(s: &str) -> String {
+    quote_for_shell(s, !cfg!(windows))
+}
+
+/// [`sh_quote`], with a backslash written outside the quotes or left inside them.
+fn quote_for_shell(s: &str, backslash_outside: bool) -> String {
     let safe = !s.is_empty()
         && !s.starts_with('=')
         && s.chars()
@@ -42,7 +52,7 @@ pub fn sh_quote(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\'' => out.push_str("'\\''"),
-            '\\' => out.push_str("'\\\\'"),
+            '\\' if backslash_outside => out.push_str("'\\\\'"),
             _ => out.push(c),
         }
     }
@@ -1576,6 +1586,7 @@ mod tests {
 
     #[test]
     fn a_quoted_word_reads_the_same_in_fish_as_in_a_posix_shell() {
+        let sh_quote = |word: &str| quote_for_shell(word, true);
         assert_eq!(sh_quote("a\\b"), "'a'\\\\'b'");
         for word in [
             "plain words",
@@ -1607,6 +1618,44 @@ mod tests {
         // which fish reads as an open string.
         assert_eq!(shell_reads("'x\\'", false).as_deref(), Some("x\\"));
         assert_eq!(shell_reads("'x\\'", true), None);
+    }
+
+    /// An `ssh` built on MSYS or Cygwin takes `\\` in an argument as one
+    /// backslash before the host sees the command.
+    fn through_msys(command: &str) -> String {
+        command.replace("\\\\", "\\")
+    }
+
+    #[test]
+    fn on_windows_a_quoted_word_survives_an_ssh_that_halves_backslashes() {
+        let sh_quote = |word: &str| quote_for_shell(word, false);
+        assert_eq!(sh_quote("C:\\dev\\app"), "'C:\\dev\\app'");
+        let hostile = "a\\;id;\\b";
+        for word in [
+            "C:\\Users\\me\\AppData",
+            "ends in a backslash\\",
+            "it's",
+            "x\\'; touch /tmp/owned; echo '",
+            hostile,
+        ] {
+            // A POSIX shell on the host reads the word whole, whichever ssh sent it.
+            let quoted = sh_quote(word);
+            assert_eq!(
+                shell_reads(&quoted, false).as_deref(),
+                Some(word),
+                "{quoted}"
+            );
+            let halved = through_msys(&quoted);
+            assert_eq!(
+                shell_reads(&halved, false).as_deref(),
+                Some(word),
+                "{halved}"
+            );
+        }
+        // What this guards against: the form used elsewhere, which that ssh turns
+        // into a quote that ends the quoting, with the rest read as commands.
+        let elsewhere = through_msys(&quote_for_shell(hostile, true));
+        assert_ne!(shell_reads(&elsewhere, false).as_deref(), Some(hostile));
     }
 
     fn cmd_host() -> RemoteHost {
