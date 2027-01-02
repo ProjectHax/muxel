@@ -25,7 +25,10 @@ while IFS= read -r cache; do
     echo "::error::whisper.cpp was built with GGML_NATIVE ($cache): see .cargo/config.toml, then bump the rust-cache key in release.yml"
     exit 1
   fi
-done < <(find "$dir" -path '*/build/whisper-rs-sys-*/out/build/CMakeCache.txt')
+# Cargo before 1.100 names the folder `whisper-rs-sys-<hash>`; from 1.100 it is
+# `whisper-rs-sys/<hash>`.
+done < <(find "$dir" \( -path '*/build/whisper-rs-sys-*/out/build/CMakeCache.txt' \
+  -o -path '*/build/whisper-rs-sys/*/out/build/CMakeCache.txt' \))
 
 if [ "$found" = 0 ]; then
   echo "::error::no whisper.cpp build found under $dir/"
