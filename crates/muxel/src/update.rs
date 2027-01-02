@@ -925,7 +925,7 @@ mod tests {
             let plain = SimpleFileOptions::default();
             for locked in [false, true] {
                 let sidecar = if locked {
-                    plain.with_deprecated_encryption(b"fixture")
+                    plain.with_deprecated_encryption(b"fixture").unwrap()
                 } else {
                     plain
                 };
@@ -949,7 +949,7 @@ mod tests {
                 // A valid earlier member can still refuse lookup without credentials.
                 match archive.by_index(0) {
                     Ok(entry) if !locked => {
-                        assert_eq!(entry.name(), "muxel-console/2.0.0/conpty.dll")
+                        assert_eq!(entry.name().unwrap(), "muxel-console/2.0.0/conpty.dll")
                     }
                     Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)) if locked => {}
                     Ok(_) => panic!("locked fixture member opened without a password"),

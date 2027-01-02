@@ -74,7 +74,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # the running binary (self_replace), and unpack the Windows/macOS zip (zip).
 ureq = { version = "2", features = ["json", "tls"] }
 self-replace = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Secure storage of remote-host passwords in the OS keychain (Secret Service on
 # Linux, Keychain on macOS, Credential Manager on Windows).
 keyring = { version = "3", features = [
