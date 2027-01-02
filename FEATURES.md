@@ -3132,6 +3132,22 @@ feature is added or changed, update the matching entry here in the same change**
   left open there, it starts with a fresh one, and the panes you open are saved from
   then on. A folder like that which was already open when muxel was updated to do this
   still loses its panes once, on your next visit or at the next start.
+- **A shared layout starts nothing by itself** — the layout file lies in the
+  project's folder, where a repository you cloned, or anyone who can write there,
+  can put one. So a pane this computer only knows from that file is attached to its
+  tmux session while that runs, and that is all: its command is not started, nothing
+  is typed into it, and none of its variables reach a program on this computer. When
+  its session isn't running, the pane shows the command, its folder and any
+  instructions for its agent, with **Start it here** (from then on it is a pane of
+  this computer like any other) and **Look for it again** (another computer may have
+  started it since). A pane you opened here stays yours unless the file changes what
+  starting it would run. A diff pane from the file only runs git in the project's
+  own folder, and a page from it only opens from the web. A worktree or pane folder
+  from the file is left out when git would take it for a repository of its own (a
+  folder laid out as one, with no `.git` entry, whose settings git would follow),
+  and so is a branch name that git would read as an option. An HTML file's page, and
+  an editor or folder on a file server (`\\host\share`), wait too: the pane names the
+  file and opens it with **Open it here**.
 - **iOS companion** — the iOS app (`ios/`) peers with a desktop over SSH/tmux;
   its features are listed under **iOS companion** below.
 - **Reconnect on failure** — when a remote project's SSH connection fails (or

@@ -313,6 +313,7 @@ impl EditorView {
             .to_string();
         let content = known.clone().unwrap_or_default();
         let mut editor = Self::build(path, content, language, None, false, config, window, cx);
+        editor.disk_stamp = editor.path.as_deref().and_then(disk_stamp);
         editor.known_text = Arc::new(Mutex::new(known));
         editor.unreadable = unreadable;
         editor
@@ -344,7 +345,6 @@ impl EditorView {
             window,
             cx,
         );
-        editor.disk_stamp = None;
         editor.remote_pending = pending;
         editor.on_host = true;
         editor.remote_image = editor.is_image.then_some(RemoteImage::Pending);
@@ -441,7 +441,9 @@ impl EditorView {
                 s.set_selected_range(at..at, cx);
             });
         }
-        let stamp = path.as_deref().and_then(disk_stamp);
+        // Its caller says what is known of the file on this machine's disk: a
+        // file on a host has a path that names something else here, or nothing.
+        let stamp = None;
         let is_markdown = path.as_deref().is_some_and(is_markdown_path);
         let is_image = path.as_deref().is_some_and(is_image_path);
         let clean_text = input.read(cx).text().clone();
@@ -750,7 +752,7 @@ impl EditorView {
     /// Reload an unchanged local buffer from disk. Dirty source always wins,
     /// and in-progress IME text stays in place until composition ends.
     pub fn reload_if_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty || self.is_composing(window, cx) {
+        if self.on_host || self.dirty || self.is_composing(window, cx) {
             return;
         }
         let Some(path) = self.path.clone() else {
@@ -1115,7 +1117,11 @@ impl EditorView {
     /// Point the editor at a new on-disk path that has just been given its text
     /// (after Save As), re-detecting the syntax language, and clear the dirty flag.
     pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let stamp = disk_stamp(&path);
+        let stamp = if self.on_host {
+            None
+        } else {
+            disk_stamp(&path)
+        };
         self.file_renamed(path, cx);
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;

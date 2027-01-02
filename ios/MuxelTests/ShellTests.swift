@@ -29,6 +29,18 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(Shell.splitWords(#""a\nb""#), [#"a\nb"#])
     }
 
+    // A backslash never sits inside the single quotes, where fish would read `\'`
+    // as a quote that doesn't close the string.
+    func testQuoteKeepsBackslashesOutsideTheQuotes() {
+        XCTAssertEqual(Shell.quote(#"a\b"#), #"'a'\\'b'"#)
+        XCTAssertEqual(Shell.quote(#"x\"#), #"'x'\\''"#)
+        XCTAssertEqual(Shell.quote("it's"), #"'it'\''s'"#)
+        XCTAssertEqual(Shell.quote("plain"), "'plain'")
+        for word in [#"a\b"#, #"x\'; id; echo '"#, #"\\"#, "plain words", ""] {
+            XCTAssertEqual(Shell.splitWords(Shell.quote(word)), [word])
+        }
+    }
+
     func testEmptyQuotedArgIsAWord() {
         XCTAssertEqual(Shell.splitWords("prog ''"), ["prog", ""])
         XCTAssertEqual(Shell.splitWords("prog \"\""), ["prog", ""])

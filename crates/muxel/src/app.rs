@@ -137,6 +137,8 @@ mod opening;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
+#[cfg(test)]
+mod peer_pane_tests;
 mod pending_input;
 mod pending_quit;
 #[cfg(all(test, windows))]
@@ -280,6 +282,13 @@ impl InstanceTmux {
             self.socket.clone(),
         )
     }
+}
+
+/// Why a pane this machine has from the shared layout file wasn't started: its
+/// tmux session doesn't run, and only its user starts the command the file names.
+fn peer_pane_not_started() -> String {
+    t("This pane came from the project's shared layout and isn't running. Nothing was started.")
+        .to_string()
 }
 
 /// Build the direct command before any resume/transport discovery. Peer metadata
@@ -12655,6 +12664,9 @@ impl MuxelApp {
             .map(|(i, layout)| muxel_core::ssh::PaneListing { layout, pane: i.id });
         let in_worktree = inst.is_some_and(|i| i.launch_dir.is_none() && i.worktree_path.is_some());
         let ssh_argv = match &listing {
+            _ if inst.is_some_and(Instance::attaches_only) => {
+                muxel_core::ssh::ssh_attach_args(&spec)
+            }
             listing if in_worktree => muxel_core::ssh::ssh_worktree_args(&spec, listing.as_ref()),
             Some(listing) => muxel_core::ssh::ssh_reattach_args(&spec, listing),
             None => muxel_core::ssh::ssh_args(&spec),
@@ -13057,6 +13069,20 @@ impl MuxelApp {
         resume_cwd: Option<PathBuf>,
     ) -> anyhow::Result<(CommandSpec, Option<muxel_core::control::TaskLaunchHash>)> {
         let _phase = ui_profile::phase("activation", "command-for", Some(instance_id));
+        // A pane this machine has from the shared layout file runs nothing the
+        // file names: it attaches to its tmux session, or waits for its user.
+        let attach_only = self
+            .workspace
+            .instance(instance_id)
+            .is_some_and(Instance::attaches_only);
+        if attach_only
+            && self
+                .workspace
+                .instance(instance_id)
+                .is_some_and(|inst| inst.literal_argv)
+        {
+            anyhow::bail!(peer_pane_not_started());
+        }
         // Literal commands bypass every transport, prompt and resume wrapper,
         // including stale tmux metadata adopted from a shared layout.
         if let Some(spec) = self.workspace.instance(instance_id).and_then(|inst| {
@@ -13086,7 +13112,11 @@ impl MuxelApp {
         // Seat a remote pane on one of its host's masters before anything borrows
         // the workspace.
         let pane_master = self.pane_control_path(instance_id);
-        let tmux_task = self.prepare_tmux_task(instance_id);
+        let tmux_task = if attach_only {
+            None
+        } else {
+            self.prepare_tmux_task(instance_id)
+        };
         let inst = self.workspace.instance(instance_id);
         let project = inst.and_then(|i| self.workspace.project(i.project_id));
         let session_preset = inst.and_then(|i| {
@@ -13129,6 +13159,15 @@ impl MuxelApp {
                 submit: true,
                 env: Vec::new(),
             });
+        // Nothing of the file's is typed into the session, and none of its
+        // variables reach the tmux or ssh client this machine runs.
+        if attach_only {
+            resolved.startup_input = None;
+            resolved.session_context = None;
+            resolved.auto_mode_presses = 0;
+            resolved.submit = false;
+            resolved.env.clear();
+        }
         // The session flag goes ahead of model / system-prompt args.
         if let Some((mut resume, _)) = session_resume.as_ref().cloned() {
             resume.append(&mut resolved.args);
@@ -13354,11 +13393,17 @@ impl MuxelApp {
             // A resumed Claude conversation must launch from the cwd recorded in
             // its transcript. Claude rejects the UUID when invoked from another
             // project directory, even though the transcript itself still exists.
-            let cwd = effective_local_cwd(
-                session_resume.as_ref().and_then(|(_, cwd)| cwd.as_deref()),
-                inst.and_then(Instance::working_directory),
-                project.map(|p| p.root_path.as_path()),
-            );
+            // The tmux client of a pane that only attaches stays in the project's
+            // folder: the one the file names would be created if it were missing.
+            let cwd = if attach_only {
+                effective_local_cwd(None, None, project.map(|p| p.root_path.as_path()))
+            } else {
+                effective_local_cwd(
+                    session_resume.as_ref().and_then(|(_, cwd)| cwd.as_deref()),
+                    inst.and_then(Instance::working_directory),
+                    project.map(|p| p.root_path.as_path()),
+                )
+            };
             // If this instance uses tmux, wrap the command in `tmux new-session -A`
             // so it persists and re-attaches across restarts. Whether tmux
             // creates Claude or attaches to an existing process is decided
@@ -13412,16 +13457,33 @@ impl MuxelApp {
                         .as_ref()
                         .and_then(|(_, permit, _)| permit.as_deref())
                         .map(|permit| (crate::control::exe_path(), permit));
-                    let mut launch = crate::session_binding::tmux_pane_args(
-                        socket.clone(),
-                        &session.name,
-                        scoped_program.as_deref().map(|program| (program, scoped_args.as_slice())),
-                        instance_id,
-                        session_env,
-                        root.as_deref(),
-                        task_bootstrap.as_ref().map(|(helper, id)| (helper.as_str(), *id)),
-                    )
-                    .map_err(|error| anyhow::Error::msg(match error {
+                    let launch = if attach_only {
+                        if session_running() != Some(true) {
+                            anyhow::bail!(peer_pane_not_started());
+                        }
+                        crate::session_binding::tmux_attach_args(
+                            socket.clone(),
+                            &session.name,
+                            instance_id,
+                            session_env,
+                            root.as_deref(),
+                        )
+                    } else {
+                        crate::session_binding::tmux_pane_args(
+                            socket.clone(),
+                            &session.name,
+                            scoped_program
+                                .as_deref()
+                                .map(|program| (program, scoped_args.as_slice())),
+                            instance_id,
+                            session_env,
+                            root.as_deref(),
+                            task_bootstrap
+                                .as_ref()
+                                .map(|(helper, id)| (helper.as_str(), *id)),
+                        )
+                    };
+                    let mut launch = launch.map_err(|error| anyhow::Error::msg(match error {
                         muxel_core::isolated_root::TmuxEnvironmentError::SessionEnvironmentUnsupported =>
                             t("Isolated tmux panes require tmux 3.2 or newer. Upgrade tmux, then restart this pane.").to_string(),
                         muxel_core::isolated_root::TmuxEnvironmentError::NonUnicodeRoot =>
@@ -13471,6 +13533,7 @@ impl MuxelApp {
                         launch.env,
                     )
                 }
+                None if attach_only => anyhow::bail!(peer_pane_not_started()),
                 None => (
                     match resolved.program {
                         Some(program) => CommandSpec::program(program, resolved.args),
@@ -16459,6 +16522,9 @@ impl MuxelApp {
             }
             InstanceKind::Editor => {
                 if !self.editors.contains_key(&iid) {
+                    if self.holds_peer_pane(iid) {
+                        return;
+                    }
                     let path = self
                         .workspace
                         .instance(iid)
@@ -16483,11 +16549,34 @@ impl MuxelApp {
                     // `editor_path` holds the directory to diff. The diff runs
                     // when the pane is first on screen, so a restored pane
                     // reflects the current working tree.
-                    if let Some(dir) = self
-                        .workspace
-                        .instance(iid)
-                        .and_then(|i| i.editor_path.clone())
-                    {
+                    let pane = self.workspace.instance(iid);
+                    let from_peer = pane.is_some_and(|pane| pane.from_peer);
+                    if let Some(dir) = pane.and_then(|i| i.editor_path.clone()) {
+                        // A diff runs git on this machine, in a folder it reads its
+                        // settings from. One that the shared layout file names is
+                        // only the project's own folder, and never a folder on this
+                        // machine for a project that is on a host.
+                        let project = self.workspace.project(pid);
+                        let runs_here = project.is_some_and(|project| {
+                            muxel_core::diff_runs_unasked(
+                                project.is_remote(),
+                                from_peer,
+                                &project.root_path,
+                                &dir,
+                            )
+                        });
+                        if !runs_here {
+                            if !self.failed_launches.contains_key(&iid) {
+                                self.failed_launches.insert(
+                                    iid,
+                                    tf(
+                                        "This diff came from the project's shared layout and wasn't run here: {folder}. Open the diff from this computer to see it.",
+                                        &[("folder", &dir.display().to_string())],
+                                    ),
+                                );
+                            }
+                            return;
+                        }
                         let config = self.editor_config();
                         let text = crate::integrations::git_diff_placeholder(&dir);
                         let ed = cx.new(|cx| EditorView::diff(dir, text, config, window, cx));
@@ -16508,8 +16597,16 @@ impl MuxelApp {
                         self.waiting_pages.remove(&iid);
                         cx.notify();
                     }
+                    if self.holds_peer_pane(iid) {
+                        return;
+                    }
                     let instance = self.workspace.instance(iid);
-                    let url = instance.and_then(|i| i.browser_url.clone());
+                    // A page the shared layout file names opens by itself only
+                    // from the web: not a file of this machine, nor an address
+                    // that something else on it would be started for.
+                    let url = instance
+                        .filter(|i| !i.from_peer || i.opens_web_page())
+                        .and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
                     // peer's layout doesn't carry it.
                     let file = instance
@@ -19463,7 +19560,7 @@ impl MuxelApp {
         let RemoteLayout {
             layout,
             instances,
-            worktrees,
+            mut worktrees,
             updated_at,
             memory_enabled,
             accomplishments_enabled,
@@ -19472,6 +19569,7 @@ impl MuxelApp {
         } = remote;
         let known = self.known_panes(pid);
         let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         // A page this machine shows that a peer pointed at another project file
         // keeps its view: it is pointed at this machine's copy of that file below.
         let refiled: Vec<(Uuid, String)> = instances
@@ -19636,6 +19734,25 @@ impl MuxelApp {
     /// session they actually run in, found by pane id — so this machine attaches to
     /// that agent instead of launching a second one beside it. With no such session
     /// running, the pane gets this project's canonical name and starts there.
+    /// Before a layout read from the shared file is taken in for a project on
+    /// this machine: drop the folders and branch names in it that git must not be
+    /// given ([`muxel_core::drop_unsafe_peer_folders`]). A project on a host has
+    /// its folders there, where this machine can't look.
+    fn drop_unsafe_peer_folders(
+        &self,
+        pid: Uuid,
+        instances: &mut [Instance],
+        worktrees: &mut Vec<Worktree>,
+    ) {
+        let Some(project) = self.workspace.project(pid).filter(|p| p.remote.is_none()) else {
+            return;
+        };
+        let root = project.root_path.clone();
+        muxel_core::drop_unsafe_peer_folders(instances, worktrees, |folder| {
+            integrations::lands_in_stray_repository(&root, folder)
+        });
+    }
+
     fn bind_peer_sessions(&self, pid: Uuid, instances: &mut [Instance]) {
         if !self.tmux_available {
             return;
@@ -20427,6 +20544,21 @@ impl MuxelApp {
                 .get(&iid)
                 .is_some_and(|launch| launch.since.elapsed() < REATTACH_PENDING_LAUNCH_TIMEOUT);
             if launching {
+                continue;
+            }
+            // A pane this machine has from the shared layout file found no session
+            // on its host to attach to. Trying again would find none either, and
+            // starting one is its user's to ask for.
+            if exited
+                && exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT)
+                && self
+                    .workspace
+                    .instance(iid)
+                    .is_some_and(Instance::attaches_only)
+            {
+                self.forget_connection(iid);
+                self.show_failed_launch(iid, peer_pane_not_started(), cx);
+                dirty = true;
                 continue;
             }
             let tmux_session = self
@@ -28642,8 +28774,10 @@ impl MuxelApp {
             .cloned()
             .collect();
         let mut instances = muxel_core::merge_peer_instances(&[], peer_instances, pid);
+        let mut worktrees = file.worktrees.clone();
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         self.bind_peer_sessions(pid, &mut instances);
-        for wt in &file.worktrees {
+        for wt in &worktrees {
             if self.workspace.worktree(wt.id).is_none()
                 && instances.iter().any(|i| i.worktree_id == Some(wt.id))
             {
@@ -28883,6 +29017,7 @@ impl MuxelApp {
         // What this machine observed of each pane (program title, grid, activity) is
         // its own; a structural pull must not replace it with the peer's.
         let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         self.bind_peer_sessions(pid, &mut instances);
         self.retry_rebound_launches(&known, &instances);
         for pane in &instances {
@@ -37099,6 +37234,194 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Whether pane `iid` is left unopened, saying why: this machine has it from
+    /// the shared layout file, and it shows a file that isn't opened unasked
+    /// ([`Instance::waits_to_be_opened`]). Its user opens it with
+    /// [`Self::open_peer_pane`].
+    fn holds_peer_pane(&mut self, iid: Uuid) -> bool {
+        let Some(pane) = self
+            .workspace
+            .instance(iid)
+            .filter(|pane| pane.waits_to_be_opened())
+        else {
+            return false;
+        };
+        let file = pane.file_it_shows().unwrap_or_default();
+        if !self.failed_launches.contains_key(&iid) {
+            self.failed_launches.insert(
+                iid,
+                tf(
+                    "This pane came from the project's shared layout and shows a file that wasn't opened by itself: {file}",
+                    &[("file", &file)],
+                ),
+            );
+        }
+        true
+    }
+
+    /// Open pane `iid`, which waited for this ([`Self::holds_peer_pane`]): its
+    /// user has seen which file it shows. From then on the pane is this machine's.
+    fn open_peer_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self
+            .workspace
+            .instance_mut(iid)
+            .filter(|pane| pane.waits_to_be_opened())
+        else {
+            return;
+        };
+        pane.from_peer = false;
+        self.persist();
+        self.failed_launches.remove(&iid);
+        self.spawn_project_pane(iid, window, cx);
+        cx.notify();
+    }
+
+    /// Whether pane `iid` shows its command and waits to be started: this machine
+    /// has it from the shared layout file and found no session of it to attach to.
+    fn waits_for_its_user(&self, iid: Uuid) -> bool {
+        !self.terminal_launching.contains_key(&iid)
+            && self.workspace.instance(iid).is_some_and(|pane| {
+                pane.attaches_only()
+                    && (pane.literal_argv || self.failed_launches.contains_key(&iid))
+            })
+    }
+
+    /// Start pane `iid` on this machine with the command the shared layout file
+    /// names: its user has read it ([`Self::peer_pane_waiting`]) and asked for it.
+    /// From then on the pane is this machine's own.
+    fn start_peer_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running(iid, cx) || self.terminal_launching.contains_key(&iid) {
+            return;
+        }
+        let Some(pane) = self
+            .workspace
+            .instance_mut(iid)
+            .filter(|pane| pane.from_peer)
+        else {
+            return;
+        };
+        pane.from_peer = false;
+        let reason = if pane.literal_argv {
+            muxel_core::TerminalLaunchReason::RunAgain
+        } else {
+            muxel_core::TerminalLaunchReason::Restore
+        };
+        self.persist();
+        if let Some(view) = self.terminals.remove(&iid) {
+            view.read(cx).session().kill();
+        }
+        self.failed_launches.remove(&iid);
+        self.spawn_terminal_deferred(iid, reason, window, cx);
+        self.focus_instance_with_attendance(iid, true, window, cx);
+        cx.notify();
+    }
+
+    /// A pane that arrived through the shared layout file and has no session to
+    /// attach to: what starting it would run, and the button that does.
+    fn peer_pane_waiting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.workspace.instance(iid);
+        let literal = pane.is_some_and(|pane| pane.literal_argv);
+        let command = pane.map(Instance::launch_summary).unwrap_or_default();
+        let command = if command.is_empty() {
+            t("your shell").to_string()
+        } else {
+            command
+        };
+        let folder = pane
+            .and_then(Instance::working_directory)
+            .map(|dir| dir.display().to_string());
+        let prompt = pane
+            .and_then(|pane| pane.system_prompt.clone())
+            .filter(|prompt| !prompt.trim().is_empty());
+        let why = self
+            .failed_launches
+            .get(&iid)
+            .cloned()
+            .unwrap_or_else(peer_pane_not_started);
+        let mono = cx.theme().mono_font_family.clone();
+        // All of it can be read: a long command scrolls, and says that it does,
+        // so nothing it ends with is out of sight unnoticed.
+        let long = command.chars().count() > 400
+            || prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.chars().count() > 400);
+        let quoted = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .max_w(px(560.))
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().muted.opacity(0.5))
+                .text_xs()
+                .font_family(mono.clone())
+                .child(text)
+        };
+        let note = |text: SharedString| {
+            div()
+                .max_w(px(560.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        div()
+            .debug_selector(|| "peer-pane-waiting".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .child(div().max_w(px(560.)).child(why))
+            .child(note(t(
+                "Starting it here runs this command on your behalf. Start it only if you know where it came from.",
+            )))
+            .child(quoted("peer-pane-command", command))
+            .children(long.then(|| note(t("It is long: scroll to read all of it."))))
+            .children(folder.map(|folder| note(tf("In {folder}", &[("folder", &folder)]).into())))
+            .children(prompt.map(|prompt| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(note(t("And gives its agent these instructions:")))
+                    .child(quoted("peer-pane-instructions", prompt))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    // Another computer may have started it since: attaching to
+                    // that runs nothing here.
+                    .children((!literal).then(|| {
+                        Button::new(format!("find-peer-pane-{iid}"))
+                            .label(t("Look for it again"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.failed_launches.remove(&iid);
+                                this.spawn_terminal_deferred(
+                                    iid,
+                                    muxel_core::TerminalLaunchReason::Restore,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                    }))
+                    .child(
+                        Button::new(format!("start-peer-pane-{iid}"))
+                            .label(t("Start it here"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_peer_pane(iid, window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn literal_stopped(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
         div()
             .size_full()
@@ -37253,8 +37576,22 @@ impl MuxelApp {
                     if v.exited() {
                         // The toolbar Restart respawns in place.
                         let left = self.session_left.get(&iid).copied();
-                        let action = if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
-                        {
+                        let waits = self
+                            .workspace
+                            .instance(iid)
+                            .is_some_and(Instance::attaches_only)
+                            && !left.is_some_and(SessionLeft::may_run);
+                        let action = if waits {
+                            // Restart would only look for its session again: what
+                            // starting it runs is shown first.
+                            Button::new(format!("peer-pane-{iid}"))
+                                .label(t("Start it here…"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_failed_launch(iid, peer_pane_not_started(), cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv) {
                             Button::new(format!("run-again-{iid}"))
                                 .label(t("Run again"))
                                 .off(
@@ -37338,6 +37675,8 @@ impl MuxelApp {
                         });
                     }
                     div().size_full().into_any_element()
+                } else if self.waits_for_its_user(iid) {
+                    self.peer_pane_waiting(iid, cx)
                 } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                     && !self.terminal_launching.contains_key(&iid)
                 {
@@ -37345,6 +37684,11 @@ impl MuxelApp {
                 } else if let Some(err) = self.failed_launches.get(&iid) {
                     // The launch failed completely (fallback shell included):
                     // show the error in place; the toolbar Restart retries.
+                    // A diff that wasn't run says why the same way.
+                    let is_terminal = self
+                        .workspace
+                        .instance(iid)
+                        .is_none_or(|pane| pane.kind == InstanceKind::Terminal);
                     div()
                         .size_full()
                         .flex()
@@ -37353,11 +37697,11 @@ impl MuxelApp {
                         .justify_center()
                         .gap_2()
                         .p_4()
-                        .child(
+                        .children(is_terminal.then(|| {
                             div()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t("(terminal failed to start)")),
-                        )
+                                .child(t("(terminal failed to start)"))
+                        }))
                         .child(
                             div()
                                 .text_xs()
@@ -37365,11 +37709,23 @@ impl MuxelApp {
                                 .max_w(px(560.))
                                 .child(err.clone()),
                         )
-                        .child(
+                        .children(is_terminal.then(|| {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t("Restart to retry")),
+                                .child(t("Restart to retry"))
+                        }))
+                        .children(
+                            self.workspace
+                                .instance(iid)
+                                .is_some_and(Instance::waits_to_be_opened)
+                                .then(|| {
+                                    Button::new(format!("open-peer-pane-{iid}"))
+                                        .label(t("Open it here"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_peer_pane(iid, window, cx)
+                                        }))
+                                }),
                         )
                         .into_any_element()
                 } else {

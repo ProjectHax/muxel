@@ -19,6 +19,13 @@ use uuid::Uuid;
 /// POSIX single-quote `s` for safe embedding in a remote shell command. Tokens
 /// made only of safe characters are left bare (readability + test clarity).
 ///
+/// A backslash is written outside the quotes, as `\\`. ssh hands the command to
+/// the user's login shell, and fish, unlike a POSIX shell, reads `\'` and `\\`
+/// inside single quotes as escapes: a quoted backslash in front of the closing
+/// quote would keep the string open there, and what follows it (a file name from
+/// the host, say) would be read as commands. Outside the quotes both kinds of
+/// shell read `\\` as one backslash and `\'` as one quote.
+///
 /// A leading `=` is never bare: zsh — the login shell ssh runs the command in on
 /// a macOS host — expands `=word` to the path of command `word` and fails when
 /// there is none, which is every tmux exact-match target (`=muxel_…`).
@@ -33,10 +40,10 @@ pub fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            _ => out.push(c),
         }
     }
     out.push('\'');
@@ -977,26 +984,63 @@ fn windows_remote_command(spec: &SshSpec) -> String {
     argv.join(" ")
 }
 
+/// What a `cmd.exe` pane runs in place of a command cmd can't be given safely.
+const CMD_REFUSAL: &str = "cmd.exe /C echo muxel: nothing was started. This command has a \
+     character that cmd.exe reads as its own. Choose PowerShell for this host in Settings. \
+     & exit /b 1";
+
+/// Whether cmd.exe reads `text` as the words of one command and nothing else.
+///
+/// cmd has no quoting that survives nesting, so nothing is escaped: text that it
+/// would read as a second command, a redirection or a variable is refused
+/// instead. `&`, `|`, `<` and `>` mean that outside double quotes, and a quote
+/// left open would take muxel's own words after it into the quotes. `%` names a
+/// variable and `^` escapes even inside quotes, and a line break ends the command.
+fn cmd_takes_as_words(text: &str) -> bool {
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '%' | '^' | '\r' | '\n' => return false,
+            '&' | '|' | '<' | '>' if !quoted => return false,
+            _ => {}
+        }
+    }
+    !quoted
+}
+
 /// The `cmd.exe` form of [`windows_remote_command`].
 ///
 /// cmd has no scripting worth the trouble and no way to quote that survives
 /// nesting, so muxel keeps this minimal and offers PowerShell as the default.
 /// `cd /d` rather than a bare `cd`, which silently does nothing across drives.
 /// Unlike every other pane, it does not create a missing folder.
+///
+/// Its words go to cmd as they are, so one that cmd would read as more than a
+/// word starts nothing: see [`cmd_takes_as_words`].
 fn cmd_remote_command(spec: &SshSpec) -> String {
     let mut inner = String::new();
     if let Some(cwd) = spec.remote_cwd {
+        // The folder comes before muxel's own `&&`, which an open quote would
+        // turn into text.
+        if cwd.contains('"') || !cmd_takes_as_words(cwd) {
+            return CMD_REFUSAL.to_string();
+        }
         inner.push_str(&format!("cd /d {cwd}"));
     }
     if let Some(program) = spec.program {
+        let mut command = program.to_string();
+        for a in spec.args {
+            command.push(' ');
+            command.push_str(a);
+        }
+        if !cmd_takes_as_words(&command) {
+            return CMD_REFUSAL.to_string();
+        }
         if !inner.is_empty() {
             inner.push_str(" && ");
         }
-        inner.push_str(program);
-        for a in spec.args {
-            inner.push(' ');
-            inner.push_str(a);
-        }
+        inner.push_str(&command);
     }
     if inner.is_empty() {
         return "cmd.exe".to_string();
@@ -1062,6 +1106,56 @@ fn refuse_missing_worktree(cwd: &str, session: Option<&str>) -> String {
         "muxel: nothing was started, because this worktree isn't on the host any more: {cwd}"
     ));
     format!("if ! [ -e {there} ]{running}; then echo {say}; exit {PANE_WORKTREE_GONE_EXIT}; fi")
+}
+
+/// How a pane that [only attaches](crate::Instance::attaches_only) ends when its
+/// session doesn't run on the host: nothing was started there.
+pub const PANE_NOT_STARTED_EXIT: i32 = 76;
+
+/// The remote command of a pane that only attaches to `session`, which must run:
+/// no program, folder or argument of the pane is in it. Anything else ends with
+/// [`PANE_NOT_STARTED_EXIT`], so does a host that keeps no sessions.
+fn attach_command(spec: &SshSpec) -> String {
+    let refused = format!("exit {PANE_NOT_STARTED_EXIT}");
+    let Some(session) = spec
+        .tmux_session
+        .filter(|_| spec.use_tmux && spec.host.os != RemoteOs::Windows)
+    else {
+        return refused;
+    };
+    let target = crate::tmux::SessionTarget::new(session, spec.tmux_socket.clone());
+    let exact = sh_quote(&format!("={session}"));
+    let targs = crate::tmux::attach_session_args(session, &[]);
+    let titles = crate::tmux::agent_title_args(session, spec.program);
+    let mut cmd = tmux_path_prelude();
+    cmd.push_str("; ");
+    cmd.push_str(&refuse_without_tmux());
+    cmd.push_str(&select_session_socket(&target));
+    cmd.push_str(&format!(
+        "; if ! {SELECTED_TMUX} has-session -t {exact} 2>/dev/null; then {refused}; fi; "
+    ));
+    // The same size manners as a pane that may start its session: see `pane_command`.
+    if let Some(tag) = spec.tmux_client_tag {
+        let attached = format!("{SELECTED_TMUX} list-clients -t {exact} 2>/dev/null | grep -q .");
+        let mut flagged = targs.clone();
+        flagged.extend(["-f".to_string(), "ignore-size".to_string()]);
+        let mut record = vec![
+            ";".to_string(),
+            "set-option".to_string(),
+            "-Fq".to_string(),
+            "-t".to_string(),
+            format!("={session}:"),
+            tmux_client_option(tag),
+            "#{client_name}".to_string(),
+        ];
+        record.extend(titles.iter().cloned());
+        cmd.push_str(&format!(
+            "if {TMUX_HAS_CLIENT_FLAGS} && {attached}; then {}; fi; ",
+            exec_tmux(&flagged, None, &record)
+        ));
+    }
+    cmd.push_str(&exec_tmux(&targs, None, &titles));
+    cmd
 }
 
 /// The remote command string a pane runs (the single argument after `--`).
@@ -1234,13 +1328,24 @@ pub fn ssh_worktree_args(spec: &SshSpec, listing: Option<&PaneListing>) -> Vec<S
     pane_args(spec, listing, true)
 }
 
+/// [`ssh_args`] for a pane that only attaches to its tmux session and starts
+/// nothing: its program, arguments and folder are left out of the command. See
+/// [`PANE_NOT_STARTED_EXIT`].
+pub fn ssh_attach_args(spec: &SshSpec) -> Vec<String> {
+    remote_pane_args(spec, attach_command(spec))
+}
+
 fn pane_args(spec: &SshSpec, listing: Option<&PaneListing>, in_worktree: bool) -> Vec<String> {
+    remote_pane_args(spec, pane_command(spec, listing, in_worktree))
+}
+
+fn remote_pane_args(spec: &SshSpec, command: String) -> Vec<String> {
     // `-t` forces a remote PTY so the shell/agent is fully interactive.
     let mut v = vec!["-t".to_string()];
     v.extend(connection_args(spec.host, spec.control_path));
     v.push(target(spec.host));
     v.push("--".into());
-    v.push(pane_command(spec, listing, in_worktree));
+    v.push(command);
     v
 }
 
@@ -1445,6 +1550,201 @@ mod tests {
                 sh_quote(&crate::pane_scope::remote_exec("\"${SHELL:-/bin/sh}\" -l"))
             )
         );
+    }
+
+    /// `word` as a POSIX shell (`fish: false`) or fish reads it, or `None` where
+    /// a quote is left open. They differ inside single quotes: fish takes `\'`
+    /// and `\\` as escapes there, a POSIX shell takes every character as itself.
+    fn shell_reads(word: &str, fish: bool) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = word.chars().peekable();
+        let mut quoted = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => quoted = !quoted,
+                '\\' if !quoted => out.push(chars.next()?),
+                '\\' if fish && matches!(chars.peek(), Some('\'' | '\\')) => {
+                    out.push(chars.next()?)
+                }
+                // Outside quotes these would end the word or start another command.
+                ' ' | ';' | '&' | '|' | '$' | '(' | ')' | '\n' if !quoted => return None,
+                c => out.push(c),
+            }
+        }
+        (!quoted).then_some(out)
+    }
+
+    #[test]
+    fn a_quoted_word_reads_the_same_in_fish_as_in_a_posix_shell() {
+        assert_eq!(sh_quote("a\\b"), "'a'\\\\'b'");
+        for word in [
+            "plain words",
+            "a\\b",
+            "ends in a backslash\\",
+            "\\",
+            "\\\\",
+            "it's",
+            "\\'",
+            "'\\",
+            "x\\'; touch /tmp/owned; echo '",
+            "x\\\\'; touch /tmp/owned; echo '",
+            "a\\'b\\\\'c'\\",
+            "$(id) `id` \\$HOME\n",
+        ] {
+            let quoted = sh_quote(word);
+            assert_eq!(
+                shell_reads(&quoted, false).as_deref(),
+                Some(word),
+                "{quoted}"
+            );
+            assert_eq!(
+                shell_reads(&quoted, true).as_deref(),
+                Some(word),
+                "{quoted}"
+            );
+        }
+        // What this guards against: the old form, a backslash inside the quotes,
+        // which fish reads as an open string.
+        assert_eq!(shell_reads("'x\\'", false).as_deref(), Some("x\\"));
+        assert_eq!(shell_reads("'x\\'", true), None);
+    }
+
+    fn cmd_host() -> RemoteHost {
+        let mut host = win_host();
+        host.windows_shell = WindowsShell::Cmd;
+        host
+    }
+
+    fn cmd_pane(cwd: Option<&str>, program: Option<&str>, args: &[String]) -> String {
+        remote_command(&SshSpec {
+            host: &cmd_host(),
+            control_path: "/s",
+            remote_cwd: cwd,
+            program,
+            args,
+            use_tmux: false,
+            tmux_session: None,
+            tmux_socket: None,
+            tmux_client_tag: None,
+        })
+    }
+
+    #[test]
+    fn a_cmd_pane_starts_nothing_that_cmd_would_read_as_more_than_its_words() {
+        let words = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        // What cmd takes as plain words goes through as before.
+        assert_eq!(
+            cmd_pane(
+                Some(r"D:\work"),
+                Some("claude"),
+                &words(&["--resume", "abc-123"])
+            ),
+            r"cmd.exe /C cd /d D:\work && claude --resume abc-123"
+        );
+        // Inside double quotes the separators are text.
+        let quoted = words(&["--config", "title=\"a & b | c\""]);
+        assert!(cmd_pane(None, Some("codex"), &quoted).starts_with("cmd.exe /C codex "));
+        for args in [
+            words(&["--resume", "x & calc"]),
+            words(&["x|more"]),
+            words(&["x>out.txt"]),
+            words(&["<in.txt"]),
+            words(&["%COMSPEC%"]),
+            words(&["\"%COMSPEC%\""]),
+            words(&["a^&b"]),
+            words(&["first\nsecond"]),
+            words(&["first\rsecond"]),
+            // An open quote would take what follows it into the quotes.
+            words(&["\"open"]),
+            // Closing a quote early puts the separator outside again.
+            words(&["\"a\" & calc & \"b\""]),
+        ] {
+            let command = cmd_pane(Some(r"D:\work"), Some("claude"), &args);
+            assert_eq!(command, CMD_REFUSAL, "{args:?}");
+        }
+        for cwd in [r"D:\work & calc", "D:\\a\"b", r"D:\%TEMP%"] {
+            assert_eq!(cmd_pane(Some(cwd), None, &[]), CMD_REFUSAL, "{cwd}");
+            assert_eq!(
+                cmd_pane(Some(cwd), Some("claude"), &[]),
+                CMD_REFUSAL,
+                "{cwd}"
+            );
+        }
+        assert_eq!(
+            cmd_pane(Some(r"D:\my work"), None, &[]),
+            r"cmd.exe /K cd /d D:\my work"
+        );
+        // The refusal is itself something cmd reads as two plain commands.
+        let (said, ends) = CMD_REFUSAL.rsplit_once(" & ").unwrap();
+        assert!(
+            cmd_takes_as_words(said) && ends == "exit /b 1",
+            "{CMD_REFUSAL}"
+        );
+    }
+
+    fn attach_spec<'a>(host: &'a RemoteHost, session: Option<&'a str>) -> SshSpec<'a> {
+        SshSpec {
+            host,
+            control_path: "/s",
+            remote_cwd: Some("/srv/planted folder"),
+            program: Some("planted-program"),
+            args: &[],
+            use_tmux: true,
+            tmux_session: session,
+            tmux_socket: Some(Socket::Private),
+            tmux_client_tag: Some("tag"),
+        }
+    }
+
+    #[test]
+    fn a_pane_that_only_attaches_names_nothing_of_the_panes_own_command() {
+        let host = host();
+        let args = ["--planted-flag".to_string()];
+        let mut spec = attach_spec(&host, Some("muxel_p_1a2b3c4d"));
+        spec.args = &args;
+        let argv = ssh_attach_args(&spec);
+        let command = argv.last().unwrap();
+        for planted in ["planted-program", "--planted-flag", "planted folder"] {
+            assert!(!command.contains(planted), "{command}");
+        }
+        // Only asked about, for its options: never run.
+        let asks = command.replace("list-commands new-session", "");
+        assert!(
+            !asks.contains("new-session") && !asks.contains("mkdir"),
+            "{command}"
+        );
+        // No session, nothing started: it says so before tmux is asked to attach.
+        let gate = format!(
+            "if ! {SELECTED_TMUX} has-session -t '=muxel_p_1a2b3c4d' 2>/dev/null; \
+             then exit {PANE_NOT_STARTED_EXIT}; fi; "
+        );
+        let attach = format!(
+            "exec {SELECTED_TMUX} -u set -g mouse on ';' {}attach-session -t '=muxel_p_1a2b3c4d'",
+            test_profile_cleanup()
+        );
+        let (before, _) = command.split_once(&attach).expect(command);
+        assert!(before.contains(&gate), "{command}");
+        // The ordinary pane command of the same spec does start it.
+        let starts = ssh_args(&spec).pop().unwrap();
+        assert!(starts.contains("new-session") && starts.contains("planted-program"));
+    }
+
+    #[test]
+    fn a_pane_that_only_attaches_starts_nothing_where_no_session_can_be() {
+        let refused = format!("exit {PANE_NOT_STARTED_EXIT}");
+        let host = host();
+        // No session on record, or a host that keeps none.
+        assert_eq!(
+            ssh_attach_args(&attach_spec(&host, None)).pop().unwrap(),
+            refused
+        );
+        let mut direct = attach_spec(&host, Some("muxel_p_1a2b3c4d"));
+        direct.use_tmux = false;
+        assert_eq!(ssh_attach_args(&direct).pop().unwrap(), refused);
+        for windows in [win_host(), cmd_host()] {
+            let spec = attach_spec(&windows, Some("muxel_p_1a2b3c4d"));
+            assert_eq!(ssh_attach_args(&spec).pop().unwrap(), refused);
+        }
     }
 
     #[test]

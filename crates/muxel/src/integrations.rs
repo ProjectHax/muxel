@@ -251,6 +251,47 @@ fn git_command_at(loc: &RepoLoc, args: &[&str], read_only: bool) -> Command {
     }
 }
 
+/// Whether git, run in `folder`, would work in a repository other than one that
+/// a `.git` entry marks: a folder that is merely laid out as a repository
+/// (`HEAD`, `objects`, `refs`), in `folder` or above it, which git takes as a bare
+/// one and reads settings from, some of which name programs to run. A checkout or
+/// a linked worktree always has a `.git` entry, and git refuses to store one in a
+/// repository, while the files of such a layout come along with any clone. So a
+/// folder that muxel didn't choose itself is looked at before git is run there.
+///
+/// The project's own folder `root` is its user's choice, also when it is a bare
+/// repository with its worktrees inside. A path that can't be resolved and isn't
+/// plain (`..`, or not absolute) is refused too: git would resolve it differently.
+pub fn lands_in_stray_repository(root: &Path, folder: &Path) -> bool {
+    use std::path::Component;
+    let resolved = folder.canonicalize();
+    let plain = folder.is_absolute()
+        && folder
+            .components()
+            .all(|part| !matches!(part, Component::ParentDir | Component::CurDir));
+    let folder = match &resolved {
+        Ok(folder) => folder.as_path(),
+        // Nothing is there: git would fail, whatever lies above it.
+        Err(_) if plain => folder,
+        Err(_) => return true,
+    };
+    // Both ways of writing it: a folder that is gone is compared as written.
+    let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    for level in folder.ancestors() {
+        if level == resolved_root || level == root || level.join(".git").symlink_metadata().is_ok()
+        {
+            return false;
+        }
+        let laid_out = level.join("HEAD").is_file()
+            && level.join("objects").is_dir()
+            && level.join("refs").is_dir();
+        if laid_out {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared default for background/display git reads.
 fn git_read_command() -> Command {
     read_only_git(command("git"))
@@ -12863,5 +12904,103 @@ chmod +x .git/hooks/reference-transaction";
             }
             repo.git(&["switch", "-q", "main"]);
         }
+    }
+}
+
+#[cfg(test)]
+mod stray_repository_tests {
+    use super::lands_in_stray_repository;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("muxel-stray-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            // As git sees it: a temp folder can be a link on macOS.
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn folder(&self, path: &str) -> PathBuf {
+            let folder = self.0.join(path);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        }
+
+        /// What a clone can bring along: a folder laid out as a repository.
+        fn laid_out(&self, path: &str) -> PathBuf {
+            let folder = self.folder(path);
+            fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::create_dir_all(folder.join("objects")).unwrap();
+            fs::create_dir_all(folder.join("refs")).unwrap();
+            fs::write(folder.join("config"), "").unwrap();
+            folder
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn git_is_kept_out_of_a_folder_that_is_only_laid_out_as_a_repository() {
+        let fx = Fixture::new();
+        let root = fx.folder("app");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let stray = |folder: &Path| lands_in_stray_repository(&root, folder);
+
+        // The project's checkout and folders of it: git finds `.git` above them.
+        assert!(!stray(&root));
+        assert!(!stray(&fx.folder("app/packages/api")));
+        // A linked worktree beside it has a `.git` file.
+        let linked = fx.folder("app-worktrees/a");
+        fs::write(linked.join(".git"), "gitdir: ../../app/.git/worktrees/a\n").unwrap();
+        assert!(!stray(&linked) && !stray(&fx.folder("app-worktrees/a/src")));
+        // A folder that is gone names no repository at all.
+        assert!(!stray(&fx.0.join("app-worktrees/gone")));
+
+        // What came with the clone: git would take it as a repository of its
+        // own, there and in every folder below it.
+        let planted = fx.laid_out("app/vendor/planted");
+        assert!(stray(&planted));
+        assert!(stray(&fx.folder("app/vendor/planted/deeper/still")));
+        // Half a layout is no repository to git either.
+        let half = fx.folder("app/vendor/half");
+        fs::write(half.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!stray(&half));
+        // A path git would resolve differently from how it reads is refused.
+        assert!(stray(&root.join("packages/../vendor/missing/..")));
+        assert!(stray(Path::new("relative/folder")));
+
+        // A bare repository its user added as the project is theirs, with the
+        // worktrees inside it.
+        let bare = fx.laid_out("bare");
+        let inside = fx.folder("bare/feature");
+        fs::write(inside.join(".git"), "gitdir: ../worktrees/feature\n").unwrap();
+        assert!(!lands_in_stray_repository(&bare, &bare));
+        assert!(!lands_in_stray_repository(&bare, &inside));
+        assert!(!lands_in_stray_repository(&bare, &bare.join("gone")));
+        // But not as seen from another project.
+        assert!(lands_in_stray_repository(&root, &bare));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_stray_repository_is_followed() {
+        let fx = Fixture::new();
+        let root = fx.folder("app");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let planted = fx.laid_out("app/assets/planted");
+        std::os::unix::fs::symlink(&planted, root.join("docs")).unwrap();
+        std::os::unix::fs::symlink(root.join("assets"), root.join("media")).unwrap();
+        assert!(lands_in_stray_repository(&root, &root.join("docs")));
+        assert!(lands_in_stray_repository(
+            &root,
+            &root.join("media/planted")
+        ));
     }
 }

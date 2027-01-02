@@ -3,9 +3,25 @@ import Foundation
 /// Minimal POSIX shell quoting for building remote command lines sent over an SSH
 /// exec channel. Single-quote everything and escape embedded single quotes the
 /// standard way (`'\''`), so arbitrary arguments (paths, tmux targets) are safe.
+///
+/// A backslash goes outside the quotes too, as `\\`. The host runs the command in
+/// the user's login shell, and fish reads `\'` and `\\` inside single quotes as
+/// escapes, so a quoted backslash in front of the closing quote would leave the
+/// string open and the rest of the line would run as commands. Outside the quotes
+/// fish and POSIX shells agree. Same as desktop's `sh_quote`.
 enum Shell {
     static func quote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        var out = "'"
+        // By scalar: a quote or backslash with a combining mark after it is one
+        // character to Swift, and still a quote or backslash to the shell.
+        for scalar in s.unicodeScalars {
+            switch scalar {
+            case "'": out += "'\\''"
+            case "\\": out += "'\\\\'"
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out + "'"
     }
 
     /// Join a program + args into a single shell command line, each part quoted.
