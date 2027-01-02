@@ -1,4 +1,6 @@
-use muxel_core::control::{CliCommand, NewOptions, NewPlacement, parse_cli, place_new_pane};
+use muxel_core::control::{
+    CliCommand, NewOptions, NewPlacement, parse_cli, place_new_pane, place_new_pane_beside,
+};
 use muxel_core::tmux::Socket;
 use muxel_core::{
     AgentPreset, Instance, Project, SplitDirection, resolve_launch_for_session, session_resume_args,
@@ -1193,4 +1195,35 @@ fn background_tab_preserves_the_selected_tab_and_splits_keep_existing_selection(
     let mut empty = None;
     assert!(place_new_pane(&mut empty, None, new, None, true));
     assert_eq!(empty, Some(PaneNode::leaf(new)));
+}
+
+#[test]
+fn place_new_pane_beside_splits_left_or_right_of_target() {
+    for before in [true, false] {
+        let (target, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut layout = Some(PaneNode::leaf(target));
+        let split = Some((SplitDirection::Horizontal, before));
+        assert!(place_new_pane_beside(
+            &mut layout,
+            Some(target),
+            new,
+            split,
+            false
+        ));
+        let Some(PaneNode::Split {
+            direction,
+            children,
+            ..
+        }) = layout
+        else {
+            panic!("expected a split");
+        };
+        assert_eq!(direction, SplitDirection::Horizontal);
+        let panes: Vec<_> = children
+            .iter()
+            .flat_map(|c| c.collect_instances())
+            .collect();
+        let order = if before { [new, target] } else { [target, new] };
+        assert_eq!(panes, order);
+    }
 }

@@ -255,7 +255,11 @@ export type Launchable = { id: string, name: string, icon: string | null,
 /**
  * It is a web page and not a program.
  */
-url: string | null, };
+url: string | null, 
+/**
+ * A runner that requires non-empty details before launching.
+ */
+requireInput: boolean, };
 
 export type Library = { id: string, name: string, runners: Array<LibraryItem>, snippets: Array<LibraryItem>, loops: Array<LibraryItem>, };
 
@@ -267,7 +271,11 @@ on: boolean,
 /**
  * Why it can't be used now.
  */
-unavailable: string | null, };
+unavailable: string | null, 
+/**
+ * A runner that requires non-empty details before launching.
+ */
+requireInput: boolean, };
 
 export type Scheduled = { id: string, name: string, project: string, running: boolean, };
 
@@ -1194,7 +1202,17 @@ auto_mode_presses: number,
 /**
  * Base task prompt. `{{input}}` is replaced with the user's run-time text.
  */
-prompt: string, };
+prompt: string, 
+/**
+ * Where the new agent opens relative to the focused pane.
+ */
+placement: RunnerPlacement, 
+/**
+ * When true, the run dialog requires non-empty input before launching.
+ */
+require_input: boolean, };
+
+export type RunnerPlacement = "tab" | "left_pane" | "right_pane";
 
 export type Snippet = { id: string, name: string, 
 /**

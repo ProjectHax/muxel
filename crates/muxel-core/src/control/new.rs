@@ -2,7 +2,7 @@
 
 use super::{CliCommand, Command, Error, ErrorCode, creation_refusal};
 use crate::agent::{LaunchParam, OverrideError, launch_value_ok, parameter_in_args};
-use crate::pane::{PaneNode, add_tab, set_active_tab, split};
+use crate::pane::{PaneNode, add_tab, set_active_tab, split_beside};
 use crate::{AgentPreset, InjectionMode, Instance, PresetKind, Project, SplitDirection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -245,6 +245,8 @@ impl NewOptions {
                     preset_id: Some(preset.id),
                     auto_mode_presses: 0,
                     prompt: "{{input}}".into(),
+                    placement: crate::RunnerPlacement::default(),
+                    require_input: false,
                 }
                 .build_instance(project.id, &preset, prompt);
                 instance.control_prompt = true;
@@ -414,13 +416,26 @@ pub fn place_new_pane(
     direction: Option<SplitDirection>,
     background: bool,
 ) -> bool {
+    let split = direction.map(|direction| (direction, false));
+    place_new_pane_beside(layout, target, iid, split, background)
+}
+
+/// Like [`place_new_pane`], with a split as (direction, before): `before` puts the new
+/// pane ahead of `target` (left for horizontal splits, above for vertical splits).
+pub fn place_new_pane_beside(
+    layout: &mut Option<PaneNode>,
+    target: Option<Uuid>,
+    iid: Uuid,
+    split: Option<(SplitDirection, bool)>,
+    background: bool,
+) -> bool {
     if layout.is_none() {
         *layout = Some(PaneNode::leaf(iid));
         return true;
     }
     let Some(target) = target else { return false };
-    match direction {
-        Some(direction) => split(layout, target, direction, iid),
+    match split {
+        Some((direction, before)) => split_beside(layout, target, direction, iid, before),
         None => {
             let previous = layout
                 .as_ref()

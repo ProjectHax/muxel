@@ -1355,6 +1355,8 @@ pub(super) fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Co
         prompt: "Review {{input}}".into(),
         preset_id: None,
         auto_mode_presses: 0,
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }];
     app.open_run_dialog(0, window, cx);
     assert!(app.show_run_dialog);
@@ -2640,6 +2642,8 @@ fn review() -> Runner {
         prompt: "Review".into(),
         preset_id: None,
         auto_mode_presses: 0,
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
 }
 
@@ -4009,6 +4013,8 @@ fn a_review_started_in_another_window_is_typed_in_there() {
                     prompt: "Review".into(),
                     preset_id: None,
                     auto_mode_presses: 0,
+                    placement: muxel_core::RunnerPlacement::default(),
+                    require_input: false,
                 }];
                 let path = app.workspace.project(four.pid).unwrap().root_path.clone();
                 app.workspace.add_worktree(Worktree {

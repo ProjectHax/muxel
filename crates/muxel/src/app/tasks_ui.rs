@@ -511,6 +511,8 @@ impl MuxelApp {
             preset_id: None,
             auto_mode_presses: 0,
             prompt,
+            placement: muxel_core::RunnerPlacement::default(),
+            require_input: false,
         };
         let preset = self.current_agent_preset();
         let instance = runner.build_instance(pid, &preset, "");

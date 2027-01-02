@@ -795,6 +795,7 @@ pub struct Library {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LibraryItem {
     pub name: String,
@@ -802,6 +803,9 @@ pub struct LibraryItem {
     pub on: bool,
     /// Why it can't be used now.
     pub unavailable: Option<String>,
+    /// A runner that requires non-empty details before launching.
+    #[serde(default)]
+    pub require_input: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -813,6 +817,9 @@ pub struct Launchable {
     pub icon: Option<String>,
     /// It is a web page and not a program.
     pub url: Option<String>,
+    /// A runner that requires non-empty details before launching.
+    #[serde(default)]
+    pub require_input: bool,
 }
 
 /// A loop or a workflow.
@@ -1495,7 +1502,7 @@ mod tests {
     };
     use muxel_core::{
         AgentPreset, EnvVar, Identity, InjectionMode, Loop, LoopSchedule, PostRunAction,
-        PresetKind, RemoteHost, RemoteOs, Runner, SavedItem, Snippet, SshAuth,
+        PresetKind, RemoteHost, RemoteOs, Runner, RunnerPlacement, SavedItem, Snippet, SshAuth,
     };
     use ts_rs::{Config, TS};
 
@@ -1652,6 +1659,7 @@ mod tests {
             InjectionMode,
             EnvVar,
             Runner,
+            RunnerPlacement,
             Snippet,
             Loop,
             LoopSchedule,

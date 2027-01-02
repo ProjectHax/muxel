@@ -22,7 +22,7 @@ use crate::workflow::{
 };
 use crate::{
     AgentPreset, Identity, KeyBindingCfg, Loop, LoopSchedule, PostRunAction, RemoteHost, Runner,
-    Settings, Snippet,
+    RunnerPlacement, Settings, Snippet,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -114,6 +114,12 @@ pub struct RunnerItem {
     pub auto_mode_presses: u8,
     #[serde(default)]
     pub prompt: String,
+    /// This and `require_input` are left out at their defaults, so a runner from
+    /// before them is the item it always was, and its content hash does not move.
+    #[serde(default, skip_serializing_if = "RunnerPlacement::is_default")]
+    pub placement: RunnerPlacement,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_input: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +448,8 @@ pub fn extract(settings: &Settings, r: &Resolver, collections: &[Collection]) ->
                     preset_name: r.preset_name(x.id, x.preset_id),
                     auto_mode_presses: x.auto_mode_presses,
                     prompt: x.prompt.clone(),
+                    placement: x.placement,
+                    require_input: x.require_input,
                 }),
             })),
             Collection::Snippets => out.extend(settings.snippets.iter().map(|x| LocalItem {
@@ -639,7 +647,9 @@ pub fn apply(
                     x.id,
                     x.name == item.name
                         && x.prompt == item.prompt
-                        && x.auto_mode_presses == item.auto_mode_presses,
+                        && x.auto_mode_presses == item.auto_mode_presses
+                        && x.placement == item.placement
+                        && x.require_input == item.require_input,
                 )
             });
             if let Some(old) = applied.adopted_from
@@ -653,6 +663,8 @@ pub fn apply(
                 preset_id,
                 auto_mode_presses: item.auto_mode_presses,
                 prompt: item.prompt,
+                placement: item.placement,
+                require_input: item.require_input,
             };
             applied.changed = upsert(&mut settings.runners, |x| x.id, id, runner);
         }
@@ -1051,6 +1063,8 @@ pub fn team_library(items: &BTreeMap<String, Vec<(Uuid, Value)>>) -> crate::libr
                     prompt: sanitize(&r.prompt),
                     preset: preset(&r.preset_name),
                     auto_mode_presses: r.auto_mode_presses,
+                    placement: r.placement,
+                    require_input: r.require_input,
                 },
             })
             .collect(),
@@ -1134,6 +1148,37 @@ mod tests {
     }
 
     #[test]
+    fn a_default_runner_is_the_item_it_was_before_placement() {
+        let carry = HashMap::new();
+        let r = Resolver {
+            presets: &[],
+            projects: &[],
+            carry: &carry,
+        };
+        let id = Uuid::from_u128(5);
+        let old = json!({
+            "name": "x",
+            "preset_name": null,
+            "auto_mode_presses": 1,
+            "prompt": "p",
+        });
+        let mut s = Settings::default();
+        s.runners.clear();
+        apply(&mut s, &r, Collection::Runners, id, Some(&old), &|_| false).unwrap();
+        assert_eq!(extract(&s, &r, &[Collection::Runners])[0].data, old);
+
+        // Anything else travels, and going back to the defaults does too.
+        s.runners[0].placement = crate::RunnerPlacement::Tab;
+        s.runners[0].require_input = true;
+        let set = extract(&s, &r, &[Collection::Runners])[0].data.clone();
+        assert_eq!(set["placement"], "tab");
+        assert_eq!(set["require_input"], true);
+        apply(&mut s, &r, Collection::Runners, id, Some(&old), &|_| true).unwrap();
+        assert!(s.runners[0].placement.is_default());
+        assert!(!s.runners[0].require_input);
+    }
+
+    #[test]
     fn unresolved_preset_is_flagged_and_carried() {
         let carry = HashMap::new();
         let r = Resolver {
@@ -1148,6 +1193,8 @@ mod tests {
             preset_name: Some("Gone".into()),
             auto_mode_presses: 0,
             prompt: String::new(),
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         })
         .unwrap();
         let id = Uuid::from_u128(5);

@@ -1213,6 +1213,8 @@ post_run = "exit"
             prompt: "review".to_string(),
             preset: Some("Claude".to_string()),
             auto_mode_presses: 2,
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         };
         for lib in [id, other] {
             hub.runner_confirmations.push(SharedRunnerConfirmation {
@@ -1424,6 +1426,8 @@ post_run = "exit"
                 prompt: "review".to_string(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: crate::RunnerPlacement::default(),
+                require_input: false,
             },
         });
         hub.write_into(&mut s);

@@ -1094,12 +1094,15 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **One-click task launchers** — predefined runners (e.g. Review, Security Review)
   spawn an agent that auto-types a task prompt. The toolbar "Run task" dropdown
-  lists them; click to run, or the pencil to edit one in Settings → Runners. The
-  dialog's details field has the keyboard: Enter runs the task, and Esc closes the
-  dialog and gives the keyboard back to the pane you were in. Details you cancelled
-  are still there when you open the same task again. Those for an agent that couldn't
-  start, because git made no worktree for it, are there when you open that task in the
-  same project.
+  lists them; click to run, or the pencil to edit one in Settings → Runners. Each
+  runner can be configured to open in a **New tab**, **Left pane**, or **Right pane**
+  (default), and can optionally mark run-time input as **required** — preventing
+  launch until text is entered and auto-focusing the details input box when opened.
+  The dialog's details field has the keyboard: Enter runs the task (once required
+  input is present), and Esc closes the dialog and gives the keyboard back to the
+  pane you were in. Details you cancelled are still there when you open the same
+  task again. Those for an agent that couldn't start, because git made no worktree
+  for it, are there when you open that task in the same project.
 - **Built-in reviews that don't edit unasked** — the built-in Review and Security
   Review prompts tell the agent not to edit, stage, or commit; cover staged,
   unstaged, and untracked work (or the branch's own commits when the tree is
@@ -1107,8 +1110,9 @@ feature is added or changed, update the matching entry here in the same change**
   attack scenario, and a fix. Security Review ranks its findings in a table with a
   recommendation for each, suggests which to fix, and asks you — then fixes only
   the ones you pick. An upgrade refreshes only prompts you never edited.
-- **From the command palette** — a runner picked there runs without details, in the
-  project of the window you opened the palette in, also if that has no pane left.
+- **From the command palette** — a runner picked there runs without details (or opens
+  the run dialog focused on the input box when input is required), in the project of
+  the window you opened the palette in, also if that has no pane left.
 - **Templated prompts** — `{{input}}` is substituted with run-time details.
 - **Auto mode** — send a configurable number of Shift+Tab presses (then Enter) at
   startup to reach auto-accept mode.

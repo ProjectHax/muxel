@@ -648,6 +648,8 @@ mod tests {
             prompt: prompt.to_string(),
             preset: Some("Claude".to_string()),
             auto_mode_presses: 3,
+            placement: crate::RunnerPlacement::default(),
+            require_input: false,
         }
     }
 
@@ -1901,6 +1903,8 @@ schedule = { kind = "every_minutes", minutes = 1 }
             preset_id,
             auto_mode_presses: content.auto_mode_presses,
             prompt: content.prompt.clone(),
+            placement: content.placement,
+            require_input: content.require_input,
         };
         let instance = runner.build_instance(PROJECT, &claude()[0], "");
         assert_eq!(instance.custom_name, Some("X".to_string()));

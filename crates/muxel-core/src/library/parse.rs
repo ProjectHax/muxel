@@ -9,7 +9,7 @@ use super::{
     FileError, IssueKind, ItemIssue, LibKind, LibLoop, LibRunner, LibSnippet, LibWarning,
     LoopContent, ParsedLibrary, RunnerContent,
 };
-use crate::{LoopSchedule, PostRunAction};
+use crate::{LoopSchedule, PostRunAction, RunnerPlacement};
 
 /// The three item tables, in the order their issues are reported.
 const ITEM_TABLES: [(&str, LibKind); 3] = [
@@ -24,7 +24,14 @@ const IGNORED_FIELDS: [&str; 5] = ["id", "preset_id", "project_id", "enabled", "
 fn schema_fields(kind: LibKind) -> &'static [&'static str] {
     match kind {
         LibKind::Snippet => &["name", "text", "submit"],
-        LibKind::Runner => &["name", "preset", "auto_mode_presses", "prompt"],
+        LibKind::Runner => &[
+            "name",
+            "preset",
+            "auto_mode_presses",
+            "prompt",
+            "placement",
+            "require_input",
+        ],
         LibKind::Loop => &[
             "name",
             "preset",
@@ -218,12 +225,18 @@ fn parse_item(kind: LibKind, item: &Table) -> Result<Parsed, (Option<String>, Is
             let prompt = opt_string(item, "prompt")
                 .map_err(fail)?
                 .unwrap_or_default();
+            let placement = runner_placement(item.get("placement")).map_err(fail)?;
+            let require_input = opt_bool(item, "require_input")
+                .map_err(fail)?
+                .unwrap_or(false);
             Ok(Parsed::Runner(LibRunner {
                 name,
                 content: RunnerContent {
                     prompt,
                     preset,
                     auto_mode_presses,
+                    placement,
+                    require_input,
                 },
             }))
         }
@@ -338,6 +351,19 @@ fn post_run(value: Option<&Value>) -> Result<PostRunAction, IssueKind> {
     }
 }
 
+fn runner_placement(value: Option<&Value>) -> Result<RunnerPlacement, IssueKind> {
+    match value {
+        None => Ok(RunnerPlacement::default()),
+        Some(Value::String(s)) => match s.as_str() {
+            "tab" => Ok(RunnerPlacement::Tab),
+            "left_pane" => Ok(RunnerPlacement::LeftPane),
+            "right_pane" => Ok(RunnerPlacement::RightPane),
+            other => Err(IssueKind::UnknownPlacement(other.to_string())),
+        },
+        Some(_) => Err(wrong_type("placement", "string")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_library;
@@ -345,7 +371,7 @@ mod tests {
         FileError, IssueKind, ItemIssue, LibKind, LibWarning, LoopContent, ParsedLibrary,
         RunnerContent,
     };
-    use crate::{LoopSchedule, PostRunAction};
+    use crate::{LoopSchedule, PostRunAction, RunnerPlacement};
 
     fn parse_ok(text: &str) -> ParsedLibrary {
         parse_library(text).expect("file parses")
@@ -403,6 +429,8 @@ post_run = "exit"
                     .to_string(),
                 preset: Some("Claude".to_string()),
                 auto_mode_presses: 3,
+                placement: RunnerPlacement::RightPane,
+                require_input: false,
             }
         );
         assert_eq!(p.loops[0].name, "Nightly deps check");
@@ -438,6 +466,8 @@ post_run = "exit"
                 prompt: String::new(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: RunnerPlacement::RightPane,
+                require_input: false,
             }
         );
         assert_eq!(
@@ -651,6 +681,27 @@ schedule = "daily"
         assert_eq!(
             one("[[loops]]\nname = \"R\"\npost_run = \"close\"\n"),
             IssueKind::UnknownPostRun("close".to_string())
+        );
+        assert_eq!(
+            one("[[runners]]\nname = \"R\"\nplacement = \"bottom\"\n"),
+            IssueKind::UnknownPlacement("bottom".to_string())
+        );
+        let placed = parse_ok(
+            "[[runners]]\nname = \"Tab\"\nplacement = \"tab\"\nrequire_input = true\n\
+             [[runners]]\nname = \"Left\"\nplacement = \"left_pane\"\n\
+             [[runners]]\nname = \"Right\"\nplacement = \"right_pane\"\n",
+        );
+        assert_eq!(placed.warnings, 0);
+        assert_eq!(placed.runners[0].content.placement, RunnerPlacement::Tab);
+        assert!(placed.runners[0].content.require_input);
+        assert_eq!(
+            placed.runners[1].content.placement,
+            RunnerPlacement::LeftPane
+        );
+        assert!(!placed.runners[1].content.require_input);
+        assert_eq!(
+            placed.runners[2].content.placement,
+            RunnerPlacement::RightPane
         );
         assert_eq!(
             one("[[loops]]\nname = \"S\"\nschedule = \"daily\"\n"),
