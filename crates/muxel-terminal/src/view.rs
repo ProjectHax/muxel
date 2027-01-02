@@ -270,6 +270,11 @@ impl TerminalRuntimeSnapshot {
     pub fn is_attributable_to(&self, binding_rev: u64) -> bool {
         self.attributable && self.binding_rev == binding_rev
     }
+
+    /// A finished turn can leave work running beside the prompt.
+    pub fn has_background_work(&self) -> bool {
+        self.background.is_some_and(|work| !work.is_empty())
+    }
 }
 
 struct RuntimeStatusState {

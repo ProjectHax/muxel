@@ -76,10 +76,15 @@ impl MuxelApp {
                     LibKind::Runner => &mut libraries[at].runners,
                     LibKind::Loop => &mut libraries[at].loops,
                 };
+                let require_input = self
+                    .library_hub
+                    .loaded_runner(&key)
+                    .is_some_and(|runner| runner.content.require_input);
                 items.push(web::LibraryItem {
                     name: key.name,
                     on: is_on,
                     unavailable,
+                    require_input,
                 });
             }
         }

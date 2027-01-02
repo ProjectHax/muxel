@@ -1088,14 +1088,9 @@ pub fn launch_session_args_with_env(
     launch_session_args_with_command(session, cwd, command.as_deref(), env, unset)
 }
 
-/// Launch an already wrapped command, or let tmux start its default shell.
-pub fn launch_session_args_with_command(
-    session: &str,
-    cwd: Option<&str>,
-    command: Option<&[String]>,
-    env: &[(String, String)],
-    unset: &[&str],
-) -> Vec<String> {
+/// What goes in front of the command that creates or attaches a session: the
+/// client's `-u`, mouse mode, and the variables the server must not hand on.
+fn session_prelude(env: &[(String, String)], unset: &[&str]) -> Vec<String> {
     let mut v = vec![
         "-u".to_string(),
         "set".to_string(),
@@ -1116,6 +1111,33 @@ pub fn launch_session_args_with_command(
     {
         v.extend(["set-environment", "-g", "-u", name, ";"].map(String::from));
     }
+    v
+}
+
+/// Arguments for `tmux …` to attach to the session named `session` and start
+/// nothing: where [`launch_session_args_with_command`] creates a session that
+/// isn't there, this ends with tmux saying it can't find it. For a pane whose
+/// command this machine has only [from the shared layout
+/// file](crate::Instance::from_peer).
+pub fn attach_session_args(session: &str, unset: &[&str]) -> Vec<String> {
+    let mut v = session_prelude(&[], unset);
+    v.extend([
+        "attach-session".to_string(),
+        "-t".to_string(),
+        format!("={session}"),
+    ]);
+    v
+}
+
+/// Launch an already wrapped command, or let tmux start its default shell.
+pub fn launch_session_args_with_command(
+    session: &str,
+    cwd: Option<&str>,
+    command: Option<&[String]>,
+    env: &[(String, String)],
+    unset: &[&str],
+) -> Vec<String> {
+    let mut v = session_prelude(env, unset);
     let mut new = match command.and_then(<[_]>::split_first) {
         Some((program, args)) => new_session_args(session, cwd, Some(program), args),
         None => new_session_args(session, cwd, None, &[]),
@@ -1929,6 +1951,36 @@ pub fn control_key_steps(keys: &[crate::control::Key]) -> Vec<KeyStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attaching_only_names_the_session_and_starts_nothing() {
+        let args = attach_session_args("muxel_p_1a2b3c4d", &["MUXEL_INSTANCE_ID"]);
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(words[..6], ["-u", "set", "-g", "mouse", "on", ";"]);
+        assert_eq!(
+            words[words.len() - 8..],
+            [
+                "set-environment",
+                "-g",
+                "-u",
+                "MUXEL_INSTANCE_ID",
+                ";",
+                "attach-session",
+                "-t",
+                "=muxel_p_1a2b3c4d",
+            ]
+        );
+        // The prelude is the one a pane that may start its session has.
+        let starts = launch_session_args_with_command(
+            "muxel_p_1a2b3c4d",
+            None,
+            None,
+            &[],
+            &["MUXEL_INSTANCE_ID"],
+        );
+        assert_eq!(words[..words.len() - 3], starts[..starts.len() - 4]);
+        assert!(!words.contains(&"new-session") && !words.contains(&"-A"));
+    }
 
     #[test]
     fn copy_mode_says_how_far_back_it_is() {

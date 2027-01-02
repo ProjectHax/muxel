@@ -672,13 +672,23 @@ impl MuxelApp {
                             .verification_uri_complete
                             .clone()
                             .unwrap_or_else(|| start.verification_uri.clone());
-                        cx.open_url(&page);
-                        let now = Instant::now();
-                        this.cloud.phase = CloudPhase::SigningIn {
-                            next_poll: now + Duration::from_secs(start.interval.max(2)),
-                            deadline: now + Duration::from_secs(start.expires_in.max(30)),
-                            start,
-                        };
+                        // The link is the server's. The system starts whatever
+                        // program an address is registered for, so only a web
+                        // page is opened.
+                        if muxel_core::is_web_url(&page) {
+                            cx.open_url(&page);
+                            let now = Instant::now();
+                            this.cloud.phase = CloudPhase::SigningIn {
+                                next_poll: now + Duration::from_secs(start.interval.max(2)),
+                                deadline: now + Duration::from_secs(start.expires_in.max(30)),
+                                start,
+                            };
+                        } else {
+                            this.cloud.form_error = Some(
+                                t("The server's sign-in link isn't a web address, so it wasn't opened.")
+                                    .to_string(),
+                            );
+                        }
                     }
                     Err(e) => this.cloud.form_error = Some(cloud_error_text(&e)),
                 }
@@ -694,7 +704,9 @@ impl MuxelApp {
                 .verification_uri_complete
                 .as_deref()
                 .unwrap_or(&start.verification_uri);
-            cx.open_url(page);
+            if muxel_core::is_web_url(page) {
+                cx.open_url(page);
+            }
         }
     }
 

@@ -5,7 +5,7 @@
 
 use super::super::libraries_ui::active_loop_ids;
 use super::super::{
-    AskedFor, DropZone, MuxelApp, PlacementMode, SnippetStep, WorktreeChoice, snippet_send_action,
+    DropZone, MuxelApp, PlacementMode, SnippetStep, WorktreeChoice, snippet_send_action,
 };
 use super::ask::Did;
 use super::questions::Wanted;
@@ -498,14 +498,7 @@ impl MuxelApp {
 
     /// The worktree that a new pane was asked for in.
     pub(super) fn web_worktree(&self, at: &At) -> Result<Option<WorktreeChoice>, String> {
-        let Some(wid) = at.worktree else {
-            return Ok(None);
-        };
-        let there = self.workspace.worktree(wid);
-        match there.is_some_and(|worktree| worktree.project_id == at.project) {
-            true => Ok(Some(WorktreeChoice::Resume(wid))),
-            false => Err(t("That worktree is gone").to_string()),
-        }
+        self.resume_worktree(at.project, at.worktree)
     }
 
     /// The pane of project `pid` that a new one goes with: `beside`, if it is there.
@@ -581,14 +574,13 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Did {
+        if runner.require_input && details.trim().is_empty() {
+            return Err(t("This task requires input.").to_string());
+        }
         let worktree = self.web_worktree(&at)?;
         let pid = at.project;
         let target = self.web_target(pid, at.beside)?;
-        let asked = AskedFor {
-            project: pid,
-            agent: self.current_preset_id(),
-        };
-        runner.preset_id = runner.preset_id.or(asked.agent);
+        runner.preset_id = runner.preset_id.or(self.current_preset_id());
         self.opening(Some(pid), cx, |app, cx| {
             app.run_runner_inner(runner, details, pid, target, worktree, window, cx);
         })

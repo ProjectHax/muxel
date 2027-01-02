@@ -1048,7 +1048,10 @@ feature is added or changed, update the matching entry here in the same change**
   **Merge & close**, **Discard**, or **Keep**. Each worktree has a commit message of its
   own. If you keep one, or cancel closing its panes, what you typed is there when muxel
   asks about its files again, until it's committed, the worktree is removed or muxel
-  quits. All but Keep also remove files git ignores. Merge & close needs the
+  quits. All but Keep also remove files git ignores, including ignored clones.
+  After Undo, Discard keeps the worktree if git lists another repository or
+  a changed submodule, or if the check fails. Choose **Resolve** to review it
+  and discard it immediately. Merge & close needs the
   project on the branch it names and the worktree on its own, and keeps a worktree that
   still holds other work. Commit & close needs a branch checked out in the worktree, to
   hold the commit. Neither commits a conflict that isn't marked resolved.
@@ -1091,12 +1094,15 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **One-click task launchers** — predefined runners (e.g. Review, Security Review)
   spawn an agent that auto-types a task prompt. The toolbar "Run task" dropdown
-  lists them; click to run, or the pencil to edit one in Settings → Runners. The
-  dialog's details field has the keyboard: Enter runs the task, and Esc closes the
-  dialog and gives the keyboard back to the pane you were in. Details you cancelled
-  are still there when you open the same task again. Those for an agent that couldn't
-  start, because git made no worktree for it, are there when you open that task in the
-  same project.
+  lists them; click to run, or the pencil to edit one in Settings → Runners. Each
+  runner can be configured to open in a **New tab**, **Left pane**, or **Right pane**
+  (default), and can optionally mark run-time input as **required** — preventing
+  launch until text is entered and auto-focusing the details input box when opened.
+  The dialog's details field has the keyboard: Enter runs the task (once required
+  input is present), and Esc closes the dialog and gives the keyboard back to the
+  pane you were in. Details you cancelled are still there when you open the same
+  task again. Those for an agent that couldn't start, because git made no worktree
+  for it, are there when you open that task in the same project.
 - **Built-in reviews that don't edit unasked** — the built-in Review and Security
   Review prompts tell the agent not to edit, stage, or commit; cover staged,
   unstaged, and untracked work (or the branch's own commits when the tree is
@@ -1104,8 +1110,9 @@ feature is added or changed, update the matching entry here in the same change**
   attack scenario, and a fix. Security Review ranks its findings in a table with a
   recommendation for each, suggests which to fix, and asks you — then fixes only
   the ones you pick. An upgrade refreshes only prompts you never edited.
-- **From the command palette** — a runner picked there runs without details, in the
-  project of the window you opened the palette in, also if that has no pane left.
+- **From the command palette** — a runner picked there runs without details (or opens
+  the run dialog focused on the input box when input is required), in the project of
+  the window you opened the palette in, also if that has no pane left.
 - **Templated prompts** — `{{input}}` is substituted with run-time details.
 - **Auto mode** — send a configurable number of Shift+Tab presses (then Enter) at
   startup to reach auto-accept mode.
@@ -1270,8 +1277,9 @@ feature is added or changed, update the matching entry here in the same change**
   startup's working, can go unseen and then waits for the cap. An Exit pane stays
   open while something you typed to Claude or Codex there isn't sent, and the loop
   doesn't run again before you have sent or deleted it. At the cap it does, and that
-  pane stays. muxel can't read the input box of other agents, so there the pane
-  closes all the same.
+  pane stays. muxel can't read the input box of other agents. For any agent
+  that lists background work, Exit waits for that work too. At the 30-minute
+  cap the loop can run again and a pane with work still running stays open.
   Cleanup requires current attributable evidence from the launch and
   conversation known before the first submitted turn: the one muxel launched
   the pane into (a Claude loop's minted session id), or the first one an agent
@@ -1306,7 +1314,8 @@ feature is added or changed, update the matching entry here in the same change**
   or the run ends at the step's time limit, which counts the wait. Text you leave in
   the author's input box holds the fix back as well. A pane stays open when the run is
   done with it if you typed something there and didn't send it. So does the reviewer's
-  if you typed into it after its verdict.
+  if you typed into it after its verdict. If you type after a fix is pasted,
+  muxel doesn't press Enter, and the run ends needing your attention.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of
   day, on the days you pick (single days, every day, or weekdays).
 - **Only when changed, and a daily limit** — skip a run when the project's latest
@@ -1315,7 +1324,14 @@ feature is added or changed, update the matching entry here in the same change**
   passes review. A choice that would make workflows run after each other in a
   circle is not offered.
 - **Worktree or in place** — each run gets a new git worktree, or works in the
-  project folder itself. A worktree in which a run changed nothing is removed again,
+  project folder itself. If git finds no changes while the author has background
+  work running, muxel checks again until it finds changes, the work ends or the
+  step times out. Changes can go to review with a server still running.
+  Even with **Keep panes open**, a server that makes no changes can keep the
+  step waiting until its time limit (one hour by default). Cleanup leaves
+  panes with background work open, along with an author that has started
+  working again or is waiting for an answer.
+  A worktree in which a run changed nothing is removed again,
   unless submodules are set up in it, since they can hold commits of their own.
   **Discard worktree…** in the sidebar removes it then. With five worktrees left
   from earlier runs, the workflow starts no more. The feed says so once: merge what
@@ -2927,7 +2943,9 @@ feature is added or changed, update the matching entry here in the same change**
   wrong tmux server, as a copy of the layout from before a restart moved the
   session does, and a pane in another project on the same host (one nested in
   this project's folder, say) owns its own, so neither comes back as a second
-  pane on the same agent.
+  pane on the same agent. A project connecting in the background leaves your
+  active pane and keyboard alone. If you pick a tab or open the command palette
+  while a host connects, you can keep typing there when it finishes.
 - **Closing a remote agent really stops it** — closing a remote pane kills its tmux
   session on the host, and muxel *confirms* the session is gone rather than assuming
   the kill landed. A kill that fails (a blip, a host that is busy or briefly
@@ -3126,6 +3144,22 @@ feature is added or changed, update the matching entry here in the same change**
   left open there, it starts with a fresh one, and the panes you open are saved from
   then on. A folder like that which was already open when muxel was updated to do this
   still loses its panes once, on your next visit or at the next start.
+- **A shared layout starts nothing by itself** — the layout file lies in the
+  project's folder, where a repository you cloned, or anyone who can write there,
+  can put one. So a pane this computer only knows from that file is attached to its
+  tmux session while that runs, and that is all: its command is not started, nothing
+  is typed into it, and none of its variables reach a program on this computer. When
+  its session isn't running, the pane shows the command, its folder and any
+  instructions for its agent, with **Start it here** (from then on it is a pane of
+  this computer like any other) and **Look for it again** (another computer may have
+  started it since). A pane you opened here stays yours unless the file changes what
+  starting it would run. A diff pane from the file only runs git in the project's
+  own folder, and a page from it only opens from the web. A worktree or pane folder
+  from the file is left out when git would take it for a repository of its own (a
+  folder laid out as one, with no `.git` entry, whose settings git would follow),
+  and so is a branch name that git would read as an option. An HTML file's page, and
+  an editor or folder on a file server (`\\host\share`), wait too: the pane names the
+  file and opens it with **Open it here**.
 - **iOS companion** — the iOS app (`ios/`) peers with a desktop over SSH/tmux;
   its features are listed under **iOS companion** below.
 - **Reconnect on failure** — when a remote project's SSH connection fails (or

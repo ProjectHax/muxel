@@ -365,6 +365,10 @@ pub fn issue_text(issue: &ItemIssue) -> String {
             "{item} discarded: unknown post_run \"{value}\"",
             &[("item", &item), ("value", &clean(value))],
         ),
+        IssueKind::UnknownPlacement(value) => tf(
+            "{item} discarded: unknown placement \"{value}\"",
+            &[("item", &item), ("value", &clean(value))],
+        ),
         IssueKind::DuplicateName => tf(
             "{item} discarded: an earlier item has the same name",
             &[("item", &item)],
@@ -1525,6 +1529,8 @@ mod tests {
                 prompt: "review".to_string(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             },
         });
 
@@ -1964,6 +1970,8 @@ mod tests {
                 prompt: String::new(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             },
         });
     }
@@ -3772,6 +3780,8 @@ mod tests {
                 preset_id: None,
                 auto_mode_presses: 0,
                 prompt: "mine".to_string(),
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             }
         }
 
@@ -4144,6 +4154,8 @@ mod tests {
                 prompt: "hand".to_string(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             };
             assert_eq!(
                 launch(&hub, id),
@@ -4321,6 +4333,8 @@ mod tests {
                     prompt: "new".to_string(),
                     preset: None,
                     auto_mode_presses: 0,
+                    placement: muxel_core::RunnerPlacement::default(),
+                    require_input: false,
                 })
             );
             let (reloaded, _loaded) = persist_roundtrip(&hub, &mut Settings::default(), &cfg);
@@ -4353,6 +4367,8 @@ mod tests {
                 prompt: "go".to_string(),
                 preset: None,
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             };
             assert_eq!(
                 launch(&hub, id),

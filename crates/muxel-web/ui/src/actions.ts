@@ -50,17 +50,17 @@ export function sendToAll(inProject: Project): void {
 export function sharedItems(
   kind: "runners" | "snippets" | "loops",
   icon: string,
-  act: (shared: Shared) => void,
+  act: (shared: Shared, requireInput: boolean) => void,
 ): Item[] {
   return (launcher.value?.libraries ?? []).flatMap((library) =>
-    library[kind].map(({ name, on, unavailable }) => {
+    library[kind].map(({ name, on, unavailable, requireInput }) => {
       const shared = { library: library.id, item: name };
       return {
         label: on ? name : t("Turn on {name}…", { name }),
         icon,
         mark: (on && unavailable) || library.name,
         disabled: on && unavailable !== null,
-        act: () => (on ? act(shared) : switchOn(shared)),
+        act: () => (on ? act(shared, requireInput) : switchOn(shared)),
       };
     }),
   );
@@ -86,7 +86,9 @@ export function launchGroups(inProject: Project, beside: string | null): Item[][
       icon: "play.svg",
       act: () => runTask(runner, inProject.id, beside),
     })),
-    sharedItems("runners", "play.svg", (shared) => runSharedTask(shared, inProject.id, beside)),
+    sharedItems("runners", "play.svg", (shared, requireInput) =>
+      runSharedTask(shared, inProject.id, beside, requireInput),
+    ),
     [
       {
         label: t("New agents get a git worktree"),

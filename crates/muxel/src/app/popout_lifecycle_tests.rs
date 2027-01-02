@@ -2272,6 +2272,8 @@ fn a_runner(name: &str) -> muxel_core::Runner {
         prompt: "Run with {{input}}".into(),
         preset_id: None,
         auto_mode_presses: 0,
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
 }
 
@@ -2462,6 +2464,8 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
                 prompt: "Run with {{input}}".into(),
                 preset_id: None,
                 auto_mode_presses: 0,
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             }];
             app.open_run_dialog(0, window, cx);
         });

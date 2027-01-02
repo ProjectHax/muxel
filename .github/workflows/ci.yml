@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
 
+# Jobs only read the repository. One that needs more says so itself.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1

@@ -39,7 +39,10 @@ pub use request::{capabilities, read_request, request_version};
 pub mod theme;
 pub use theme::{ThemeChoice, ThemeRequest};
 mod new;
-pub use new::{MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane};
+pub use new::{
+    MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane,
+    place_new_pane_beside,
+};
 mod startup;
 pub use startup::{StartupFailure, StartupTurn, StartupTurnOwner, StartupTurnState};
 mod delivery;

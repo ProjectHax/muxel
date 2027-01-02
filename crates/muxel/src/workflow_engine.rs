@@ -281,12 +281,16 @@ pub(crate) trait Host {
     fn input_rev(&self, pane: Uuid) -> Option<u64>;
     /// Whether something typed or pasted into the pane wasn't sent, or may not have been.
     fn holds_draft(&self, pane: Uuid) -> bool;
+    fn background_work(&self, pane: Uuid) -> bool;
+    fn keep_pane(&self, pane: Uuid) -> bool {
+        self.background_work(pane) || self.holds_draft(pane)
+    }
     fn close_pane(&mut self, pane: Uuid);
     /// The run is done with the worktree; keep it for the person.
     fn release_worktree(&mut self, worktree: &RunWorktree);
     /// The run saw nothing in the worktree; remove it and its panes. `false` when it
     /// holds work after all, or that can't be told, or one of its panes
-    /// [holds a draft](Self::holds_draft): nothing was removed.
+    /// [needs to stay open](Self::keep_pane).
     fn discard_worktree(&mut self, worktree: &RunWorktree, owned: [Option<Uuid>; 2]) -> bool;
     fn create_task(&mut self, project: Uuid, title: String, body: String) -> Option<Uuid>;
     fn notify(&mut self, notice: Notice);
@@ -388,6 +392,9 @@ pub(crate) struct ActiveRun {
     workspace: Option<RunWorkspace>,
     steps: Vec<StepRecord>,
     watching: Option<Watching>,
+    /// While git looks, keep the author's clock and whether work was still
+    /// running when we asked. A task can finish before the answer gets here.
+    checking_author: Option<(Watching, bool)>,
     fix: Option<PendingFix>,
     /// The latest reviewer's pane, and its [`Host::input_rev`] at its verdict.
     reviewed: Option<(Uuid, Option<u64>)>,
@@ -432,6 +439,7 @@ impl ActiveRun {
             workspace: None,
             steps: Vec::new(),
             watching: None,
+            checking_author: None,
             fix: None,
             reviewed: None,
             running_command: None,
@@ -686,12 +694,12 @@ impl ActiveRun {
             }
             RunAction::DiscardWorktree => {
                 if let Some(worktree) = self.worktree().cloned() {
-                    self.worktree_gone = io
-                        .host
-                        .discard_worktree(&worktree, [self.author_pane(), self.review_pane()]);
+                    self.worktree_gone = !self.author_busy(io.host)
+                        && io
+                            .host
+                            .discard_worktree(&worktree, [self.author_pane(), self.review_pane()]);
                     if !self.worktree_gone {
-                        // Kept as after a run that changed something, and like the
-                        // discard it stands in for, without the author's pane.
+                        // Keep the worktree and close only a free author pane.
                         io.host.release_worktree(&worktree);
                         if let Some(pane) = self.state.author_pane {
                             self.close_pane(io, pane);
@@ -711,14 +719,27 @@ impl ActiveRun {
         }
     }
 
-    /// Close a pane the run is done with, unless somebody uses it: something is typed in it
-    /// and not sent, or they went on with the reviewer after its verdict, while a fix
-    /// waited, say.
+    /// A shell can disappear from the listing as the author wakes up to
+    /// read its output. Check again at cleanup, after git or review.
+    fn author_busy(&self, host: &dyn Host) -> bool {
+        self.author_pane().is_some_and(|pane| {
+            matches!(
+                host.sample(pane).state,
+                Some(AgentState::Working | AgentState::Blocked)
+            )
+        })
+    }
+
+    /// The pane may still hold work, or somebody may have gone on with the
+    /// reviewer after its verdict while a fix waited.
     fn close_pane(&mut self, io: &mut Io<'_>, pane: Uuid) {
+        if self.author_pane() == Some(pane) && self.author_busy(io.host) {
+            return;
+        }
         let went_on = self.reviewed.is_some_and(|(reviewer, input_rev)| {
             reviewer == pane && io.host.input_rev(pane) != input_rev
         });
-        if !went_on && !io.host.holds_draft(pane) {
+        if !went_on && !io.host.keep_pane(pane) {
             io.host.close_pane(pane);
             self.closed.push(pane);
         }
@@ -1070,8 +1091,25 @@ impl ActiveRun {
                 Phase::CheckingChanges | Phase::CheckingFailedCommand(_),
                 Delivery::Changes(Ok(summary)),
             ) => {
-                self.changes = Some(summary);
-                RunEvent::ChangesChecked(Some(summary.commits > 0 || summary.dirty > 0))
+                let changed = summary.commits > 0 || summary.dirty > 0;
+                if let Some((mut author, busy)) = self.checking_author.take()
+                    && !changed
+                    && (busy || io.host.background_work(author.pane))
+                {
+                    // A clean result can predate the task's output. Wait for
+                    // another settled sample before asking git again. Time
+                    // spent in git counts like any other gap between samples.
+                    author.watch.wait_again();
+                    self.watching = Some(author);
+                    if let Some(step) = self.steps.last_mut() {
+                        step.end = None;
+                        step.finished_at = None;
+                    }
+                    RunEvent::AuthorStillWorking
+                } else {
+                    self.changes = Some(summary);
+                    RunEvent::ChangesChecked(Some(changed))
+                }
             }
             (
                 Phase::CheckingChanges | Phase::CheckingFailedCommand(_),
@@ -1273,7 +1311,11 @@ impl ActiveRun {
             }
             StepProgress::Ended(end) => {
                 self.blocked = false;
-                self.watching = None;
+                let finished = self.watching.take();
+                if kind == StepKind::Author && end == TurnEnd::Settled {
+                    self.checking_author =
+                        finished.map(|watch| (watch, io.host.background_work(pane)));
+                }
                 self.finish_step(kind, end, now.clock.now);
                 self.apply(io, RunEvent::TurnEnded { pane, end });
             }
@@ -2109,6 +2151,7 @@ mod tests {
         typed: HashMap<Uuid, u64>,
         /// The panes with something typed and not sent.
         drafts: HashSet<Uuid>,
+        background: HashSet<Uuid>,
         task: Option<Uuid>,
         /// The worktrees the workspace still has.
         worktrees: HashSet<Uuid>,
@@ -2136,6 +2179,7 @@ mod tests {
                 samples: HashMap::new(),
                 typed: HashMap::new(),
                 drafts: HashSet::new(),
+                background: HashSet::new(),
                 task: Some(TASK),
                 worktrees: HashSet::new(),
                 holds_work: false,
@@ -2285,6 +2329,10 @@ mod tests {
 
         fn holds_draft(&self, pane: Uuid) -> bool {
             self.drafts.contains(&pane)
+        }
+
+        fn background_work(&self, pane: Uuid) -> bool {
+            self.background.contains(&pane)
         }
 
         fn close_pane(&mut self, pane: Uuid) {
@@ -3093,6 +3141,139 @@ mod tests {
                 pane: Some(pane(1)),
             }]
         );
+        assert!(!rig.host.closed());
+    }
+
+    #[test]
+    fn background_work_can_wake_the_author_before_cleanup() {
+        let author = pane(1);
+        for awake in [working, asking] {
+            let mut rig = Rig::new(1);
+            rig.host.background.insert(author);
+            rig.reach_review();
+            rig.settle(pane(2));
+
+            // The shell disappears just as the author starts its follow-up.
+            rig.host.background.clear();
+            rig.host
+                .samples
+                .insert(author, awake(author, rig.host.now_ms));
+            rig.verdict(Verdict::Pass, PASS);
+            assert_eq!(rig.record().outcome, RunOutcome::Passed);
+            assert!(!rig.host.calls.contains(&Call::ClosePane(author)));
+            assert!(rig.host.calls.contains(&Call::ClosePane(pane(2))));
+        }
+
+        // A follow-up can also start while git is checking an empty tree.
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        rig.settle(author);
+        rig.host
+            .samples
+            .insert(author, working(author, rig.host.now_ms));
+        rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+            commits: 0,
+            dirty: 0,
+            files: 0,
+        })));
+        assert!(!rig.host.calls.contains(&Call::DiscardWorktree(worktree())));
+        assert!(rig.host.calls.contains(&Call::ReleaseWorktree(worktree())));
+        assert!(!rig.host.closed());
+    }
+
+    #[test]
+    fn background_work_delays_only_an_empty_result() {
+        for initially_empty in [false, true] {
+            let mut rig = Rig::new(1);
+            rig.start();
+            rig.prepared();
+            rig.host.background.insert(pane(1));
+            rig.settle(pane(1));
+            assert!(matches!(
+                rig.host.calls.last(),
+                Some(Call::CheckChanges(..))
+            ));
+            if initially_empty {
+                rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+                    commits: 0,
+                    dirty: 0,
+                    files: 0,
+                })));
+                assert_eq!(rig.run().watched_pane(), Some(pane(1)));
+                assert!(!rig.host.closed());
+                rig.settle(pane(1));
+                assert_eq!(
+                    rig.host
+                        .calls
+                        .iter()
+                        .filter(|c| matches!(c, Call::CheckChanges(..)))
+                        .count(),
+                    2
+                );
+            }
+            // The command wrote a file but left a server running.
+            rig.changes_found();
+            assert_eq!(rig.run().watched_pane(), Some(pane(2)));
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Pass, PASS);
+            assert_eq!(rig.record().outcome, RunOutcome::Passed);
+            assert!(!rig.host.calls.contains(&Call::ClosePane(pane(1))));
+            assert!(rig.host.calls.contains(&Call::ClosePane(pane(2))));
+        }
+    }
+
+    #[test]
+    fn background_work_ending_during_the_check_needs_a_fresh_result() {
+        let mut rig = Rig::new(1);
+        rig.start();
+        rig.prepared();
+        rig.host.background.insert(pane(1));
+        rig.settle(pane(1));
+        rig.host.background.clear();
+        let empty = ChangeSummary {
+            commits: 0,
+            dirty: 0,
+            files: 0,
+        };
+        rig.deliver(Delivery::Changes(Ok(empty)));
+        assert_eq!(rig.run().watched_pane(), Some(pane(1)));
+        assert!(!rig.host.calls.contains(&Call::DiscardWorktree(worktree())));
+        rig.settle(pane(1));
+        rig.deliver(Delivery::Changes(Ok(empty)));
+        assert_eq!(rig.record().outcome, RunOutcome::NoChanges);
+        assert!(rig.record().worktree_gone);
+    }
+
+    #[test]
+    fn background_work_rechecks_share_the_authors_time_limit() {
+        let mut rig = Rig::new(1);
+        rig.workflow.step_timeout_minutes = 1;
+        rig.start();
+        rig.prepared();
+        rig.host.background.insert(pane(1));
+        let at_ms = rig.host.now_ms;
+        rig.host
+            .samples
+            .insert(pane(1), quiet(pane(1), at_ms, at_ms + 1));
+        for _ in 0..=60 {
+            rig.host.advance(1_000);
+            rig.observe();
+            if !rig.engine.is_running(rig.id()) {
+                break;
+            }
+            if rig.run().phase() == Phase::CheckingChanges {
+                rig.deliver(Delivery::Changes(Ok(ChangeSummary {
+                    commits: 0,
+                    dirty: 0,
+                    files: 0,
+                })));
+            }
+        }
+        let record = rig.record();
+        assert_eq!(record.steps[0].finished_at, Some(T0 + 61));
+        assert_eq!(record.steps[0].end, Some(TurnEnd::TimedOut));
+        assert!(!record.worktree_gone);
         assert!(!rig.host.closed());
     }
 

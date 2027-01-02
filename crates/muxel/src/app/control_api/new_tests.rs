@@ -154,15 +154,11 @@ impl MuxelApp {
             );
         }
         assert!(matches!(worktree, Some(WorktreeChoice::None)));
-        let direction = match placement {
-            PlacementMode::Tab => None,
-            PlacementMode::Split(direction) => Some(direction),
-        };
-        assert!(ctl::place_new_pane(
+        assert!(ctl::place_new_pane_beside(
             &mut self.workspace.project_mut(pid).unwrap().layout,
             target,
             instance.id,
-            direction,
+            placement.to_split(),
             !focus,
         ));
         if focus {

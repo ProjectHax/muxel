@@ -61,6 +61,8 @@ pub fn local_runner_copy(item: &LibRunner, presets: &[AgentPreset]) -> Result<Ru
         preset_id,
         auto_mode_presses: item.content.auto_mode_presses,
         prompt: item.content.prompt.clone(),
+        placement: item.content.placement,
+        require_input: item.content.require_input,
     })
 }
 
@@ -217,6 +219,8 @@ mod tests {
                 prompt: "P {{input}}".to_string(),
                 preset: preset.map(str::to_string),
                 auto_mode_presses: 3,
+                placement: crate::RunnerPlacement::default(),
+                require_input: false,
             },
         }
     }

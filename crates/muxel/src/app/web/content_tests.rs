@@ -394,6 +394,8 @@ fn a_password_is_never_told() {
                 preset_id: None,
                 auto_mode_presses: 0,
                 prompt: String::new(),
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             });
         });
         let content = there.content();

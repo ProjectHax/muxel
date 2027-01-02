@@ -13,6 +13,12 @@ All notable changes to muxel are documented here. This project adheres to
   agents that take instructions apart from the conversation, such as Claude,
   Codex, Grok and Muse. If the agent couldn't be given the text, muxel refuses
   the request with the reason instead of opening a pane without it.
+- **Choose where a runner opens, and make it ask for details** — each runner
+  has an **Open in** setting: a new tab, a left pane or a right pane, which
+  stays the default. With **Require input** on, the run dialog opens with the
+  keyboard in its details field, and the task can't start until you type
+  something, also from the command palette or a worktree. Both settings are in
+  the desktop app and the web panel, and work for shared library runners too.
 
 ### Fixed
 - **Codex gets a preset's system prompt exactly as written** — text such as

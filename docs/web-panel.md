@@ -293,7 +293,7 @@ A change to one of these belongs in the panel too, or in the last column.
 | Terminal | Colors, mouse, links, searching, scrolling back, pasting pictures and files | Fonts and other preferences |
 | Editor & tools | Files, diffs, Markdown, pictures, PDFs, finding in files | Showing an HTML file as a page: it would run with the panel's rights |
 | Sidebar & projects | Adding, renaming, ordering, colors, git, startup agents | Projects on other monitors, full screen, showing a file in the file manager |
-| Remote development | Hosts, identities, remote projects, scanning a host, reconnecting, passwords and changed host keys | |
+| Remote development | Hosts, identities, remote projects, scanning a host, reconnecting, passwords and changed host keys | Starting a pane that arrived through a shared layout and isn't running: its command is shown there first, as is a file such a pane waits to open |
 | iOS companion | | It connects over SSH |
 | Workspaces & persistence | Making, opening, switching and deleting | |
 | Settings & theming | What the user made: agents, tasks, hosts and so on; the desktop's theme and shortcuts | muxel's preferences and the panel's own settings |

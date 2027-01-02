@@ -1057,6 +1057,36 @@ pub(crate) fn tmux_pane_args(
     Ok(LocalTmuxLaunch { args, env })
 }
 
+/// [`tmux_pane_args`] for a pane that only attaches to `session` and starts
+/// nothing (see `Instance::attaches_only`): a session that has ended is not
+/// created again, so no program, argument or variable of the pane is run here.
+pub(crate) fn tmux_attach_args(
+    socket: muxel_core::tmux::Socket,
+    session: &str,
+    instance_id: Uuid,
+    session_env: bool,
+    user_data_root: Option<&Path>,
+) -> Result<LocalTmuxLaunch, muxel_core::isolated_root::TmuxEnvironmentError> {
+    let env = muxel_core::isolated_root::local_tmux_environment(
+        user_data_root,
+        instance_id,
+        session_env,
+    )?;
+    let socket = user_data_root
+        .filter(|root| !root.as_os_str().is_empty())
+        .map(muxel_core::tmux::Socket::isolated)
+        .unwrap_or(socket);
+    let args = socket.argv(muxel_core::tmux::attach_session_args(
+        session,
+        &[
+            MUXEL_INSTANCE_ID_ENV,
+            muxel_core::control::TASK_LAUNCH_TOKEN_ENV,
+            muxel_core::child_env::CLAUDE_JOB_DIR_ENV,
+        ],
+    ));
+    Ok(LocalTmuxLaunch { args, env })
+}
+
 /// What the hook adds to the record it writes: a nonce naming this write, and
 /// when it ran. A record with a nonce muxel hasn't seen means a SessionStart ran
 /// since the last one, even when it names the conversation already bound.
