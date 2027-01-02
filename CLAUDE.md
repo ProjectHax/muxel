@@ -27,8 +27,6 @@ Cargo workspace; the main crates (they depend downward only):
 - `crates/muxel-web` — the web panel's server and its page (`ui/`, TypeScript; built
   into `dist`, which is committed). No GPUI. Read `docs/web-panel.md` before changing
   it, above all its security rules.
-- `crates/ztracing` — a few lines in place of Zed's GPL-licensed crate of that name,
-  which `gpui` asks for; see its `lib.rs`.
 - `crates/muxel` — the GPUI application (`app.rs`, the large `MuxelApp` entity):
   window, sidebar, toolbar, pane rendering, settings UI (`settings_view.rs`),
   editor (`editor.rs`), git/tmux side effects (`integrations.rs`), and embedded

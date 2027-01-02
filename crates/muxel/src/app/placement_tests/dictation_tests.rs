@@ -13,7 +13,7 @@ use crate::stt::Recording;
 use gpui::{
     AnyWindowHandle, App, AppContext, ClickEvent, ClipboardItem, Context, Entity,
     EntityInputHandler, FocusHandle, KeyUpEvent, Keystroke, Modifiers, Pixels, PlatformInput,
-    Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, point, px,
+    Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, point, px,
 };
 use muxel_core::{
     KeyBindingCfg, PaneNode, Project, RemoteHost, RemoteLayout, RemoteOs, RemoteRef, Settings,
@@ -1419,7 +1419,7 @@ fn hold_to_talk(
 }
 
 fn let_go(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &str) {
-    let keystroke = Keystroke::parse(keys).unwrap();
+    let keystroke = Keystroke::parse_with_os(keys, cx.read(|cx| cx.platform_info().os)).unwrap();
     cx.update_window(window, |_, window, cx| {
         window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
     })
@@ -1431,13 +1431,13 @@ fn let_go(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &str) {
 fn point_at_the_path(cx: &mut TestAppContext, window: AnyWindowHandle, on: &OnTerminal) {
     let path = path_on_screen(cx, window, on);
     let mut visual = VisualTestContext::from_window(window, cx);
-    visual.simulate_mouse_move(path, None, Modifiers::secondary_key());
+    visual.simulate_mouse_move(path, None, cx.read(Modifiers::secondary_key));
 }
 
 fn click_the_path(cx: &mut TestAppContext, window: AnyWindowHandle, on: &OnTerminal) {
     let path = path_on_screen(cx, window, on);
     let mut visual = VisualTestContext::from_window(window, cx);
-    visual.simulate_click(path, Modifiers::secondary_key());
+    visual.simulate_click(path, cx.read(Modifiers::secondary_key));
 }
 
 /// Where the terminal of `on` shows the path of [`show_a_file_on_its_host`].
@@ -1637,10 +1637,10 @@ fn settle(visual: &mut VisualTestContext) {
 
 /// Turn the wheel up at `position`, and see how far back `on` is.
 fn scrolled(visual: &mut VisualTestContext, position: Point<Pixels>, on: &OnTerminal) -> usize {
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Lines(point(0., 3.)),
-        ..ScrollWheelEvent::default()
+        ..ScrollEvent::default()
     });
     let (_, back, _) = on.session.grid_metrics();
     back

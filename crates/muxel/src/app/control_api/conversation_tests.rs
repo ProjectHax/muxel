@@ -708,11 +708,15 @@ fn a_popped_out_agent_is_still_in_its_conversation() {
             let docked = agent.described(cx, window, status.clone())["launch_id"].clone();
             window
                 .update(cx, |app, window, cx| {
-                    app.pop_out_instance(agent.pane, window, cx);
-                    assert!(app.popouts.contains_key(&agent.pane));
+                    app.pop_out_instance(agent.pane, window, cx)
                 })
                 .unwrap();
             cx.run_until_parked();
+            assert!(
+                window
+                    .read_with(cx, |app, _| app.popouts.contains_key(&agent.pane))
+                    .unwrap()
+            );
             assert_eq!(agent.reported(cx, window), A, "{program}");
             assert_eq!(
                 agent.described(cx, window, status)["launch_id"],

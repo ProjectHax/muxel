@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::settings_model as model;
+use gpui_component::input::{Textarea, TextareaState};
 
 /// What a control does when clicked.
 pub(super) type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -664,10 +665,11 @@ impl Form {
     }
 
     /// A multi-line field the full width of a card, `lines` tall.
-    pub(super) fn text_area(&self, state: &Entity<InputState>, lines: f32) -> Div {
+    pub(super) fn text_area(&self, state: &Entity<TextareaState>, lines: f32) -> Div {
         div()
+            .key_context("Multiline")
             .w(self.inner_w())
-            .child(Input::new(state).h(self.rem * (lines * 1.4 + 1.0)))
+            .child(Textarea::new(state).h(self.rem * (lines * 1.4 + 1.0)))
     }
 
     /// A keystroke as key caps.

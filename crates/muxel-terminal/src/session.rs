@@ -4360,7 +4360,7 @@ impl TerminalSession {
         }
         let _ = self
             .input_state
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 Some(next_input_state(state, submitted))
             });
     }

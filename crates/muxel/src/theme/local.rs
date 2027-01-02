@@ -1,7 +1,7 @@
 //! Resolve a local palette before changing the active theme. File themes
 //! never enter the registry, even if they share a name with a bundled theme.
 
-use super::{apply_initial_theme, apply_scale};
+use super::{apply_initial_theme, apply_scaled_theme};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AsyncApp, SharedString};
 use gpui_component::{
@@ -180,19 +180,16 @@ impl LocalTheme {
         if self.active.is_none()
             && let Some(config) = ThemeRegistry::global(cx).themes().get(saved).cloned()
         {
-            Theme::global_mut(cx).apply_config(&config);
-            apply_scale(cx);
+            apply_scaled_theme(Some(&config), cx);
         }
     }
 
     pub fn apply(&self, saved: &str, cx: &mut App) {
         if let Some(config) = &self.active {
-            Theme::global_mut(cx).apply_config(config);
-            apply_scale(cx);
+            apply_scaled_theme(Some(config), cx);
         } else {
             apply_initial_theme(saved, cx);
         }
-        cx.refresh_windows();
     }
 
     /// GPUI's registry observer re-applies a registered theme by name after
@@ -206,9 +203,7 @@ impl LocalTheme {
                 &theme.light_theme
             };
             if !Rc::ptr_eq(config, current) {
-                Theme::global_mut(cx).apply_config(config);
-                apply_scale(cx);
-                cx.refresh_windows();
+                apply_scaled_theme(Some(config), cx);
             }
         }
     }
@@ -227,7 +222,7 @@ impl LocalTheme {
     // new choice. It must not displace a hook that is still loading.
     fn reset(&mut self, cx: &mut App) {
         if let Some(previous) = self.previous.take() {
-            *Theme::global_mut(cx) = *previous;
+            Theme::update(cx, |theme| *theme = *previous);
         }
         *self = Self {
             generation: self.generation,

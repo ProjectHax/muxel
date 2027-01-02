@@ -237,7 +237,7 @@ impl MuxelApp {
                             .small()
                             .icon(view.icon())
                             .label(label)
-                            .disabled(disabled)
+                            .off(disabled, cx)
                             .tooltip(if disabled {
                                 t("Select a project first")
                             } else if showing {

@@ -4,7 +4,7 @@
 use super::diff_refresh_tests::{Main, with_app};
 use super::{Instance, NotifKind, PaneNode, Project, RenameOrigin, add_tab};
 use gpui::{
-    Bounds, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    Bounds, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
     TouchPhase, VisualTestContext, point, px,
 };
 use uuid::Uuid;
@@ -92,11 +92,12 @@ impl<'a> Sidebar<'a> {
     /// Turn the wheel over the sidebar.
     fn wheel(&mut self, down: f32) {
         let position = self.view().center();
-        self.cx.simulate_event(ScrollWheelEvent {
+        self.cx.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(0.0), px(-down))),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
         self.cx.run_until_parked();
     }
@@ -179,13 +180,31 @@ fn a_long_error_that_clears_shows_the_rows_below_it_at_once() {
     });
 }
 
+#[test]
+fn a_right_click_below_the_rows_does_not_reopen_the_last_menu() {
+    with_app(|cx, main, _| {
+        let mut sidebar = Sidebar::new(cx, main);
+        let (_, panes) = sidebar.project("short", 1);
+        sidebar.settle();
+        let row = sidebar.row(panes[0]).unwrap();
+        let below = sidebar.view().center();
+        assert!(below.y > row.bottom());
+        for (at, expected) in [(row.center(), true), (below, false)] {
+            let cx = &mut sidebar.cx;
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            let open = cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("PopupMenu")));
+            assert_eq!(open, expected);
+            cx.simulate_keystrokes("escape");
+        }
+    });
+}
+
 /// An open menu keeps the wheel from the list, but not news from the feed above.
 #[test]
 fn a_rows_menu_stays_open_when_an_error_pushes_the_row_away() {
     with_app(|cx, main, _| {
-        // The component library holds on to the last menu, which GPUI's leak
-        // check would take for a leak.
-        std::mem::forget(cx.clone());
         let mut sidebar = Sidebar::new(cx, main);
         let (_, panes) = sidebar.project("long", 130);
         sidebar.main.update(&mut sidebar.cx, |app, _, _| {

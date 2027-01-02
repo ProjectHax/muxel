@@ -171,12 +171,10 @@ impl MdPane {
     /// Pop the pane out into its own window and work there from now on.
     pub(super) fn pop_out(&mut self) {
         let (app, md) = (self.app.clone(), self.md);
-        let popout = self.visual.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                app.pop_out_instance(md, window, cx);
-                app.popouts[&md].window
-            })
-        });
+        self.visual
+            .update(|window, cx| app.update(cx, |app, cx| app.pop_out_instance(md, window, cx)));
+        self.visual.run_until_parked();
+        let popout = app.read_with(&self.visual, |app, _| app.popouts[&md].window);
         self.visual = VisualTestContext::from_window(popout.into(), &self.visual.cx);
         self.draw();
     }
@@ -199,7 +197,6 @@ impl MdPane {
     /// means the focused handle isn't drawn, and the keys reach no binding.
     fn route(&mut self) -> String {
         self.visual.update(|window, cx| {
-            use gpui_component::WindowExt as _;
             let contexts = window
                 .context_stack()
                 .iter()
@@ -208,7 +205,7 @@ impl MdPane {
                 .join(" > ");
             format!(
                 "key contexts: [{contexts}]; window selection: {:?}",
-                window.selected_text(cx)
+                gpui_base::TextSelection::selected_text(window, cx)
             )
         })
     }

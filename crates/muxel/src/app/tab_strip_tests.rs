@@ -6,8 +6,8 @@ use super::{
 };
 use gpui::{
     AppContext, Bounds, Context, Entity, Focusable, IntoElement, Keystroke, Modifiers, MouseButton,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollWheelEvent, Styled, TouchPhase,
-    VisualTestContext, Window, div, point, px, size,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, Styled, TouchPhase, VisualTestContext,
+    Window, div, point, px, size,
 };
 use gpui_component::input::{Input, InputState};
 use muxel_core::{SplitDirection, add_tab, remove, set_tab_order, split};
@@ -83,11 +83,12 @@ fn overlay(cx: &mut VisualTestContext, app: &Entity<MuxelApp>) -> bool {
 }
 
 fn wheel(cx: &mut VisualTestContext, viewport: Bounds<Pixels>, delta: Pixels) {
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), delta)),
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
+        source: Default::default(),
     });
     frames(cx);
 }

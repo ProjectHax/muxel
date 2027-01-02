@@ -17,7 +17,10 @@ fn with_a_question(changes: bool, run: impl FnOnce(&mut VisualTestContext, &Main
         if changes {
             std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
         }
-        main.update(cx, |app, _, cx| {
+        main.update(cx, |app, window, cx| {
+            if !changes {
+                app.deselect_pane(window, cx);
+            }
             app.dispose_worktree_if_orphaned(wt.wid, cx)
         });
         let mut cx = VisualTestContext::from_window(main.window.into(), cx);
@@ -44,7 +47,7 @@ fn asks_again(cx: &mut VisualTestContext, main: &Main) -> Option<String> {
 
 /// Press `key` and let it go, as a button needs it.
 fn press(cx: &mut VisualTestContext, key: &str) {
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse_with_os(key, cx.read(|cx| cx.platform_info().os)).unwrap();
     cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -54,30 +57,38 @@ fn press(cx: &mut VisualTestContext, key: &str) {
     cx.run_until_parked();
 }
 
-/// Put the keyboard on Discard: with Tab from the message box, or with a right click.
-fn to_discard(cx: &mut VisualTestContext, main: &Main, with_tab: bool) {
-    if with_tab {
+/// Tab past Keep to Discard, starting at the message box when there is one.
+fn to_discard(cx: &mut VisualTestContext, main: &Main, changes: bool) {
+    if changes {
         main.update(cx, |app, window, cx| {
             let message = app.dispose_commit_input.read(cx).focus_handle(cx);
             window.focus(&message, cx);
         });
         cx.run_until_parked();
         press(cx, "tab");
-        press(cx, "tab");
     } else {
-        right_click(cx, "wt-discard");
+        // With no message box Tab starts outside the question. Its first stop
+        // inside is Keep, wherever the window's other stops happen to be.
+        super::steps_into(|| {
+            press(cx, "tab");
+            cx.update(|window, cx| (window.focused(cx), super::in_front_dialog(window, cx)))
+        })
+        .expect("Tab did not reach Keep");
     }
+    press(cx, "tab");
 }
 
-/// It puts the keyboard on `button`, and presses nothing.
-fn right_click(cx: &mut VisualTestContext, button: &'static str) {
+/// The second question consumes Tab. A right click cannot focus its OK button either.
+fn check_confirm_focus(cx: &mut VisualTestContext) {
     let before = cx.update(|window, cx| window.focused(cx));
-    let at = cx.debug_bounds(button).expect("a button").center();
+    press(cx, "tab");
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
+    let at = cx.debug_bounds("confirm-ok").expect("a button").center();
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     cx.run_until_parked();
     let now = cx.update(|window, cx| window.focused(cx));
-    assert!(now.is_some() && now != before, "{button} hasn't got it");
+    assert_eq!(now, before);
 }
 
 fn click(cx: &mut VisualTestContext, button: &'static str) {
@@ -88,13 +99,9 @@ fn click(cx: &mut VisualTestContext, button: &'static str) {
 
 #[test]
 fn no_key_discards_a_worktree() {
-    for (changes, with_tab, key) in [
-        (true, true, "enter"),
-        (true, true, "space"),
-        (false, false, "enter"),
-    ] {
+    for (changes, key) in [(true, "enter"), (true, "space"), (false, "enter")] {
         with_a_question(changes, |cx, main, wt| {
-            to_discard(cx, main, with_tab);
+            to_discard(cx, main, changes);
             press(cx, key);
             assert!(wt.path.exists(), "{key} deleted it");
             let work = if changes {
@@ -116,8 +123,7 @@ fn no_key_discards_a_worktree() {
             assert_eq!(questions(cx, main), ["fixture"]);
             press(cx, key);
             assert!(wt.path.exists(), "{key} deleted it the second time");
-            // Also with the keyboard on the button that says yes.
-            right_click(cx, "confirm-ok");
+            check_confirm_focus(cx);
             for next in ["enter", "space"] {
                 press(cx, next);
                 assert!(wt.path.exists(), "{next} on the button deleted it");
@@ -167,7 +173,7 @@ fn it_doesnt_take_the_place_of_another_question() {
         });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
-        to_discard(cx, main, false);
+        to_discard(cx, main, true);
         press(cx, "enter");
         assert!(wt.path.exists(), "it deleted the worktree");
         let open = asks_again(cx, main);

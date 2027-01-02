@@ -45,7 +45,7 @@ impl TalkKeys {
 /// With the link key up, nobody holds it to talk any more. The hold itself may not know that
 /// yet: a page in a browser pane that was clicked meanwhile gets its key-up.
 fn see_link_key(modifiers: Modifiers, cx: &App) {
-    if !modifiers.secondary()
+    if !modifiers.secondary(cx)
         && let Some(keys) = cx.try_global::<TalkKeys>()
     {
         keys.set_held(false);
@@ -55,7 +55,7 @@ fn see_link_key(modifiers: Modifiers, cx: &App) {
 /// Whether `modifiers` has the key that opens a link with a click, held for that.
 fn link_key(modifiers: Modifiers, cx: &App) -> bool {
     let talking = cx.try_global::<TalkKeys>().is_some_and(TalkKeys::are_held);
-    modifiers.secondary() && !talking
+    modifiers.secondary(cx) && !talking
 }
 
 /// gpui element rendering one [`TerminalSession`].
@@ -105,13 +105,6 @@ impl TerminalElement {
     }
 }
 
-impl IntoElement for TerminalElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 /// Font metrics computed during layout and reused while painting.
 pub struct TermLayout {
     cell_width: Pixels,
@@ -140,21 +133,73 @@ impl TermLayout {
     }
 }
 
+/// Preferred monospace families on Linux/Unix, in priority order.
+pub const LINUX_MONO_FONTS: &[&str] = &[
+    "Source Code Pro",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+];
+
+/// Pick the first installed Linux monospace family, falling back to
+/// `"DejaVu Sans Mono"` when none of the probes report installed (e.g. a
+/// headless test stub).
+pub fn select_linux_mono_font(is_installed: impl Fn(&str) -> bool) -> &'static str {
+    LINUX_MONO_FONTS
+        .iter()
+        .copied()
+        .find(|family| is_installed(family))
+        .unwrap_or("DejaVu Sans Mono")
+}
+
+/// Resolve the platform's default monospace family (cached once per process on
+/// Linux/Unix). Uses the same missing-family probe sentinel as gpui-component
+/// so it hits GPUI's font cache without emitting extra startup warnings.
+fn resolve_default_mono_font(resolve: impl Fn(&Font) -> gpui::FontId) -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = resolve;
+        "Menlo".into()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = resolve;
+        "Consolas".into()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        use std::sync::OnceLock;
+        const MISSING: &str = "gpui-kit-font-that-is-not-installed";
+        static RESOLVED: OnceLock<SharedString> = OnceLock::new();
+        RESOLVED
+            .get_or_init(|| {
+                let missing = resolve(&gpui::font(MISSING));
+                let chosen =
+                    select_linux_mono_font(|family| resolve(&gpui::font(family)) != missing);
+                SharedString::from(chosen)
+            })
+            .clone()
+    }
+}
+
+/// The platform's default monospace family: `"Source Code Pro"` first on Linux
+/// when installed (falling back to `"DejaVu Sans Mono"`, `"Liberation Mono"`,
+/// `"Noto Sans Mono"`), `"Menlo"` on macOS, `"Consolas"` on Windows.
+pub fn default_mono_font(cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    resolve_default_mono_font(|font| text_system.resolve_font(font))
+}
+
 /// The regular face a terminal grid is measured and drawn in: `family`, or the
 /// platform's monospace default when it's empty.
-pub(crate) fn terminal_font(family: &SharedString) -> Font {
+pub(crate) fn terminal_font(family: &SharedString, window: &Window) -> Font {
     // Use a concrete, installed monospace face. The generic "monospace"
     // family does not resolve in gpui's font database and silently falls
     // back to a proportional font, which breaks fixed-width cell layout
     // (glyphs get force-spread to a wrong advance width).
-    #[cfg(target_os = "macos")]
-    let default_family = "Menlo";
-    #[cfg(target_os = "windows")]
-    let default_family = "Consolas";
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let default_family = "DejaVu Sans Mono";
     let family: SharedString = if family.is_empty() {
-        default_family.into()
+        let text_system = window.text_system();
+        resolve_default_mono_font(|font| text_system.resolve_font(font))
     } else {
         family.clone()
     };
@@ -162,10 +207,10 @@ pub(crate) fn terminal_font(family: &SharedString) -> Font {
         family,
         features: FontFeatures::disable_ligatures(),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Source Code Pro".into(),
             "DejaVu Sans Mono".into(),
             "Liberation Mono".into(),
             "Noto Sans Mono".into(),
-            "Source Code Pro".into(),
             "Menlo".into(),
             "Consolas".into(),
         ])),
@@ -216,7 +261,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let font_size = self.font_size;
-        let font = terminal_font(&self.font_family);
+        let font = terminal_font(&self.font_family, window);
         let font_bold = Font {
             weight: FontWeight::BOLD,
             ..font.clone()
@@ -2523,7 +2568,9 @@ impl TerminalElement {
             let cw = f32::from(cell_width);
             let lh = f32::from(line_height);
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || e.modifiers.secondary() || cx.has_active_drag()
+                if phase != DispatchPhase::Bubble
+                    || e.modifiers.secondary(cx)
+                    || cx.has_active_drag()
                 {
                     return;
                 }
@@ -2716,7 +2763,7 @@ impl TerminalElement {
             let session = self.session.clone();
             let hitbox = hitbox.clone();
             let instance_id = self.instance_id;
-            window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                 // Also under a bar that keeps clicks off the terminal.
                 if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
@@ -3204,7 +3251,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3245,7 +3292,7 @@ mod tests {
         cx.update_window(handle2, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -3254,7 +3301,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3516,7 +3563,7 @@ mod tests {
         // Warm the background GitHub lookup via Ctrl+hover.
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_move(pos, None, Modifiers::secondary_key());
+            visual.simulate_mouse_move(pos, None, cx.read(Modifiers::secondary_key));
         }
         cx.run_until_parked();
         assert_eq!(
@@ -3527,8 +3574,8 @@ mod tests {
         // 1. Ctrl/Cmd+left-click opens the issue link.
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_down(pos, MouseButton::Left, Modifiers::secondary_key());
-            visual.simulate_mouse_up(pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_down(pos, MouseButton::Left, cx.read(Modifiers::secondary_key));
+            visual.simulate_mouse_up(pos, MouseButton::Left, cx.read(Modifiers::secondary_key));
         }
         assert_eq!(
             opened.lock().as_slice(),
@@ -3716,7 +3763,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: md_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3757,7 +3804,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: path_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3789,7 +3836,7 @@ mod tests {
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position: pos,
                         pressed_button: None,
-                        modifiers: Modifiers::secondary_key(),
+                        modifiers: Modifiers::secondary_key(cx),
                     }),
                     cx,
                 );
@@ -3807,8 +3854,16 @@ mod tests {
         let fast_pos = at_cell(8, 3);
         {
             let mut visual = VisualTestContext::from_window(handle, &cx);
-            visual.simulate_mouse_down(fast_pos, MouseButton::Left, Modifiers::secondary_key());
-            visual.simulate_mouse_up(fast_pos, MouseButton::Left, Modifiers::secondary_key());
+            visual.simulate_mouse_down(
+                fast_pos,
+                MouseButton::Left,
+                cx.read(Modifiers::secondary_key),
+            );
+            visual.simulate_mouse_up(
+                fast_pos,
+                MouseButton::Left,
+                cx.read(Modifiers::secondary_key),
+            );
         }
         cx.run_until_parked();
         assert_eq!(opened.lock().as_slice(), ["file:///srv/app/fast.rs#L9"]);
@@ -3820,7 +3875,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: osc_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3838,7 +3893,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: bad_pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3898,7 +3953,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -3907,7 +3962,7 @@ mod tests {
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pos,
                     pressed_button: None,
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                 }),
                 cx,
             );
@@ -3939,7 +3994,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: Modifiers::secondary_key(),
+                    modifiers: Modifiers::secondary_key(cx),
                     capslock: gpui::Capslock::default(),
                 }),
                 cx,
@@ -4297,7 +4352,7 @@ mod tests {
         let selected = session.selection_to_string().expect("selected");
 
         // You went on somewhere else meanwhile.
-        visual.update(|window, _| window.blur());
+        visual.update(|window, cx| window.blur(cx));
         visual.simulate_mouse_down(from, MouseButton::Right, none);
         visual.simulate_mouse_up(from, MouseButton::Right, none);
         let copied = visual.read_from_clipboard().and_then(|c| c.text());
@@ -4305,5 +4360,28 @@ mod tests {
         let focus = view.read_with(&visual.cx, |v, cx| v.focus_handle(cx));
         assert!(visual.update(|window, _| focus.is_focused(window)));
         session.kill();
+    }
+
+    #[test]
+    fn linux_mono_font_prefers_source_code_pro_then_falls_back() {
+        use super::select_linux_mono_font;
+
+        assert_eq!(
+            select_linux_mono_font(|f| matches!(f, "Source Code Pro" | "DejaVu Sans Mono")),
+            "Source Code Pro"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| matches!(f, "DejaVu Sans Mono" | "Liberation Mono")),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| f == "Liberation Mono"),
+            "Liberation Mono"
+        );
+        assert_eq!(
+            select_linux_mono_font(|f| f == "Noto Sans Mono"),
+            "Noto Sans Mono"
+        );
+        assert_eq!(select_linux_mono_font(|_| false), "DejaVu Sans Mono");
     }
 }

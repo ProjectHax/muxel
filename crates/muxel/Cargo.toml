@@ -15,8 +15,9 @@ path = "src/main.rs"
 env_logger = "0.11"
 gpui.workspace = true
 gpui_platform.workspace = true
+gpui-base.workspace = true
 gpui-component.workspace = true
-gpui-component-assets.workspace = true
+gpui-kit-assets.workspace = true
 muxel-core.workspace = true
 muxel-terminal.workspace = true
 muxel-store.workspace = true
@@ -42,11 +43,11 @@ notify = "7.0.0"
 notify-rust = "4"
 # debug-embed: always bake files into the binary, even in debug builds.
 # Without this, rust-embed reads icons from disk under CARGO_MANIFEST_DIR
-# (e.g. the primary user's .cargo/git/checkouts/gpui-component-*/assets). That breaks
+# (e.g. the primary user's Cargo registry). That breaks
 # secondary Windows identities (AgentWorker via runas) which cannot read the
 # primary user's profile — title-bar min/max/close and other gpui-component
 # icons render as empty gray plates. Feature unification applies this to
-# gpui-component-assets as well.
+# gpui-kit-assets as well.
 rust-embed = { version = "8", features = ["debug-embed"] }
 # Decode the embedded app icon (PNG) to RGBA for the Windows/macOS tray icon, and
 # re-encode a clipboard image an agent can't take (TIFF, BMP, …) as PNG before it is
@@ -166,14 +167,18 @@ objc2-foundation = "0.3"
 core-foundation = "0.10"
 
 # --- Built-in browser (system webview via wry; no bundled Chromium) ---
-# macOS/Windows: an embedded in-pane webview via gpui-component's gpui-wry
+# macOS/Windows: an embedded in-pane webview via gpui-webview
 # (WKWebView / WebView2 as a native child of the gpui window). Pinned to the
-# same gpui-component rev so the `gpui` types unify.
+# same version as gpui-component so the `gpui` types unify.
 # Present pump (see `spawn_present_pump` in main.rs): the same `windows` crate
 # version gpui_windows already pins, so this adds nothing new to the tree.
 [target.'cfg(target_os = "windows")'.dependencies]
-webview2-com = "=0.38.2"
-windows-webview = { package = "windows", version = "0.61" }
+webview2-com = "0.39"
+windows-webview = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows = { version = "0.57", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -195,16 +200,15 @@ windows = { version = "0.57", features = [
 ] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-gpui-wry = { git = "https://github.com/longbridge/gpui-component", rev = "26cc9366abb27ccedce386ac99a615a8fa7018da" }
-# The same lb-wry release gpui-wry pins, so the `wry` types unify.
-wry = { version = "0.53.3", package = "lb-wry" }
+gpui-webview = "=1.2.0"
+# Match gpui-webview so both use the same wry types.
+wry = "0.57.3"
 
 # Linux: gpui can't host a WebKitGTK child (no GTK loop; XEmbed is X11-only), so
 # the browser is a separate muxel-managed window: `muxel --browser <url>` runs a
-# WebKitGTK window via wry + gtk (see browser_helper.rs). lb-wry is the same wry
-# lineage gpui-wry uses; gtk 0.18 is the matching gtk-rs release.
+# WebKitGTK window via wry + gtk (see browser_helper.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-wry = { version = "0.53.3", package = "lb-wry" }
+wry = "0.57.3"
 gtk = "0.18"
 # Reading the lid from logind over D-Bus — see power.rs. zbus is already in the
 # tree (notify-rust, ksni) with these same features; `blocking-api` only adds
@@ -222,9 +226,8 @@ winresource = "0.1"
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 muxel-store = { workspace = true, features = ["test-support"] }
-# GPUI's own scheduler, at the revision Cargo.lock pins for gpui. GPUI doesn't
-# hand out the settings of its test scheduler.
-scheduler = { git = "https://github.com/zed-industries/zed" }
+# GPUI doesn't expose its test scheduler's settings.
+scheduler = { version = "=0.3.0", package = "gpui_scheduler" }
 
 # --- Linux .deb packaging (cargo-deb) ---
 # Asset source paths are resolved relative to THIS crate's directory, so files

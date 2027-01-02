@@ -418,31 +418,29 @@ impl MuxelApp {
             self.accomplishments_window = None;
         }
         let app = cx.weak_entity();
-        let snapshot = self.accomplishments_snapshot();
         let bounds = Bounds::centered(None, size(px(560.0), px(720.0)), cx);
-        let opened = cx.open_window(
+        self.request_window(
+            Opening::Accomplishments,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(360.0), px(320.0))),
                 ..crate::window_options()
             },
-            move |window, cx| {
+            cx,
+            move |this, handle, window, cx| {
                 ui_profile::register_profile_window(
                     ui_profile::ProfileWindowKind::Auxiliary,
                     window,
                 );
                 window.set_window_title("muxel — accomplishments");
-                // Renders from `snapshot`; it must not read the app, whose update
-                // this runs inside.
+                let snapshot = this.accomplishments_snapshot();
                 let view =
                     cx.new(|cx| AccomplishmentsOverview::new(app, snapshot, true, window, cx));
-                cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(cx.theme().background))
+                this.accomplishments_window = Some(handle);
+                this.refresh_all_accomplishments(cx);
+                Some(view.into())
             },
         );
-        if let Ok(handle) = opened {
-            self.accomplishments_window = Some(handle);
-            self.refresh_all_accomplishments(cx);
-        }
     }
 
     /// What the overview shows, copied out of the cache.

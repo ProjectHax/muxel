@@ -630,7 +630,7 @@ fn a_path_the_host_confirms_late_leaves_the_keyboard_where_you_went() {
             let tab = format!("tab-{}", term.simple());
             let tab = visual.debug_bounds(tab.leak()).expect("the tab is drawn");
             let position = tab.bottom_left() + point(px(60.0), px(60.0));
-            let (button, modifiers) = (MouseButton::Left, Modifiers::secondary_key());
+            let (button, modifiers) = (MouseButton::Left, visual.read(Modifiers::secondary_key));
             // Without waiting for the host in between.
             visual.update(|window, cx| {
                 let down = MouseDownEvent {

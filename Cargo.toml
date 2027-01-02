@@ -1,14 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray", "crates/muxel-web", "crates/ztracing"]
+members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray", "crates/muxel-web"]
 exclude = ["vendor/portable-pty"]
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
-
-# gpui is Apache-licensed but asks for this GPL-licensed crate of Zed's; see its lib.rs.
-[patch."https://github.com/zed-industries/zed"]
-ztracing = { path = "crates/ztracing" }
+# Temporary patch until a gpui-component release >1.2.0 ships with
+# longbridge/gpui-kit#5336 (keeping the replacement text when reopening Replace).
+gpui-base = { git = "https://github.com/longbridge/gpui-kit", rev = "55ac233dfcfa698311b3b3b318825676ce4736f5" }
+gpui-component = { git = "https://github.com/longbridge/gpui-kit", rev = "55ac233dfcfa698311b3b3b318825676ce4736f5" }
+gpui-kit-assets = { git = "https://github.com/longbridge/gpui-kit", rev = "55ac233dfcfa698311b3b3b318825676ce4736f5" }
+gpui-webview = { git = "https://github.com/longbridge/gpui-kit", rev = "55ac233dfcfa698311b3b3b318825676ce4736f5" }
 
 [workspace.package]
 version = "0.4.8"
@@ -19,24 +21,23 @@ repository = "https://github.com/projecthax/muxel"
 
 [workspace.dependencies]
 # --- GPUI (Zed's UI framework) ---
-# Keep the direct dependencies on the same unqualified Git source used by
-# gpui-component so Cargo resolves one GPUI type family. Cargo.lock pins that
-# shared source to cc053a4a, gpui-component's tested Zed revision.
-gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = [
+# Match the GPUI release used by gpui-component so both use the same types.
+gpui = { version = "=0.3.0", features = ["profiler"] }
+gpui_platform = { version = "=0.3.0", features = [
     "font-kit",
     "x11",
     "wayland",
 ] }
 
 # --- UI component library (Longbridge) ---
-# Pinned through the inline-image Markdown newline fix (upstream #2676).
 # `tree-sitter-languages` enables all bundled syntax-highlighting grammars for
-# the code-editor panes (InputState::code_editor).
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "26cc9366abb27ccedce386ac99a615a8fa7018da", features = [
+# the code-editor panes (EditorState).
+gpui-component = { version = "=1.2.0", features = [
     "tree-sitter-languages",
 ] }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "26cc9366abb27ccedce386ac99a615a8fa7018da", package = "gpui-component-assets" }
+# Text selection and the shared input state.
+gpui-base = "=1.2.0"
+gpui-kit-assets = "=1.2.0"
 
 # --- workspace-internal crates (added in later phases) ---
 muxel-cloud = { path = "crates/muxel-cloud" }

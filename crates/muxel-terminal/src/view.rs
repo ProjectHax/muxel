@@ -163,7 +163,7 @@ pub fn pane_grid(
     font_size: f32,
     pane: Size<Pixels>,
 ) -> (u16, u16) {
-    let font = crate::element::terminal_font(font_family);
+    let font = crate::element::terminal_font(font_family, window);
     let (cell_width, line_height) = crate::element::cell_size(window, &font, px(font_size));
     let margin = TERM_INSET * 2.0;
     crate::element::grid_in(
@@ -7177,7 +7177,7 @@ mod macos_agent_edit_tests {
         assert_eq!(shell_writes, 0);
     }
 
-    fn key(chord: &str) -> KeyDownEvent {
+    fn key(chord: &'static str) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: Keystroke::parse(chord).unwrap(),
             is_held: false,

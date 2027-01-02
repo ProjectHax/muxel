@@ -158,9 +158,10 @@ pub fn voices_for_language<'v>(
 /// A trailing odd byte is ignored rather than panicking — a truncated response
 /// should cost you the last sample, not the process.
 pub fn decode_pcm_s16le(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / -(i16::MIN as f32))
+    let (samples, _) = bytes.as_chunks::<2>();
+    samples
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample) as f32 / -(i16::MIN as f32))
         .collect()
 }
 

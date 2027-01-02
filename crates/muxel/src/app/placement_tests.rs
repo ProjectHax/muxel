@@ -1537,7 +1537,7 @@ fn reopening_a_popped_out_file_or_diff_focuses_its_window_instead_of_docking_a_c
         let (file_window, file_focus) = popped(cx, file);
         let (diff_window, diff_focus) = popped(cx, diff);
         for window in [file_window, diff_window] {
-            window.update(cx, |_, window, _| window.blur()).unwrap();
+            window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
         }
         let main_focus = focused(cx, main);
         let still_one_of_each = |cx: &mut TestAppContext, what: &str| {
@@ -1631,7 +1631,7 @@ fn reopening_the_page_a_popped_out_browser_went_to_focuses_it() {
             view.navigate("https://example.test/second", cx)
         });
         page_window
-            .update(cx, |_, window, _| window.blur())
+            .update(cx, |_, window, cx| window.blur(cx))
             .unwrap();
         let main_focus = focused(cx, main);
         main.update(cx, |_, window, _| window.activate_window())
@@ -2466,15 +2466,19 @@ fn a_popped_out_agent_whose_notification_is_clicked_takes_focus_in_its_window() 
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
         let (agent, focus) = waiting_agent(cx, main, pid, None);
+        main.update(cx, |app, window, cx| {
+            app.pop_out_instance(agent, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
         let popout: AnyWindowHandle = main
-            .update(cx, |app, window, cx| {
-                app.pop_out_instance(agent, window, cx);
+            .update(cx, |app, _, _| {
                 app.add_notification(agent, NotifKind::Done, "agent", "repo");
                 app.popouts[&agent].window.into()
             })
             .unwrap();
         cx.run_until_parked();
-        cx.update_window(popout, |_, window, _| window.blur())
+        cx.update_window(popout, |_, window, cx| window.blur(cx))
             .unwrap();
         main.update(cx, |_, window, _| window.activate_window())
             .unwrap();

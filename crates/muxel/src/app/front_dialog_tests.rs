@@ -239,7 +239,7 @@ fn you_stop(cx: &mut VisualTestContext) {
 /// Press `key` and let it go, as a button needs it.
 fn press(cx: &mut VisualTestContext, key: &str) {
     key_down(cx, key, false);
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse_with_os(key, cx.read(|cx| cx.platform_info().os)).unwrap();
     cx.simulate_event(KeyUpEvent { keystroke });
     cx.run_until_parked();
 }
@@ -247,7 +247,7 @@ fn press(cx: &mut VisualTestContext, key: &str) {
 /// `again`: it's still down, and Windows sends it once more.
 fn key_down(cx: &mut VisualTestContext, key: &str, again: bool) {
     cx.simulate_event(KeyDownEvent {
-        keystroke: Keystroke::parse(key).unwrap(),
+        keystroke: Keystroke::parse_with_os(key, cx.read(|cx| cx.platform_info().os)).unwrap(),
         is_held: again,
         prefer_character_input: false,
     });
@@ -382,7 +382,7 @@ fn no_key_dismisses_a_reminder() {
                 assert_eq!(answered, steps > 0, "{steps} × {way}, {keys}");
             }
         }
-        // A right click puts the keyboard on the button.
+        // Dismiss is outside the tab order. A right click must not focus it either.
         for button in ["reminder-dismiss-pop-0", "reminder-dismiss-all"] {
             open(cx);
             let before = focused(cx);
@@ -390,7 +390,7 @@ fn no_key_dismisses_a_reminder() {
             cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
             cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
             cx.run_until_parked();
-            assert_ne!(focused(cx), before, "{button} hasn't got it");
+            assert_eq!(focused(cx), before, "{button} took the keyboard");
             for key in ["enter", "space"] {
                 press(cx, key);
                 assert_eq!(left(), [true; 2], "{key} on {button}");
@@ -446,8 +446,8 @@ fn the_windows_own_keys_still_work() {
                 }
                 fixture.open(cx, shows);
                 for key in ["alt-f4", "alt-space"] {
-                    let key = Keystroke::parse(key).unwrap();
-                    let used = cx.update(|window, cx| window.dispatch_keystroke(key.clone(), cx));
+                    let stroke = Keystroke::parse(key).unwrap();
+                    let used = cx.update(|window, cx| window.dispatch_keystroke(stroke, cx));
                     assert!(!used, "{shows:?}, toolbar {toolbar}: {key}");
                 }
                 cx.simulate_keystrokes("f11");

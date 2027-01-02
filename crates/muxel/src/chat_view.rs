@@ -16,7 +16,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::clipboard::Clipboard;
-use gpui_component::input::{self, Input, InputEvent, InputState};
+use gpui_component::input::{self, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
@@ -24,8 +24,8 @@ use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::spinner::Spinner;
 use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar,
+    ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar,
 };
 use muxel_core::Uuid;
 use muxel_core::chat::attach::{self, IMAGE_MAX_BYTES, Refused};
@@ -35,8 +35,8 @@ use muxel_core::chat::{
     AttachmentKind, ChatMessage, ChatPicks, ChatSummary, Harness, Outcome, Role,
 };
 
-use crate::app::MuxelApp;
 use crate::app::markdown_links::open_link;
+use crate::app::{ButtonExt as _, MuxelApp};
 use crate::chat_hub::{ChatHub, Draft};
 use crate::i18n::{t, tf};
 
@@ -277,7 +277,7 @@ pub(crate) struct ChatView {
     /// The picks are the person's, or the open chat's, and not a guess made
     /// before the chats were listed.
     picks_settled: bool,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     drafts: Vec<Draft>,
     /// Why something the person asked for didn't happen.
     notice: Option<String>,
@@ -306,7 +306,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
                 .placeholder(t("Message"))
@@ -1332,7 +1332,7 @@ impl ChatView {
                 .small()
                 .primary()
                 .icon(IconName::ArrowUp)
-                .disabled(!ready)
+                .off(!ready, cx)
                 .tooltip(t("Send"))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
@@ -1376,7 +1376,7 @@ impl ChatView {
                                     cx.stop_propagation();
                                 }
                             }))
-                            .child(Input::new(&self.input).appearance(false)),
+                            .child(Textarea::new(&self.input).appearance(false)),
                     )
                     .child(
                         div()
@@ -1549,7 +1549,7 @@ impl ChatView {
             .icon(IconName::Globe)
             .label(t("Web"))
             .selected(on)
-            .disabled(!able)
+            .off(!able, cx)
             .tooltip(if !able {
                 tf(
                     "{harness} has no web search",

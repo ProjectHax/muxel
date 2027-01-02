@@ -2565,6 +2565,9 @@ feature is added or changed, update the matching entry here in the same change**
   such as Big5) is never saved over, and its pane says why it can't be edited. A
   file over 8 MB also says so in a dialog when it's opened or saved. A save that
   fails is reported in the notifications feed and leaves the pane unsaved.
+- **Multiple cursors** — `Alt+click` adds a cursor in the editor. `Alt+Shift+drag`
+  selects a rectangular block. Typing edits all selected lines at once.
+  Popping the file out into a new window keeps only one cursor.
 - **File browser** — a second, toggleable sidebar (the project row's **files**
   button) showing the project's files as an expandable, gitignore-aware folder
   tree with a search box; click a file to open it in an editor. Resizable; width
@@ -3420,7 +3423,8 @@ feature is added or changed, update the matching entry here in the same change**
   text, borders, the selected section, switches), which a test checks for every
   theme.
 - **Sizing** — whole-app zoom plus independent UI, terminal, and code/diff font
-  sizes.
+  sizes. On Linux, the default monospace font prefers installed `Source Code Pro`
+  before falling back to `DejaVu Sans Mono`, `Liberation Mono`, and `Noto Sans Mono`.
 - **Keybindings** — every shortcut listed by what it does, grouped, with its
   keys drawn as key caps. Click one and press the new keys to rebind it (Esc
   cancels); the old keys stop working at once. A shortcut that differs from its

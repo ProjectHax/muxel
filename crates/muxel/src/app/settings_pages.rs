@@ -748,6 +748,7 @@ impl MuxelApp {
                         cx.notify();
                     }),
                 )
+                .debug_selector(move || id.into())
             };
         vec![
             Block::Group(Group::new(
@@ -1250,7 +1251,7 @@ impl MuxelApp {
                             .ghost()
                             .small()
                             .label(t("Normal"))
-                            .disabled((rate - 1.0).abs() < 0.05)
+                            .off((rate - 1.0).abs() < 0.05, cx)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.settings.tts_rate = 1.0;
                                 this.persist_settings();
@@ -1330,7 +1331,7 @@ impl MuxelApp {
                     .ghost()
                     .small()
                     .label(t("Default"))
-                    .disabled(days == accomplishments::DEFAULT_RETENTION_DAYS)
+                    .off(days == accomplishments::DEFAULT_RETENTION_DAYS, cx)
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.set_accomplishment_retention(
                             accomplishments::DEFAULT_RETENTION_DAYS,
@@ -1540,7 +1541,7 @@ impl MuxelApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(ColorPicker::new(&self.settings_ui.proj_color).small())
+            .child(project_color_button(&self.settings_ui.proj_color))
             .child(
                 div()
                     .text_xs()

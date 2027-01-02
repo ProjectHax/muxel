@@ -822,7 +822,7 @@ impl MuxelApp {
             .label(t("Dismiss"))
             .tab_stop(dismiss_by_key)
             .on_click(cx.listener(move |this, event: &ClickEvent, _w, cx| {
-                // A right click puts the keyboard there all the same.
+                // Keep the keyboard guard even when Dismiss is outside the tab order.
                 if dismiss_by_key || !event.is_keyboard() {
                     this.dismiss_reminder(pid, id.clone(), cx)
                 }

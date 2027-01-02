@@ -952,16 +952,16 @@ impl MuxelApp {
                 .primary()
                 .small()
                 .label(t("Pull now"))
-                .disabled(!actions.pull_now)
+                .off(!actions.pull_now, cx)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.pull_library_now(id, cx)))
                 .into_any_element(),
             title_button("resync-library", t("Re-sync"))
                 .tooltip(t("Re-sync from repository"))
-                .disabled(!actions.resync)
+                .off(!actions.resync, cx)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.request_library_resync(id, cx)))
                 .into_any_element(),
             delete_button("remove-library", t("Remove"))
-                .disabled(!actions.remove)
+                .off(!actions.remove, cx)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.remove_library(id, cx)))
                 .into_any_element(),
         ];
@@ -1525,7 +1525,7 @@ impl MuxelApp {
                                 Button::new("lib-switch-on-confirm")
                                     .primary()
                                     .label(t("Turn on"))
-                                    .disabled(!can_confirm)
+                                    .off(!can_confirm, cx)
                                     .on_click(
                                         cx.listener(|this, _e, _w, cx| this.confirm_library_dialog(cx)),
                                     ),
@@ -2411,7 +2411,7 @@ impl MuxelApp {
                                 Button::new("wf-switch-on-confirm")
                                     .primary()
                                     .label(t("Switch on"))
-                                    .disabled(blocked.is_some())
+                                    .off(blocked.is_some(), cx)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.confirm_workflow_dialog(cx)
                                     })),
@@ -2506,7 +2506,7 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::Copy)
                     .tooltip(action.tooltip)
-                    .disabled(!action.enabled)
+                    .off(!action.enabled, cx)
                     .on_click(cx.listener(move |this, _e, window, cx| {
                         // Only the copy, never the row's own action.
                         cx.stop_propagation();
@@ -2669,7 +2669,7 @@ impl MuxelApp {
                         .ghost()
                         .xsmall()
                         .label(loop_toggle_label(on))
-                        .disabled(!toggle_enabled)
+                        .off(!toggle_enabled, cx)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             // Only the toggle, never the row's own action.
                             cx.stop_propagation();

@@ -1666,7 +1666,7 @@ impl MuxelApp {
                         .outline()
                         .small()
                         .label(t("Move up"))
-                        .disabled(!can_up)
+                        .off(!can_up, cx)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             if command {
                                 this.move_command_step(false, cx)
@@ -1680,7 +1680,7 @@ impl MuxelApp {
                         .outline()
                         .small()
                         .label(t("Move down"))
-                        .disabled(!can_down)
+                        .off(!can_down, cx)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             if command {
                                 this.move_command_step(true, cx)
@@ -1709,7 +1709,7 @@ impl MuxelApp {
                 .small()
                 .icon(IconName::Plus)
                 .label(t("Add review step"))
-                .disabled(draft.reviews.len() >= MAX_REVIEW_STEPS)
+                .off(draft.reviews.len() >= MAX_REVIEW_STEPS, cx)
                 .on_click(cx.listener(|this, _e, window, cx| this.add_review_step(window, cx))),
         );
         // At the most commands, the button says why it is off.
@@ -1720,7 +1720,7 @@ impl MuxelApp {
             .label(t("Add command"));
         buttons = buttons.child(if draft.commands.len() >= MAX_COMMANDS {
             add_command
-                .disabled(true)
+                .off(true, cx)
                 .tooltip(workflow_problem_label(&WorkflowProblem::TooManyCommands))
         } else {
             add_command

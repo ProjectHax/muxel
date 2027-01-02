@@ -1550,6 +1550,31 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
 }
 
 #[test]
+fn closing_a_pane_cancels_its_pending_popout_and_undo_restores_it_docked() {
+    with_app(|cx, main| {
+        let pid = project(cx, main);
+        let (iid, _, child) = terminal(cx, main, pid);
+        let group = main
+            .update(cx, |app, window, cx| {
+                app.pop_out_instance(iid, window, cx);
+                app.hold_closes(vec![(iid, false)], None, cx).unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |app, window, cx| {
+            assert!(!app.popouts.contains_key(&iid));
+            app.undo_close(group, window, cx);
+            assert_eq!(app.workspace.project(pid).unwrap().instances(), vec![iid]);
+            assert!(Arc::ptr_eq(
+                app.terminals[&iid].read(cx).session(),
+                &child.session
+            ));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
 fn idle_agent_close_holds_process_and_undo_restores_tab_order() {
     with_app(|cx, window| {
         let pid = project(cx, window);
@@ -2115,17 +2140,24 @@ fn workspace_switch_keeps_newly_working_hold_and_finishes_unchanged_hold() {
     });
 }
 
+fn pop_out(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    pane: Uuid,
+) -> WindowHandle<gpui_component::Root> {
+    main.update(cx, |app, window, cx| app.pop_out_instance(pane, window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    main.read_with(cx, |app, _| app.popouts[&pane].window)
+        .unwrap()
+}
+
 #[test]
 fn popout_os_close_follows_the_close_rule() {
     with_app(|cx, window| {
         let pid = project(cx, window);
         let (pane, _, child) = terminal(cx, window, pid);
-        let popup = window
-            .update(cx, |app, window, cx| {
-                app.pop_out_instance(pane, window, cx);
-                app.popouts[&pane].window
-            })
-            .unwrap();
+        let popup = pop_out(cx, window, pane);
         let mut visual = VisualTestContext::from_window(popup.into(), cx);
         // This fixture is a running Windows command with no OSC 133 prompt
         // evidence. Native close must ask, rather than treating output quiet as idle.
@@ -2600,14 +2632,18 @@ fn ctl_close_focused_uses_the_popout_with_the_keyboard() {
         let pid = project(cx, window);
         let (docked, _, first) = terminal(cx, window, pid);
         let (popped, view, second) = terminal(cx, window, pid);
-        let popup = window
+        window
             .update(cx, |app, window, cx| {
                 app.pop_out_instance(popped, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let popup = window
+            .update(cx, |app, _, _| {
                 app.active_instance = Some(docked);
                 app.popouts[&popped].window
             })
             .unwrap();
-        cx.run_until_parked();
         popup
             .update(cx, |_, window, cx| {
                 window.activate_window();
@@ -3748,8 +3784,11 @@ fn ctl_close_cannot_discard_composing_text_even_between_windows() {
             .update(cx, |app, window, cx| {
                 app.drain_editor_redocks(window, cx);
                 app.pop_out_instance(file, window, cx);
-                assert!(app.popouts.contains_key(&file));
             })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| assert!(app.popouts.contains_key(&file)))
             .unwrap();
         let close = json!({"cmd":"close","agents":[file],"force":true});
         let refused = ask(cx, window, 9, close);
@@ -5737,7 +5776,7 @@ fn closing_a_terminal_that_runs_without_tmux_leaves_that_session_alone() {
             let (pane, _, _child) = start(cx, window, pid);
             let (_, path) = clean_worktree(cx, window, pid, pane);
             window
-                .update(cx, |app, window, cx| {
+                .update(cx, |app, _, cx| {
                     if on_host {
                         let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
                         app.workspace.project_mut(pid).unwrap().remote =
@@ -5755,10 +5794,12 @@ fn closing_a_terminal_that_runs_without_tmux_leaves_that_session_alone() {
                     assert_eq!(asks, (in_tmux, in_tmux), "{case}");
                     let ends = app.sessions_quit_ends(cx).len();
                     assert_eq!(ends, usize::from(in_tmux), "{case}");
-
-                    if own_window {
-                        app.pop_out_instance(pane, window, cx);
-                        let own = gpui::AnyWindowHandle::from(app.popouts[&pane].window);
+                })
+                .unwrap();
+            let popup = own_window.then(|| pop_out(cx, window, pane));
+            window
+                .update(cx, |app, _, cx| {
+                    if let Some(own) = popup {
                         app.close_popout(own.window_id(), cx);
                     } else {
                         app.close_instance_inner(pane, "close (without tmux)", cx);
@@ -5789,13 +5830,17 @@ fn a_discard_leaves_the_worktree_of_a_session_that_goes_on() {
             let draft = path.join("draft.txt");
             std::fs::write(&draft, "draft\n").unwrap();
             window
-                .update(cx, |app, window, cx| {
+                .update(cx, |app, _, _| {
                     app._status_timer = gpui::Task::ready(());
                     app.settings.confirm_close_terminal = false;
                     record_session(app, pane);
-                    if own_window {
-                        app.pop_out_instance(pane, window, cx);
-                    }
+                })
+                .unwrap();
+            if own_window {
+                pop_out(cx, window, pane);
+            }
+            window
+                .update(cx, |app, _, cx| {
                     app.request_close_instance(pane, cx);
                     app.dispose_worktree_discard(cx);
                     assert!(app.is_closing(pane));

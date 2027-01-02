@@ -7,7 +7,7 @@
 use crate::i18n::t;
 use gpui::*;
 use gpui_component::color_picker::ColorPickerState;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 use muxel_core::workflow::Workflow;
 use muxel_core::{EnvVar, InjectionMode, PresetKind, SshAuth};
 use uuid::Uuid;
@@ -184,9 +184,9 @@ pub struct SettingsUi {
     pub p_effort: Entity<InputState>,
     pub p_effort_flag: Entity<InputState>,
     pub p_args: Entity<InputState>,
-    pub p_prompt: Entity<InputState>,
+    pub p_prompt: Entity<TextareaState>,
     pub p_inj_flag: Entity<InputState>,
-    pub p_env: Entity<InputState>,
+    pub p_env: Entity<TextareaState>,
     pub p_working_markers: Entity<InputState>,
     pub p_blocked_markers: Entity<InputState>,
     pub p_startup_delay: Entity<InputState>,
@@ -198,13 +198,13 @@ pub struct SettingsUi {
     pub r_preset_id: Option<Uuid>,
     pub r_presses: u8,
     pub r_name: Entity<InputState>,
-    pub r_prompt: Entity<InputState>,
+    pub r_prompt: Entity<TextareaState>,
 
     // Snippet editor.
     pub selected_snippet: Option<Uuid>,
     pub sn_submit: bool,
     pub sn_name: Entity<InputState>,
-    pub sn_text: Entity<InputState>,
+    pub sn_text: Entity<TextareaState>,
 
     // Loop editor.
     pub selected_loop: Option<Uuid>,
@@ -216,7 +216,7 @@ pub struct SettingsUi {
     pub l_exit: bool,
     pub l_enabled: bool,
     pub l_name: Entity<InputState>,
-    pub l_prompt: Entity<InputState>,
+    pub l_prompt: Entity<TextareaState>,
     pub l_interval: Entity<InputState>,
     pub l_hour: Entity<InputState>,
     pub l_minute: Entity<InputState>,
@@ -232,7 +232,7 @@ pub struct SettingsUi {
     pub wf_error: Option<String>,
     pub wf_name: Entity<InputState>,
     /// The shown step's prompt, or the shown command's line.
-    pub wf_prompt: Entity<InputState>,
+    pub wf_prompt: Entity<TextareaState>,
     /// The shown review step's name, or the shown command's.
     pub wf_step_name: Entity<InputState>,
     pub wf_model: Entity<InputState>,
@@ -289,7 +289,7 @@ pub struct SettingsUi {
     pub s_jump: Entity<InputState>,
     pub s_keepalive: Entity<InputState>,
     pub s_strict: Entity<InputState>,
-    pub s_extra: Entity<InputState>,
+    pub s_extra: Entity<TextareaState>,
     /// Shared login identity chosen for the open host (None = inline credentials).
     pub s_identity_id: Option<Uuid>,
 
@@ -338,7 +338,7 @@ pub struct SettingsUi {
     // Read aloud (text-to-speech).
     /// OS voice name, typed — for systems muxel can't list voices on (Linux).
     pub tts_system_voice: Entity<InputState>,
-    pub chat_system_prompt: Entity<InputState>,
+    pub chat_system_prompt: Entity<TextareaState>,
     pub tts_provider_voice: Entity<InputState>,
     pub tts_provider_model: Entity<InputState>,
     /// The OS voices, `(name, locale)`, listed once in the background the first
@@ -540,18 +540,10 @@ impl SettingsUi {
             p_args: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(t("Extra args (quotes group words)"))
             }),
-            p_prompt: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("System prompt"))
-            }),
+            p_prompt: cx.new(|cx| TextareaState::new(window, cx).placeholder(t("System prompt"))),
             p_inj_flag: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("--append-system-prompt"))),
-            p_env: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("KEY=VALUE per line"))
-            }),
+            p_env: cx.new(|cx| TextareaState::new(window, cx).placeholder(t("KEY=VALUE per line"))),
             p_working_markers: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(t("comma-separated; blank = default"))
             }),
@@ -565,17 +557,14 @@ impl SettingsUi {
             r_presses: 3,
             r_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
             r_prompt: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
+                TextareaState::new(window, cx)
                     .placeholder(t("Task prompt — use {{input}} for the run-time details"))
             }),
             selected_snippet: None,
             sn_submit: false,
             sn_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
             sn_text: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("Text typed into the pane"))
+                TextareaState::new(window, cx).placeholder(t("Text typed into the pane"))
             }),
             selected_loop: None,
             l_preset_id: None,
@@ -585,11 +574,8 @@ impl SettingsUi {
             l_exit: false,
             l_enabled: true,
             l_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
-            l_prompt: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("Prompt to run each time"))
-            }),
+            l_prompt: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder(t("Prompt to run each time"))),
             l_interval: cx.new(|cx| InputState::new(window, cx).placeholder("1")),
             l_hour: cx.new(|cx| InputState::new(window, cx).placeholder("9")),
             l_minute: cx.new(|cx| InputState::new(window, cx).placeholder("00")),
@@ -599,9 +585,7 @@ impl SettingsUi {
             wf_error: None,
             wf_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("Name"))),
             wf_prompt: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("What the agent should do each run"))
+                TextareaState::new(window, cx).placeholder(t("What the agent should do each run"))
             }),
             wf_step_name: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("Name (optional)"))),
@@ -658,8 +642,7 @@ impl SettingsUi {
                 .new(|cx| InputState::new(window, cx).placeholder(t("ServerAliveInterval secs"))),
             s_strict: cx.new(|cx| InputState::new(window, cx).placeholder(t("accept-new"))),
             s_extra: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
+                TextareaState::new(window, cx)
                     .placeholder(t("extra -o options, one KEY=VALUE per line"))
             }),
             s_identity_id: None,
@@ -683,8 +666,9 @@ impl SettingsUi {
                 InputState::new(window, cx).placeholder(t("/path/to/project on the remote host"))
             }),
             proj_root_check: RemoteTestState::Idle,
-            font_family: cx
-                .new(|cx| InputState::new(window, cx).placeholder(t("DejaVu Sans Mono"))),
+            font_family: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(muxel_terminal::default_mono_font(cx))
+            }),
             cloud_api_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -715,11 +699,8 @@ impl SettingsUi {
                     .placeholder(muxel_core::stt::DEFAULT_WAKE_PHRASE.to_string())
             }),
             stt_has_key: false,
-            chat_system_prompt: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .placeholder(t("Blank uses muxel's own"))
-            }),
+            chat_system_prompt: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder(t("Blank uses muxel's own"))),
             tts_system_voice: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("OS default voice"))),
             tts_provider_voice: cx.new(|cx| {

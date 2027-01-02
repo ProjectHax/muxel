@@ -1069,7 +1069,7 @@ impl MuxelApp {
                                 .ghost()
                                 .icon(IconName::Play)
                                 .label(t("Test"))
-                                .disabled(!listening)
+                                .off(!listening, cx)
                                 .on_click(cx.listener(|this, _e, _w, cx| this.run_control_test(cx))),
                         ),
                     )
