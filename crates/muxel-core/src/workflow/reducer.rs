@@ -159,6 +159,8 @@ pub enum RunEvent {
     /// Git was asked whether the author changed anything. `Some` is its answer;
     /// `None` means the check itself failed.
     ChangesChecked(Option<bool>),
+    /// Git found nothing while the author still had work running.
+    AuthorStillWorking,
     /// A review's verdict was read.
     VerdictRead(Verdict),
     /// The instruction to fix what a review found was sent to the author, or
@@ -371,6 +373,10 @@ fn author(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
 }
 
 fn checking_changes(state: &mut RunState, event: RunEvent) -> Vec<RunAction> {
+    if event == RunEvent::AuthorStillWorking {
+        state.phase = Phase::Author;
+        return Vec::new();
+    }
     let RunEvent::ChangesChecked(changed) = event else {
         return Vec::new();
     };
@@ -2317,6 +2323,7 @@ mod tests {
             RunEvent::TurnEnded { .. } => "turn_ended",
             RunEvent::CommandDone { .. } => "command_done",
             RunEvent::ChangesChecked(_) => "changes_checked",
+            RunEvent::AuthorStillWorking => "author_still_working",
             RunEvent::VerdictRead(_) => "verdict_read",
             RunEvent::FixSent(_) => "fix_sent",
             RunEvent::Published(_) => "published",
@@ -2336,7 +2343,7 @@ mod tests {
             Phase::Author | Phase::Review { .. } => {
                 matches!(name, "spawned" | "spawn_failed" | "turn_ended")
             }
-            Phase::CheckingChanges => name == "changes_checked",
+            Phase::CheckingChanges => matches!(name, "changes_checked" | "author_still_working"),
             Phase::ReadingVerdict { .. } => name == "verdict_read",
             Phase::Fixing { .. } => matches!(name, "fix_sent" | "turn_ended"),
             Phase::Publishing(_) => name == "published",
@@ -2358,6 +2365,7 @@ mod tests {
             RunEvent::Prepared { worktree: true },
             RunEvent::Prepared { worktree: false },
             RunEvent::PrepareFailed,
+            RunEvent::AuthorStillWorking,
             RunEvent::ChangesChecked(Some(true)),
             RunEvent::ChangesChecked(Some(false)),
             RunEvent::ChangesChecked(None),
@@ -2391,7 +2399,7 @@ mod tests {
     #[test]
     fn every_kind_of_event_is_tried() {
         let kinds: HashSet<_> = every_event().iter().map(variant).collect();
-        assert_eq!(kinds.len(), 11);
+        assert_eq!(kinds.len(), 12);
     }
 
     #[test]

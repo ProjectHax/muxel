@@ -6439,16 +6439,19 @@ impl LoopRun {
         if owner != current_binding_rev {
             return LoopCleanup::Abandon;
         }
-        if !runtime.is_attributable_to(current_binding_rev) {
-            // Uncertainty cannot authorize a close, but it must not retain an
-            // active run forever and prevent later scheduled fires.
+        let attributable = runtime.is_attributable_to(current_binding_rev);
+        self.seen_working |=
+            attributable && runtime.status == AgentStatus::Working && working_after_submission;
+        if !attributable || (self.post_run == PostRunAction::Exit && runtime.has_background_work())
+        {
+            // The cap frees the schedule. It cannot authorize closing an
+            // unverified conversation or killing work still running in it.
             return if elapsed >= MAX_LOOP_RUNTIME {
                 LoopCleanup::Abandon
             } else {
                 LoopCleanup::Continue
             };
         }
-        self.seen_working |= runtime.status == AgentStatus::Working && working_after_submission;
         // Never while it is working again or waiting on someone.
         let settled = matches!(runtime.status, AgentStatus::Idle | AgentStatus::Done);
         if (settled && self.seen_working) || elapsed >= MAX_LOOP_RUNTIME {
@@ -6969,6 +6972,49 @@ mod loop_cleanup_tests {
             );
         }
         session.kill();
+    }
+
+    #[test]
+    fn exit_after_run_keeps_a_pane_with_background_work_even_at_the_cap() {
+        use muxel_core::control::BackgroundWork;
+        for work in [
+            BackgroundWork {
+                shells: 1,
+                ..Default::default()
+            },
+            BackgroundWork {
+                monitors: 1,
+                ..Default::default()
+            },
+            BackgroundWork {
+                subagents: true,
+                ..Default::default()
+            },
+        ] {
+            let launch = Uuid::new_v4();
+            let mut run = run(launch);
+            let mut pane = snapshot(launch, 1, AgentStatus::Working);
+            pane.background = Some(work);
+            let early = Duration::from_secs(10);
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), true, early),
+                LoopCleanup::Continue
+            );
+            pane.status = AgentStatus::Done;
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, early),
+                LoopCleanup::Continue
+            );
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, MAX_LOOP_RUNTIME),
+                LoopCleanup::Abandon
+            );
+            pane.background = None;
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, early),
+                LoopCleanup::Finish
+            );
+        }
     }
 
     #[test]

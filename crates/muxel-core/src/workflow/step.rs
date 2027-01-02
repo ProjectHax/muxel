@@ -87,6 +87,12 @@ pub struct StepWatch {
 }
 
 impl StepWatch {
+    /// Let the same author settle again after an empty change check. Keep
+    /// the launch and conversation pinned to the original submission.
+    pub fn wait_again(&mut self) {
+        self.settled_since = None;
+    }
+
     /// A watch that gives up on the step after `timeout_secs`. 0 means
     /// [`DEFAULT_STEP_TIMEOUT_MINUTES`].
     pub fn new(timeout_secs: u64) -> Self {
