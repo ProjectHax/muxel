@@ -1315,7 +1315,7 @@ feature is added or changed, update the matching entry here in the same change**
   the author's input box holds the fix back as well. A pane stays open when the run is
   done with it if you typed something there and didn't send it. So does the reviewer's
   if you typed into it after its verdict. If you type after a fix is pasted,
-  muxel leaves Enter to you.
+  muxel doesn't press Enter, and the run ends needing your attention.
 - **Schedule** — run by hand, every N minutes or hours, or at one or more times of
   day, on the days you pick (single days, every day, or weekdays).
 - **Only when changed, and a daily limit** — skip a run when the project's latest

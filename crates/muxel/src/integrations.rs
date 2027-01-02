@@ -2168,6 +2168,11 @@ pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
 /// folder. Porcelain v2 also marks submodules in the third field of tracked
 /// changes. Neither entry tells us which files changed inside during Undo.
 pub(crate) fn status_lists_repository(path: PathBuf) -> Result<bool> {
+    // A folder that was deleted during Undo holds no repository. Git would only
+    // fail there, and the worktree would stay listed for no reason.
+    if !worktree_folder_exists(&path)? {
+        return Ok(false);
+    }
     let out = git_output(
         &RepoLoc::Local(path),
         &[

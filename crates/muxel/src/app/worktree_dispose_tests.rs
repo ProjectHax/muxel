@@ -679,6 +679,17 @@ fn delayed_discard_sees_changes_in_a_submodule_even_if_config_hides_them() {
     });
 }
 
+/// Deleting the folder by hand during Undo leaves nothing to look through: Discard
+/// goes on to clear what git still lists for it.
+#[test]
+fn delayed_discard_has_nothing_to_check_in_a_folder_that_is_gone() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert!(!crate::integrations::status_lists_repository(wt.path.clone()).unwrap());
+    });
+}
+
 /// Back at the commit it was set up with, a submodule looks untouched to `git status`.
 /// Its repository goes with the worktree all the same.
 #[test]
