@@ -222,6 +222,14 @@ struct Instance: Codable, Equatable, Identifiable {
     /// preserves it so an iOS layout write-back doesn't strip it from the peer.
     var sessionPath: String?
     var sessionStarted: Bool = false
+    /// Creation time in Unix milliseconds. Keep the original time when writing
+    /// a shared layout, and omit it for older panes whose age is unknown.
+    var createdAt: Int64?
+
+    /// Now, in the Unix milliseconds `createdAt` uses.
+    static func openedNow() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1000).rounded(.down))
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -259,6 +267,7 @@ struct Instance: Codable, Equatable, Identifiable {
         case sessionId = "session_id"
         case sessionPath = "session_path"
         case sessionStarted = "session_started"
+        case createdAt = "created_at"
     }
 
     /// Build a fresh terminal instance the iOS app is about to launch. `sessionStarted`
@@ -270,6 +279,7 @@ struct Instance: Codable, Equatable, Identifiable {
         self.title = title
         self.program = program
         self.args = args
+        self.createdAt = Instance.openedNow()
     }
 
     init(from decoder: Decoder) throws {
@@ -317,6 +327,7 @@ struct Instance: Codable, Equatable, Identifiable {
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         sessionPath = try c.decodeIfPresent(String.self, forKey: .sessionPath)
         sessionStarted = (try c.decodeIfPresent(Bool.self, forKey: .sessionStarted)) ?? false
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -359,6 +370,7 @@ struct Instance: Codable, Equatable, Identifiable {
         try c.encode(sessionId, forKey: .sessionId)
         try c.encode(sessionPath, forKey: .sessionPath)
         try c.encode(sessionStarted, forKey: .sessionStarted)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
     }
 
     /// True when this terminal pane runs an interactive shell (no explicit agent
@@ -411,6 +423,8 @@ struct Instance: Codable, Equatable, Identifiable {
         sessionStarted = false
         autoName = nil
         controlCreated = false
+        // The copy is opened when it is added, not when its source was.
+        createdAt = nil
         // An unconsumed `ctl new --prompt` task belongs to the request that was
         // approved, never to a copy of its pane. Port of Rust's
         // `reset_conversation_for_duplicate`.

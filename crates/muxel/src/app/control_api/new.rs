@@ -238,6 +238,17 @@ impl MuxelApp {
             "program": instance.program.clone().unwrap_or_else(|| CommandSpec::shell().program),
             "args": instance.args,
         });
+        // A popped-out terminal still belongs to its project, even though
+        // it has no tab group to place the new pane in.
+        let opener = options.requesting_pane.filter(|&id| {
+            !options.top_level
+                && self.caller_running(id, cx)
+                && self
+                    .workspace
+                    .instance(id)
+                    .is_some_and(|i| i.project_id == pid)
+        });
+        instance.record_opener(opener, chrono::Utc::now().timestamp_millis());
         if options.prompt.is_some() {
             ctl::PromptDelivery::pending(&iid.to_string()).apply(&mut result);
         }

@@ -227,6 +227,73 @@ impl Agent {
     }
 }
 
+#[test]
+fn control_reads_leave_the_finish_for_the_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent.session.mark_turn_submitted();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        for query in [
+            json!({"cmd":"status","agent":pane}),
+            json!({"cmd":"status"}),
+            json!({"cmd":"show","agent":pane}),
+            json!({"cmd":"panes"}),
+        ] {
+            let reply = ask(cx, window, 1, query);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        window
+            .update(cx, |app, w, cx| {
+                assert!(!app.last_status.contains_key(&pane));
+                assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                assert_eq!(
+                    app.workspace.instance(pane).unwrap().activity.completed_at,
+                    None
+                );
+                app.tick(w, cx);
+                assert!(
+                    app.workspace
+                        .instance(pane)
+                        .unwrap()
+                        .activity
+                        .completed_at
+                        .is_some()
+                );
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        // Leave visible output for the focus check without waiting for a prompt.
+        let args = ["/D", "/Q", "/C", "echo failed & exit 7"];
+        let spec = CommandSpec::program("cmd.exe", args.map(String::from).to_vec());
+        let (pane, _session) = add_terminal(cx, window, spec);
+        poll_app(cx, |cx| {
+            // The background output batch can be waiting on GPUI's clock ahead of Exit.
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, cx| app.terminals[&pane].read(cx).exited())
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                assert_eq!(app.terminals[&pane].read(cx).exit_code(), Some(7));
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {

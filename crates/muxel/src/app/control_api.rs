@@ -1595,6 +1595,15 @@ impl MuxelApp {
         out
     }
 
+    // An ended terminal can still have a view in the layout while its last
+    // screen is on display. It cannot have just requested a new session.
+    fn caller_running(&self, pane: Uuid, cx: &App) -> bool {
+        !self.is_closing(pane)
+            && self
+                .terminal_view(pane)
+                .is_some_and(|view| !view.read(cx).exited())
+    }
+
     fn control_label(
         &mut self,
         agent: &str,
@@ -1800,6 +1809,9 @@ impl MuxelApp {
             uuid: inst.id,
             name: inst.display_name().to_string(),
             label: inst.label.clone(),
+            opened_by: inst.opened_by,
+            opened_at: inst.opened_at,
+            created_at: inst.created_at,
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),
@@ -1815,6 +1827,8 @@ impl MuxelApp {
                     .is_some_and(|view| view.read(cx).folder_trust_card()))
             .then_some(ctl::StartupBlockerKind::FolderTrust),
             status_since: ctl::status_since(&inst.activity),
+            last_spoke_at: inst.activity.last_spoke_at(),
+            is_unread: inst.activity.is_unread(),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
