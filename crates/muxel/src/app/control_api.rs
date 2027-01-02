@@ -2231,7 +2231,6 @@ impl MuxelApp {
         SendAdmission {
             state,
             just_submitted,
-            // Always None for an agent whose input box muxel has no reader for.
             refusal: view.filter(|_| !force).and_then(TerminalView::send_refusal),
             force,
         }
@@ -2256,8 +2255,8 @@ impl MuxelApp {
     }
 
     /// Something can be over the `prompt` that an unforced `send` or a workflow just
-    /// pasted, and Enter would pick an answer there. Only Claude and Codex are asked,
-    /// since elsewhere the prompt itself can read as a question.
+    /// pasted, and Enter would pick an answer there. A background task can
+    /// also wake Antigravity in the meantime.
     pub(super) fn control_enter_guard(
         &self,
         iid: Uuid,
@@ -2266,15 +2265,22 @@ impl MuxelApp {
         cx: &App,
     ) -> CtlResult<()> {
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
+        let Some(view) = view.filter(|_| !force) else {
             return Ok(());
         };
-        if let Some(refusal) = view.enter_refusal(prompt) {
+        let refusal = if view.checks_sends() {
+            view.enter_refusal(prompt)
+        } else if view.antigravity_busy() {
+            Some(SendRefusal::Working)
+        } else {
+            return Ok(());
+        };
+        if let Some(refusal) = refusal {
             if refusal == SendRefusal::Working {
                 return Err(ctl::Error::new(
                     ErrorCode::Working,
-                    "Claude resumed work after the paste, so Enter was withheld. Don't send it \
-                     again. Check `screen` once Claude finishes.",
+                    "The agent may have resumed work after the paste, so Enter was withheld. \
+                     Don't send it again. Check `screen` once the agent finishes.",
                 )
                 .after_paste());
             }

@@ -843,11 +843,17 @@ feature is added or changed, update the matching entry here in the same change**
   when tmux keeps the same terminal session.
 
   An Antigravity Working report after Enter can confirm `ctl send`.
-  With no reports, as under tmux, an Antigravity pane reads its footer instead:
-  **working** while `esc to cancel` sits under the composer, **done** when the
-  turn ends, and blocked at a trust, command, file-edit, or question card, with
-  or without a custom status line under the footer. Its idle screen's periodic
-  repaint no longer reads as work.
+  Antigravity can keep reporting **working** after replying beside a running
+  task. With or without reports, three seconds of `? for shortcuts` under
+  the empty box with the cursor in it finish the turn. A task panel can sit
+  between them. Even when the pane hides the count, the prompt takes messages.
+  A listed task still protects the pane from automatic cleanup. If the agent
+  wakes between paste and Enter, an unforced `ctl send`, Auto and workflow
+  fixes withhold Enter.
+  With no reports, as under tmux, `esc to cancel` under the box reads
+  **working**. Trust, command, file-edit and question cards read **blocked**
+  even with a custom status line. The idle screen's periodic repaint doesn't
+  count as work.
   Windows installers, portable zips, and in-app updates include Microsoft's
   OpenConsole host so direct panes can receive these reports. If Windows rejects
   creation of the bundled console, muxel retries with the built-in host; set
