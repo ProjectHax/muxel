@@ -12974,8 +12974,11 @@ mod stray_repository_tests {
         let half = fx.folder("app/vendor/half");
         fs::write(half.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert!(!stray(&half));
-        // A path git would resolve differently from how it reads is refused.
-        assert!(stray(&root.join("packages/../vendor/missing/..")));
+        // A path git would resolve differently from how it reads is refused. Put
+        // together as text: joined to a path Windows writes in full, `..` is
+        // already worked out.
+        let dotted = format!("{}/packages/../vendor/missing/..", root.display());
+        assert!(stray(Path::new(&dotted)));
         assert!(stray(Path::new("relative/folder")));
 
         // A bare repository its user added as the project is theirs, with the
