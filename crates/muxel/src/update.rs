@@ -234,14 +234,35 @@ pub fn asset_for(kind: InstallKind, assets: &[(String, String)]) -> Option<&(Str
     assets.iter().find(|(n, _)| n == name)
 }
 
+/// A new folder in `parent` that only this user can use, for one update's
+/// download. What is downloaded there is made executable and becomes muxel, and
+/// the temp folder is shared on Linux: a name anyone could work out beforehand
+/// (it was the process id) let another user make the folder first and swap the
+/// file in it. So the name is random, and a folder that is already there, or a
+/// link in its place, is an error rather than the folder to use.
+fn staging_dir(parent: &Path) -> Result<PathBuf> {
+    let dir = parent.join(format!("muxel-update-{}", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    builder
+        .create(&dir)
+        .with_context(|| format!("creating update temp dir {}", dir.display()))?;
+    Ok(dir)
+}
+
 /// Download `asset_url` and apply it for `kind`, returning how to relaunch.
 pub fn download_and_apply(kind: InstallKind, url: &str, version: &str) -> Result<RelaunchPlan> {
     if !OFFICIAL_RELEASE {
         bail!("this source build does not update itself");
     }
-    let work = std::env::temp_dir().join(format!("muxel-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).context("creating update temp dir")?;
+    let work = staging_dir(&std::env::temp_dir())?;
 
     let result = match kind {
         InstallKind::AppImage | InstallKind::LinuxPortable => apply_linux(url, &work),
@@ -680,6 +701,33 @@ fn extract_all(zip_path: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_is_staged_in_a_new_folder_of_the_users_own() {
+        let parent =
+            std::env::temp_dir().join(format!("muxel-update-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&parent).unwrap();
+        let first = staging_dir(&parent).unwrap();
+        let second = staging_dir(&parent).unwrap();
+        // Not a name another user could have made first, and never a folder that
+        // was already there.
+        assert_ne!(first, second);
+        let pid = std::process::id().to_string();
+        assert_ne!(
+            first.file_name().unwrap().to_str().unwrap(),
+            format!("muxel-update-{pid}")
+        );
+        assert!(std::fs::read_dir(&first).unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        // The parent must be there: nothing is created on the way to it.
+        assert!(staging_dir(&parent.join("missing")).is_err());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
 
     #[test]
     fn only_official_releases_schedule_an_update_check() {
