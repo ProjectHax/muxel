@@ -4,9 +4,11 @@
 use super::super::hotbar::MainView;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::reminders_ui::Ringing;
+use super::super::remote_reconnect_tests::Probes;
 use super::super::{
-    ConfirmAction, FindHit, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion,
-    ResourceOrigin, WorktreeDispose, libraries_ui::LibraryDialog, steps_into,
+    ConfirmAction, FindHit, GitModalKind, LaunchTicket, OpenFocus, PasswordAction,
+    RemoteRestartCompletion, ResourceOrigin, WorktreeDispose, libraries_ui::LibraryDialog,
+    steps_into,
 };
 use super::{
     Meanwhile, MuxelApp, OnTerminal, PaletteCommand, PaneReading, PaneView, ReadState, SearchItem,
@@ -24,10 +26,12 @@ use gpui_component::input::InputState;
 use muxel_core::library::hub::{JobKind, JobOutcome};
 use muxel_core::library::{LibItemKey, LibKind, LibLoop, LoopContent, ParsedLibrary};
 use muxel_core::reminders::{LocalZone, Reminder};
+use muxel_core::tmux::{RemoteSession, Socket};
 use muxel_core::workflow::Workflow;
 use muxel_core::{
-    Instance, LoopSchedule, PaneNode, PostRunAction, Project, RemoteLayout, Runner, SplitDirection,
-    StartupAgent, TerminalLaunchReason, Workspace, Worktree, add_tab, split,
+    Instance, LoopSchedule, PaneNode, PostRunAction, Project, RemoteHost, RemoteLayout, RemoteRef,
+    Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Workspace, Worktree, add_tab,
+    split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -3560,6 +3564,260 @@ fn wait_until_launched(cx: &mut TestAppContext, panes: &Panes, name: &str) {
     });
 }
 
+#[test]
+fn host_connect_returns_the_keyboard_after_enter_in_the_password_box() {
+    for (cut_off, expected) in [
+        (false, "active: one, typed in: one, closed: "),
+        (true, "active: one, typed in: none, closed: "),
+    ] {
+        in_the_main_window(&[&["one"]], |cx, main, panes| {
+            let one = panes.get("one");
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    one.session.kill();
+                    app.terminals.remove(&one.iid);
+                    app.focus_instance(one.iid, window, cx);
+                    if cut_off {
+                        app.cut_off_typing(window, cx);
+                    }
+                    // Enter starts the project's deferred launch, here a local shell.
+                    let action = PasswordAction::Connect(one.pid);
+                    app.prompt_password(Uuid::new_v4(), action, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(main, "p w enter");
+            cx.run_until_parked();
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    assert!(app.password_prompt.is_none());
+                    app.focus_after_connect(one.pid, window, cx);
+                })
+            })
+            .unwrap();
+            wait_until_launched(cx, panes, "one");
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
+}
+
+/// A host answered after the person had already picked a tab or opened the palette.
+#[test]
+fn host_connect_keeps_the_picked_tab_and_the_palette() {
+    for palette in [false, true] {
+        in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            if palette {
+                cx.simulate_keystrokes(main, PALETTE);
+            }
+            let before = focused(cx, main);
+            cx.update_window(main, |_, window, cx| {
+                panes
+                    .app
+                    .update(cx, |app, cx| app.focus_after_connect(two.pid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(focused(cx, main), before);
+            if palette {
+                cx.simulate_keystrokes(main, "escape");
+            }
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+#[test]
+fn host_connect_keeps_the_file_picked_before_its_view_is_ready() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, one) = (&panes.app, panes.get("one"));
+        open_a_file(cx, app, one);
+        let file = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let file = app.active_instance.unwrap();
+                    app.editors.remove(&file).unwrap();
+                    app.focus_instance(file, window, cx);
+                    app.spawn_project_terminals_deferred(one.pid, cx);
+                    app.focus_after_connect(one.pid, window, cx);
+                    file
+                })
+            })
+            .unwrap();
+        wait_until(cx, panes, |app, _| app.editors.contains_key(&file));
+        cx.run_until_parked();
+        let editor = app.read_with(cx, |app, cx| app.editors[&file].read(cx).focus_handle(cx));
+        assert_eq!(focused(cx, main), Some(editor));
+    });
+}
+
+/// The toolbar acts on the active pane, even when the shortcut can't see it.
+#[test]
+fn host_connect_leaves_the_toolbar_close_button_on_the_visible_project() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let hidden = cx
+            .update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let pid = add_project(app, main, "other");
+                    let local = app.sync_capture(pid, 1).unwrap();
+                    let hidden = pane(app, pid, None);
+                    let remote = app.sync_capture(pid, 2).unwrap();
+                    app.pull_remote_layout(pid, local, remote, window, cx);
+                    app.focus_after_connect(pid, window, cx);
+                    hidden
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let button = drawn_in(cx, main, "toolbar-close".into()).center();
+        press(cx, panes.get("two"), button, MouseButton::Left);
+        assert!(panes.app.read_with(cx, |app, _| {
+            app.workspace.instance(hidden).is_some() && !app.is_closing(hidden)
+        }));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+#[test]
+fn host_connect_attaches_an_agent_without_selecting_it() {
+    for shown in [true, false] {
+        // Stop at session discovery, before a real SSH client could start.
+        let probes = Probes::install();
+        in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let pid = if shown {
+                        panes.get("one").pid
+                    } else {
+                        add_project(app, main, "other")
+                    };
+                    let host = RemoteHost::new("fixture", "unused.invalid");
+                    let project = app.workspace.project_mut(pid).unwrap();
+                    let before = project.instances().len();
+                    project.remote = Some(RemoteRef {
+                        host_id: host.id,
+                        remote_root: "/srv/app".into(),
+                    });
+                    app.remotes.push(host);
+                    app.remote_branch_poll_inflight = true;
+                    let session = RemoteSession {
+                        name: "muxel_app_0123abcd".into(),
+                        socket: Socket::Default,
+                        path: "/srv/app".into(),
+                        command: "bash".into(),
+                        title: String::new(),
+                    };
+                    app.adopt_remote_sessions(pid, &[session], window, cx);
+                    app.focus_after_connect(pid, window, cx);
+                    assert_eq!(
+                        app.workspace.project(pid).unwrap().instances().len(),
+                        before + 1
+                    );
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(probes.count(), 1);
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+#[test]
+fn host_connect_in_a_window_behind_an_empty_project_leaves_no_pane_active() {
+    in_its_own_window(|cx, own, panes| {
+        let main = panes.get("one").window;
+        let four = panes.get("four");
+        cx.update_window(main, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                let empty = add_project(app, main, "empty");
+                app.select_project(empty, window, cx);
+            })
+        })
+        .unwrap();
+        to_front(cx, main);
+        cx.update_window(own, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                let pid = four.pid;
+                let [local, remote] = [1, 2].map(|at| app.sync_capture(pid, at).unwrap());
+                app.pull_remote_layout(pid, local, remote, window, cx);
+                app.focus_after_connect(pid, window, cx);
+                reconnect_to_its_host(app, four.iid, window, cx);
+            })
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "four");
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: none, typed in: none, closed: "
+        );
+    });
+}
+
+#[test]
+fn host_connect_doesnt_pass_typing_to_a_pane_beside_a_popout() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let one = panes.get("one");
+        panes.app.update(cx, |app, _| {
+            one.session.kill();
+            app.terminals.remove(&one.iid);
+        });
+        click_beside_the_panes(cx, main, panes);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                app.spawn_project_terminals_deferred(one.pid, cx);
+                app.focus_after_connect(one.pid, window, cx);
+            })
+        })
+        .unwrap();
+        wait_until_launched(cx, panes, "one");
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
+#[test]
+fn host_connect_replaces_a_missing_selection_but_doesnt_redirect_typing() {
+    for (typing, expected) in [
+        (false, "active: one, typed in: one, closed: two"),
+        (true, "active: one, typed in: none, closed: two"),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            if !typing {
+                panes.app.update(cx, |app, _| {
+                    two.session.kill();
+                    app.terminals.remove(&two.iid);
+                });
+                pick(cx, panes, "two");
+            }
+            cx.update_window(main, |_, window, cx| {
+                panes.app.update(cx, |app, cx| {
+                    let [local, mut remote] =
+                        [1, 2].map(|at| app.sync_capture(two.pid, at).unwrap());
+                    assert!(muxel_core::remove(&mut remote.layout, two.iid));
+                    remote.instances.retain(|pane| pane.id != two.iid);
+                    app.pull_remote_layout(two.pid, local, remote, window, cx);
+                    app.spawn_project_terminals_now(two.pid, window, cx);
+                    app.focus_after_connect(two.pid, window, cx);
+                })
+            })
+            .unwrap();
+            wait_until_launched(cx, panes, "one");
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
+}
+
 /// The program in the pane that has the keyboard ends, `launch` starts it again,
 /// and someone goes on typing.
 fn typed_after(launch: fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>)) -> String {
@@ -4009,6 +4267,41 @@ fn a_pane_that_reconnects_doesnt_get_the_typing_of_one_that_went() {
     });
 }
 
+fn restart_on_host(cx: &mut TestAppContext, panes: &Panes) -> RemoteRestartCompletion {
+    let two = panes.get("two");
+    let restart = panes.app.update(cx, |app, _| {
+        let instance = app.workspace.instance(two.iid).unwrap().clone();
+        RemoteRestartCompletion {
+            instance: two.iid,
+            project: two.pid,
+            workspace: app.current_workspace,
+            token: app.terminal_restarts.begin(&instance).unwrap(),
+            owner_generation: app.terminal_restarts.owner_generation(two.iid),
+            host: "test host".into(),
+            session: "test session".into(),
+            killed: Ok(()),
+            asker: None,
+        }
+    });
+    // As the restart does when it's asked for.
+    pick(cx, panes, "two");
+    restart
+}
+
+#[test]
+fn host_connect_leaves_the_palette_alone_when_a_restart_finishes() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let restart = restart_on_host(cx, panes);
+        cx.simulate_keystrokes(main, PALETTE);
+        let before = focused(cx, main);
+        MuxelApp::complete_remote_restart(&panes.app.downgrade(), restart, cx);
+        wait_until_launched(cx, panes, "two");
+        assert_eq!(focused(cx, main), before);
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+    });
+}
+
 /// "two" is restarted on its host, which takes a while. You go on in "one"
 /// meanwhile, and that ends.
 #[test]
@@ -4019,23 +4312,8 @@ fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
     ] {
         in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
             let app = panes.app.clone();
-            let [one, two] = ["one", "two"].map(|name| panes.get(name));
-            let restart = app.update(cx, |app, _| {
-                let instance = app.workspace.instance(two.iid).unwrap().clone();
-                RemoteRestartCompletion {
-                    instance: two.iid,
-                    project: two.pid,
-                    workspace: app.current_workspace,
-                    token: app.terminal_restarts.begin(&instance).unwrap(),
-                    owner_generation: app.terminal_restarts.owner_generation(two.iid),
-                    host: "test host".into(),
-                    session: "test session".into(),
-                    killed: Ok(()),
-                    asker: None,
-                }
-            });
-            // As the restart does when it's asked for.
-            pick(cx, panes, "two");
+            let one = panes.get("one");
+            let restart = restart_on_host(cx, panes);
             if goes_on {
                 pick(cx, panes, "one");
                 app.update(cx, |app, cx| app.close_instance(one.iid, cx));
