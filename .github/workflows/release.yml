@@ -28,6 +28,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Jobs only read the repository. One that needs more says so itself.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # ProjectHax/muxel keeps this repository ID across renames and transfers.

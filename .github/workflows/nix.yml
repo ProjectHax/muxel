@@ -24,6 +24,10 @@ on:
       - .github/workflows/nix.yml
   workflow_dispatch:
 
+# Jobs only read the repository. One that needs more says so itself.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
