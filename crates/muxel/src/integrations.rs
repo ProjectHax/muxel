@@ -2164,6 +2164,37 @@ pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
         .count())
 }
 
+/// With all untracked files listed, only a repository still appears as a
+/// folder. Porcelain v2 also marks submodules in the third field of tracked
+/// changes. Neither entry tells us which files changed inside during Undo.
+pub(crate) fn status_lists_repository(path: PathBuf) -> Result<bool> {
+    let out = git_output(
+        &RepoLoc::Local(path),
+        &[
+            // A submodule's own status inherits config, not the outer flags.
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    // A warning about an unreadable folder can accompany a successful status.
+    anyhow::ensure!(
+        out.status.success() && out.stderr.is_empty(),
+        "incomplete git status"
+    );
+    let status = String::from_utf8_lossy(&out.stdout);
+    Ok(status.lines().any(|line| match line.strip_prefix("? ") {
+        Some(path) => path.trim_end_matches('"').ends_with('/'),
+        None => line
+            .split_ascii_whitespace()
+            .nth(2)
+            .is_some_and(|kind| kind.starts_with('S')),
+    }))
+}
+
 /// [`uncommitted_files`], with every file in a new folder, which can be a lot to read.
 /// Also says whether another repository is among them. Git doesn't look into one, so it
 /// stays a single folder.

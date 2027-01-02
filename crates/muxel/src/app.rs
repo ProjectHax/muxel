@@ -9828,6 +9828,8 @@ enum PasswordAction {
 struct WorktreeAnswer {
     choice: WorktreeDispose,
     action: WorktreeDisposeAction,
+    /// Only this status read may finish this particular Discard.
+    discard_check: Option<Uuid>,
     accepted: bool,
     /// The panes that the close it was given for is taking. Their kill hasn't succeeded yet.
     leaving: HashSet<Uuid>,
@@ -9842,6 +9844,7 @@ impl WorktreeAnswer {
         Self {
             choice,
             action,
+            discard_check: None,
             accepted,
             leaving: HashSet::new(),
             taken: HashSet::new(),
@@ -27340,11 +27343,22 @@ impl MuxelApp {
     /// True while a prior answer owns disposal, including while a tmux close
     /// is unconfirmed. Only here is such an answer carried out.
     fn finish_deferred_worktree_dispose(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        self.finish_worktree_answer(wid, None, cx)
+    }
+
+    fn finish_worktree_answer(
+        &mut self,
+        wid: Uuid,
+        checked: Option<(Uuid, anyhow::Result<bool>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return false;
         };
         let pid = w.project_id;
         let members = self.workspace.instances_using(wid);
+        let kill = self.worktree_kill_in_flight(wid);
+        let pending = self.worktree_close_pending(wid);
         let Some(answer) = self
             .deferred_worktree_dispose
             .get_mut(&pid)
@@ -27352,6 +27366,13 @@ impl MuxelApp {
         else {
             return false;
         };
+        // Another close while git is looking waits. A reply for a replaced
+        // answer has no say over the new one.
+        let (token, status) = checked.unzip();
+        if token != answer.discard_check {
+            return true;
+        }
+        answer.discard_check = None;
         // Its panes all left, but not through the close this answer was given for.
         let left_before = members.is_empty() && !answer.accepted && answer.needs_its_close();
         if left_before || members.iter().any(|iid| !answer.covers(*iid)) {
@@ -27366,7 +27387,7 @@ impl MuxelApp {
         let needs_its_close = answer.needs_its_close();
         let outdated = answer.outdated;
         // A kill still running reports back here.
-        if !members.is_empty() || self.worktree_kill_in_flight(wid) {
+        if !members.is_empty() || kill {
             return true;
         }
         if needs_its_close && !own_close {
@@ -27375,12 +27396,30 @@ impl MuxelApp {
             cx.notify();
             return true;
         }
-        if self.worktree_close_pending(wid) {
+        if pending {
             // A kill that failed is tried again when the project is opened. Until then only the
             // mark lists the worktree.
             if !needs_its_close && !w.detached {
                 self.keep_worktree_for_pending_close(wid, cx);
             }
+            return true;
+        }
+        // Leave the answer in place while git looks, then check the panes
+        // and their kills again. Immediate Discard from Resolve skips this.
+        if matches!(answer.action, WorktreeDisposeAction::Discard) && status.is_none() {
+            let token = Uuid::new_v4();
+            answer.discard_check = Some(token);
+            let path = answer.choice.path.clone();
+            let done = self.when_done();
+            let look = async move { integrations::status_lists_repository(path) };
+            let check = cx.background_executor().spawn(look);
+            cx.spawn(async move |this, cx| {
+                let result = check.await;
+                done.say(&this, cx, |app, cx| {
+                    app.finish_worktree_answer(wid, Some((token, result)), cx);
+                });
+            })
+            .detach();
             return true;
         }
         // Work that nobody has answered for needs a question. With none, git would let the
@@ -27394,9 +27433,31 @@ impl MuxelApp {
             cx.notify();
             return true;
         }
-        let answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
+        let mut answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
         if outdated {
             self.note_close_interrupted(&answer.choice.name);
+        } else if let Some(status) = status
+            && matches!(answer.action, WorktreeDisposeAction::Discard)
+        {
+            let same = self.local_root(pid).ok().as_ref() == Some(&answer.choice.root)
+                && w.path == answer.choice.path
+                && w.branch == answer.choice.branch;
+            let name = [("name", w.name.as_str())];
+            let why = match status {
+                Ok(false) if same => None,
+                Ok(true) if same => Some(tf(
+                    "Choose Resolve to review {name} because another Git repository inside it may have changed during Undo.",
+                    &name,
+                )),
+                _ => Some(tf(
+                    "Choose Resolve to review {name} because muxel couldn't check it for other Git repositories after Undo.",
+                    &name,
+                )),
+            };
+            if let Some(why) = why {
+                answer.action = WorktreeDisposeAction::Keep;
+                self.add_event(NotifKind::Error, t("Worktree kept"), why);
+            }
         }
         self.execute_worktree_dispose(answer.choice, answer.action, cx);
         true
