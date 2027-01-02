@@ -257,6 +257,58 @@ fn a_browser_is_asked_before_changes_go() {
 }
 
 #[test]
+fn a_browser_can_inspect_but_not_change_a_worktree_during_its_commit() {
+    with_browser(|there| {
+        let wt = super::super::diff_refresh_tests::worktree_of_a(
+            there.cx,
+            there.main,
+            there.fx,
+            Some("main"),
+        );
+        let wid = wt.wid;
+        let at = Repo::Worktree(wid);
+        let browser = there.browser;
+        std::fs::write(wt.path.join("draft.txt"), "chosen").unwrap();
+        there.main.update(there.cx, |app, window, cx| {
+            app.review_worktree(wid, cx);
+            app.dispose_worktree_commit(cx);
+            // Stay in this window update so the commit cannot yet report back.
+            for stage in [true, false] {
+                let (answer, mut heard) = Answer::pair();
+                app.answering(browser, answer, cx, |app, cx| {
+                    app.web_stage(at, "draft.txt".into(), stage, window, cx)
+                });
+                let why = heard.answer().expect("refused immediately").unwrap_err();
+                assert!(why.contains("muxel is committing"));
+            }
+            for act in [
+                WorktreeAct::DiscardChanges,
+                WorktreeAct::Discard,
+                WorktreeAct::Delete,
+                WorktreeAct::MergeInto {
+                    branch: "main".into(),
+                },
+                WorktreeAct::Push,
+            ] {
+                let (answer, mut heard) = Answer::pair();
+                app.answering(browser, answer, cx, |app, cx| {
+                    app.web_worktree_act(wid, act, window, cx)
+                });
+                let why = heard.answer().expect("refused immediately").unwrap_err();
+                assert!(why.contains("muxel is committing"));
+            }
+            assert!(app.web_look_at_git(Ask::Changes { at }).unwrap().is_ok());
+            // Opening a PR only reads. Creating one pushes the branch.
+            for new in [false, true] {
+                let ask = Ask::PullRequest { worktree: wid, new };
+                assert_eq!(app.web_look_at_git(ask).unwrap().is_err(), new);
+            }
+        });
+        there.cx.run_until_parked();
+    });
+}
+
+#[test]
 fn a_browser_merges_and_deletes_a_worktree() {
     with_browser(|mut there| {
         let folder = there.fx.a.path().with_extension("wt");

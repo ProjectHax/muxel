@@ -177,6 +177,7 @@ pub(super) fn answer(
     main.update(cx, |app, _, cx| {
         app.execute_worktree_dispose(choice, action, cx)
     });
+    cx.run_until_parked();
 }
 
 /// Set up a submodule in the worktree. The project's own copy isn't.

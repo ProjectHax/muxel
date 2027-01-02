@@ -946,6 +946,11 @@ impl Host for AppHost<'_, '_> {
     }
 
     fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob) {
+        if matches!(stage, PublishStage::Commit | PublishStage::Push)
+            && let Some(why) = self.app.worktree_write_error(job.worktree)
+        {
+            return self.deliver_later(ticket, Delivery::Published(Err(why)));
+        }
         self.queue(move || WorkflowResult::Delivery {
             ticket,
             delivery: Delivery::Published(publish_stage(stage, &job)),
@@ -1216,8 +1221,8 @@ impl MuxelApp {
     /// remove it or can't tell what is in it, or if work would be left on no branch, it
     /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
-        let Some(made) = self.workspace.worktree(wid).cloned() else {
-            return true;
+        let Some(made) = self.worktree_for_write(wid, cx) else {
+            return self.workspace.worktree(wid).is_none();
         };
         let root = self.workspace.project(made.project_id);
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
